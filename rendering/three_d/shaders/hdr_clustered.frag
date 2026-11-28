@@ -169,11 +169,6 @@ vec3 source_direct(vec3 base, float metallic, float roughness,
         sheen_color, sheen_roughness, normal, position, eye, light, src.radiance_inner.xyz * attenuation);
 }
 
-vec3 eval_probe(uint idx, vec3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
-}
-
 vec3 sample_irradiance(vec3 wpos, vec3 n) {
     int nx = int(irr.origin_nx.w);
     int ny = int(irr.spacing_ny.w);
@@ -188,19 +183,28 @@ vec3 sample_irradiance(vec3 wpos, vec3 n) {
     float tx = clamp(f.x - float(x0), 0.0, 1.0);
     float ty = clamp(f.y - float(y0), 0.0, 1.0);
     float tz = clamp(f.z - float(z0), 0.0, 1.0);
-    vec3 c000 = eval_probe(uint((z0 * ny + y0) * nx + x0), n);
-    vec3 c100 = eval_probe(uint((z0 * ny + y0) * nx + x1), n);
-    vec3 c010 = eval_probe(uint((z0 * ny + y1) * nx + x0), n);
-    vec3 c110 = eval_probe(uint((z0 * ny + y1) * nx + x1), n);
-    vec3 c001 = eval_probe(uint((z1 * ny + y0) * nx + x0), n);
-    vec3 c101 = eval_probe(uint((z1 * ny + y0) * nx + x1), n);
-    vec3 c011 = eval_probe(uint((z1 * ny + y1) * nx + x0), n);
-    vec3 c111 = eval_probe(uint((z1 * ny + y1) * nx + x1), n);
-    vec3 c00 = mix(c000, c100, tx);
-    vec3 c10 = mix(c010, c110, tx);
-    vec3 c01 = mix(c001, c101, tx);
-    vec3 c11 = mix(c011, c111, tx);
-    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
+
+    vec3 sum_irr = vec3(0.0);
+    float sum_w = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = (dz == 0) ? z0 : z1;
+        float wz = (dz == 0) ? (1.0 - tz) : tz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = (dy == 0) ? y0 : y1;
+            float wy = (dy == 0) ? (1.0 - ty) : ty;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = (dx == 0) ? x0 : x1;
+                float wx = (dx == 0) ? (1.0 - tx) : tx;
+                ProbeShGpu sh = probes[uint((iz * ny + iy) * nx + ix)];
+                if (sh.dc.w < 0.5) continue;
+                float w = wx * wy * wz;
+                vec3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
+                sum_irr += irr_c * w;
+                sum_w += w;
+            }
+        }
+    }
+    return (sum_w > 1e-5) ? (sum_irr / sum_w) : vec3(0.0);
 }
 
 vec3 normal_map_direction(vec3 normal, vec3 tangent, vec3 bitangent, vec3 texel, float scale) {

@@ -29,14 +29,12 @@ float3 importance_sample_ggx(float2 xi, float3 n, float roughness) {
     return normalize(tangent * h.x + bitangent * h.y + n * h.z);
 }
 
-float g_schlick_ggx_ibl(float nv, float roughness) {
-    float r = roughness;
-    float k = (r * r) * 0.5;
-    return nv / (nv * (1.0 - k) + k);
-}
-
 float g_smith_ibl(float nv, float nl, float roughness) {
-    return g_schlick_ggx_ibl(nv, roughness) * g_schlick_ggx_ibl(nl, roughness);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ggxv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+    float ggxl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+    return (2.0 * nv * nl) / max(ggxv + ggxl, 1e-5);
 }
 
 [numthreads(8, 8, 1)]

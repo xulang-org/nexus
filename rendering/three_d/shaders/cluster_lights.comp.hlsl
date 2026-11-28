@@ -103,6 +103,10 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         box_max = max(box_max, max(a, b));
     }
 
+    float3 box_center = 0.5 * (box_min + box_max);
+    float3 box_extent = 0.5 * (box_max - box_min);
+    float sphere_r = length(box_extent);
+
     uint local_count = 0u;
     uint out_base = gid * MAX_LIGHTS_PER_CLUSTER;
     for (uint li = 0u; li < light_count; ++li) {
@@ -113,6 +117,19 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float3 closest = clamp(lv, box_min, box_max);
         float3 diff = lv - closest;
         if (dot(diff, diff) <= radius * radius) {
+            if (pk.w > 1.5) {
+                float3 ldir = normalize(mul(view, float4(lights[li].direction_range.xyz, 0.0)).xyz);
+                float3 delta = box_center - lv;
+                float axial = dot(delta, ldir);
+                float margin = (abs(box_center.x) + abs(box_center.y) + abs(box_center.z) + radius + 1.0) * 0.0001;
+                if (axial < -(sphere_r + margin)) continue;
+                float3 perp = delta - ldir * axial;
+                float radial = length(perp);
+                float outer_cos = max(0.0, lights[li].cone.x - 0.00004);
+                float outer_sin = sqrt(max(0.0, 1.0 - outer_cos * outer_cos));
+                float separation = radial * outer_cos - axial * outer_sin;
+                if (separation > sphere_r + margin) continue;
+            }
             if (local_count < MAX_LIGHTS_PER_CLUSTER) {
                 cluster_indices[out_base + local_count] = li;
                 local_count += 1u;

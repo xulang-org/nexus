@@ -54,7 +54,8 @@ float shadow_factor_2d(vec2 light_pos, vec2 world_pos, float softness, int occ_c
     float weights[9] = float[9](0.0190, 0.0558, 0.1209, 0.1922, 0.2242, 0.1922, 0.1209, 0.0558, 0.0190);
     for (int k = 0; k < 9; ++k) {
         vec2 tap = light_pos + perp * (offsets[k] * softness);
-        if (!seg_occluded_2d(tap, world_pos, occ_count, bias, light_mask)) vis += weights[k];
+        if (!seg_occluded_2d(light_pos, tap, occ_count, 0.0, light_mask) &&
+            !seg_occluded_2d(tap, world_pos, occ_count, bias, light_mask)) vis += weights[k];
     }
     return vis;
 }
@@ -104,8 +105,11 @@ void main() {
         if (norm_u <= 0.0) atten = 0.0;
 
         if (kind == 1) {
-            vec2 out_dir = dist > 1e-6 ? (-to_light / dist) : vec2(1.0, 0.0);
-            float cos_a = dot(d1.xy, out_dir);
+            float cos_a = 1.0;
+            if (dist > 1e-4) {
+                vec2 out_dir = -to_light / dist;
+                cos_a = dot(d1.xy, out_dir);
+            }
             atten *= smoothstep(d3.x, d2.w, cos_a);
         }
         if (atten <= 0.0) continue;

@@ -189,6 +189,71 @@ float cascade_layer_pcf(vec3 p, vec2 gradient, int layer, float bias, float texe
     return visible / max(total, 1e-6);
 }
 
+int point_shadow_face(vec3 d) {
+    vec3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? 0 : 1;
+    if (a.y >= a.z) return d.y >= 0.0 ? 2 : 3;
+    return d.z >= 0.0 ? 4 : 5;
+}
+
+vec2 point_shadow_uv(vec3 d, int face) {
+    vec2 p;
+    if (face == 0) p = vec2(d.z, d.y) / abs(d.x);
+    else if (face == 1) p = vec2(-d.z, d.y) / abs(d.x);
+    else if (face == 2) p = vec2(d.x, d.z) / abs(d.y);
+    else if (face == 3) p = vec2(-d.x, d.z) / abs(d.y);
+    else if (face == 4) p = vec2(-d.x, d.y) / abs(d.z);
+    else p = vec2(d.x, d.y) / abs(d.z);
+    return p * vec2(0.5, -0.5) + vec2(0.5);
+}
+
+vec3 point_shadow_ray(vec2 uv, int face) {
+    vec2 p = uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+    if (face == 0) return vec3(1.0, p.y, p.x);
+    if (face == 1) return vec3(-1.0, p.y, -p.x);
+    if (face == 2) return vec3(p.x, 1.0, p.y);
+    if (face == 3) return vec3(-p.x, -1.0, p.y);
+    if (face == 4) return vec3(-p.x, p.y, 1.0);
+    return vec3(p.x, p.y, -1.0);
+}
+
+float eval_point_vis_shadow(vec3 world, vec3 world_x, vec3 world_y, vec3 normal) {
+    vec3 delta = world - u.s.direction_bias.xyz;
+    float major = max(abs(delta.x), max(abs(delta.y), abs(delta.z)));
+    float receiver_z = u.s.depth.x / max(major, 0.000001) - u.s.depth.y;
+    if (major <= 0.000001 || receiver_z < 0.0 || receiver_z > 1.0) return 1.0;
+    int face = point_shadow_face(delta);
+    vec2 uv = point_shadow_uv(delta, face);
+    vec3 n = unit_safe(cross(world_x - world, world_y - world));
+    if (dot(n, n) == 0.0) n = unit_safe(normal);
+    float plane_distance = dot(n, delta);
+    float bias = u.s.direction_bias.w + u.s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(normal), unit_safe(-delta))));
+    float visibility = 0.0, weight_sum = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 tap = (floor(uv / u.s.shadow_filter.x) + vec2(float(x), float(y)) + vec2(0.5)) * u.s.shadow_filter.x;
+            vec2 dist_tex = tap / u.s.shadow_filter.x - uv / u.s.shadow_filter.x;
+            vec2 weights = max(vec2(1.5) - abs(dist_tex), vec2(0.0));
+            float weight = weights.x * weights.y;
+            weight_sum += weight;
+            if (weight <= 0.0) continue;
+            vec3 ray = point_shadow_ray(tap, face);
+            int adjacent = point_shadow_face(ray);
+            vec2 at = (clamp(floor(point_shadow_uv(ray, adjacent) / u.s.shadow_filter.x), vec2(0.0), vec2(1.0 / u.s.shadow_filter.x - 1.0)) + vec2(0.5)) * u.s.shadow_filter.x;
+            ray = point_shadow_ray(at, adjacent);
+            float denom = dot(n, ray);
+            if (abs(denom) <= 0.000001) { visibility += weight; continue; }
+            float distance = plane_distance / denom;
+            if (distance <= 0.0) { visibility += weight; continue; }
+            float reference = u.s.depth.x / distance - u.s.depth.y;
+            if (reference < 0.0 || reference > 1.0) { visibility += weight; continue; }
+            vec2 atlas = (at + vec2(float(adjacent % 3), float(adjacent / 3))) / u.s.depth.zw;
+            visibility += (reference + bias >= textureLod(shadow_map, atlas, 0.0).r ? 1.0 : 0.0) * weight;
+        }
+    }
+    return visibility / max(weight_sum, 1e-6);
+}
+
 float eval_vis_shadow(vec3 world, vec3 world_x, vec3 world_y, vec3 normal) {
     if (u.s.shadow_filter.w < 0.5) return 1.0;
     if (u.s.shadow_filter.w > 3.5) {
@@ -203,7 +268,24 @@ float eval_vis_shadow(vec3 world, vec3 world_x, vec3 world_y, vec3 normal) {
         vec4 p_cur = u.s.mvp[layer] * vec4(world, 1.0);
         float scale = (layer == 0) ? 1.0 : ((layer == 1) ? u.s.gradient_scales.y : ((layer == 2) ? u.s.gradient_scales.z : u.s.gradient_scales.w));
         float bias = u.s.direction_bias.w + u.s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(normal), u.s.direction_bias.xyz)));
-        return cascade_layer_pcf(p_cur.xyz, clamp(g0 * scale, vec2(-8.0), vec2(8.0)), layer, bias * u.s.ranges[layer].w, u.s.shadow_filter.x, u.s.depth.zw, u.s.limits.w);
+        vec4 range = u.s.ranges[layer];
+        float vis = cascade_layer_pcf(p_cur.xyz, clamp(g0 * scale, vec2(-8.0), vec2(8.0)), layer, bias * range.w, u.s.shadow_filter.x, u.s.depth.zw, u.s.limits.w);
+        if (range.y > range.z && dist > range.z) {
+            float next_vis = 1.0;
+            if (layer < 3 && float(layer + 1) < u.s.limits.z) {
+                int next_layer = layer + 1;
+                vec4 p_next = u.s.mvp[next_layer] * vec4(world, 1.0);
+                float next_scale = (next_layer == 1) ? u.s.gradient_scales.y : ((next_layer == 2) ? u.s.gradient_scales.z : u.s.gradient_scales.w);
+                next_vis = cascade_layer_pcf(p_next.xyz, clamp(g0 * next_scale, vec2(-8.0), vec2(8.0)), next_layer, bias * u.s.ranges[next_layer].w, u.s.shadow_filter.x, u.s.depth.zw, u.s.limits.w);
+            }
+            float alpha = clamp((dist - range.z) / (range.y - range.z), 0.0, 1.0);
+            alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+            vis = mix(vis, next_vis, alpha);
+        }
+        return vis;
+    }
+    if (u.s.shadow_filter.w > 2.5) {
+        return eval_point_vis_shadow(world, world_x, world_y, normal);
     }
     vec4 proj = u.s.mvp[0] * vec4(world, 1.0), proj_x = u.s.mvp[0] * vec4(world_x, 1.0), proj_y = u.s.mvp[0] * vec4(world_y, 1.0);
     vec3 p = proj.xyz / max(proj.w, 0.000001), px = proj_x.xyz / max(proj_x.w, 0.000001), py = proj_y.xyz / max(proj_y.w, 0.000001);
@@ -280,7 +362,7 @@ void main() {
     if (dot(local_n, local_n) == 0.0) local_n = unit_safe(cross(lp1 - lp0, lp2 - lp0));
     vec3 wn = unit_safe((inst.normals * vec4(local_n, 0.0)).xyz);
     vec3 to_eye = unit_safe(u.eye_exposure.xyz - world_pos);
-    if (dot(wn, to_eye) < 0.0) wn = -wn;
+    if (inst.maps_normal.w > 0.5 && dot(wn, to_eye) < 0.0) wn = -wn;
 
     vec2 uv0 = vec2(verts[v0b + 10u], verts[v0b + 11u]);
     vec2 uv1 = vec2(verts[v1b + 10u], verts[v1b + 11u]);
@@ -335,8 +417,7 @@ void main() {
     float nv = clamp(dot(wn, to_eye), 0.001, 0.999);
     vec3 f0 = mix(vec3(0.04), base, metallic);
     vec3 ks_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
-    float m4 = metallic * metallic;
-    vec3 kd_ibl = (u.irr_dims.y > 0.5) ? ((vec3(1.0) - ks_ibl) * (1.0 - metallic)) : vec3(1.0 - m4 * m4);
+    vec3 kd_ibl = (u.irr_dims.y > 0.5) ? ((vec3(1.0) - ks_ibl) * (1.0 - metallic)) : vec3(1.0 - metallic);
     vec3 specular_ibl = vec3(0.0);
     if (u.irr_dims.y > 0.5) {
         vec3 r_vec = unit_safe(reflect(-to_eye, wn));

@@ -191,6 +191,71 @@ float cascade_layer_pcf(float3 p, float2 gradient, int layer, float bias, float 
     return visible / max(total, 1e-6);
 }
 
+int point_shadow_face(float3 d) {
+    float3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) return d.x >= 0.0 ? 0 : 1;
+    if (a.y >= a.z) return d.y >= 0.0 ? 2 : 3;
+    return d.z >= 0.0 ? 4 : 5;
+}
+
+float2 point_shadow_uv(float3 d, int face) {
+    float2 p;
+    if (face == 0) p = float2(d.z, d.y) / abs(d.x);
+    else if (face == 1) p = float2(-d.z, d.y) / abs(d.x);
+    else if (face == 2) p = float2(d.x, d.z) / abs(d.y);
+    else if (face == 3) p = float2(-d.x, d.z) / abs(d.y);
+    else if (face == 4) p = float2(-d.x, d.y) / abs(d.z);
+    else p = float2(d.x, d.y) / abs(d.z);
+    return p * float2(0.5, -0.5) + float2(0.5, 0.5);
+}
+
+float3 point_shadow_ray(float2 uv, int face) {
+    float2 p = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    if (face == 0) return float3(1.0, p.y, p.x);
+    if (face == 1) return float3(-1.0, p.y, -p.x);
+    if (face == 2) return float3(p.x, 1.0, p.y);
+    if (face == 3) return float3(-p.x, -1.0, p.y);
+    if (face == 4) return float3(-p.x, p.y, 1.0);
+    return float3(p.x, p.y, -1.0);
+}
+
+float eval_point_vis_shadow(float3 world, float3 world_x, float3 world_y, float3 normal) {
+    float3 delta = world - s.direction_bias.xyz;
+    float major = max(abs(delta.x), max(abs(delta.y), abs(delta.z)));
+    float receiver_z = s.depth.x / max(major, 0.000001) - s.depth.y;
+    if (major <= 0.000001 || receiver_z < 0.0 || receiver_z > 1.0) return 1.0;
+    int face = point_shadow_face(delta);
+    float2 uv = point_shadow_uv(delta, face);
+    float3 n = unit_safe(cross(world_x - world, world_y - world));
+    if (dot(n, n) == 0.0) n = unit_safe(normal);
+    float plane_distance = dot(n, delta);
+    float bias = s.direction_bias.w + s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(normal), unit_safe(-delta))));
+    float visibility = 0.0, weight_sum = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 tap = (floor(uv / s.shadow_filter.x) + float2(float(x), float(y)) + float2(0.5, 0.5)) * s.shadow_filter.x;
+            float2 dist_tex = tap / s.shadow_filter.x - uv / s.shadow_filter.x;
+            float2 weights = max(float2(1.5, 1.5) - abs(dist_tex), float2(0.0, 0.0));
+            float weight = weights.x * weights.y;
+            weight_sum += weight;
+            if (weight <= 0.0) continue;
+            float3 ray = point_shadow_ray(tap, face);
+            int adjacent = point_shadow_face(ray);
+            float2 at = (clamp(floor(point_shadow_uv(ray, adjacent) / s.shadow_filter.x), float2(0.0, 0.0), float2(1.0 / s.shadow_filter.x - 1.0, 1.0 / s.shadow_filter.x - 1.0)) + float2(0.5, 0.5)) * s.shadow_filter.x;
+            ray = point_shadow_ray(at, adjacent);
+            float denom = dot(n, ray);
+            if (abs(denom) <= 0.000001) { visibility += weight; continue; }
+            float distance = plane_distance / denom;
+            if (distance <= 0.0) { visibility += weight; continue; }
+            float reference = s.depth.x / distance - s.depth.y;
+            if (reference < 0.0 || reference > 1.0) { visibility += weight; continue; }
+            float2 atlas = (at + float2(float(adjacent % 3), float(adjacent / 3))) / s.depth.zw;
+            visibility += (reference + bias >= shadow_map.SampleLevel(shadow_samp, atlas, 0.0).r ? 1.0 : 0.0) * weight;
+        }
+    }
+    return visibility / max(weight_sum, 1e-6);
+}
+
 float eval_vis_shadow(float3 world, float3 world_x, float3 world_y, float3 normal) {
     if (s.shadow_filter.w < 0.5) return 1.0;
     if (s.shadow_filter.w > 3.5) {
@@ -205,7 +270,24 @@ float eval_vis_shadow(float3 world, float3 world_x, float3 world_y, float3 norma
         float4 p_cur = mul(s.mvp[layer], float4(world, 1.0));
         float scale = (layer == 0) ? 1.0 : ((layer == 1) ? s.gradient_scales.y : ((layer == 2) ? s.gradient_scales.z : s.gradient_scales.w));
         float bias = s.direction_bias.w + s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(normal), s.direction_bias.xyz)));
-        return cascade_layer_pcf(p_cur.xyz, clamp(g0 * scale, float2(-8.0, -8.0), float2(8.0, 8.0)), layer, bias * s.ranges[layer].w, s.shadow_filter.x, s.depth.zw, s.limits.w);
+        float4 range = s.ranges[layer];
+        float vis = cascade_layer_pcf(p_cur.xyz, clamp(g0 * scale, float2(-8.0, -8.0), float2(8.0, 8.0)), layer, bias * range.w, s.shadow_filter.x, s.depth.zw, s.limits.w);
+        if (range.y > range.z && dist > range.z) {
+            float next_vis = 1.0;
+            if (layer < 3 && float(layer + 1) < s.limits.z) {
+                int next_layer = layer + 1;
+                float4 p_next = mul(s.mvp[next_layer], float4(world, 1.0));
+                float next_scale = (next_layer == 1) ? s.gradient_scales.y : ((next_layer == 2) ? s.gradient_scales.z : s.gradient_scales.w);
+                next_vis = cascade_layer_pcf(p_next.xyz, clamp(g0 * next_scale, float2(-8.0, -8.0), float2(8.0, 8.0)), next_layer, bias * s.ranges[next_layer].w, s.shadow_filter.x, s.depth.zw, s.limits.w);
+            }
+            float alpha = clamp((dist - range.z) / (range.y - range.z), 0.0, 1.0);
+            alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+            vis = lerp(vis, next_vis, alpha);
+        }
+        return vis;
+    }
+    if (s.shadow_filter.w > 2.5) {
+        return eval_point_vis_shadow(world, world_x, world_y, normal);
     }
     float4 proj = mul(s.mvp[0], float4(world, 1.0)), proj_x = mul(s.mvp[0], float4(world_x, 1.0)), proj_y = mul(s.mvp[0], float4(world_y, 1.0));
     float3 p = proj.xyz / max(proj.w, 0.000001), px = proj_x.xyz / max(proj_x.w, 0.000001), py = proj_y.xyz / max(proj_y.w, 0.000001);
@@ -283,7 +365,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     if (dot(local_n, local_n) == 0.0) local_n = unit_safe(cross(lp1 - lp0, lp2 - lp0));
     float3 wn = unit_safe(mul(inst.normals, float4(local_n, 0.0)).xyz);
     float3 to_eye = unit_safe(eye_exposure.xyz - world_pos);
-    if (dot(wn, to_eye) < 0.0) wn = -wn;
+    if (inst.maps_normal.w > 0.5 && dot(wn, to_eye) < 0.0) wn = -wn;
 
     float2 uv0 = float2(verts[v0b + 10u], verts[v0b + 11u]);
     float2 uv1 = float2(verts[v1b + 10u], verts[v1b + 11u]);
@@ -338,8 +420,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float nv = clamp(dot(wn, to_eye), 0.001, 0.999);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
     float3 ks_ibl = f0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
-    float m4 = metallic * metallic;
-    float kd_scalar = 1.0 - m4 * m4;
+    float kd_scalar = 1.0 - metallic;
     float3 kd_ibl = (irr_dims.y > 0.5) ? ((float3(1.0, 1.0, 1.0) - ks_ibl) * (1.0 - metallic)) : float3(kd_scalar, kd_scalar, kd_scalar);
     float3 specular_ibl = float3(0.0, 0.0, 0.0);
     if (irr_dims.y > 0.5) {
