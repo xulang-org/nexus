@@ -154,22 +154,28 @@ fn axis_direction(axis int) fm.Vec3 {
     << fm.vec3(0.0, 0.0, -1.0)
 }
 
-fn safe_scale(v fm.Vec3) fm.Vec3 {
-    $sx := v.x
-    $sy := v.y
-    $sz := v.z
-    if math.abs(sx) < 1e-6 { sx = 1.0 }
-    if math.abs(sy) < 1e-6 { sy = 1.0 }
-    if math.abs(sz) < 1e-6 { sz = 1.0 }
-    << fm.vec3(sx, sy, sz)
+struct Trs3D {
+    pos fm.Vec3
+    rot fm.Quaternion
+    scale fm.Vec3
 }
 
-fn mat4_rotation_quat(m fm.Mat4, scale fm.Vec3) fm.Quaternion {
-    sc := safe_scale(scale)
-    rx := m.basis_x().scaled(1.0 / sc.x)
-    ry := m.basis_y().scaled(1.0 / sc.y)
-    rz := m.basis_z().scaled(1.0 / sc.z)
+fn safe_norm_or(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
+    << v.normalized() >>> (err) {
+        _ := err
+        << fallback
+    }
+}
 
+fn ortho_perp_3d(v fm.Vec3) fm.Vec3 {
+    $cand := fm.vec3(0.0, 1.0, 0.0).cross(v)
+    if cand.length_sq() <= 1e-12 {
+        cand = fm.vec3(0.0, 0.0, 1.0).cross(v)
+    }
+    << safe_norm_or(cand, fm.vec3(0.0, 1.0, 0.0))
+}
+
+fn basis_to_quat(rx fm.Vec3, ry fm.Vec3, rz fm.Vec3) fm.Quaternion {
     m00 := rx.x
     m10 := rx.y
     m20 := rx.z
@@ -200,6 +206,44 @@ fn mat4_rotation_quat(m fm.Mat4, scale fm.Vec3) fm.Quaternion {
     << q.normalized() >>> (err) {
         _ := err
         << fm.quat_identity()
+    }
+}
+
+fn decompose_trs_3d(m fm.Mat4) Trs3D {
+    pos := m.translation()
+    c0 := m.basis_x()
+    c1 := m.basis_y()
+    c2 := m.basis_z()
+    $sx := c0.length()
+    $sy := c1.length()
+    $sz := c2.length()
+    det := c0.dot(c1.cross(c2))
+
+    $rx := fm.vec3(1.0, 0.0, 0.0)
+    if sx > 1e-6 {
+        rx = c0.scaled(1.0 / sx)
+    } else {
+        sx = 1.0
+    }
+    if det < 0.0 {
+        sx = -sx
+        rx = rx.neg()
+    }
+
+    if sy <= 1e-6 { sy = 1.0 }
+    if sz <= 1e-6 { sz = 1.0 }
+
+    // Gram-Schmidt orthonormalization removes shear while keeping right-handed basis (det > 0).
+    proj_y := c1.sub(rx.scaled(c1.dot(rx)))
+    $ry := ortho_perp_3d(rx)
+    if proj_y.length_sq() > 1e-12 {
+        ry = safe_norm_or(proj_y, ry)
+    }
+    rz := safe_norm_or(rx.cross(ry), fm.vec3(0.0, 0.0, 1.0))
+    << Trs3D{
+        pos: pos,
+        rot: basis_to_quat(rx, ry, rz),
+        scale: fm.vec3(sx, sy, sz)
     }
 }
 
@@ -260,8 +304,54 @@ fn apply_world_transform_3d(tree $&SceneTree, id int, desired_world fm.Mat4) int
     inv_p := try_affine_inverse(parent_w)
     local_m := inv_p.multiply(desired_world)
     tree.set_transform_3d(id, local_m) >>>
-    _ := try_flush_transforms(tree)
     << 0
+}
+
+fn topo_sort_priority_group(constraints &[]Constraint3DEntry, order $&[]int, start int, end int) {
+    g_len := end - start
+    if g_len <= 1 { << }
+    $group := []int{}
+    $in_deg := []int{}
+    $used := []bool{}
+    for k in start:end {
+        group.push(order[k])
+        in_deg.push(0)
+        used.push(false)
+    }
+    // Dependency edge u -> v when u writes target_id that v reads as source_id.
+    for u in 0:g_len {
+        tu := constraints[group[u]].target_id
+        for v in 0:g_len {
+            if u != v && tu == constraints[group[v]].source_id {
+                in_deg[v] = in_deg[v] + 1
+            }
+        }
+    }
+    for out_pos in 0:g_len {
+        $pick := -1
+        for u in 0:g_len {
+            if !used[u] && in_deg[u] == 0 {
+                pick = u
+                <-
+            }
+        }
+        if pick < 0 {
+            for u in 0:g_len {
+                if !used[u] {
+                    pick = u
+                    <-
+                }
+            }
+        }
+        used[pick] = true
+        order[start + out_pos] = group[pick]
+        tp := constraints[group[pick]].target_id
+        for v in 0:g_len {
+            if !used[v] && pick != v && tp == constraints[group[v]].source_id {
+                in_deg[v] = in_deg[v] - 1
+            }
+        }
+    }
 }
 
 pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
@@ -288,6 +378,18 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
         order[j + 1] = key_idx
     }
 
+    // Topologically order equal-priority groups by source_id -> target_id dependency.
+    $g_start := 0
+    while g_start < order.len {
+        prio := s.constraints[order[g_start]].priority
+        $g_end := g_start + 1
+        while g_end < order.len && s.constraints[order[g_end]].priority == prio {
+            g_end += 1
+        }
+        topo_sort_priority_group(&s.constraints, $&order, g_start, g_end)
+        g_start = g_end
+    }
+
     $applied := 0
     for oi in 0:order.len {
         c := s.constraints[order[oi]]
@@ -299,9 +401,10 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
 
         target_w := tree.global_transform_3d(c.target_id) >>>
         source_w := tree.global_transform_3d(c.source_id) >>>
-        target_pos := target_w.translation()
-        target_scale := safe_scale(target_w.extract_scale())
-        target_rot := mat4_rotation_quat(target_w, target_scale)
+        target_trs := decompose_trs_3d(target_w)
+        target_pos := target_trs.pos
+        target_scale := target_trs.scale
+        target_rot := target_trs.rot
 
         if c.kind == CONSTRAINT_FOLLOW_3D {
             goal_pos := source_w.translation().add(c.offset)
@@ -322,16 +425,16 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
             _ := apply_world_transform_3d(tree, c.target_id, desired_w) >>>
             applied += 1
         } else if c.kind == CONSTRAINT_PARENT_3D {
-            src_scale := safe_scale(source_w.extract_scale())
-            src_rot := mat4_rotation_quat(source_w, src_scale)
-            goal_pos := source_w.translation().add(src_rot.rotate_vec3(c.offset))
+            src_trs := decompose_trs_3d(source_w)
+            goal_pos := source_w.transform_point(c.offset)
             next_pos := target_pos.lerp(goal_pos, c.weight)
-            next_rot := target_rot.slerp(src_rot, c.weight) >>>
+            next_rot := target_rot.slerp(src_trs.rot, c.weight) >>>
             desired_w := fm.from_trs(next_pos, next_rot, target_scale) >>>
             _ := apply_world_transform_3d(tree, c.target_id, desired_w) >>>
             applied += 1
         }
     }
+    _ := try_flush_transforms(tree)
     << applied
 }
 
@@ -398,8 +501,17 @@ fn int_to_decimal(n int) string {
     << out
 }
 
+fn node_usable(tree &SceneTree, id int) bool {
+    if !tree.is_alive(id) { << false }
+    info := tree.node_info(id) >>> (err) {
+        _ := err
+        << false
+    }
+    << !info.queued_free
+}
+
 fn spawn_pooled_node(p $&NodePool, tree $&SceneTree) int {
-    if !tree.is_alive(p.parent_id) {
+    if !node_usable(tree, p.parent_id) {
         >> errors.new("nexus scene: NodePool parent is not alive")
     }
     name := p.base_name + "_" + int_to_decimal(p.total_created)
@@ -435,7 +547,7 @@ pub fn (p $&NodePool) acquire(tree $&SceneTree) int {
         $nf := []int{}
         for i in 0:last { nf.push(p.free_ids[i]) }
         p.free_ids = nf
-        if !tree.is_alive(id) {
+        if !node_usable(tree, id) {
             p.owned[id] = false
             ->
         }
@@ -475,7 +587,7 @@ pub fn (p $&NodePool) release(tree $&SceneTree, id int) int {
     }
     p.active_ids = na
 
-    if tree.is_alive(id) {
+    if node_usable(tree, id) {
         if p.kind == NODE_2D {
             tree.set_transform(id, fm.identity()) >>>
         } else {

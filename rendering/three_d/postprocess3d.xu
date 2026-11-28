@@ -754,7 +754,7 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
     }
 
     $c_gtao := pp_compute_pipe(dev, program, 2, 144, &program.gtao) >>>
-    $c_blur := pp_compute_pipe(dev, program, 2, 16, &program.gtao_blur) >>>
+    $c_blur := pp_compute_pipe(dev, program, 3, 16, &program.gtao_blur) >>>
     $c_ssr := pp_compute_pipe(dev, program, 4, 224, &program.ssr) >>>
     $c_bdown := pp_compute_pipe(dev, program, 1, 32, &program.bloom_down) >>>
     $c_bup := pp_compute_pipe(dev, program, 2, 32, &program.bloom_up) >>>
@@ -910,6 +910,7 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         p_blur.pipeline(&pp.compute[1]) >>>
         p_blur.sampler(0, &pp.textures[0], &pp.samplers[0]) >>>
         p_blur.sampler(1, depth_tex, &pp.samplers[0]) >>>
+        p_blur.sampler(2, norm_rough, &pp.samplers[0]) >>>
         p_blur.uniform(0, &blur_bytes) >>>
         p_blur.dispatch(gw, gh, 1) >>>
         p_blur.end() >>>
@@ -938,13 +939,45 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         p_ssr.end() >>>
     }
 
-    // 3. Multi-Mip HDR Bloom Downsample -> Upsample.
+    // 3. TAA Temporal Resolve (curr_hdr + prev_history -> curr_history).
+    $curr_slot := 10 + pp.taa_idx
+    if need_taa {
+        vp := proj.multiply(view)
+        inv_vp := mat4_inverse(vp) >>>
+        prev_slot := 10 + (1 - pp.taa_idx)
+        reproj := pp.prev_vp.multiply(inv_vp)
+        $taa_w := []int{}
+        for w in matrix_words(reproj) >>> { taa_w.push(w) }
+        $taa_valid_f := 0.0
+        if pp.taa_valid { taa_valid_f = 1.0 }
+        for v in [f64(pp.width), f64(pp.height), cfg.taa_blend, taa_valid_f] { taa_w.push(scalar_word(v) >>>) }
+        taa_bytes := word_bytes(&taa_w) >>>
+        tw_taa := [gpu.write_texture(&pp.textures[curr_slot], 0, 0, true)]
+        $p_taa := enc.begin_compute_with_resources(&tw_taa, &bw_empty) >>>
+        p_taa.pipeline(&pp.compute[5]) >>>
+        p_taa.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        p_taa.sampler(1, &pp.textures[prev_slot], &pp.samplers[1]) >>>
+        p_taa.sampler(2, depth_tex, &pp.samplers[0]) >>>
+        p_taa.uniform(0, &taa_bytes) >>>
+        p_taa.dispatch(gw, gh, 1) >>>
+        p_taa.end() >>>
+        pp.prev_vp = vp
+        pp.taa_valid = true
+    } else {
+        pp.taa_valid = false
+    }
+
+    // 4. Multi-Mip HDR Bloom Downsample -> Upsample (consumes TAA-resolved frame when active).
     if need_bloom {
         bd0_bytes := pack_f32_words(&[f64(pp.width), f64(pp.height), f64(pp.bloom_w[0]), f64(pp.bloom_h[0]), cfg.bloom_threshold, cfg.bloom_knee, 1.0, 0.0]) >>>
         tw_bd0 := [gpu.write_texture(&pp.textures[3], 0, 0, true)]
         $p_bd0 := enc.begin_compute_with_resources(&tw_bd0, &bw_empty) >>>
         p_bd0.pipeline(&pp.compute[3]) >>>
-        p_bd0.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        if need_taa {
+            p_bd0.sampler(0, &pp.textures[curr_slot], &pp.samplers[1]) >>>
+        } else {
+            p_bd0.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        }
         p_bd0.uniform(0, &bd0_bytes) >>>
         p_bd0.dispatch((pp.bloom_w[0] + 7) / 8, (pp.bloom_h[0] + 7) / 8, 1) >>>
         p_bd0.end() >>>
@@ -985,34 +1018,6 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
             p_up.dispatch((pp.bloom_w[dlv] + 7) / 8, (pp.bloom_h[dlv] + 7) / 8, 1) >>>
             p_up.end() >>>
         }
-    }
-
-    // 4. TAA Temporal Resolve (curr_hdr + prev_history -> curr_history).
-    $curr_slot := 10 + pp.taa_idx
-    if need_taa {
-        vp := proj.multiply(view)
-        inv_vp := mat4_inverse(vp) >>>
-        prev_slot := 10 + (1 - pp.taa_idx)
-        reproj := pp.prev_vp.multiply(inv_vp)
-        $taa_w := []int{}
-        for w in matrix_words(reproj) >>> { taa_w.push(w) }
-        $taa_valid_f := 0.0
-        if pp.taa_valid { taa_valid_f = 1.0 }
-        for v in [f64(pp.width), f64(pp.height), cfg.taa_blend, taa_valid_f] { taa_w.push(scalar_word(v) >>>) }
-        taa_bytes := word_bytes(&taa_w) >>>
-        tw_taa := [gpu.write_texture(&pp.textures[curr_slot], 0, 0, true)]
-        $p_taa := enc.begin_compute_with_resources(&tw_taa, &bw_empty) >>>
-        p_taa.pipeline(&pp.compute[5]) >>>
-        p_taa.sampler(0, hdr_col, &pp.samplers[1]) >>>
-        p_taa.sampler(1, &pp.textures[prev_slot], &pp.samplers[1]) >>>
-        p_taa.sampler(2, depth_tex, &pp.samplers[0]) >>>
-        p_taa.uniform(0, &taa_bytes) >>>
-        p_taa.dispatch(gw, gh, 1) >>>
-        p_taa.end() >>>
-        pp.prev_vp = vp
-        pp.taa_valid = true
-    } else {
-        pp.taa_valid = false
     }
     << curr_slot
 }

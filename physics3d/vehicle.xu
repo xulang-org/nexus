@@ -53,7 +53,7 @@ fn ray_hit_aabb(origin fm.Vec3, dir fm.Vec3, max_dist f64, box fm.Aabb3) StaticR
             }
         }
     }
-    if tmin < 0.0 || tmin > max_dist {
+    if hit_axis < 0 || tmin < 0.0 || tmin > max_dist {
         << StaticRayHit3D{hit: false, distance: max_dist, point: origin, normal: zero(), is_triangle: false, index: -1}
     }
     $n := fm.vec3(0.0, 1.0, 0.0)
@@ -364,12 +364,15 @@ pub fn (veh $&RaycastVehicle3D) step(
 
     $susp_forces := []f64{}
     $driven_count := 0
+    $handbrake_count := 0
     $grounded_cnt := 0
 
     // Pass 1: Raycast each wheel, compute suspension compression & Ackermann steering angle.
     for wi in 0:wcount {
         cfg := veh.wheels[wi]
         if cfg.is_driven { driven_count += 1 }
+        if cfg.handbrake_affected { handbrake_count += 1 }
+        was_grounded := veh.states[wi].grounded
         prev_comp := veh.states[wi].compression
         $st := empty_wheel_state()
         st.prev_compression = prev_comp
@@ -379,7 +382,8 @@ pub fn (veh $&RaycastVehicle3D) step(
             st.steer_angle = compute_ackermann_angles(steer_input, veh.max_steer_angle, veh.wheelbase, veh.track_width, is_left)
         }
 
-        hardpoint := c_pos.add(q_rotate(c_quat, cfg.chassis_offset))
+        r_hp := q_rotate(c_quat, cfg.chassis_offset)
+        hardpoint := c_pos.add(r_hp)
         ray_len := cfg.rest_length + cfg.wheel_radius
         rh := world.raycast_static(hardpoint, down_dir, ray_len, veh.collision_mask) >>>
         $fn_val := 0.0
@@ -391,8 +395,12 @@ pub fn (veh $&RaycastVehicle3D) step(
             st.contact_point = rh.point
             st.contact_normal = rh.normal
             st.world_center = hardpoint.add(down_dir.scaled(rh.distance - cfg.wheel_radius))
-            comp_vel := (comp - prev_comp) / dt
-            raw_f := cfg.suspension_stiffness * comp + cfg.suspension_damping * comp_vel
+            $comp_vel := (comp - prev_comp) / dt
+            if !was_grounded {
+                v_hp := world.lin_vels[id].add(world.ang_vels[id].cross(r_hp))
+                comp_vel = math.max(0.0, -v_hp.dot(c_up))
+            }
+            raw_f := (cfg.suspension_stiffness * comp + cfg.suspension_damping * comp_vel) * math.max(0.0, c_up.dot(rh.normal))
             fn_val = clamp_value(raw_f, 0.0, cfg.max_suspension_force)
         } else {
             st.world_center = hardpoint.add(down_dir.scaled(cfg.rest_length))
@@ -412,8 +420,8 @@ pub fn (veh $&RaycastVehicle3D) step(
             rg := veh.states[rw].grounded
             if lg && rg {
                 delta_f := arb.stiffness * (veh.states[lw].compression - veh.states[rw].compression)
-                fl_new := math.max(0.0, susp_forces[lw] + delta_f)
-                fr_new := math.max(0.0, susp_forces[rw] - delta_f)
+                fl_new := clamp_value(susp_forces[lw] + delta_f, 0.0, veh.wheels[lw].max_suspension_force)
+                fr_new := clamp_value(susp_forces[rw] - delta_f, 0.0, veh.wheels[rw].max_suspension_force)
                 susp_forces[lw] = fl_new
                 susp_forces[rw] = fr_new
                 veh.states[lw].suspension_force = fl_new
@@ -424,7 +432,6 @@ pub fn (veh $&RaycastVehicle3D) step(
 
     // Pass 3: Suspension normal + Pacejka tire friction impulses.
     if grounded_cnt == 0 { << 0 }
-    m_wheel_eff := mass / f64(grounded_cnt)
     lin_v := world.lin_vels[id]
     ang_v := world.ang_vels[id]
 
@@ -440,22 +447,29 @@ pub fn (veh $&RaycastVehicle3D) step(
         // Normal suspension impulse at contact point.
         world.apply_impulse_at_point(id, n_hit.scaled(fn_val * dt), c_pt) >>>
 
-        // Steered wheel basis projected onto road contact plane.
+        // Steered wheel basis projected onto road contact plane (orthonormal on slopes).
         ang := veh.states[wi].steer_angle
         cos_s := math.cos(ang)
         sin_s := math.sin(ang)
         raw_fwd := c_fwd.scaled(cos_s).add(c_right.scaled(sin_s))
-        raw_right := c_right.scaled(cos_s).sub(c_fwd.scaled(sin_s))
         fwd_w := veh_safe_norm(raw_fwd.sub(n_hit.scaled(raw_fwd.dot(n_hit))), c_fwd)
-        right_w := veh_safe_norm(raw_right.sub(n_hit.scaled(raw_right.dot(n_hit))), c_right)
+        right_w := veh_safe_norm(fwd_w.cross(n_hit), c_right)
 
         r_c := c_pt.sub(c_pos)
         v_c := lin_v.add(ang_v.cross(r_c))
         v_long := v_c.dot(fwd_w)
         v_lat := v_c.dot(right_w)
 
+        // Directional rotational effective mass at the wheel contact point.
+        r_cross_lat := r_c.cross(right_w)
+        k_lat := im + r_cross_lat.dot(jointed_inv_inertia_mul(world, id, r_cross_lat))
+        m_lat_eff := (1.0 / math.max(k_lat, 1e-9)) / f64(grounded_cnt)
+        r_cross_long := r_c.cross(fwd_w)
+        k_long := im + r_cross_long.dot(jointed_inv_inertia_mul(world, id, r_cross_long))
+        m_long_eff := (1.0 / math.max(k_long, 1e-9)) / f64(grounded_cnt)
+
         // Lateral Pacejka cornering force + low-speed lateral stabilization clamp.
-        slip_ang := math.atan2(-v_lat, math.max(math.abs(v_long), 1.4))
+        slip_ang := math.atan2(-v_lat, math.max(math.abs(v_long), 0.5))
         max_grip := cfg.peak_friction * fn_val
         $f_lat := pacejka_magic_formula(slip_ang, cfg.pacejka_b, cfg.pacejka_c, max_grip, cfg.pacejka_e)
         if math.abs(v_long) < 0.8 && math.abs(v_lat) > 0.001 {
@@ -464,7 +478,7 @@ pub fn (veh $&RaycastVehicle3D) step(
             if v_lat > 0.0 { lat_sgn = -1.0 }
             f_lat = lat_sgn * max_grip
         }
-        max_lat_step := (math.abs(v_lat) * m_wheel_eff * 0.85) / dt
+        max_lat_step := (math.abs(v_lat) * m_lat_eff * 0.85) / dt
         if math.abs(f_lat) > max_lat_step {
             $ls := 1.0
             if f_lat < 0.0 { ls = -1.0 }
@@ -477,15 +491,13 @@ pub fn (veh $&RaycastVehicle3D) step(
             f_long += (thr * veh.engine_force) / f64(driven_count)
         }
         $total_brk := brk * (veh.brake_force / f64(wcount))
-        if handbrake && cfg.handbrake_affected {
-            total_brk += veh.handbrake_force * 0.5
+        if handbrake && cfg.handbrake_affected && handbrake_count > 0 {
+            total_brk += veh.handbrake_force / f64(handbrake_count)
         }
-        if total_brk > 0.0 && math.abs(v_long) > 0.005 {
-            $stop_sgn := -1.0
-            if v_long < 0.0 { stop_sgn = 1.0 }
-            max_brk_step := (math.abs(v_long) * m_wheel_eff * 0.90) / dt
-            eff_brk := math.min(total_brk, max_brk_step)
-            f_long += stop_sgn * eff_brk
+        if total_brk > 0.0 {
+            // Static + kinetic braking holds against motion, engine force, and slope gravity.
+            f_hold := -(v_long * m_long_eff * 0.90) / dt - (mass / f64(grounded_cnt)) * world.gravity.dot(fwd_w) - f_long
+            f_long += clamp_value(f_hold, -total_brk, total_brk)
         } else if cfg.rolling_resistance > 0.0 && math.abs(v_long) > 0.02 {
             $rr_sgn := -1.0
             if v_long < 0.0 { rr_sgn = 1.0 }

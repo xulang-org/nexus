@@ -35,6 +35,18 @@ static inline float3 ycocg_to_rgb(float3 ycc) {
     );
 }
 
+static inline float3 ray_clip_aabb(float3 hist, float3 mean, float3 aabb_min, float3 aabb_max) {
+    float3 dir = hist - mean;
+    float t = 1.0;
+    if (hist.x > aabb_max.x) t = min(t, (aabb_max.x - mean.x) / max(dir.x, 1e-6));
+    else if (hist.x < aabb_min.x) t = min(t, (aabb_min.x - mean.x) / min(dir.x, -1e-6));
+    if (hist.y > aabb_max.y) t = min(t, (aabb_max.y - mean.y) / max(dir.y, 1e-6));
+    else if (hist.y < aabb_min.y) t = min(t, (aabb_min.y - mean.y) / min(dir.y, -1e-6));
+    if (hist.z > aabb_max.z) t = min(t, (aabb_max.z - mean.z) / max(dir.z, 1e-6));
+    else if (hist.z < aabb_min.z) t = min(t, (aabb_min.z - mean.z) / min(dir.z, -1e-6));
+    return mean + dir * clamp(t, 0.0, 1.0);
+}
+
 kernel void main0(
     texture2d<float> curr_hdr [[texture(0)]],
     texture2d<float> prev_history [[texture(1)]],
@@ -59,8 +71,8 @@ kernel void main0(
         return;
     }
 
-    // Reverse-Z closest-depth dilation + Karis-weighted YCoCg variance bounds over 3x3 neighborhood.
-    float best_d = src_depth.sample(depth_sampler, uv);
+    // Center-pixel static reprojection + Karis-weighted YCoCg variance bounds over 3x3 neighborhood.
+    float d = src_depth.sample(depth_sampler, uv);
     float3 m1 = float3(0.0);
     float3 m2 = float3(0.0);
     float3 min_c = rgb_to_ycocg(karis_tone(curr));
@@ -68,8 +80,6 @@ kernel void main0(
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             float2 suv = clamp(uv + float2(float(dx), float(dy)) * inv_res, float2(0.0001), float2(0.9999));
-            float sd = src_depth.sample(depth_sampler, suv);
-            best_d = max(best_d, sd);
             float3 ycc = rgb_to_ycocg(karis_tone(curr_hdr.sample(curr_sampler, suv, level(0.0)).rgb));
             m1 += ycc;
             m2 += ycc * ycc;
@@ -78,7 +88,7 @@ kernel void main0(
         }
     }
 
-    float4 clip_curr = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, best_d, 1.0);
+    float4 clip_curr = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     float4 clip_prev = params.reproj * clip_curr;
     if (clip_prev.w <= 1e-5) {
         dst_history.write(float4(curr, 1.0), gid);
@@ -86,9 +96,12 @@ kernel void main0(
     }
     float2 ndc_prev = clip_prev.xy / clip_prev.w;
     float2 prev_uv = float2(ndc_prev.x * 0.5 + 0.5, 0.5 - ndc_prev.y * 0.5);
+    float oob_scale = 1.0;
     if (prev_uv.x <= 0.0 || prev_uv.x >= 1.0 || prev_uv.y <= 0.0 || prev_uv.y >= 1.0) {
-        dst_history.write(float4(curr, 1.0), gid);
-        return;
+        oob_scale = 0.0;
+    } else {
+        float edge_d = min(min(prev_uv.x, 1.0 - prev_uv.x), min(prev_uv.y, 1.0 - prev_uv.y));
+        oob_scale = smoothstep(0.0, 2.0 * max(inv_res.x, inv_res.y), edge_d);
     }
 
     float3 mean = m1 / 9.0;
@@ -97,11 +110,15 @@ kernel void main0(
     float3 aabb_max = min(max_c, mean + 1.25 * sigma);
 
     float3 curr_ycc = rgb_to_ycocg(karis_tone(curr));
-    float3 hist_ycc = clamp(rgb_to_ycocg(karis_tone(prev_history.sample(prev_sampler, prev_uv, level(0.0)).rgb)), aabb_min, aabb_max);
+    float2 sample_prev_uv = clamp(prev_uv, float2(0.0001), float2(0.9999));
+    float3 hist_raw_ycc = rgb_to_ycocg(karis_tone(prev_history.sample(prev_sampler, sample_prev_uv, level(0.0)).rgb));
+    float3 hist_ycc = ray_clip_aabb(hist_raw_ycc, mean, aabb_min, aabb_max);
 
+    float luma_diff = max(0.0, abs(hist_raw_ycc.x - mean.x) - sigma.x) / max(max(hist_raw_ycc.x, mean.x), 0.1);
+    float disocc_scale = 1.0 / (1.0 + luma_diff * luma_diff * 8.0);
     float motion_px = length((prev_uv - uv) * params.info.xy);
     float vel_scale = 1.0 / (1.0 + motion_px * 0.15);
-    float alpha = clamp(params.info.z * vel_scale, 0.0, 0.95);
+    float alpha = clamp(params.info.z * vel_scale * disocc_scale * oob_scale, 0.0, 0.95);
     float3 resolved = karis_inv(ycocg_to_rgb(mix(curr_ycc, hist_ycc, alpha)));
     dst_history.write(float4(max(resolved, float3(0.0)), 1.0), gid);
 }

@@ -107,6 +107,14 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
     if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) discard;
 
     float2 duv = float2(local.x + 0.5, local.z + 0.5);
+    float2 grad_x = ddx(duv);
+    float2 grad_y = ddy(duv);
+    float gx_len = length(grad_x);
+    if (!isfinite(gx_len)) grad_x = float2(0.0, 0.0);
+    else if (gx_len > 0.125) grad_x *= (0.125 / gx_len);
+    float gy_len = length(grad_y);
+    if (!isfinite(gy_len)) grad_y = float2(0.0, 0.0);
+    else if (gy_len > 0.125) grad_y *= (0.125 / gy_len);
     float3 scene_n_raw = scene_normal_tex.SampleLevel(norm_samp, screen_uv, 0.0).xyz;
     float3 decal_up = unit_safe(decal_up_angle.xyz);
     float3 n = length(scene_n_raw) > 1e-4 ? unit_safe(scene_n_raw) : decal_up;
@@ -134,7 +142,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
         shape_a = smoothstep(inner, inner + 0.10, r) * (1.0 - smoothstep(0.88, 1.0, r));
     }
 
-    float4 texel = albedo_tex.Sample(albedo_samp, duv);
+    float4 texel = albedo_tex.SampleGrad(albedo_samp, duv, grad_x, grad_y);
     float alpha = clamp(albedo_opacity.w * texel.a * shape_a * afade * yfade, 0.0, 1.0);
     if (alpha <= 1e-4) discard;
 

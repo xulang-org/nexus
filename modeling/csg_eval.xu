@@ -5,9 +5,10 @@ rm #"github.com/xulang-org/nexus/resources/modeling"
 #errors
 #math
 
-fn csg_eps() f64 { << 0.00001 }
 const MAX_CSG_POLYS = 16384
 const MAX_BSP_DEPTH = 4096
+
+fn csg_eps() f64 { << 0.00001 }
 
 struct BspVertex {
     pos fm.Vec3
@@ -59,12 +60,27 @@ fn clone_bsp_poly(p &BspPoly) BspPoly {
     << BspPoly{verts: vs, plane: p.plane, material_slot: p.material_slot, smoothing_group: p.smoothing_group}
 }
 
-fn try_make_bsp_poly(verts []BspVertex, mat_slot int, sm int, dst $&[]BspPoly) {
-    p := make_bsp_poly(verts, mat_slot, sm) >>> (err) {
-        _ := err
-        <<
+fn newell_normal_vec(verts &[]BspVertex) fm.Vec3 {
+    $nx := 0.0
+    $ny := 0.0
+    $nz := 0.0
+    n := verts.len
+    for i in 0:n {
+        $ni := i + 1
+        if ni >= n { ni = 0 }
+        p := verts[i].pos
+        q := verts[ni].pos
+        nx += (p.y - q.y) * (p.z + q.z)
+        ny += (p.z - q.z) * (p.x + q.x)
+        nz += (p.x - q.x) * (p.y + q.y)
     }
-    dst.push(p)
+    << fm.vec3(nx, ny, nz)
+}
+
+fn try_make_split_poly(verts []BspVertex, plane fm.Plane3D, mat_slot int, sm int, dst $&[]BspPoly) {
+    if verts.len < 3 { << }
+    if newell_normal_vec(&verts).length_sq() <= 1e-18 { << }
+    dst.push(BspPoly{verts: verts, plane: plane, material_slot: mat_slot, smoothing_group: sm})
 }
 
 fn flip_bsp_poly(p &BspPoly) BspPoly {
@@ -83,21 +99,7 @@ fn make_bsp_poly(verts []BspVertex, material_slot int, smoothing_group int) BspP
     if verts.len < 3 {
         >> errors.new("nexus CSG: degenerate polygon")
     }
-    // Newell normal for robust plane fitting
-    $nx := 0.0
-    $ny := 0.0
-    $nz := 0.0
-    n := verts.len
-    for i in 0:n {
-        $ni := i + 1
-        if ni >= n { ni = 0 }
-        p := verts[i].pos
-        q := verts[ni].pos
-        nx += (p.y - q.y) * (p.z + q.z)
-        ny += (p.z - q.z) * (p.x + q.x)
-        nz += (p.x - q.x) * (p.y + q.y)
-    }
-    raw := fm.vec3(nx, ny, nz)
+    raw := newell_normal_vec(&verts)
     if raw.length_sq() <= 1e-18 {
         >> errors.new("nexus CSG: zero-area polygon")
     }
@@ -105,11 +107,35 @@ fn make_bsp_poly(verts []BspVertex, material_slot int, smoothing_group int) BspP
     << BspPoly{verts: verts, plane: pl, material_slot: material_slot, smoothing_group: smoothing_group}
 }
 
+fn clamp_csg_byte(v f64) int {
+    iv := int(math.round(v))
+    if iv < 0 { << 0 }
+    if iv > 255 { << 255 }
+    << iv
+}
+
+fn lerp_rgba_csg(c0 int, c1 int, t f64) int {
+    if c0 == c1 { << c0 }
+    r0 := f64((c0 >> 24) & 255)
+    g0 := f64((c0 >> 16) & 255)
+    b0 := f64((c0 >> 8) & 255)
+    a0 := f64(c0 & 255)
+    r1 := f64((c1 >> 24) & 255)
+    g1 := f64((c1 >> 16) & 255)
+    b1 := f64((c1 >> 8) & 255)
+    a1 := f64(c1 & 255)
+    r := clamp_csg_byte(r0 + (r1 - r0) * t)
+    g := clamp_csg_byte(g0 + (g1 - g0) * t)
+    b := clamp_csg_byte(b0 + (b1 - b0) * t)
+    a := clamp_csg_byte(a0 + (a1 - a0) * t)
+    << (r << 24) | (g << 16) | (b << 8) | a
+}
+
 fn lerp_bsp_vert(a &BspVertex, b &BspVertex, t f64) BspVertex {
     << BspVertex{
         pos: a.pos.lerp(b.pos, t),
         uv: a.uv.lerp(b.uv, t),
-        color: a.color
+        color: lerp_rgba_csg(a.color, b.color, t)
     }
 }
 
@@ -175,8 +201,8 @@ fn split_polygon(
             b_verts.push(mid)
         }
     }
-    try_make_bsp_poly(f_verts, poly.material_slot, poly.smoothing_group, front)
-    try_make_bsp_poly(b_verts, poly.material_slot, poly.smoothing_group, back)
+    try_make_split_poly(f_verts, poly.plane, poly.material_slot, poly.smoothing_group, front)
+    try_make_split_poly(b_verts, poly.plane, poly.material_slot, poly.smoothing_group, back)
 }
 
 struct BuildFrame {
@@ -431,9 +457,45 @@ fn (t &BspTree) collect_polygons(node_idx int, out $&[]BspPoly) int {
     << 0
 }
 
+fn face_is_convex(m &rm.EditableMesh, face_id int) bool {
+    f := &m.faces[face_id]
+    n := f.corners.len
+    if n <= 3 { << true }
+    fnorm := m.face_normal(face_id) >>> (err) {
+        _ := err
+        << false
+    }
+    p0 := m.vertices[m.corners[f.corners[0]].vertex].position
+    for i in 0:n {
+        pi := m.vertices[m.corners[f.corners[i]].vertex].position
+        if math.abs(pi.sub(p0).dot(fnorm)) > 1e-5 { << false }
+        $prev_i := i - 1
+        if prev_i < 0 { prev_i = n - 1 }
+        $next_i := i + 1
+        if next_i >= n { next_i = 0 }
+        pa := m.vertices[m.corners[f.corners[prev_i]].vertex].position
+        pc := m.vertices[m.corners[f.corners[next_i]].vertex].position
+        if pi.sub(pa).cross(pc.sub(pi)).dot(fnorm) < -1e-9 { << false }
+    }
+    << true
+}
+
+fn push_face_to_bsp(verts &[]BspVertex, mat_slot int, sm int, polys $&[]BspPoly) {
+    $copy := []BspVertex{}
+    for v in verts {
+        copy.push(BspVertex{pos: v.pos, uv: v.uv, color: v.color})
+    }
+    p := make_bsp_poly(~copy, mat_slot, sm) >>> (err) {
+        _ := err
+        <<
+    }
+    polys.push(p)
+}
+
 fn editable_to_bsp(m &rm.EditableMesh) BspTree {
     $polys := []BspPoly{}
-    for f in m.faces {
+    for fi in 0:m.faces.len {
+        f := &m.faces[fi]
         $verts := []BspVertex{}
         for cid in f.corners {
             c := &m.corners[cid]
@@ -441,11 +503,21 @@ fn editable_to_bsp(m &rm.EditableMesh) BspTree {
             v := &m.vertices[vid]
             verts.push(BspVertex{pos: v.position, uv: c.uv, color: v.color})
         }
-        p := make_bsp_poly(verts, f.material_slot, f.smoothing_group) >>> (err) {
-            _ := err
-            ->
+        if f.corners.len > 3 && !face_is_convex(m, fi) {
+            tris := triangulate_face_indices(m, fi)
+            $ti := 0
+            while ti + 2 < tris.len {
+                tri_verts := [
+                    verts[tris[ti]],
+                    verts[tris[ti + 1]],
+                    verts[tris[ti + 2]]
+                ]
+                push_face_to_bsp(&tri_verts, f.material_slot, f.smoothing_group, $&polys)
+                ti += 3
+            }
+        } else {
+            push_face_to_bsp(&verts, f.material_slot, f.smoothing_group, $&polys)
         }
-        polys.push(p)
     }
     $tree := new_bsp_tree()
     root_id := tree.build_into(-1, &polys, 0) >>>

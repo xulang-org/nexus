@@ -51,7 +51,8 @@ Output main(Input input, uint iid : SV_InstanceID) {
     float3 lp = float3(input.position.x * s_xz, input.position.y * s_y, input.position.z * s_xz);
     float cy = inst.rot_wind.x, sy = inst.rot_wind.y;
     float3 rot_p = float3(lp.x * cy + lp.z * sy, lp.y, -lp.x * sy + lp.z * cy);
-    float3 rot_n = float3(input.normal.x * cy + input.normal.z * sy, input.normal.y, -input.normal.x * sy + input.normal.z * cy);
+    float3 sn = input.normal / float3(max(s_xz, 1e-4), max(s_y, 1e-4), max(s_xz, 1e-4));
+    float3 rot_n = normalize(float3(sn.x * cy + sn.z * sy, sn.y, -sn.x * sy + sn.z * cy));
 
     float h_frac = clamp(max(input.uv.y, input.position.y * fade_extra.y), 0.0, 1.0);
     float bend = (h_frac * h_frac) / max(fade_extra.z, 0.25);

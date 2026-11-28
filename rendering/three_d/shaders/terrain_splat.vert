@@ -23,7 +23,16 @@ void main() {
     gl_Position = u.view_proj * world4;
     vertex_color = color;
     world = world4.xyz;
-    world_normal = normalize((u.model * vec4(normal, 0.0)).xyz);
+    vec3 c0 = u.model[0].xyz;
+    vec3 c1 = u.model[1].xyz;
+    vec3 c2 = u.model[2].xyz;
+    vec3 cof0 = cross(c1, c2);
+    vec3 cof1 = cross(c2, c0);
+    vec3 cof2 = cross(c0, c1);
+    float det = dot(c0, cof0);
+    vec3 wn_raw = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    if (det < 0.0) wn_raw = -wn_raw;
+    world_normal = normalize(wn_raw);
     splat_uv = uv;
     view_depth = -(u.view * vec4(world4.xyz, 1.0)).z;
 }
