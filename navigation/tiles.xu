@@ -24,6 +24,8 @@ struct TilePortalLink {
     poly_a int
     tile_b int
     poly_b int
+    p0 fm.Vec3
+    p1 fm.Vec3
     mid fm.Vec3
 }
 
@@ -69,6 +71,8 @@ fn (t &TiledNavMesh3D) find_tile_slot(tx int, tz int) int {
 
 struct EdgeMatchRes {
     ok bool
+    p0 fm.Vec3
+    p1 fm.Vec3
     mid fm.Vec3
 }
 
@@ -83,16 +87,21 @@ fn edges_match_stitch(
     match_fwd := dist_xz2(a0, b0) <= tol2 && math.abs(a0.y - b0.y) <= max_dy &&
         dist_xz2(a1, b1) <= tol2 && math.abs(a1.y - b1.y) <= max_dy
     if match_fwd {
-        mid := a0.add(a1).add(b0).add(b1).scaled(0.25)
-        << EdgeMatchRes{ok: true, mid: mid}
+        p0 := a0.add(b0).scaled(0.5)
+        p1 := a1.add(b1).scaled(0.5)
+        mid := p0.add(p1).scaled(0.5)
+        << EdgeMatchRes{ok: true, p0: p0, p1: p1, mid: mid}
     }
     match_rev := dist_xz2(a0, b1) <= tol2 && math.abs(a0.y - b1.y) <= max_dy &&
         dist_xz2(a1, b0) <= tol2 && math.abs(a1.y - b0.y) <= max_dy
     if match_rev {
-        mid := a0.add(a1).add(b0).add(b1).scaled(0.25)
-        << EdgeMatchRes{ok: true, mid: mid}
+        p0 := a0.add(b1).scaled(0.5)
+        p1 := a1.add(b0).scaled(0.5)
+        mid := p0.add(p1).scaled(0.5)
+        << EdgeMatchRes{ok: true, p0: p0, p1: p1, mid: mid}
     }
-    << EdgeMatchRes{ok: false, mid: fm.vec3(0.0, 0.0, 0.0)}
+    z := fm.vec3(0.0, 0.0, 0.0)
+    << EdgeMatchRes{ok: false, p0: z, p1: z, mid: z}
 }
 
 fn (t $&TiledNavMesh3D) strip_portals_for_tile(tile_idx int) {
@@ -132,6 +141,7 @@ fn (t $&TiledNavMesh3D) stitch_tile_with_neighbor(slot_a int, slot_b int) {
                         t.portals.push(TilePortalLink{
                             tile_a: slot_a, poly_a: pa,
                             tile_b: slot_b, poly_b: pb,
+                            p0: mres.p0, p1: mres.p1,
                             mid: mres.mid
                         })
                     }
@@ -281,6 +291,91 @@ fn area_cost_val(area_costs &[]f64, area_id int) f64 {
     << 1.0
 }
 
+fn point_on_seg_xz(p fm.Vec3, a fm.Vec3, b fm.Vec3) bool {
+    if math.abs(turn_xz(p, a, b)) > 1e-6 { << false }
+    dx_a := a.x - p.x
+    dz_a := a.z - p.z
+    dx_b := b.x - p.x
+    dz_b := b.z - p.z
+    << (dx_a * dx_b + dz_a * dz_b) <= 1e-8
+}
+
+fn funnel_from_portals(
+    portals &[]PortalPair,
+    start fm.Vec3,
+    goal fm.Vec3
+) []fm.Vec3 {
+    $out := [start]
+    $apex := start
+    $p_left := start
+    $p_right := start
+    $apex_idx := 0
+    $left_idx := 0
+    $right_idx := 0
+    $i := 1
+    $guard := 0
+
+    while i < portals.len && guard < 16384 {
+        guard += 1
+        left := portals[i].left
+        right := portals[i].right
+        $restarted := false
+
+        // Tighten right boundary inward.
+        if dist_xz2(right, p_right) > 1e-10 && turn_xz(apex, p_right, right) <= 0.0 {
+            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, right) > 0.0 {
+                p_right = right
+                right_idx = i
+            } else {
+                if dist_xz2(out[out.len - 1], p_left) > 1e-8 {
+                    out.push(p_left)
+                }
+                apex = p_left
+                apex_idx = left_idx
+                p_left = apex
+                p_right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                restarted = true
+            }
+        }
+
+        if !restarted {
+            // Tighten left boundary inward.
+            if dist_xz2(left, p_left) > 1e-10 && turn_xz(apex, p_left, left) >= 0.0 {
+                if dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, left) < 0.0 {
+                    p_left = left
+                    left_idx = i
+                } else {
+                    if dist_xz2(out[out.len - 1], p_right) > 1e-8 {
+                        out.push(p_right)
+                    }
+                    apex = p_right
+                    apex_idx = right_idx
+                    p_left = apex
+                    p_right = apex
+                    left_idx = apex_idx
+                    right_idx = apex_idx
+                    i = apex_idx + 1
+                    restarted = true
+                }
+            }
+        }
+
+        if !restarted {
+            i += 1
+        }
+    }
+
+    if dist_xz2(out[out.len - 1], goal) > 1e-8 || math.abs(out[out.len - 1].y - goal.y) > 1e-4 {
+        out.push(goal)
+    } else {
+        out[out.len - 1] = goal
+    }
+    << out
+}
+
 pub fn (t &TiledNavMesh3D) find_path(
     start fm.Vec3,
     goal fm.Vec3,
@@ -328,9 +423,13 @@ pub fn (t &TiledNavMesh3D) find_path(
     // Build portal adjacency per flat node.
     $portal_nbrs := [][]int{}
     $portal_mids := [][]fm.Vec3{}
+    $portal_p0s := [][]fm.Vec3{}
+    $portal_p1s := [][]fm.Vec3{}
     for _ in 0:total_nodes {
         portal_nbrs.push([]int{})
         portal_mids.push([]fm.Vec3{})
+        portal_p0s.push([]fm.Vec3{})
+        portal_p1s.push([]fm.Vec3{})
     }
     for pr in t.portals {
         if !t.tiles[pr.tile_a].active || !t.tiles[pr.tile_b].active { -> }
@@ -338,8 +437,12 @@ pub fn (t &TiledNavMesh3D) find_path(
         nb := tile_base[pr.tile_b] + pr.poly_b
         portal_nbrs[na].push(nb)
         portal_mids[na].push(pr.mid)
+        portal_p0s[na].push(pr.p0)
+        portal_p1s[na].push(pr.p1)
         portal_nbrs[nb].push(na)
         portal_mids[nb].push(pr.mid)
+        portal_p0s[nb].push(pr.p0)
+        portal_p1s[nb].push(pr.p1)
     }
 
     start_n := tile_base[s_tile] + s_poly
@@ -349,32 +452,32 @@ pub fn (t &TiledNavMesh3D) find_path(
     $f_score := []f64{}
     $parent := []int{}
     $state := []int{}
+    $heap_pos := []int{}
     for _ in 0:total_nodes {
         g_score.push(1e30)
         f_score.push(1e30)
         parent.push(-1)
         state.push(0)
+        heap_pos.push(-1)
     }
     g_score[start_n] = 0.0
     f_score[start_n] = s_pt.sub(g_pt).length()
     state[start_n] = 1
-    $open := [start_n]
+    $open_heap := [start_n]
+    heap_pos[start_n] = 0
     $open_len := 1
     $found := false
 
     while open_len > 0 {
-        $best_pos := 0
-        $best_f := f_score[open[0]]
-        for oi in 1:open_len {
-            cnd := open[oi]
-            if f_score[cnd] < best_f {
-                best_f = f_score[cnd]
-                best_pos = oi
-            }
-        }
-        cur := open[best_pos]
+        cur := open_heap[0]
         open_len -= 1
-        open[best_pos] = open[open_len]
+        heap_pos[cur] = -1
+        if open_len > 0 {
+            last := open_heap[open_len]
+            open_heap[0] = last
+            heap_pos[last] = 0
+            astar_sift_down($&open_heap, $&heap_pos, &f_score, 0, open_len)
+        }
         if cur == goal_n {
             found = true
             <-
@@ -401,9 +504,13 @@ pub fn (t &TiledNavMesh3D) find_path(
                 f_score[nbr] = tg + np.center.sub(g_pt).length()
                 if state[nbr] == 0 {
                     state[nbr] = 1
-                    if open_len == open.len { open.push(nbr) }
-                    else { open[open_len] = nbr }
+                    if open_len == open_heap.len { open_heap.push(nbr) }
+                    else { open_heap[open_len] = nbr }
+                    heap_pos[nbr] = open_len
                     open_len += 1
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, open_len - 1)
+                } else {
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, heap_pos[nbr])
                 }
             }
         }
@@ -426,9 +533,13 @@ pub fn (t &TiledNavMesh3D) find_path(
                 f_score[nbr] = tg + np.center.sub(g_pt).length()
                 if state[nbr] == 0 {
                     state[nbr] = 1
-                    if open_len == open.len { open.push(nbr) }
-                    else { open[open_len] = nbr }
+                    if open_len == open_heap.len { open_heap.push(nbr) }
+                    else { open_heap[open_len] = nbr }
+                    heap_pos[nbr] = open_len
                     open_len += 1
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, open_len - 1)
+                } else {
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, heap_pos[nbr])
                 }
             }
         }
@@ -438,7 +549,7 @@ pub fn (t &TiledNavMesh3D) find_path(
         << TiledNavPath3D{found: false, waypoints: []fm.Vec3{}, total_cost: 0.0, tiles_traversed: 0}
     }
 
-    // Reconstruct reverse chain
+    // Reconstruct reverse chain -> forward corridor
     $rev := []int{}
     $walk := goal_n
     while walk >= 0 {
@@ -446,38 +557,56 @@ pub fn (t &TiledNavMesh3D) find_path(
         if walk == start_n { <- }
         walk = parent[walk]
     }
-
-    $wps := [s_pt]
+    $corridor := []int{}
     $seen_tiles := map[int]bool{}
-    $ri := rev.len - 1
-    while ri >= 0 {
-        nid := rev[ri]
-        ti := node_tile[nid]
-        pi := node_poly[nid]
-        seen_tiles[ti] = true
-        if ri > 0 {
-            next_nid := rev[ri - 1]
-            if node_tile[next_nid] != ti {
-                // Insert cross-tile portal midpoint for clean corner-free crossing
-                pn_list := &portal_nbrs[nid]
-                for ki in 0:pn_list.len {
-                    if pn_list[ki] == next_nid {
-                        wps.push(portal_mids[nid][ki])
-                        <-
+    for ri in 0:rev.len {
+        nid := rev[rev.len - 1 - ri]
+        corridor.push(nid)
+        seen_tiles[node_tile[nid]] = true
+    }
+
+    // Extract intra-tile and cross-tile (left, right) portals and run 2D XZ funnel string-pulling.
+    $portals := [PortalPair{left: s_pt, right: s_pt}]
+    $skipping_start := true
+    for ci in 0:(corridor.len - 1) {
+        na := corridor[ci]
+        nb := corridor[ci + 1]
+        ta := node_tile[na]
+        pa := node_poly[na]
+        tb := node_tile[nb]
+        pb := node_poly[nb]
+        $pp := PortalPair{left: s_pt, right: s_pt}
+        if ta == tb {
+            pp = portal_left_right(&t.tiles[ta].mesh, pa, pb)
+        } else {
+            pn_list := &portal_nbrs[na]
+            c := t.tiles[ta].mesh.polys[pa].center
+            $added := false
+            for ki in 0:pn_list.len {
+                if pn_list[ki] == nb {
+                    va := portal_p0s[na][ki]
+                    vb := portal_p1s[na][ki]
+                    if turn_xz(c, va, vb) < 0.0 {
+                        pp = PortalPair{left: vb, right: va}
+                    } else {
+                        pp = PortalPair{left: va, right: vb}
                     }
-                }
-            } else {
-                pt_c := t.tiles[ti].mesh.polys[pi].center
-                if pt_c.sub(wps[wps.len - 1]).length() > 1e-4 {
-                    wps.push(pt_c)
+                    added = true
+                    <-
                 }
             }
+            if !added {
+                pp = PortalPair{left: c, right: c}
+            }
         }
-        ri -= 1
+        if skipping_start && point_on_seg_xz(s_pt, pp.left, pp.right) {
+            ->
+        }
+        skipping_start = false
+        portals.push(pp)
     }
-    if g_pt.sub(wps[wps.len - 1]).length() > 1e-4 {
-        wps.push(g_pt)
-    }
+    portals.push(PortalPair{left: g_pt, right: g_pt})
+    wps := funnel_from_portals(&portals, s_pt, g_pt)
 
     << TiledNavPath3D{
         found: true,

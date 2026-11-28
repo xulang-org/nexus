@@ -41,6 +41,53 @@ struct Bus { parent int
     paused bool
     name string
     dsp BusDsp }
+struct VoiceUndo {
+    phase int
+    playing bool
+    fade_position int
+    lpf_l f64
+    lpf_r f64
+}
+
+struct PumpUndo {
+    active bool
+    frames int
+    dsp_mode bool
+    voice_count int
+    bus_count int
+    stamp_rev int
+    stamp_bank int
+    stamp_stream int
+    stamp_rate int
+    voices []VoiceUndo
+    outcomes []VoiceRenderOutcome
+    ran_voice []bool
+    buses []BusDspUndo
+}
+
+fn default_pump_undo() PumpUndo {
+    << PumpUndo{
+        active: false,
+        frames: 0,
+        dsp_mode: false,
+        voice_count: 0,
+        bus_count: 0,
+        stamp_rev: 0,
+        stamp_bank: 0,
+        stamp_stream: 0,
+        stamp_rate: 0,
+        voices: []VoiceUndo{},
+        outcomes: []VoiceRenderOutcome{},
+        ran_voice: []bool{},
+        buses: []BusDspUndo{}
+    }
+}
+
+pub struct PumpBlock {
+    pub samples []int
+    pub underruns int
+}
+
 pub struct Mixer {
     rate int
     voices []Voice
@@ -54,6 +101,7 @@ pub struct Mixer {
     stream_samples int
     scratch_l [][]f64
     scratch_r [][]f64
+    pump_undo PumpUndo
 }
 // MixBlock is a preview. Only commit after its samples reach the intended sink.
 // Its integer revision & bank/stream hashes ensure another mixer or mutated state
@@ -85,7 +133,7 @@ pub fn new_mixer(rate int, capacity int) Mixer {
     for i in 0:MAX_STREAMS { streams.push(empty_stream(0)) }
     << Mixer{rate: rate, voices: voices, buses: [Bus{parent: -1, gain: 1000, muted: false, paused: false, name: "Master", dsp: default_bus_dsp()}],
         clips: []pcm.Clip{}, bank_samples: 0, revision: 0, bank_hash: 1469598103934665603, stream_hash: 1469598103934665603,
-        streams: streams, stream_samples: 0, scratch_l: [][]f64{}, scratch_r: [][]f64{}}
+        streams: streams, stream_samples: 0, scratch_l: [][]f64{}, scratch_r: [][]f64{}, pump_undo: default_pump_undo()}
 }
 fn control(value f64, minimum f64, maximum f64) int {
     if math.is_nan(value) || math.is_inf(value) || value < minimum || value > maximum { >> errors.new("nexus mixer: invalid gain or pan") }
@@ -736,4 +784,166 @@ pub fn (mixer $&Mixer) render(frames int) []int {
     mixer.consume_streams()
     mixer.revision = mixer.revision + 1
     << samples
+}
+
+pub fn (mixer $&Mixer) begin_pump_block(frames int) PumpBlock {
+    mixer.valid() >>>
+    if frames < 1 || frames > MAX_BLOCK_FRAMES { >> errors.new("nexus mixer: invalid block frame count") }
+    if mixer.pump_undo.active { >> errors.new("nexus mixer: pump block already active") }
+    rate := mixer.rate
+    if rate == 0 { >> errors.new("nexus mixer: zero output rate") }
+    dsp_mode := mixer.any_bus_dsp_active()
+    bus_count := mixer.buses.len
+    $needed_buses := 1
+    if dsp_mode { needed_buses = bus_count }
+
+    ensure_scratch_buses($&mixer.scratch_l, $&mixer.scratch_r, needed_buses, frames)
+
+    vcount := mixer.voices.len
+    while mixer.pump_undo.voices.len < vcount {
+        mixer.pump_undo.voices.push(VoiceUndo{phase: 0, playing: false, fade_position: 0, lpf_l: 0.0, lpf_r: 0.0})
+        mixer.pump_undo.outcomes.push(VoiceRenderOutcome{phase: 0, active: false, fade_position: 0, lpf_l: 0.0, lpf_r: 0.0, underrun: false})
+        mixer.pump_undo.ran_voice.push(false)
+    }
+
+    $underruns := 0
+    for i in 0:vcount {
+        v := &mixer.voices[i]
+        mixer.pump_undo.voices[i] = VoiceUndo{
+            phase: v.phase,
+            playing: v.playing,
+            fade_position: v.fade_position,
+            lpf_l: v.lpf_state_l,
+            lpf_r: v.lpf_state_r
+        }
+        if v.playing {
+            state := mixer.bus_state(v.bus)
+            if !v.paused && !state.paused {
+                $target_bus := 0
+                $vgain := state.gain
+                if dsp_mode {
+                    target_bus = v.bus
+                    vgain = 1.0
+                }
+                out := mix_voice_into_from(&mixer.clips, &mixer.streams, v, vgain, frames, rate,
+                    $&mixer.scratch_l[target_bus], $&mixer.scratch_r[target_bus]) >>>
+                if out.underrun { underruns += 1 }
+                mixer.pump_undo.outcomes[i] = out
+                mixer.pump_undo.ran_voice[i] = true
+                ->
+            }
+        }
+        mixer.pump_undo.ran_voice[i] = false
+    }
+
+    if dsp_mode {
+        while mixer.pump_undo.buses.len < bus_count {
+            mixer.pump_undo.buses.push(default_bus_dsp_undo())
+        }
+        for b in 0:bus_count {
+            if !mixer.bus_state(b).paused && mixer.buses[b].dsp.active() {
+                save_bus_dsp_undo($&mixer.pump_undo.buses[b], &mixer.buses[b].dsp, frames)
+            } else {
+                mixer.pump_undo.buses[b].saved = false
+            }
+        }
+        mixer.pump_undo.bus_count = bus_count
+    } else {
+        mixer.pump_undo.bus_count = 0
+    }
+
+    for i in 0:vcount {
+        if mixer.pump_undo.ran_voice[i] {
+            o := &mixer.pump_undo.outcomes[i]
+            mixer.voices[i].phase = o.phase
+            mixer.voices[i].playing = o.active
+            mixer.voices[i].fade_position = o.fade_position
+            mixer.voices[i].lpf_state_l = o.lpf_l
+            mixer.voices[i].lpf_state_r = o.lpf_r
+        }
+    }
+
+    $samples := []int{}
+    samples.reserve(frames * 2)
+    if !dsp_mode {
+        for f in 0:frames {
+            samples.push(quantize(mixer.scratch_l[0][f]))
+            samples.push(quantize(mixer.scratch_r[0][f]))
+        }
+    } else {
+        $rev := bus_count - 1
+        while rev >= 0 {
+            if !mixer.bus_state(rev).paused {
+                process_bus_dsp($&mixer.buses[rev].dsp, $&mixer.scratch_l[rev], $&mixer.scratch_r[rev], frames)
+            }
+            $bgain := f64(mixer.buses[rev].gain) / 1000.0
+            if mixer.buses[rev].muted { bgain = 0.0 }
+            parent := mixer.buses[rev].parent
+            if parent >= 0 {
+                for f in 0:frames {
+                    mixer.scratch_l[parent][f] += mixer.scratch_l[rev][f] * bgain
+                    mixer.scratch_r[parent][f] += mixer.scratch_r[rev][f] * bgain
+                }
+            } else {
+                for f in 0:frames {
+                    samples.push(quantize(mixer.scratch_l[0][f] * bgain))
+                    samples.push(quantize(mixer.scratch_r[0][f] * bgain))
+                }
+            }
+            rev -= 1
+        }
+    }
+
+    mixer.pump_undo.active = true
+    mixer.pump_undo.frames = frames
+    mixer.pump_undo.dsp_mode = dsp_mode
+    mixer.pump_undo.voice_count = vcount
+    mixer.pump_undo.stamp_rev = mixer.revision
+    mixer.pump_undo.stamp_bank = mixer.bank_hash
+    mixer.pump_undo.stamp_stream = mixer.stream_hash
+    mixer.pump_undo.stamp_rate = mixer.rate
+    << PumpBlock{samples: samples, underruns: underruns}
+}
+
+pub fn (mixer $&Mixer) commit_pump_block() int {
+    mixer.valid() >>>
+    if !mixer.pump_undo.active { >> errors.new("nexus mixer: no active pump block") }
+    if mixer.pump_undo.stamp_rev != mixer.revision || mixer.pump_undo.stamp_bank != mixer.bank_hash ||
+        mixer.pump_undo.stamp_stream != mixer.stream_hash || mixer.pump_undo.stamp_rate != mixer.rate ||
+        mixer.pump_undo.voice_count != mixer.voices.len ||
+        (mixer.pump_undo.dsp_mode && mixer.pump_undo.bus_count != mixer.buses.len) {
+        >> errors.new("nexus mixer: stale pump block")
+    }
+    mixer.pump_undo.active = false
+    mixer.consume_streams()
+    mixer.revision = mixer.revision + 1
+    << 0
+}
+
+pub fn (mixer $&Mixer) rollback_pump_block() int {
+    mixer.valid() >>>
+    if !mixer.pump_undo.active { >> errors.new("nexus mixer: no active pump block") }
+    if mixer.pump_undo.stamp_rev != mixer.revision || mixer.pump_undo.stamp_bank != mixer.bank_hash ||
+        mixer.pump_undo.stamp_stream != mixer.stream_hash || mixer.pump_undo.stamp_rate != mixer.rate ||
+        mixer.pump_undo.voice_count != mixer.voices.len ||
+        (mixer.pump_undo.dsp_mode && mixer.pump_undo.bus_count != mixer.buses.len) {
+        >> errors.new("nexus mixer: stale pump block")
+    }
+    for i in 0:mixer.pump_undo.voice_count {
+        vu := &mixer.pump_undo.voices[i]
+        mixer.voices[i].phase = vu.phase
+        mixer.voices[i].playing = vu.playing
+        mixer.voices[i].fade_position = vu.fade_position
+        mixer.voices[i].lpf_state_l = vu.lpf_l
+        mixer.voices[i].lpf_state_r = vu.lpf_r
+    }
+    if mixer.pump_undo.dsp_mode {
+        for b in 0:mixer.pump_undo.bus_count {
+            if mixer.pump_undo.buses[b].saved {
+                restore_bus_dsp_undo(&mixer.pump_undo.buses[b], $&mixer.buses[b].dsp)
+            }
+        }
+    }
+    mixer.pump_undo.active = false
+    << 0
 }

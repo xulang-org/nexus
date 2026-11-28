@@ -65,6 +65,7 @@ struct SwarmKernel {
 }
 pub fn (self $&SwarmKernel) physics_process(delta f64, axis f64) f64 {
     self.acc = self.acc + 100.0 + delta * 0.0 + axis * 0.0
+    emit_signal("ping", self.acc)
     << self.acc
 }
 pub fn (self $&SwarmKernel) on_boost(amount f64) f64 { << self.scale + amount }
@@ -141,6 +142,11 @@ fn expect_exec_err(inst $&runner.DualTrackRunner, dt f64, axis f64, budget int, 
     << false
 }
 
+fn expect_static_sig_err(state $&[]f64, sig_ids $&[]int, sig_vals $&[]f64) bool {
+    _ := runner.swarm_run_with_signals(0, 1.0 / 60.0, 0.5, 16384, 100000.0, state, sig_ids, sig_vals) >>> (err) { << true }
+    << false
+}
+
 fn run() int {
     raw := os.read("swarm.xubc") >>>
     mod := bc.decode(&raw) >>>
@@ -157,9 +163,11 @@ fn run() int {
     for k in 0:40 {
         dt := 1.0 / 60.0
         axis := math.sin(f64(k) * 0.2)
+        $static_sig_ids := []int{}
+        $static_sig_vals := []f64{}
         rv := vm_inst.execute(dt, axis, 16384, 100000.0) >>>
         ra := aot_inst.execute(dt, axis, 16384, 100000.0) >>>
-        rs := runner.swarm_run(0, dt, axis, 16384, 100000.0, $&static_state) >>>
+        rs := runner.swarm_run_with_signals(0, dt, axis, 16384, 100000.0, $&static_state, $&static_sig_ids, $&static_sig_vals) >>>
         assert(near(rv, ra) && near(rv, rs))
         for fid in 1:4 {
             assert(near(vm_inst.state(fid) >>>, aot_inst.state(fid) >>>))
@@ -168,9 +176,10 @@ fn run() int {
         assert(near(static_state[1], vm_inst.state(2) >>>))
         sv := vm_inst.drain_signals() >>>
         sa := aot_inst.drain_signals() >>>
-        assert(sv.len == sa.len)
+        assert(sv.len == sa.len && sv.len == static_sig_ids.len)
         for j in 0:sv.len {
             assert(sv[j].id == sa[j].id && near(sv[j].value, sa[j].value) && sv[j].call == sa[j].call)
+            assert(static_sig_ids[j] == sv[j].id && near(static_sig_vals[j], sv[j].value))
         }
         if k == 10 {
             bv := vm_inst.invoke_handler(20, 0.5, 4096, 100000.0) >>>
@@ -178,6 +187,37 @@ fn run() int {
             bs := runner.swarm_run(1, 0.5, 0.0, 4096, 100000.0, $&static_state) >>>
             assert(near(bv, ba) && near(bv, bs))
         }
+    }
+
+    // 1b. Force EMIT_SIGNAL firing across VM, DualTrack C-AOT, and Static-Xu AOT, verify exact signal parity & MAX_PENDING_SIGNALS rollback.
+    _ := vm_inst.invoke_handler(20, 2000.0, 4096, 100000.0) >>>
+    _ := aot_inst.invoke_handler(20, 2000.0, 4096, 100000.0) >>>
+    _ := runner.swarm_run(1, 2000.0, 0.0, 4096, 100000.0, $&static_state) >>>
+    $static_emitted_ids := []int{}
+    $static_emitted_vals := []f64{}
+    for _ in 0:2 {
+        rv := vm_inst.execute(1.0 / 60.0, 0.5, 16384, 100000.0) >>>
+        ra := aot_inst.execute(1.0 / 60.0, 0.5, 16384, 100000.0) >>>
+        rs := runner.swarm_run_with_signals(0, 1.0 / 60.0, 0.5, 16384, 100000.0, $&static_state, $&static_emitted_ids, $&static_emitted_vals) >>>
+        assert(near(rv, ra) && near(rv, rs))
+    }
+    assert(vm_inst.pending_signals() == 2 && aot_inst.pending_signals() == 2 && static_emitted_ids.len == 2)
+    // Verify static_xu MAX_PENDING_SIGNALS (128) overflow rolls back state and outbox cleanly.
+    $ov_state := [static_state[0], static_state[1], static_state[2]]
+    $ov_ids := []int{}
+    $ov_vals := []f64{}
+    for _ in 0:128 {
+        ov_ids.push(10)
+        ov_vals.push(0.0)
+    }
+    assert(expect_static_sig_err($&ov_state, $&ov_ids, $&ov_vals))
+    assert(near(ov_state[0], static_state[0]) && ov_ids.len == 128 && ov_vals.len == 128)
+
+    // Compare static_xu signals against VM signals while leaving aot_inst.pending un-drained for reload test!
+    vm_emitted := vm_inst.drain_signals() >>>
+    assert(vm_emitted.len == 2)
+    for j in 0:2 {
+        assert(static_emitted_ids[j] == vm_emitted[j].id && near(static_emitted_vals[j], vm_emitted[j].value))
     }
 
     // 2. Transactional fault & rollback parity (divide by zero + budget exhausted + host bound).
@@ -190,12 +230,22 @@ fn run() int {
     assert(expect_exec_err($&aot_inst, 1.0 / 60.0, 1.0, 4096, 0.0001))
     assert(near(aot_inst.state(1) >>>, vm_inst.state(1) >>>))
 
-    // 3. Hot reload transition from C-AOT -> Bytecode VM preserving live state!
+    // 3. Hot reload transition from C-AOT -> Bytecode VM preserving live state, un-drained pending signals, and call counter!
     saved_acc := aot_inst.state(1) >>>
+    pre_calls := aot_inst.calls()
+    assert(aot_inst.pending_signals() == 2)
     changed := aot_inst.reload(mod2) >>>
     assert(changed == 1 && !aot_inst.is_aot() && aot_inst.epoch() == 2)
+    assert(aot_inst.calls() == pre_calls && aot_inst.pending_signals() == 2)
     res2 := aot_inst.execute(1.0 / 60.0, 0.0, 4096, 100000.0) >>>
     assert(near(res2, saved_acc + 100.0))
+    assert(aot_inst.calls() == pre_calls + 1 && aot_inst.pending_signals() == 3)
+    drained := aot_inst.drain_signals() >>>
+    assert(drained.len == 3)
+    assert(drained[0].epoch == 1 && drained[0].id == 10 && drained[0].call == pre_calls - 1 && near(drained[0].value, vm_emitted[0].value))
+    assert(drained[1].epoch == 1 && drained[1].id == 10 && drained[1].call == pre_calls && near(drained[1].value, vm_emitted[1].value))
+    assert(drained[2].epoch == 2 && drained[2].id == 10 && drained[2].call == pre_calls + 1 && near(drained[2].value, res2))
+    assert(aot_inst.pending_signals() == 0)
 
     // 4. Performance benchmark (Release-compiled VM vs Native C-AOT across 2000 ticks * 200 loop iters = 400k loop ops).
     $vm_bench := vm.instantiate(bc.decode(&raw) >>>) >>>
