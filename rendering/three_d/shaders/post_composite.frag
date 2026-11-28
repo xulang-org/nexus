@@ -29,7 +29,17 @@ void main() {
     vec4 ssr = textureLod(ssr_tex, uv, 0.0);
     vec3 bloom = textureLod(bloom_tex, uv, 0.0).rgb;
 
-    float ao_factor = mix(1.0, ao, clamp(params.gains.x, 0.0, 1.0));
+    float hdr_luma = max(dot(hdr, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float hdr_peak = max(hdr.r, max(hdr.g, hdr.b));
+    float hdr_energy = max(hdr_luma, hdr_peak * 0.65);
+    float ao_scope = 1.0 - smoothstep(1.0, 3.0, hdr_energy);
+    float ao_raw = mix(1.0, ao, clamp(params.gains.x, 0.0, 1.0) * ao_scope);
+    vec3 approx_albedo = clamp(hdr / max(hdr_luma, 0.25), vec3(0.0), vec3(1.0)) * 0.65;
+    vec3 mb_a = 2.0404 * approx_albedo - 0.3324;
+    vec3 mb_b = -4.7951 * approx_albedo + 0.6417;
+    vec3 mb_c = 2.7552 * approx_albedo + 0.6903;
+    vec3 ao_mb = ((ao_raw * mb_a + mb_b) * ao_raw + mb_c) * ao_raw;
+    vec3 ao_factor = clamp(max(vec3(ao_raw), ao_mb), vec3(0.0), vec3(1.0));
     vec3 combined = hdr * ao_factor + ssr.rgb * (ssr.a * params.gains.y) + bloom * params.gains.z;
     vec3 exposed = max(combined * params.gains.w, vec3(0.0));
     vec3 mapped = params.mode.x > 0.5 ? aces_filmic(exposed) : (exposed / (1.0 + exposed));
