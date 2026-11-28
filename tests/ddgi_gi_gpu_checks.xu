@@ -474,12 +474,90 @@ fn run_checks() int {
     }
     ddgi_val.close() >>>
 
+    // =========================================================================
+    // CHECK 8: Adaptive Hysteresis Step Response & Gamma=2.0 Blending (JCGT 2021)
+    // =========================================================================
+    $hyst_cfg := ren.default_ddgi_config_3d(fm.vec3(0.0, 1.0, 0.0), fm.vec3(2.0, 2.0, 2.0), 2, 1, 1) >>>
+    hyst_cfg.hysteresis = 0.90
+    hyst_cfg.rays_per_probe = 64
+    hyst_cfg.bounce_scale = 0.0
+    hyst_cfg.sky_radiance = fm.vec3(0.1, 0.1, 0.1)
+    hyst_cfg.ground_radiance = fm.vec3(0.1, 0.1, 0.1)
+    $ddgi_hyst := device.ddgi_volume(&ddgi_prog, &hyst_cfg) >>>
+    $empty_ddgi_scene := ren.new_ddgi_scene_3d()
+    _ := ddgi_hyst.upload_scene(&device, &empty_ddgi_scene) >>>
+    _ := mp.update_ddgi(&device, $&ddgi_hyst) >>>
+    p_h0 := ddgi_hyst.readback_probe(&device, 0, 0, 0) >>>
+
+    // Large step jump (0.1 -> 4.0): delta >> 0.25 lowers h_eff so single frame jumps > 1.8 (vs 0.49 linear).
+    hyst_cfg.sky_radiance = fm.vec3(4.0, 4.0, 4.0)
+    hyst_cfg.ground_radiance = fm.vec3(4.0, 4.0, 4.0)
+    ddgi_hyst.set_config(&hyst_cfg) >>>
+    _ := mp.update_ddgi(&device, $&ddgi_hyst) >>>
+    p_h_jump := ddgi_hyst.readback_probe(&device, 0, 0, 0) >>>
+    if p_h0.dc.x > 0.2 || p_h_jump.dc.x < 1.8 {
+        >> errors.new("DDGI Check 8 failed: adaptive hysteresis did not accelerate large step response (h0=" +
+            str(int(p_h0.dc.x * 100.0)) + " jump=" + str(int(p_h_jump.dc.x * 100.0)) + ")")
+    }
+
+    // Small perturbation around 4.0 -> 4.4 (delta = 0.10 <= 0.25): high hysteresis h=0.90 is preserved.
+    ddgi_hyst.reset_history(&device) >>>
+    _ := mp.update_ddgi(&device, $&ddgi_hyst) >>>
+    hyst_cfg.sky_radiance = fm.vec3(4.4, 4.4, 4.4)
+    hyst_cfg.ground_radiance = fm.vec3(4.4, 4.4, 4.4)
+    ddgi_hyst.set_config(&hyst_cfg) >>>
+    _ := mp.update_ddgi(&device, $&ddgi_hyst) >>>
+    p_h_small := ddgi_hyst.readback_probe(&device, 0, 0, 0) >>>
+    if p_h_small.dc.x > 4.12 {
+        >> errors.new("DDGI Check 8 failed: small delta unexpectedly lowered hysteresis (small=" +
+            str(int(p_h_small.dc.x * 100.0)) + ")")
+    }
+    ddgi_hyst.close() >>>
+
+    // =========================================================================
+    // CHECK 9: Wald (2007) 12-Bin SAH BVH + 64-Entry Stack on Dense Staircase Scene
+    // =========================================================================
+    $sah_cfg := ren.default_ddgi_config_3d(fm.vec3(-1.5, 1.0, 0.0), fm.vec3(3.0, 2.0, 2.0), 2, 1, 1) >>>
+    sah_cfg.hysteresis = 0.65
+    sah_cfg.rays_per_probe = 96
+    sah_cfg.bounce_scale = 0.0
+    sah_cfg.sky_radiance = fm.vec3(0.0, 0.0, 0.0)
+    sah_cfg.ground_radiance = fm.vec3(0.0, 0.0, 0.0)
+    $ddgi_sah := device.ddgi_volume(&ddgi_prog, &sah_cfg) >>>
+    $sah_scene := ren.new_ddgi_scene_3d()
+    step_box := make_box_mesh(0.25, 0.25, 0.25) >>>
+    // Enclose probe 0 at (-1.5, 1.0, 0.0) in a dense 48-box shell/cluster (576 tris) to exercise deep SAH BVH splits
+    for si in 0:48 {
+        ang := f64(si) * 0.13089969
+        ox := -1.5 + math.cos(ang) * 0.95
+        oy := 1.0 + (f64(si % 6) - 2.5) * 0.35
+        oz := math.sin(ang) * 0.95
+        _ := sah_scene.add_mesh(&step_box, fm.translation_3d(fm.vec3(ox, oy, oz)), &white_mat) >>>
+    }
+    // Bright emissive wall near probe 1 (+1.5, 1.0, 0.0), outside the dense cluster around probe 0
+    sah_lamp := make_box_mesh(0.15, 1.6, 1.6) >>>
+    _ := sah_scene.add_mesh(&sah_lamp, fm.translation_3d(fm.vec3(2.4, 1.0, 0.0)), &ceil_light_mat) >>>
+    sah_tris := ddgi_sah.upload_scene(&device, &sah_scene) >>>
+    for _ in 0:4 {
+        _ := mp.update_ddgi(&device, $&ddgi_sah) >>>
+    }
+    p_sah_occ := ddgi_sah.readback_probe(&device, 0, 0, 0) >>>
+    p_sah_open := ddgi_sah.readback_probe(&device, 1, 0, 0) >>>
+    if sah_tris < 500 || p_sah_occ.validity < 0.5 || p_sah_open.validity < 0.5 || p_sah_open.dc.x <= p_sah_occ.dc.x * 2.5 + 0.2 {
+        >> errors.new("DDGI Check 9 failed: SAH BVH scene occlusion/irradiance check failed (tris=" +
+            str(sah_tris) + " occ=" + str(int(p_sah_occ.dc.x * 100.0)) +
+            " open=" + str(int(p_sah_open.dc.x * 100.0)) + ")")
+    }
+    ddgi_sah.close() >>>
+
     println("PASS: Real-Time DDGI GPU GI (cornell_tris=" + str(cornell_tris) +
         ", red_bleed=" + str(ch_r(px_bleed)) + ">" + str(ch_b(px_bleed)) +
         ", 1b->mb=" + str(int(luma_1b * 100.0)) + "->" + str(int(luma_mb * 100.0)) +
         ", wall_leak_luma=" + str(leak_luma) + "->cheb=" + str(cheb_luma) +
         ", lit_room=" + str(luma(px_lit_ok)) +
-        ", buried_val=" + str(int(pb_in.validity)) + ")")
+        ", buried_val=" + str(int(pb_in.validity)) +
+        ", hyst_jump=" + str(int(p_h_jump.dc.x * 100.0)) +
+        ", sah_tris=" + str(sah_tris) + ")")
 
     ddgi_bury.close() >>>
     ddgi_wall.close() >>>

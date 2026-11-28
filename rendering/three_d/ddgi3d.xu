@@ -264,6 +264,12 @@ fn axis_coord(v fm.Vec3, axis int) f64 {
     << v.z
 }
 
+fn aabb_half_area(bmin fm.Vec3, bmax fm.Vec3) f64 {
+    d := bmax.sub(bmin)
+    if d.x < 0.0 || d.y < 0.0 || d.z < 0.0 { << 0.0 }
+    << d.x * d.y + d.y * d.z + d.z * d.x
+}
+
 struct PackedDdgiBvh {
     node_bytes []u8
     tri_bytes []u8
@@ -319,6 +325,23 @@ fn build_packed_bvh(scene &DdgiScene3D) PackedDdgiBvh {
     $w_count := [n_tris]
     $cursor := 0
 
+    // Wald (2007) 12-bin SAH scratch buffers reused across all BVH nodes.
+    sah_bins := 12
+    $bin_count := []int{}
+    $bin_bmin := []fm.Vec3{}
+    $bin_bmax := []fm.Vec3{}
+    for _ in 0:sah_bins {
+        bin_count.push(0)
+        bin_bmin.push(fm.vec3(0.0, 0.0, 0.0))
+        bin_bmax.push(fm.vec3(0.0, 0.0, 0.0))
+    }
+    $left_count := []int{}
+    $left_area := []f64{}
+    for _ in 0:(sah_bins - 1) {
+        left_count.push(0)
+        left_area.push(0.0)
+    }
+
     while cursor < w_node.len {
         ni := w_node[cursor]
         start := w_start[cursor]
@@ -367,18 +390,118 @@ fn build_packed_bvh(scene &DdgiScene3D) PackedDdgiBvh {
             ->
         }
 
-        mid_val := 0.5 * (axis_coord(cmin, axis) + axis_coord(cmax, axis))
+        parent_area := aabb_half_area(bmin, bmax)
+        $best_cost := 1e30
+        $best_axis := -1
+        $best_bin := -1
+        $best_c0 := 0.0
+        $best_scale := 0.0
+
+        if parent_area > 1e-12 {
+            for ax in 0:3 {
+                c0 := axis_coord(cmin, ax)
+                c1 := axis_coord(cmax, ax)
+                span := c1 - c0
+                if span <= 1e-5 { -> }
+                for b in 0:sah_bins {
+                    bin_count[b] = 0
+                    bin_bmin[b] = fm.vec3(1e30, 1e30, 1e30)
+                    bin_bmax[b] = fm.vec3(-1e30, -1e30, -1e30)
+                }
+                scale := f64(sah_bins) / span
+                for k in 0:cnt {
+                    tid := order[start + k]
+                    tref := &scene.tris[tid]
+                    $b := int((axis_coord(tref.centroid, ax) - c0) * scale)
+                    if b < 0 { b = 0 }
+                    if b >= sah_bins { b = sah_bins - 1 }
+                    bin_count[b] += 1
+                    bin_bmin[b] = ddgi_min3(bin_bmin[b], tref.bmin)
+                    bin_bmax[b] = ddgi_max3(bin_bmax[b], tref.bmax)
+                }
+                $l_cnt := 0
+                $l_min := fm.vec3(1e30, 1e30, 1e30)
+                $l_max := fm.vec3(-1e30, -1e30, -1e30)
+                for b in 0:(sah_bins - 1) {
+                    l_cnt += bin_count[b]
+                    if bin_count[b] > 0 {
+                        l_min = ddgi_min3(l_min, bin_bmin[b])
+                        l_max = ddgi_max3(l_max, bin_bmax[b])
+                    }
+                    left_count[b] = l_cnt
+                    if l_cnt > 0 {
+                        left_area[b] = aabb_half_area(l_min, l_max)
+                    } else {
+                        left_area[b] = 0.0
+                    }
+                }
+                $r_cnt := 0
+                $r_min := fm.vec3(1e30, 1e30, 1e30)
+                $r_max := fm.vec3(-1e30, -1e30, -1e30)
+                for step in 0:(sah_bins - 1) {
+                    b := (sah_bins - 2) - step
+                    rb := b + 1
+                    r_cnt += bin_count[rb]
+                    if bin_count[rb] > 0 {
+                        r_min = ddgi_min3(r_min, bin_bmin[rb])
+                        r_max = ddgi_max3(r_max, bin_bmax[rb])
+                    }
+                    lc := left_count[b]
+                    if lc > 0 && r_cnt > 0 {
+                        r_area := aabb_half_area(r_min, r_max)
+                        cost := 0.125 + (f64(lc) * left_area[b] + f64(r_cnt) * r_area) / parent_area
+                        if cost < best_cost {
+                            best_cost = cost
+                            best_axis = ax
+                            best_bin = b
+                            best_c0 = c0
+                            best_scale = scale
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_axis >= 0 && cnt <= 8 && best_cost >= f64(cnt) {
+            nodes[ni] = DdgiNodeCpu{
+                bmin: pbmin,
+                bmax: pbmax,
+                left_or_first: start,
+                right_or_count: cnt,
+                is_leaf: true
+            }
+            ->
+        }
+
         $i := start
         $j := start + cnt - 1
-        while i <= j {
-            ti := order[i]
-            if axis_coord(scene.tris[ti].centroid, axis) < mid_val {
-                i += 1
-            } else {
-                tj := order[j]
-                order[i] = tj
-                order[j] = ti
-                j -= 1
+        if best_axis >= 0 {
+            while i <= j {
+                ti := order[i]
+                $b := int((axis_coord(scene.tris[ti].centroid, best_axis) - best_c0) * best_scale)
+                if b < 0 { b = 0 }
+                if b >= sah_bins { b = sah_bins - 1 }
+                if b <= best_bin {
+                    i += 1
+                } else {
+                    tj := order[j]
+                    order[i] = tj
+                    order[j] = ti
+                    j -= 1
+                }
+            }
+        } else {
+            mid_val := 0.5 * (axis_coord(cmin, axis) + axis_coord(cmax, axis))
+            while i <= j {
+                ti := order[i]
+                if axis_coord(scene.tris[ti].centroid, axis) < mid_val {
+                    i += 1
+                } else {
+                    tj := order[j]
+                    order[i] = tj
+                    order[j] = ti
+                    j -= 1
+                }
             }
         }
         $split := i

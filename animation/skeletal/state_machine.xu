@@ -203,30 +203,124 @@ pub fn (bs &BlendSpace2D) effective_duration(asset &gltf.GlbGeometry, px f64, py
     << math.max(0.001, dur)
 }
 
+fn safe_quat_norm(q fm.Vec4, fallback fm.Vec4) fm.Vec4 {
+    << quat_norm(q) >>> (err) {
+        _ := err.msg()
+        << fallback
+    }
+}
+
+fn quat_to_rotvec(q_in fm.Vec4) fm.Vec3 {
+    $q := safe_quat_norm(q_in, quat_identity())
+    if q.w < 0.0 {
+        q = fm.vec4(-q.x, -q.y, -q.z, -q.w)
+    }
+    v := fm.vec3(q.x, q.y, q.z)
+    sin_half := v.length()
+    if sin_half < 1e-12 {
+        << v.scaled(2.0)
+    }
+    w_c := clamp_f(q.w, -1.0, 1.0)
+    angle := 2.0 * math.atan2(sin_half, w_c)
+    << v.scaled(angle / sin_half)
+}
+
+fn quat_from_rotvec(rv fm.Vec3) fm.Vec4 {
+    ang := rv.length()
+    if ang < 1e-12 {
+        << safe_quat_norm(fm.vec4(rv.x * 0.5, rv.y * 0.5, rv.z * 0.5, 1.0), quat_identity())
+    }
+    half := ang * 0.5
+    s := math.sin(half) / ang
+    c := math.cos(half)
+    << safe_quat_norm(fm.vec4(rv.x * s, rv.y * s, rv.z * s, c), quat_identity())
+}
+
+fn clamp_vec3_len(v fm.Vec3, max_len f64) fm.Vec3 {
+    if !v.is_finite() { << fm.vec3(0.0, 0.0, 0.0) }
+    len := v.length()
+    if len > max_len && len > 1e-12 {
+        << v.scaled(max_len / len)
+    }
+    << v
+}
+
 pub fn (bs &BlendSpace2D) evaluate(asset &gltf.GlbGeometry, px f64, py f64, normalized_phase f64) []gltf.NodeTrs {
     if !fm.finite(normalized_phase) {
         >> errors.new("nexus anim: non-finite phase in 2D blend space")
     }
     phase := clamp_f(normalized_phase, 0.0, 1.0)
     w := bs.compute_weights(px, py) >>>
-    $accum := []gltf.NodeTrs{}
-    $accum_w := 0.0
+    $active_poses := [][]gltf.NodeTrs{}
+    $active_w := []f64{}
+    $active_clips := []int{}
+    $total_w := 0.0
+    $anchor := 0
+    $max_w := -1.0
     for i in 0:bs.samples.len {
         wi := w[i]
         if wi <= 1e-6 { -> }
         s := &bs.samples[i]
         d := asset.animation_duration(s.clip) >>>
         pose := asset.sample_trs_pose(s.clip, phase * d) >>>
-        if accum_w <= 0.0 {
-            for pi in 0:pose.len { accum.push(pose[pi]) }
-            accum_w = wi
-        } else {
-            next_total := accum_w + wi
-            accum = blend_poses(&accum, &pose, wi / next_total) >>>
-            accum_w = next_total
+        idx := active_poses.len
+        active_poses.push(pose)
+        active_w.push(wi)
+        active_clips.push(s.clip)
+        total_w += wi
+        if wi > max_w + 1e-12 || (math.abs(wi - max_w) <= 1e-12 && s.clip < active_clips[anchor]) {
+            max_w = wi
+            anchor = idx
         }
     }
-    << accum
+    if active_poses.len == 0 {
+        << []gltf.NodeTrs{}
+    }
+    node_count := active_poses[anchor].len
+    $out := []gltf.NodeTrs{}
+    inv_total := 1.0 / math.max(1e-12, total_w)
+    for j in 0:node_count {
+        anchor_node := active_poses[anchor][j]
+        if anchor_node.is_matrix {
+            out.push(anchor_node)
+            ->
+        }
+        ref_q := anchor_node.rotation
+        $sum_t := fm.vec3(0.0, 0.0, 0.0)
+        $sum_q := fm.vec4(0.0, 0.0, 0.0, 0.0)
+        $sum_s := fm.vec3(0.0, 0.0, 0.0)
+        $has_matrix := false
+        for k in 0:active_poses.len {
+            if active_poses[k].len != node_count {
+                >> errors.new("nexus anim: pose node count mismatch in 2D blend space")
+            }
+            p := active_poses[k][j]
+            if p.is_matrix {
+                has_matrix = true
+                <-
+            }
+            wk := active_w[k] * inv_total
+            sum_t = sum_t.add(p.translation.scaled(wk))
+            sum_s = sum_s.add(p.scale.scaled(wk))
+            $q := p.rotation
+            dot := ref_q.x * q.x + ref_q.y * q.y + ref_q.z * q.z + ref_q.w * q.w
+            if dot < 0.0 {
+                q = fm.vec4(-q.x, -q.y, -q.z, -q.w)
+            }
+            sum_q = fm.vec4(sum_q.x + q.x * wk, sum_q.y + q.y * wk, sum_q.z + q.z * wk, sum_q.w + q.w * wk)
+        }
+        if has_matrix {
+            out.push(anchor_node)
+            ->
+        }
+        out.push(gltf.NodeTrs{
+            translation: sum_t,
+            rotation: safe_quat_norm(sum_q, ref_q),
+            scale: sum_s,
+            is_matrix: false
+        })
+    }
+    << out
 }
 
 pub struct AnimationEvent {
@@ -320,9 +414,17 @@ pub struct AnimationStateMachine {
     inertial_duration f64
     has_last_pose bool
     last_pose []gltf.NodeTrs
+    last_vel_pos []fm.Vec3
+    last_vel_rot []fm.Vec3
+    last_vel_scale []fm.Vec3
+    prev_dt f64
     offset_pos []fm.Vec3
     offset_rot []fm.Vec4
+    offset_rot_vec []fm.Vec3
     offset_scale []fm.Vec3
+    offset_vel_pos []fm.Vec3
+    offset_vel_rot []fm.Vec3
+    offset_vel_scale []fm.Vec3
 }
 
 pub fn new_state_machine() AnimationStateMachine {
@@ -366,9 +468,17 @@ pub fn new_state_machine() AnimationStateMachine {
         inertial_duration: 0.0,
         has_last_pose: false,
         last_pose: []gltf.NodeTrs{},
+        last_vel_pos: []fm.Vec3{},
+        last_vel_rot: []fm.Vec3{},
+        last_vel_scale: []fm.Vec3{},
+        prev_dt: 0.0,
         offset_pos: []fm.Vec3{},
         offset_rot: []fm.Vec4{},
-        offset_scale: []fm.Vec3{}
+        offset_rot_vec: []fm.Vec3{},
+        offset_scale: []fm.Vec3{},
+        offset_vel_pos: []fm.Vec3{},
+        offset_vel_rot: []fm.Vec3{},
+        offset_vel_scale: []fm.Vec3{}
     }
 }
 
@@ -749,29 +859,82 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
                 sm.fade_duration = tr.fade_duration
                 sm.blending = false
                 target0 := sm.sample_state(asset, new_sid, next_phase) >>>
+                new_dur := math.max(0.001, sm.state_duration(asset, new_sid) >>>)
+                eps_dt := 0.001
+                eps_phase := eps_dt / new_dur
+                $sample_p1 := next_phase + eps_phase
+                $actual_eps_dt := eps_dt
+                if sm.states[new_sid].looping {
+                    if sample_p1 >= 1.0 {
+                        sample_p1 = sample_p1 - math.floor(sample_p1)
+                    }
+                } else {
+                    if sample_p1 > 1.0 {
+                        sample_p1 = 1.0
+                        actual_eps_dt = math.max(0.0, (1.0 - next_phase) * new_dur)
+                    }
+                }
+                target_next := sm.sample_state(asset, new_sid, sample_p1) >>>
                 $op := []fm.Vec3{}
                 $or_q := []fm.Vec4{}
+                $or_v := []fm.Vec3{}
                 $os := []fm.Vec3{}
+                $ovp := []fm.Vec3{}
+                $ovr := []fm.Vec3{}
+                $ovs := []fm.Vec3{}
                 for j in 0:target0.len {
                     if j < sm.last_pose.len {
                         lp := &sm.last_pose[j]
                         tp := &target0[j]
                         op.push(lp.translation.sub(tp.translation))
-                        $dq := quat_norm(quat_mul(quat_conj(tp.rotation), lp.rotation)) >>>
+                        $dq := safe_quat_norm(quat_mul(lp.rotation, quat_conj(tp.rotation)), quat_identity())
                         if dq.w < 0.0 {
                             dq = fm.vec4(-dq.x, -dq.y, -dq.z, -dq.w)
                         }
                         or_q.push(dq)
+                        or_v.push(quat_to_rotvec(dq))
                         os.push(lp.scale.sub(tp.scale))
+
+                        $v_src_p := fm.vec3(0.0, 0.0, 0.0)
+                        $v_src_r := fm.vec3(0.0, 0.0, 0.0)
+                        $v_src_s := fm.vec3(0.0, 0.0, 0.0)
+                        if j < sm.last_vel_pos.len {
+                            v_src_p = sm.last_vel_pos[j]
+                            v_src_r = sm.last_vel_rot[j]
+                            v_src_s = sm.last_vel_scale[j]
+                        }
+
+                        $v_dst_p := fm.vec3(0.0, 0.0, 0.0)
+                        $v_dst_r := fm.vec3(0.0, 0.0, 0.0)
+                        $v_dst_s := fm.vec3(0.0, 0.0, 0.0)
+                        if actual_eps_dt > 1e-6 && j < target_next.len {
+                            tn := &target_next[j]
+                            inv_e := 1.0 / actual_eps_dt
+                            v_dst_p = tn.translation.sub(tp.translation).scaled(inv_e)
+                            dq_dst := safe_quat_norm(quat_mul(tn.rotation, quat_conj(tp.rotation)), quat_identity())
+                            v_dst_r = clamp_vec3_len(quat_to_rotvec(dq_dst).scaled(inv_e), 200.0)
+                            v_dst_s = tn.scale.sub(tp.scale).scaled(inv_e)
+                        }
+                        ovp.push(v_src_p.sub(v_dst_p))
+                        ovr.push(v_src_r.sub(v_dst_r))
+                        ovs.push(v_src_s.sub(v_dst_s))
                     } else {
                         op.push(fm.vec3(0.0, 0.0, 0.0))
                         or_q.push(quat_identity())
+                        or_v.push(fm.vec3(0.0, 0.0, 0.0))
                         os.push(fm.vec3(0.0, 0.0, 0.0))
+                        ovp.push(fm.vec3(0.0, 0.0, 0.0))
+                        ovr.push(fm.vec3(0.0, 0.0, 0.0))
+                        ovs.push(fm.vec3(0.0, 0.0, 0.0))
                     }
                 }
                 sm.offset_pos = op
                 sm.offset_rot = or_q
+                sm.offset_rot_vec = or_v
                 sm.offset_scale = os
+                sm.offset_vel_pos = ovp
+                sm.offset_vel_rot = ovr
+                sm.offset_vel_scale = ovs
                 sm.inertial_active = true
                 sm.inertial_elapsed = 0.0
                 sm.inertial_duration = math.max(tr.fade_duration, sm.inertial_half_life * 6.0)
@@ -867,9 +1030,11 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
     }
     if sm.inertial_active {
         sm.inertial_elapsed += dt
-        omega := 1.67834699 / math.max(0.005, sm.inertial_half_life)
-        x := omega * sm.inertial_elapsed
-        k := (1.0 + x) * math.exp(-x)
+        t := sm.inertial_elapsed
+        omega := 2.0 * 0.6931471805599453 / math.max(0.005, sm.inertial_half_life)
+        x := omega * t
+        exp_neg := math.exp(-x)
+        k := (1.0 + x) * exp_neg
         if sm.inertial_elapsed >= sm.inertial_duration || k <= 0.0005 {
             sm.inertial_active = false
             alpha = 1.0
@@ -878,12 +1043,44 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
             for ji in 0:out_pose.len {
                 if ji >= sm.offset_pos.len { <- }
                 jnode := $&out_pose[ji]
-                jnode.translation = jnode.translation.add(sm.offset_pos[ji].scaled(k))
-                dq_k := quat_slerp(quat_identity(), sm.offset_rot[ji], k) >>>
-                jnode.rotation = quat_norm(quat_mul(jnode.rotation, dq_k)) >>>
-                jnode.scale = jnode.scale.add(sm.offset_scale[ji].scaled(k))
+
+                x0_p := sm.offset_pos[ji]
+                v0_p := sm.offset_vel_pos[ji]
+                dx_p := x0_p.add(v0_p.add(x0_p.scaled(omega)).scaled(t)).scaled(exp_neg)
+                jnode.translation = jnode.translation.add(dx_p)
+
+                x0_r := sm.offset_rot_vec[ji]
+                v0_r := sm.offset_vel_rot[ji]
+                dx_r := x0_r.add(v0_r.add(x0_r.scaled(omega)).scaled(t)).scaled(exp_neg)
+                dq_k := quat_from_rotvec(dx_r)
+                jnode.rotation = safe_quat_norm(quat_mul(dq_k, jnode.rotation), jnode.rotation)
+
+                x0_s := sm.offset_scale[ji]
+                v0_s := sm.offset_vel_scale[ji]
+                dx_s := x0_s.add(v0_s.add(x0_s.scaled(omega)).scaled(t)).scaled(exp_neg)
+                jnode.scale = jnode.scale.add(dx_s)
             }
         }
+    }
+    if dt > 1e-6 && sm.has_last_pose && sm.last_pose.len == out_pose.len {
+        inv_dt := 1.0 / dt
+        $vp := []fm.Vec3{}
+        $vr := []fm.Vec3{}
+        $vs := []fm.Vec3{}
+        for i in 0:out_pose.len {
+            cur := &out_pose[i]
+            prv := &sm.last_pose[i]
+            vp.push(cur.translation.sub(prv.translation).scaled(inv_dt))
+            dq := safe_quat_norm(quat_mul(cur.rotation, quat_conj(prv.rotation)), quat_identity())
+            vr.push(clamp_vec3_len(quat_to_rotvec(dq).scaled(inv_dt), 200.0))
+            vs.push(cur.scale.sub(prv.scale).scaled(inv_dt))
+        }
+        sm.last_vel_pos = vp
+        sm.last_vel_rot = vr
+        sm.last_vel_scale = vs
+        sm.prev_dt = dt
+    } else if dt > 1e-6 {
+        sm.prev_dt = dt
     }
     $saved_last := []gltf.NodeTrs{}
     for i in 0:out_pose.len { saved_last.push(out_pose[i]) }

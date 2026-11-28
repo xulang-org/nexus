@@ -65,7 +65,7 @@ int trace_closest(float3 ro, float3 rd, float max_dist, uint node_count, uint tr
     int best_tri = -1;
     if (node_count == 0u || tri_count == 0u) return -1;
     float3 inv_rd = make_inv_dir(rd);
-    uint stack[32];
+    uint stack[64];
     int sp = 0;
     stack[sp++] = 0u;
     while (sp > 0) {
@@ -86,10 +86,10 @@ int trace_closest(float3 ro, float3 rd, float max_dist, uint node_count, uint tr
             bool hl = (left < node_count) && intersect_aabb(ro, inv_rd, bvh_nodes[left].bmin_left.xyz, bvh_nodes[left].bmax_right.xyz, out_t, tl);
             bool hr = (right < node_count) && intersect_aabb(ro, inv_rd, bvh_nodes[right].bmin_left.xyz, bvh_nodes[right].bmax_right.xyz, out_t, tr);
             if (hl && hr) {
-                if (tl < tr) { if (sp < 31) stack[sp++] = right; if (sp < 31) stack[sp++] = left; }
-                else { if (sp < 31) stack[sp++] = left; if (sp < 31) stack[sp++] = right; }
-            } else if (hl) { if (sp < 31) stack[sp++] = left; }
-            else if (hr) { if (sp < 31) stack[sp++] = right; }
+                if (tl < tr) { if (sp < 63) stack[sp++] = right; if (sp < 63) stack[sp++] = left; }
+                else { if (sp < 63) stack[sp++] = left; if (sp < 63) stack[sp++] = right; }
+            } else if (hl) { if (sp < 63) stack[sp++] = left; }
+            else if (hr) { if (sp < 63) stack[sp++] = right; }
         }
     }
     return best_tri;
@@ -98,7 +98,7 @@ int trace_closest(float3 ro, float3 rd, float max_dist, uint node_count, uint tr
 bool trace_any_hit(float3 ro, float3 rd, float t_min, float t_max, uint node_count, uint tri_count) {
     if (node_count == 0u || tri_count == 0u || t_max <= t_min) return false;
     float3 inv_rd = make_inv_dir(rd);
-    uint stack[32];
+    uint stack[64];
     int sp = 0;
     stack[sp++] = 0u;
     while (sp > 0) {
@@ -115,8 +115,8 @@ bool trace_any_hit(float3 ro, float3 rd, float t_min, float t_max, uint node_cou
             }
         } else {
             uint left = uint(max(0.0, node.bmin_left.w)), right = uint(max(0.0, -node.bmax_right.w));
-            if (left < node_count && sp < 31) stack[sp++] = left;
-            if (right < node_count && sp < 31) stack[sp++] = right;
+            if (left < node_count && sp < 63) stack[sp++] = left;
+            if (right < node_count && sp < 63) stack[sp++] = right;
         }
     }
     return false;

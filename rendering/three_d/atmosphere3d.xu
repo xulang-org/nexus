@@ -137,6 +137,7 @@ pub struct AtmosphereRenderer3D {
     pipelines []gpu.GraphicsPipeline // [0]=atmosphere_apply (HDR RGBA16F BLEND_PREMULTIPLIED)
     samplers []gpu.Sampler           // [0]=nearest depth sampler
     buffers []gpu.Buffer             // [0]=froxel_scatter (294,912B), [1]=froxel_accum (294,912B)
+    textures []gpu.Texture           // [0]=1x1 dummy shadow texture
     closed bool
 }
 
@@ -159,19 +160,20 @@ pub fn (device &Device3D) atmosphere_renderer(program &AtmosphereProgram3D) Atmo
 
     froxel_bytes := FROXEL_TOTAL * 16
     stats := dev.stats() >>>
-    if stats.buffer_count + 2 > 1024 || froxel_bytes * 2 > 67108864 - stats.buffer_bytes {
-        >> errors.new("nexus atmosphere 3D: exceeds buffer count or 64 MiB VRAM budget")
+    if stats.buffer_count + 2 > 1024 || froxel_bytes * 2 > 67108864 - stats.buffer_bytes ||
+        stats.texture_count + 1 > 512 || 4 > 67108864 - stats.texture_bytes {
+        >> errors.new("nexus atmosphere 3D: exceeds buffer/texture count or 64 MiB VRAM budget")
     }
 
     c_scat_desc := gpu.ComputeResourcesDesc{
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 0,
+        samplers: 1,
         read_textures: 0,
         read_buffers: 1,
         write_textures: 0,
         write_buffers: 1,
-        uniform_sizes: [240],
+        uniform_sizes: [320],
         threads_x: 64,
         threads_y: 1,
         threads_z: 1
@@ -239,12 +241,24 @@ pub fn (device &Device3D) atmosphere_renderer(program &AtmosphereProgram3D) Atmo
     $u1 := dev.upload(&b_acc, 0, &zeros) >>>
     u1.close() >>>
 
+    $dummy_shadow := dev.texture_2d(gpu.Texture2DDesc{
+        format: layout.RGBA8_UNORM,
+        width: 1,
+        height: 1,
+        levels: 1,
+        usage: gpu.TEXTURE_SAMPLED
+    }) >>>
+    dummy_px := [u8(0), u8(0), u8(0), u8(0)]
+    $dummy_up := dev.upload_texture(&dummy_shadow, 0, &dummy_px) >>>
+    dummy_up.close() >>>
+
     << AtmosphereRenderer3D{
         owner: device.reference(),
         compute: [c_scat, c_acc],
         pipelines: [p_apply],
         samplers: [near_samp],
         buffers: [b_scat, b_acc],
+        textures: [dummy_shadow],
         closed: false
     }
 }
@@ -255,7 +269,11 @@ fn build_scatter_params_bytes(
     cam_fwd fm.Vec3,
     light_count int,
     sun_dir fm.Vec3,
-    cfg &AtmosphereConfig3D
+    cfg &AtmosphereConfig3D,
+    time_s f64,
+    has_shadow bool,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64
 ) []u8 {
     $w := []int{}
     ivp_w := matrix_words(inv_vp) >>>
@@ -264,7 +282,7 @@ fn build_scatter_params_bytes(
     push_atm_word($&w, eye.x) >>>
     push_atm_word($&w, eye.y) >>>
     push_atm_word($&w, eye.z) >>>
-    push_atm_word($&w, cfg.time) >>>
+    push_atm_word($&w, time_s) >>>
 
     push_atm_word($&w, cam_fwd.x) >>>
     push_atm_word($&w, cam_fwd.y) >>>
@@ -314,6 +332,15 @@ fn build_scatter_params_bytes(
     push_atm_word($&w, 0.0) >>>
 
     for _ in 0:4 { push_atm_word($&w, 0.0) >>> }
+
+    svp_w := matrix_words(sun_shadow_vp) >>>
+    for v in svp_w { w.push(v) }
+    $shadow_en := 0.0
+    if has_shadow { shadow_en = 1.0 }
+    push_atm_word($&w, shadow_en) >>>
+    push_atm_word($&w, shadow_bias) >>>
+    push_atm_word($&w, 0.0) >>>
+    push_atm_word($&w, 0.0) >>>
     << word_bytes(&w) >>>
 }
 
@@ -399,9 +426,9 @@ fn build_apply_uniform_bytes(
     << word_bytes(&w) >>>
 }
 
-pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
+fn validate_atmosphere_common(
+    atm &AtmosphereRenderer3D,
     device &Device3D,
-    hdr $&HdrTarget3D,
     clustered &ClusteredRenderer3D,
     eye fm.Vec3,
     view fm.Mat4,
@@ -409,12 +436,9 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
     cfg &AtmosphereConfig3D
 ) int {
     device.alive() >>>
-    if device.active { >> errors.new("nexus atmosphere 3D: end Device3D frame before apply_into_hdr") }
+    if device.active { >> errors.new("nexus atmosphere 3D: end Device3D frame before atmosphere pass") }
     if atm.closed || !atm.owner.matches(device) {
         >> errors.new("nexus atmosphere 3D: closed or foreign AtmosphereRenderer3D")
-    }
-    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
-        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
     }
     if clustered.closed || !clustered.owner.matches(device) || !clustered.ready {
         >> errors.new("nexus atmosphere 3D: requires binned ClusteredRenderer3D")
@@ -423,39 +447,60 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
         >> errors.new("nexus atmosphere 3D: invalid camera matrices")
     }
     cfg.validate() >>>
-    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+    << 0
+}
 
-    vp := proj.multiply(view)
-    inv_vp := mat4_inverse(vp) >>>
-    cam_fwd_raw := fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z)
-    cam_fwd := atm_safe_norm(cam_fwd_raw, fm.vec3(0.0, 0.0, -1.0))
-    sun_dir := cfg.sun_direction.normalized() >>>
+fn record_froxel_passes(
+    atm &AtmosphereRenderer3D,
+    enc $&gpu.CommandEncoder,
+    clustered &ClusteredRenderer3D,
+    inv_vp fm.Mat4,
+    eye fm.Vec3,
+    cam_fwd fm.Vec3,
+    sun_dir fm.Vec3,
+    cfg &AtmosphereConfig3D,
+    has_shadow bool,
+    shadow_tex &gpu.Texture,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64,
+    time_s f64
+) int {
+    scat_bytes := build_scatter_params_bytes(
+        inv_vp, eye, cam_fwd, clustered.light_count, sun_dir, cfg,
+        time_s, has_shadow, sun_shadow_vp, shadow_bias
+    ) >>>
+    acc_bytes := build_accum_params_bytes(inv_vp, eye, cam_fwd, cfg) >>>
+    tw_empty := []gpu.StorageTextureWrite{}
 
-    dev := device.gpu_device() >>>
-    $enc := dev.command_encoder() >>>
+    bw_s := [gpu.write_buffer(&atm.buffers[0], false)]
+    $ps := enc.begin_compute_with_resources(&tw_empty, &bw_s) >>>
+    ps.pipeline(&atm.compute[0]) >>>
+    ps.sampler(0, shadow_tex, &atm.samplers[0]) >>>
+    ps.read_buffer(0, &clustered.buffers[0]) >>>
+    ps.uniform(0, &scat_bytes) >>>
+    ps.dispatch((FROXEL_TOTAL + 63) / 64, 1, 1) >>>
+    ps.end() >>>
 
-    if cfg.fog_enabled {
-        scat_bytes := build_scatter_params_bytes(inv_vp, eye, cam_fwd, clustered.light_count, sun_dir, cfg) >>>
-        acc_bytes := build_accum_params_bytes(inv_vp, eye, cam_fwd, cfg) >>>
-        tw_empty := []gpu.StorageTextureWrite{}
+    bw_a := [gpu.write_buffer(&atm.buffers[1], false)]
+    $pa := enc.begin_compute_with_resources(&tw_empty, &bw_a) >>>
+    pa.pipeline(&atm.compute[1]) >>>
+    pa.read_buffer(0, &atm.buffers[0]) >>>
+    pa.uniform(0, &acc_bytes) >>>
+    pa.dispatch((FROXEL_X * FROXEL_Y + 63) / 64, 1, 1) >>>
+    pa.end() >>>
+    << 0
+}
 
-        bw_s := [gpu.write_buffer(&atm.buffers[0], false)]
-        $ps := enc.begin_compute_with_resources(&tw_empty, &bw_s) >>>
-        ps.pipeline(&atm.compute[0]) >>>
-        ps.read_buffer(0, &clustered.buffers[0]) >>>
-        ps.uniform(0, &scat_bytes) >>>
-        ps.dispatch((FROXEL_TOTAL + 63) / 64, 1, 1) >>>
-        ps.end() >>>
-
-        bw_a := [gpu.write_buffer(&atm.buffers[1], false)]
-        $pa := enc.begin_compute_with_resources(&tw_empty, &bw_a) >>>
-        pa.pipeline(&atm.compute[1]) >>>
-        pa.read_buffer(0, &atm.buffers[0]) >>>
-        pa.uniform(0, &acc_bytes) >>>
-        pa.dispatch((FROXEL_X * FROXEL_Y + 63) / 64, 1, 1) >>>
-        pa.end() >>>
-    }
-
+fn record_apply_pass(
+    atm &AtmosphereRenderer3D,
+    enc $&gpu.CommandEncoder,
+    hdr $&HdrTarget3D,
+    inv_vp fm.Mat4,
+    view fm.Mat4,
+    eye fm.Vec3,
+    sun_dir fm.Vec3,
+    cfg &AtmosphereConfig3D
+) int {
     apply_bytes := build_apply_uniform_bytes(inv_vp, view, eye, sun_dir, cfg) >>>
     c0 := gpu.ColorAttachment{
         view: hdr.textures[0].view(0) >>>,
@@ -470,6 +515,186 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
     rpass.storage_buffer(gpu.FRAGMENT, 0, &atm.buffers[1]) >>>
     rpass.draw(3, 0, 1, 0) >>>
     rpass.end() >>>
+    << 0
+}
+
+pub fn (atmo $&AtmosphereRenderer3D) update_froxels(
+    device &Device3D,
+    clustered &ClusteredRenderer3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cam_pos fm.Vec3,
+    cfg &AtmosphereConfig3D,
+    time_s f64
+) int {
+    validate_atmosphere_common(atmo, device, clustered, cam_pos, view, proj, cfg) >>>
+    if !fm.finite(time_s) { >> errors.new("nexus atmosphere 3D: non-finite time_s") }
+    if !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    record_froxel_passes(
+        atmo, $&enc, clustered, inv_vp, cam_pos, cam_fwd, sun_dir, cfg,
+        false, &atmo.textures[0], fm.identity_3d(), 0.0, time_s
+    ) >>>
+    $fence := enc.submit() >>>
+    fence.wait() >>>
+    fence.close() >>>
+    << 1
+}
+
+pub fn (atmo $&AtmosphereRenderer3D) update_froxels_shadowed(
+    device &Device3D,
+    clustered &ClusteredRenderer3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cam_pos fm.Vec3,
+    cfg &AtmosphereConfig3D,
+    shadow_tex &gpu.Texture,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64,
+    time_s f64
+) int {
+    validate_atmosphere_common(atmo, device, clustered, cam_pos, view, proj, cfg) >>>
+    if !sun_shadow_vp.is_finite() || !fm.finite(shadow_bias) || !fm.finite(time_s) {
+        >> errors.new("nexus atmosphere 3D: invalid shadow matrix, bias, or time")
+    }
+    atmo.owner.device.validate_texture(shadow_tex.reference()) >>>
+    if !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    record_froxel_passes(
+        atmo, $&enc, clustered, inv_vp, cam_pos, cam_fwd, sun_dir, cfg,
+        true, shadow_tex, sun_shadow_vp, shadow_bias, time_s
+    ) >>>
+    $fence := enc.submit() >>>
+    fence.wait() >>>
+    fence.close() >>>
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_cached_into_hdr(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus atmosphere 3D: end Device3D frame before apply_cached_into_hdr") }
+    if atm.closed || !atm.owner.matches(device) {
+        >> errors.new("nexus atmosphere 3D: closed or foreign AtmosphereRenderer3D")
+    }
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !eye.is_finite() || !view.is_affine() || !proj.is_finite() {
+        >> errors.new("nexus atmosphere 3D: invalid camera matrices")
+    }
+    cfg.validate() >>>
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    sun_dir := cfg.sun_direction.normalized() >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    record_apply_pass(atm, $&enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
+    $fence := enc.submit() >>>
+    fence.wait() >>>
+    fence.close() >>>
+    hdr.ready = true
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D,
+    shadow_tex &gpu.Texture,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64
+) int {
+    validate_atmosphere_common(atm, device, clustered, eye, view, proj, cfg) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !sun_shadow_vp.is_finite() || !fm.finite(shadow_bias) {
+        >> errors.new("nexus atmosphere 3D: invalid shadow matrix or bias")
+    }
+    atm.owner.device.validate_texture(shadow_tex.reference()) >>>
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    if cfg.fog_enabled {
+        record_froxel_passes(
+            atm, $&enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
+            true, shadow_tex, sun_shadow_vp, shadow_bias, cfg.time
+        ) >>>
+    }
+    record_apply_pass(atm, $&enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
+    $fence := enc.submit() >>>
+    fence.wait() >>>
+    fence.close() >>>
+    hdr.ready = true
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_common(atm, device, clustered, eye, view, proj, cfg) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd_raw := fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z)
+    cam_fwd := atm_safe_norm(cam_fwd_raw, fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+
+    if cfg.fog_enabled {
+        record_froxel_passes(
+            atm, $&enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
+            false, &atm.textures[0], fm.identity_3d(), 0.0, cfg.time
+        ) >>>
+    }
+
+    record_apply_pass(atm, $&enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
 
     $fence := enc.submit() >>>
     fence.wait() >>>
@@ -496,10 +721,15 @@ pub fn (atm $&AtmosphereRenderer3D) close() int {
         b := $&atm.buffers[i]
         b.close() >>>
     }
+    for i in 0:atm.textures.len {
+        t := $&atm.textures[i]
+        t.close() >>>
+    }
     atm.compute = []gpu.ComputePipeline{}
     atm.pipelines = []gpu.GraphicsPipeline{}
     atm.samplers = []gpu.Sampler{}
     atm.buffers = []gpu.Buffer{}
+    atm.textures = []gpu.Texture{}
     atm.closed = true
     << 0
 }
