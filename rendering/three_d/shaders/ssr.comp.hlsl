@@ -81,8 +81,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float3 uvd = project_uv_z(proj, sample_vp);
         if (uvd.x <= 0.0 || uvd.x >= 1.0 || uvd.y <= 0.0 || uvd.y >= 1.0) break;
 
-        float coarse_z = hiz0.SampleLevel(hiz_sampler, uvd.xy, 0.0).r;
-        if (coarse_z <= 1e-6) { prev_t = t; continue; }
         float fine_z = src_depth.SampleLevel(depth_sampler, uvd.xy, 0.0).r;
         if (fine_z <= 1e-6) { prev_t = t; continue; }
         float ray_dist = -sample_vp.z;
@@ -101,9 +99,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float3 uvd = project_uv_z(proj, vp);
         if (uvd.x > 0.0 && uvd.x < 1.0 && uvd.y > 0.0 && uvd.y < 1.0) {
             float fz = src_depth.SampleLevel(depth_sampler, uvd.xy, 0.0).r;
-            float sd = view_depth_from_ndc(inv_proj, uvd.xy, fz);
-            if ((-vp.z) - sd > 0.0) { hi = mid; hit_uv = uvd.xy; }
-            else lo = mid;
+            if (fz > 1e-6) {
+                float sd = view_depth_from_ndc(inv_proj, uvd.xy, fz);
+                float delta = (-vp.z) - sd;
+                if (delta > 0.0 && delta < thickness) { hi = mid; hit_uv = uvd.xy; }
+                else lo = mid;
+            } else {
+                lo = mid;
+            }
         }
     }
 

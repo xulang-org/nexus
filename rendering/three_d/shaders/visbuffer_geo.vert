@@ -22,6 +22,7 @@ layout(location = 1) in vec4 color;
 layout(location = 2) in vec3 normal;
 layout(location = 3) in vec2 uv;
 layout(location = 4) in vec4 tangent;
+layout(location = 5) in uint draw_id;
 
 layout(set = 1, binding = 0, std140) uniform ViewUniform {
     mat4 view_proj;
@@ -34,8 +35,8 @@ layout(set = 0, binding = 1, std430) readonly buffer InstancesBuf { MeshletInsta
 layout(location = 0) flat out uint meshlet_id;
 
 void main() {
-    MeshletGpu m = meshlets[gl_InstanceIndex];
+    MeshletGpu m = meshlets[draw_id];
     MeshletInstanceGpu inst = instances[m.info.x];
     gl_Position = u.view_proj * (inst.model * vec4(position, 1.0));
-    meshlet_id = uint(gl_InstanceIndex);
+    meshlet_id = draw_id;
 }

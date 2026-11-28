@@ -13,6 +13,7 @@ layout(location = 1) in vec4 color;
 layout(location = 2) in vec3 normal;
 layout(location = 3) in vec2 uv;
 layout(location = 4) in vec4 tangent;
+layout(location = 5) in uint draw_id;
 
 layout(set = 1, binding = 0, std140) uniform ViewUniform {
     mat4 view_proj;
@@ -34,7 +35,7 @@ layout(location = 7) flat out uint material_id;
 layout(location = 8) flat out float orientation;
 
 void main() {
-    InstanceGpu inst = instances[gl_InstanceIndex];
+    InstanceGpu inst = instances[draw_id];
     texture_uv = uv;
     vec4 world4 = inst.model * vec4(position, 1.0);
     gl_Position = u.view_proj * world4;

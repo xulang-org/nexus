@@ -29,6 +29,7 @@ struct Input {
     float3 normal : TEXCOORD2;
     float2 uv : TEXCOORD3;
     float4 tangent : TEXCOORD4;
+    uint draw_id : TEXCOORD5;
 };
 
 struct Output {
@@ -36,11 +37,11 @@ struct Output {
     nointerpolation uint meshlet_id : TEXCOORD0;
 };
 
-Output main(Input input, uint iid : SV_InstanceID) {
-    MeshletGpu m = meshlets[iid];
+Output main(Input input) {
+    MeshletGpu m = meshlets[input.draw_id];
     MeshletInstanceGpu inst = instances[m.info.x];
     Output output;
     output.position = mul(view_proj, mul(inst.model, float4(input.position, 1.0)));
-    output.meshlet_id = iid;
+    output.meshlet_id = input.draw_id;
     return output;
 }

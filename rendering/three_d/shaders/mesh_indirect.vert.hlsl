@@ -19,6 +19,7 @@ struct Input {
     float3 normal : TEXCOORD2;
     float2 uv : TEXCOORD3;
     float4 tangent : TEXCOORD4;
+    uint draw_id : TEXCOORD5;
 };
 
 struct Output {
@@ -34,8 +35,8 @@ struct Output {
     nointerpolation float orientation : TEXCOORD8;
 };
 
-Output main(Input input, uint iid : SV_InstanceID) {
-    InstanceGpu inst = instances[iid];
+Output main(Input input) {
+    InstanceGpu inst = instances[input.draw_id];
     Output output;
     output.texture_uv = input.uv;
     float4 world4 = mul(inst.model, float4(input.position, 1.0));

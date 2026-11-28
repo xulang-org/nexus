@@ -80,7 +80,7 @@ pub struct MeshletVisRenderer3D {
     compute []gpu.ComputePipeline // [0]=meshlet_cull, [1]=visbuffer_shade
     pipelines []gpu.GraphicsPipeline // [0]=CULL_BACK, [1]=CULL_NONE
     textures []gpu.Texture // [0]=vis_tex (R32_UINT)
-    buffers []gpu.Buffer // [0]=verts, [1]=indices, [2]=meshlets, [3]=instances, [4]=commands, [5]=results, [6]=dummy_probe
+    buffers []gpu.Buffer // [0]=verts, [1]=indices, [2]=meshlets, [3]=instances, [4]=commands, [5]=results, [6]=dummy_probe, [7]=draw_ids
     meshes []MeshletProtoEntry
     instances []MeshletInstanceEntry
     instance_dirty []bool
@@ -408,6 +408,18 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
     $fs := dev.shader_with_resources(&fs_desc, &program.geo_fragment) >>>
 
     $pdesc := mesh_pipeline()
+    pdesc.vertex_buffers = [
+        gpu.VertexBufferLayout{slot: 0, stride: 64, rate: gpu.PER_VERTEX},
+        gpu.VertexBufferLayout{slot: 1, stride: 4, rate: gpu.PER_INSTANCE}
+    ]
+    pdesc.attributes = [
+        gpu.VertexAttribute{location: 0, slot: 0, format: gpu.FLOAT3, offset: 0},
+        gpu.VertexAttribute{location: 1, slot: 0, format: gpu.FLOAT4, offset: 12},
+        gpu.VertexAttribute{location: 2, slot: 0, format: gpu.FLOAT3, offset: 28},
+        gpu.VertexAttribute{location: 3, slot: 0, format: gpu.FLOAT2, offset: 40},
+        gpu.VertexAttribute{location: 4, slot: 0, format: gpu.FLOAT4, offset: 48},
+        gpu.VertexAttribute{location: 5, slot: 1, format: gpu.UINT, offset: 0}
+    ]
     pdesc.color_format = layout.R32_UINT
     pdesc.blend = gpu.BLEND_DISABLED
     vis_targets := [gpu.ColorTargetDesc{format: layout.R32_UINT, blend: gpu.BLEND_DISABLED}]
@@ -566,11 +578,11 @@ pub fn (mv $&MeshletVisRenderer3D) set_instance_transform(instance_id int, world
     << 0
 }
 
-fn max_basis_scale(m fm.Mat4) f64 {
+fn basis_scale_bounds(m fm.Mat4) fm.Vec2 {
     sx := math.sqrt(m.c0.x * m.c0.x + m.c0.y * m.c0.y + m.c0.z * m.c0.z)
     sy := math.sqrt(m.c1.x * m.c1.x + m.c1.y * m.c1.y + m.c1.z * m.c1.z)
     sz := math.sqrt(m.c2.x * m.c2.x + m.c2.y * m.c2.y + m.c2.z * m.c2.z)
-    << math.max(sx, math.max(sy, sz))
+    << fm.vec2(math.min(sx, math.min(sy, sz)), math.max(sx, math.max(sy, sz)))
 }
 
 fn pack_instance_into(bytes $&[]u8, base int, inst &MeshletInstanceEntry) int {
@@ -584,11 +596,15 @@ fn pack_instance_into(bytes $&[]u8, base int, inst &MeshletInstanceEntry) int {
 
     $orient := 1.0
     if (inst.world.determinant_sign() >>>) < 0 { orient = -1.0 }
-    max_sc := max_basis_scale(inst.world)
+    scale_bounds := basis_scale_bounds(inst.world)
+    min_sc := scale_bounds.x
+    max_sc := scale_bounds.y
+    kappa := max_sc / math.max(min_sc, 1e-6)
     for j in 0:4 {
         $sv := 0.0
         if j == 0 { sv = max_sc }
         if j == 1 { sv = f64(inst.tex_slot) }
+        if j == 2 { sv = kappa }
         if j == 3 { sv = orient }
         put_scalar(bytes, base + 128 + j * 4, sv) >>>
     }
@@ -626,11 +642,12 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     inst_len := mv.instances.len * 224
     cmd_len := mv.total_meshlets * 20
     res_len := mv.total_meshlets * 4
+    id_len := mv.total_meshlets * 4
 
     dev := device.gpu_device() >>>
     stats := dev.stats() >>>
-    total_size := vb_len + ib_len + ml_len + inst_len + cmd_len + res_len + 64
-    if stats.buffer_count + 7 > 1024 || total_size > 67108864 - stats.buffer_bytes {
+    total_size := vb_len + ib_len + ml_len + inst_len + cmd_len + res_len + id_len + 64
+    if stats.buffer_count + 8 > 1024 || total_size > 67108864 - stats.buffer_bytes {
         >> errors.new("nexus meshlet: exceeds 1024-buffer or 64 MiB budget")
     }
 
@@ -679,6 +696,10 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
 
     inst_bytes := mv.pack_instances_bytes() >>>
     dummy_zeros := zero_bytes(64)
+    $id_bytes := zero_bytes(id_len)
+    for i in 0:mv.total_meshlets {
+        order.put_u32_bytes($&id_bytes, i * 4, i) >>>
+    }
 
     $vb := dev.buffer(vb_len, gpu.BUFFER_VERTEX | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $ib := dev.buffer(ib_len, gpu.BUFFER_INDEX | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
@@ -687,6 +708,7 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     $cmd_buf := dev.buffer(cmd_len, gpu.BUFFER_INDIRECT | gpu.BUFFER_COMPUTE_STORAGE_WRITE) >>>
     $res_buf := dev.buffer(res_len, gpu.BUFFER_COMPUTE_STORAGE_WRITE) >>>
     $dummy_p := dev.buffer(64, gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+    $id_buf := dev.buffer(id_len, gpu.BUFFER_VERTEX) >>>
 
     $u0 := dev.upload(&vb, 0, &vb_bytes) >>>
     u0.close() >>>
@@ -698,8 +720,10 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     u3.close() >>>
     $u4 := dev.upload(&dummy_p, 0, &dummy_zeros) >>>
     u4.close() >>>
+    $u5 := dev.upload(&id_buf, 0, &id_bytes) >>>
+    u5.close() >>>
 
-    mv.buffers = [vb, ib, ml_buf, inst_buf, cmd_buf, res_buf, dummy_p]
+    mv.buffers = [vb, ib, ml_buf, inst_buf, cmd_buf, res_buf, dummy_p, id_buf]
     mv.committed = true
     mv.instances_dirty = false
     mv.culled = false
@@ -991,7 +1015,16 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     cols := [c_vis]
     dep := gpu.depth_attachment(&hdr.textures[2], gpu.CLEAR, gpu.STORE, 0.0)
     $rpass := enc.begin_render_targets(&cols, dep) >>>
-    if two_sided {
+    $use_cull_none := two_sided
+    if !use_cull_none {
+        for i in 0:mv.instances.len {
+            if (mv.instances[i].world.determinant_sign() >>>) < 0 {
+                use_cull_none = true
+                <-
+            }
+        }
+    }
+    if use_cull_none {
         rpass.pipeline(&mv.pipelines[1]) >>>
     } else {
         rpass.pipeline(&mv.pipelines[0]) >>>
@@ -1002,6 +1035,7 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     v_ubytes := word_bytes(&vw) >>>
 
     rpass.vertex_buffer(0, &mv.buffers[0], 0) >>>
+    rpass.vertex_buffer(1, &mv.buffers[7], 0) >>>
     rpass.index_buffer(&mv.buffers[1], 0, gpu.INDEX32) >>>
     rpass.uniform(gpu.VERTEX, 0, &v_ubytes) >>>
     rpass.storage_buffer(gpu.VERTEX, 0, &mv.buffers[2]) >>>

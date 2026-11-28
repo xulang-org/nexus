@@ -69,11 +69,11 @@ float point_shadow_visibility(XU_VEC3 world, XU_VEC3 normal,
 XU_VEC2 cascade_gradient(XU_VEC3 p) {
     XU_VEC3 n = unit_safe(cross(XU_DDX(p),XU_DDY(p)));
     if (abs(n.z) <= 0.00001) return XU_VEC2(0.0,0.0);
-    return XU_VEC2(-2.0*n.x,2.0*n.y)/n.z;
+    return clamp(XU_VEC2(-2.0*n.x,2.0*n.y)/n.z, XU_VEC2(-8.0,-8.0), XU_VEC2(8.0,8.0));
 }
 float xu_shadow_fract(float x) { return x - floor(x); }
 float pcss_contact_hardened_sample(XU_VEC2 uv, float receiver_z, XU_VEC2 gradient, float bias,
-    float texel, XU_VEC2 atlas_offset, XU_VEC2 atlas_size, float pcss_radius, XU_SHADOW_RESOURCES) {
+    float texel, XU_VEC2 atlas_offset, XU_VEC2 atlas_size, float pcss_radius, XU_VEC2 depth_xy, XU_SHADOW_RESOURCES) {
     XU_VEC2 cell = floor(uv / texel);
     float ign = xu_shadow_fract(52.9829189 * xu_shadow_fract(dot(cell, XU_VEC2(0.06711056, 0.00583715))));
     float ang = 6.2831853 * ign;
@@ -87,7 +87,7 @@ float pcss_contact_hardened_sample(XU_VEC2 uv, float receiver_z, XU_VEC2 gradien
         XU_VEC2 at = clamp(uv + offset, XU_VEC2(0.5 * texel, 0.5 * texel), XU_VEC2(1.0 - 0.5 * texel, 1.0 - 0.5 * texel));
         XU_VEC2 atlas = (at + atlas_offset) / atlas_size;
         float sample_d = XU_SHADOW_READ(atlas);
-        float ref_z = receiver_z + dot(gradient, at - uv) + bias;
+        float ref_z = receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias;
         if (sample_d > ref_z) {
             blocker_sum += sample_d;
             blocker_count += 1.0;
@@ -95,8 +95,13 @@ float pcss_contact_hardened_sample(XU_VEC2 uv, float receiver_z, XU_VEC2 gradien
     }
     if (blocker_count < 0.5) return 1.0;
     float avg_blocker = blocker_sum / blocker_count;
-    float blocker_gap = max(0.0, avg_blocker - receiver_z);
-    float penumbra_texels = clamp(0.75 + blocker_gap * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
+    float blocker_factor = max(0.0, avg_blocker - receiver_z);
+    if (abs(depth_xy.y) > 0.00001) {
+        float d_recv = depth_xy.x / max(receiver_z + depth_xy.y, 0.00001);
+        float d_blk = depth_xy.x / max(avg_blocker + depth_xy.y, 0.00001);
+        blocker_factor = max(0.0, d_recv - d_blk) / max(d_blk, 0.0001);
+    }
+    float penumbra_texels = clamp(0.75 + blocker_factor * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
     float filter_r = penumbra_texels * texel;
     float vis = 0.0;
     for (int k = 0; k < 16; ++k) {
@@ -106,7 +111,7 @@ float pcss_contact_hardened_sample(XU_VEC2 uv, float receiver_z, XU_VEC2 gradien
         XU_VEC2 at = uv + offset;
         if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { vis += 1.0; continue; }
         XU_VEC2 atlas = (at + atlas_offset) / atlas_size;
-        vis += (receiver_z + dot(gradient, at - uv) + bias >= XU_SHADOW_READ(atlas)) ? 1.0 : 0.0;
+        vis += (receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= XU_SHADOW_READ(atlas)) ? 1.0 : 0.0;
     }
     return vis / 16.0;
 }
@@ -118,7 +123,7 @@ float cascade_sample(XU_VEC3 p, XU_VEC2 gradient, int layer, float bias,
     bias += max(abs(gradient.x),abs(gradient.y))*texel*raster_bias;
     XU_VEC2 uv = XU_VEC2(p.x*0.5+0.5,0.5-p.y*0.5);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened_sample(uv, p.z, gradient, bias, texel, XU_VEC2(float(layer%2),float(layer/2)), atlas_size, pcss_radius, XU_SHADOW_ARGS);
+        return pcss_contact_hardened_sample(uv, p.z, gradient, bias, texel, XU_VEC2(float(layer%2),float(layer/2)), atlas_size, pcss_radius, XU_VEC2(0.0, 0.0), XU_SHADOW_ARGS);
     }
     float visible = 0.0, total = 0.0;
     for (int y = -1; y <= 1; ++y) {
@@ -130,7 +135,7 @@ float cascade_sample(XU_VEC3 p, XU_VEC2 gradient, int layer, float bias,
             if (weight <= 0.0) continue;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { visible += weight; continue; }
             XU_VEC2 atlas = (at+XU_VEC2(float(layer%2),float(layer/2)))/atlas_size;
-            visible += (p.z+dot(gradient,at-uv)+bias >= XU_SHADOW_READ(atlas) ? 1.0 : 0.0)*weight;
+            visible += (p.z+clamp(dot(gradient,at-uv),-0.025,0.025)+bias >= XU_SHADOW_READ(atlas) ? 1.0 : 0.0)*weight;
         }
     }
     return visible/total;
@@ -142,7 +147,9 @@ float cascade_shadow_visibility(XU_VEC3 world, XU_VEC3 normal,
     // All orthographic slices share their basis. Derive once in the first
     // projection and rescale; derivatives never depend on a selected branch.
     XU_VEC2 g0=cascade_gradient(p0.xyz);
-    XU_VEC2 g1=g0*gradient_scales.y, g2=g0*gradient_scales.z, g3=g0*gradient_scales.w;
+    XU_VEC2 g1=clamp(g0*gradient_scales.y, XU_VEC2(-8.0,-8.0), XU_VEC2(8.0,8.0));
+    XU_VEC2 g2=clamp(g0*gradient_scales.z, XU_VEC2(-8.0,-8.0), XU_VEC2(8.0,8.0));
+    XU_VEC2 g3=clamp(g0*gradient_scales.w, XU_VEC2(-8.0,-8.0), XU_VEC2(8.0,8.0));
     float distance=dot(camera,XU_VEC4(world,1.0));
     if (distance < limits.x || distance > limits.y) return 1.0;
     int layer=0;
@@ -178,7 +185,7 @@ float shadow_visibility(XU_VEC3 world, XU_VEC3 normal, XU_MAT4 mvp,
     // Evaluate derivatives before spatially divergent early returns.
     XU_VEC3 n = unit_safe(cross(XU_DDX(p), XU_DDY(p)));
     XU_VEC2 gradient = XU_VEC2(0.0,0.0);
-    if (abs(n.z) > 0.00001) gradient = XU_VEC2(-2.0*n.x,2.0*n.y) / n.z;
+    if (abs(n.z) > 0.00001) gradient = clamp(XU_VEC2(-2.0*n.x,2.0*n.y) / n.z, XU_VEC2(-8.0,-8.0), XU_VEC2(8.0,8.0));
     if (projected.w <= 0.000001 || p.x < -1.0 || p.x > 1.0 || p.y < -1.0 || p.y > 1.0 || p.z < 0.0 || p.z > 1.0) return 1.0;
     XU_VEC2 uv = XU_VEC2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     XU_VEC3 toward_light = direction_bias.xyz;
@@ -186,7 +193,7 @@ float shadow_visibility(XU_VEC3 world, XU_VEC3 normal, XU_MAT4 mvp,
     float bias = direction_bias.w + shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(normal), toward_light)));
     float pcss_radius = max(0.0, -pcss_param);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened_sample(uv, p.z, gradient, bias, shadow_filter.x, XU_VEC2(0.0, 0.0), XU_VEC2(1.0, 1.0), pcss_radius, XU_SHADOW_ARGS);
+        return pcss_contact_hardened_sample(uv, p.z, gradient, bias, shadow_filter.x, XU_VEC2(0.0, 0.0), XU_VEC2(1.0, 1.0), pcss_radius, depth.xy, XU_SHADOW_ARGS);
     }
     // Compare at the receiver plane's depth at each actual texel center.
     // A constant reference across PCF taps self-shadows sloped surfaces.
@@ -195,7 +202,7 @@ float shadow_visibility(XU_VEC3 world, XU_VEC3 normal, XU_MAT4 mvp,
         for (int x = -1; x <= 1; ++x) {
             XU_VEC2 at = (floor(uv / shadow_filter.x) + XU_VEC2(float(x), float(y)) + XU_VEC2(0.5,0.5)) * shadow_filter.x;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) visibility += 1.0;
-            else visibility += (p.z + dot(gradient,at-uv) + bias >= XU_SHADOW_READ(at)) ? 1.0 : 0.0;
+            else visibility += (p.z + clamp(dot(gradient,at-uv),-0.025,0.025) + bias >= XU_SHADOW_READ(at)) ? 1.0 : 0.0;
         }
     }
     return visibility / 9.0;
