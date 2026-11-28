@@ -34,7 +34,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         uint idx = fz * slice_xy + gid;
         float4 scat_ext = froxel_scatter[idx];
         float ext = max(scat_ext.w, 1e-6), half_t = exp(-ext * half_ds);
-        float3 half_s = (scat_ext.rgb - scat_ext.rgb * half_t) / ext;
+        float3 half_s = (ext < 1e-4) ? (scat_ext.rgb * half_ds) : ((scat_ext.rgb - scat_ext.rgb * half_t) / ext);
         accum_rgb += trans * half_s;
         trans *= half_t;
         froxel_accum[idx] = float4(accum_rgb, trans);

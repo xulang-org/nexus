@@ -115,7 +115,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float edge_fade = clamp(min(edge_x, edge_y) * 8.0, 0.0, 1.0);
     float rough_fade = clamp(1.0 - (roughness / max(info.z, 1e-4)), 0.0, 1.0);
     float nv = clamp(dot(N, V), 0.0, 1.0);
-    float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 4.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
     float dist_fade = 1.0 - smoothstep(max_dist * 0.75, max_dist, hit_t);
     float cam_fade = clamp(1.0 - max(R.z, 0.0) * 3.0, 0.0, 1.0);
     float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * cam_fade, 0.0, 1.0);

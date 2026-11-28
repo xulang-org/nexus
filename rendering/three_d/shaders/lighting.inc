@@ -23,8 +23,15 @@ XU_VEC3 material_direct(XU_VEC3 base, float metallic, float roughness,
     XU_VEC3 f0 = XU_MIX(XU_VEC3(0.04, 0.04, 0.04), base, metallic);
     float factor = pow(1.0 - vh, 5.0);
     XU_VEC3 fresnel = f0 + (XU_VEC3(1.0, 1.0, 1.0) - f0) * factor;
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    XU_VEC4 r_ms = roughness * XU_VEC4(-1.0, -0.0275, -0.572, 0.022) + XU_VEC4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    float ab_ms_x = -1.04 * a004 + r_ms.z;
+    float ab_ms_y = 1.04 * a004 + r_ms.w;
+    float ess = clamp(ab_ms_x + ab_ms_y, 0.05, 1.0);
+    XU_VEC3 ms_comp = XU_VEC3(1.0, 1.0, 1.0) + f0 * (1.0 / ess - 1.0);
     XU_VEC3 diffuse = (XU_VEC3(1.0, 1.0, 1.0) - fresnel) * (1.0 - metallic) * base / 3.14159265359;
-    return (diffuse + distribution * visibility * fresnel) * radiance * nl;
+    return (diffuse + distribution * visibility * fresnel * ms_comp) * radiance * nl;
 }
 // Point/spot radiance is an inverse-square intensity, smoothly extinguished at
 // radius. The 0.01-world-unit near clamp bounds intensity. Coincident source

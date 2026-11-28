@@ -10,7 +10,7 @@ float4 main(Input input) : SV_Target0 {
     float r = clamp(input.params.z, 0.0, min(half_size.x, half_size.y));
     float2 q = abs(input.local_pos) - half_size + float2(r, r);
     float d = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
-    float aa = max(fwidth(d), 0.75);
+    float aa = max(length(float2(ddx(d), ddy(d))), 1.0);
     float outer_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
     float border_w = max(input.params.w, 0.0);
     float4 fill_p = float4(input.fill_color.rgb * input.fill_color.a, input.fill_color.a);

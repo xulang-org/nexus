@@ -49,21 +49,24 @@ float3 compute_physical_sky(float3 rd) {
     for (int i = 0; i < STEPS_V; ++i) {
         float3 pos = ro + ray_dir * ((float(i) + 0.5) * seg_v);
         float alt = max(length(pos) - Re, 0.0), hr = exp(-alt / h_r) * seg_v, hm = exp(-alt / h_m) * seg_v;
-        opt_r += hr; opt_m += hm;
+        opt_r += 0.5 * hr; opt_m += 0.5 * hm;
         float t_light = ray_sphere_exit(pos, sun_dir, Ra);
-        if (t_light <= 0.0) continue;
-        float seg_l = t_light / float(STEPS_L), opt_lr = 0.0, opt_lm = 0.0;
-        bool blocked = false;
-        for (int j = 0; j < STEPS_L; ++j) {
-            float3 lpos = pos + sun_dir * ((float(j) + 0.5) * seg_l);
-            float lalt = length(lpos) - Re;
-            if (lalt < 0.0) { blocked = true; break; }
-            opt_lr += exp(-lalt / h_r) * seg_l; opt_lm += exp(-lalt / h_m) * seg_l;
+        if (t_light > 0.0) {
+            float seg_l = t_light / float(STEPS_L), opt_lr = 0.0, opt_lm = 0.0;
+            bool blocked = false;
+            for (int j = 0; j < STEPS_L; ++j) {
+                float3 lpos = pos + sun_dir * ((float(j) + 0.5) * seg_l);
+                float lalt = length(lpos) - Re;
+                if (lalt < 0.0) { blocked = true; break; }
+                opt_lr += exp(-lalt / h_r) * seg_l; opt_lm += exp(-lalt / h_m) * seg_l;
+            }
+            if (!blocked) {
+                float bm11 = beta_m * 1.1;
+                float3 tau = beta_r * (opt_r + opt_lr) + float3(bm11, bm11, bm11) * (opt_m + opt_lm), atten = exp(-tau);
+                sum_r += atten * hr; sum_m += atten * hm;
+            }
         }
-        if (blocked) continue;
-        float bm11 = beta_m * 1.1;
-        float3 tau = beta_r * (opt_r + opt_lr) + float3(bm11, bm11, bm11) * (opt_m + opt_lm), atten = exp(-tau);
-        sum_r += atten * hr; sum_m += atten * hm;
+        opt_r += 0.5 * hr; opt_m += 0.5 * hm;
     }
 
     float phase_r = 3.0 / (16.0 * 3.14159265359) * (1.0 + mu * mu), g2 = g * g;

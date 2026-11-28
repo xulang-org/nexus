@@ -125,11 +125,14 @@ float3 light_contrib(float3 base, float metallic, float roughness, float3 normal
     return pbr_direct(base, metallic, roughness, normal, position, eye, light, src.radiance_inner.xyz * atten);
 }
 
+float srgb_channel(float value) {
+    return value <= 0.0031308 ? 12.92 * value : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
+
 float3 aces_srgb(float3 hdr_rgb, float exposure) {
     float3 c = max(hdr_rgb * exposure, float3(0.0, 0.0, 0.0));
     float3 mapped = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
-    float inv_g = 1.0 / 2.2;
-    return pow(mapped, float3(inv_g, inv_g, inv_g));
+    return float3(srgb_channel(mapped.x), srgb_channel(mapped.y), srgb_channel(mapped.z));
 }
 
 Output main(Input input) {
