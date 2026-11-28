@@ -130,7 +130,7 @@ void main() {
                 vec2 out_dir = -to_light / dist;
                 cos_a = dot(d1.xy, out_dir);
             }
-            atten *= smoothstep(d3.x, d2.w, cos_a);
+            atten *= (d2.w <= d3.x + 1e-6) ? step(d3.x, cos_a) : smoothstep(d3.x, d2.w, cos_a);
         }
         if (atten <= 0.0) continue;
 

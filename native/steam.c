@@ -63,6 +63,31 @@ typedef const char *(*fn_Apps_Language)(void *);
 
 typedef uint32_t (*fn_Utils_GetAppID)(void *);
 typedef bool (*fn_Utils_Bool)(void *);
+typedef bool (*fn_Utils_IsAPICallCompleted)(void *, uint64_t, bool *);
+typedef bool (*fn_Utils_GetAPICallResult)(void *, uint64_t, void *, int, int, bool *);
+
+#if defined(_WIN32)
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 4)
+#endif
+typedef struct {
+    int32_t m_eResult;
+    uint64_t m_ulSteamIDLobby;
+} NexusLobbyCreated;
+
+typedef struct {
+    uint64_t m_ulSteamIDLobby;
+    uint32_t m_rgfChatPermissions;
+    uint8_t m_bLocked;
+    uint32_t m_EChatRoomEnterResponse;
+} NexusLobbyEnter;
+#pragma pack(pop)
+
+enum {
+    NEXUS_K_LOBBY_ENTER_CALLBACK = 504,
+    NEXUS_K_LOBBY_CREATED_CALLBACK = 513
+};
 
 typedef uint64_t (*fn_Match_CreateLobby)(void *, int, int);
 typedef uint64_t (*fn_Match_JoinLobby)(void *, uint64_t);
@@ -129,6 +154,13 @@ static fn_Utils_GetAppID p_UtilsGetAppID = NULL;
 static fn_Utils_Bool p_UtilsOverlayEnabled = NULL;
 static fn_Utils_Bool p_UtilsIsSteamDeck = NULL;
 static fn_Utils_Bool p_UtilsIsBigPicture = NULL;
+static fn_Utils_IsAPICallCompleted p_IsAPICallCompleted = NULL;
+static fn_Utils_GetAPICallResult p_GetAPICallResult = NULL;
+
+static uint64_t g_pending_create_call = 0;
+static uint64_t g_pending_join_call = 0;
+static uint64_t g_resolved_lobby_id = 0;
+static int g_lobby_event_kind = 0; // 0=none, 1=created, 2=entered, -1=failed
 
 static fn_Accessor p_SteamMatchmaking = NULL;
 static fn_Match_CreateLobby p_CreateLobby = NULL;
@@ -267,6 +299,8 @@ static bool load_steam_library(void) {
     p_UtilsOverlayEnabled = (fn_Utils_Bool)find_sym("SteamAPI_ISteamUtils_IsOverlayEnabled");
     p_UtilsIsSteamDeck = (fn_Utils_Bool)find_sym("SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck");
     p_UtilsIsBigPicture = (fn_Utils_Bool)find_sym("SteamAPI_ISteamUtils_IsSteamInBigPictureMode");
+    p_IsAPICallCompleted = (fn_Utils_IsAPICallCompleted)find_sym("SteamAPI_ISteamUtils_IsAPICallCompleted");
+    p_GetAPICallResult = (fn_Utils_GetAPICallResult)find_sym("SteamAPI_ISteamUtils_GetAPICallResult");
 
     const char *match_accs[] = {"SteamAPI_SteamMatchmaking_v009", "SteamMatchmaking"};
     p_SteamMatchmaking = (fn_Accessor)find_any_sym(match_accs, sizeof(match_accs) / sizeof(match_accs[0]));
@@ -317,6 +351,75 @@ static bool require_init(void) {
     return true;
 }
 
+static void reset_lobby_async_state(void) {
+    g_pending_create_call = 0;
+    g_pending_join_call = 0;
+    g_resolved_lobby_id = 0;
+    g_lobby_event_kind = 0;
+}
+
+static void poll_pending_lobby_calls(void) {
+    if (!steam_initialized) return;
+    if (g_pending_create_call == 0 && g_pending_join_call == 0) return;
+    if (!p_SteamUtils || !p_IsAPICallCompleted || !p_GetAPICallResult) return;
+    void *u = p_SteamUtils();
+    if (!u) return;
+
+    if (g_pending_create_call != 0) {
+        bool failed = false;
+        if (p_IsAPICallCompleted(u, g_pending_create_call, &failed)) {
+            uint64_t call = g_pending_create_call;
+            g_pending_create_call = 0;
+            if (failed) {
+                g_resolved_lobby_id = 0;
+                g_lobby_event_kind = -1;
+                fail("CreateLobby API call failed");
+            } else {
+                NexusLobbyCreated res;
+                memset(&res, 0, sizeof(res));
+                bool call_failed = false;
+                if (!p_GetAPICallResult(u, call, &res, (int)sizeof(res), NEXUS_K_LOBBY_CREATED_CALLBACK, &call_failed) ||
+                    call_failed || res.m_eResult != 1 || res.m_ulSteamIDLobby == 0 ||
+                    res.m_ulSteamIDLobby > (uint64_t)INT64_MAX) {
+                    g_resolved_lobby_id = 0;
+                    g_lobby_event_kind = -1;
+                    fail("CreateLobby callback failed");
+                } else {
+                    g_resolved_lobby_id = res.m_ulSteamIDLobby;
+                    g_lobby_event_kind = 1;
+                }
+            }
+        }
+    }
+
+    if (g_pending_join_call != 0) {
+        bool failed = false;
+        if (p_IsAPICallCompleted(u, g_pending_join_call, &failed)) {
+            uint64_t call = g_pending_join_call;
+            g_pending_join_call = 0;
+            if (failed) {
+                g_resolved_lobby_id = 0;
+                g_lobby_event_kind = -1;
+                fail("JoinLobby API call failed");
+            } else {
+                NexusLobbyEnter res;
+                memset(&res, 0, sizeof(res));
+                bool call_failed = false;
+                if (!p_GetAPICallResult(u, call, &res, (int)sizeof(res), NEXUS_K_LOBBY_ENTER_CALLBACK, &call_failed) ||
+                    call_failed || res.m_EChatRoomEnterResponse != 1 || res.m_ulSteamIDLobby == 0 ||
+                    res.m_ulSteamIDLobby > (uint64_t)INT64_MAX) {
+                    g_resolved_lobby_id = 0;
+                    g_lobby_event_kind = -1;
+                    fail("JoinLobby callback failed");
+                } else {
+                    g_resolved_lobby_id = res.m_ulSteamIDLobby;
+                    g_lobby_event_kind = 2;
+                }
+            }
+        }
+    }
+}
+
 xu_int API(error_len)(void) { return (xu_int)strlen(last_error); }
 xu_int API(error_byte)(xu_int index) {
     return index >= 0 && (uint64_t)index < strlen(last_error) ? (unsigned char)last_error[index] : 0;
@@ -335,7 +438,9 @@ xu_int API(restart_if_necessary)(xu_int app_id_val) {
 
 xu_int API(init)(xu_int app_id_val) {
     if (!load_steam_library()) return -1;
+    reset_lobby_async_state();
     if (app_id_val > 0) {
+        if (app_id_val > 0x7fffffffLL) return fail("invalid Steam app_id");
         char buf[32];
         snprintf(buf, sizeof(buf), "%llu", (unsigned long long)app_id_val);
 #ifndef _WIN32
@@ -370,6 +475,7 @@ xu_int API(shutdown)(void) {
         p_Shutdown();
     }
     steam_initialized = false;
+    reset_lobby_async_state();
     clear_err();
     return 0;
 }
@@ -377,6 +483,7 @@ xu_int API(shutdown)(void) {
 xu_int API(run_callbacks)(void) {
     if (!require_init()) return -1;
     p_RunCallbacks();
+    poll_pending_lobby_calls();
     return 0;
 }
 
@@ -522,7 +629,9 @@ xu_int API(indicate_achievement_progress)(const xu_u8_span *id, xu_int cur, xu_i
     if (!require_init()) return -1;
     char aid[256];
     if (!copy_cstr(id, aid, sizeof(aid))) return -1;
-    if (cur < 0 || maxv <= 0) return fail("invalid achievement progress values");
+    if (cur < 0 || cur > (xu_int)UINT32_MAX || maxv <= 0 || maxv > (xu_int)UINT32_MAX) {
+        return fail("invalid achievement progress values");
+    }
     if (!p_SteamUserStats || !p_IndicateProgress) return fail("IndicateAchievementProgress unavailable");
     void *s = p_SteamUserStats();
     return (s && p_IndicateProgress(s, aid, (uint32_t)cur, (uint32_t)maxv)) ? 0 : fail("IndicateAchievementProgress failed");
@@ -543,6 +652,7 @@ xu_int API(get_stat_int)(const xu_u8_span *id, const xu_i64_span_mut *out) {
 
 xu_int API(set_stat_int)(const xu_u8_span *id, xu_int val) {
     if (!require_init()) return -1;
+    if (val < (xu_int)INT32_MIN || val > (xu_int)INT32_MAX) return fail("stat int32 out of range");
     char sid[256];
     if (!copy_cstr(id, sid, sizeof(sid))) return -1;
     if (!p_SteamUserStats || !p_SetStatInt) return fail("SteamUserStats SetStatInt32 unavailable");
@@ -604,12 +714,13 @@ xu_int API(cloud_read)(const xu_u8_span *filename, const xu_u8_span_mut *out) {
     if (!require_init()) return -1;
     char path[260];
     if (!copy_cstr(filename, path, sizeof(path))) return -1;
-    if (!out || !out->data || out->len <= 0) return fail("invalid cloud read buffer");
+    if (!out || !out->data || out->len <= 0 || out->len > 16 * 1024 * 1024) return fail("invalid cloud read buffer");
     if (!p_SteamRemoteStorage || !p_CloudRead) return fail("SteamRemoteStorage FileRead unavailable");
     void *rs = p_SteamRemoteStorage();
     if (!rs) return fail("SteamRemoteStorage singleton null");
-    int32_t n = p_CloudRead(rs, path, out->data, (int32_t)out->len);
-    if (n < 0) return fail("Steam Cloud FileRead failed");
+    int32_t cap = (int32_t)out->len;
+    int32_t n = p_CloudRead(rs, path, out->data, cap);
+    if (n < 0 || n > cap) return fail("Steam Cloud FileRead failed");
     return (xu_int)n;
 }
 
@@ -652,7 +763,7 @@ xu_int API(cloud_quota)(const xu_i64_span_mut *out) {
 
 xu_int API(is_dlc_installed)(xu_int dlc_app_id) {
     if (!require_init()) return -1;
-    if (dlc_app_id <= 0) return 0;
+    if (dlc_app_id <= 0 || dlc_app_id > (xu_int)UINT32_MAX) return 0;
     if (!p_SteamApps || !p_IsDlcInstalled) return 0;
     void *a = p_SteamApps();
     return (a && p_IsDlcInstalled(a, (uint32_t)dlc_app_id)) ? 1 : 0;
@@ -699,18 +810,80 @@ xu_int API(ugc_install_info)(xu_int published_file_id, const xu_u8_span_mut *fol
 
 xu_int API(lobby_create)(xu_int visibility, xu_int max_members) {
     if (!require_init()) return -1;
+    if (visibility < (xu_int)INT32_MIN || visibility > (xu_int)INT32_MAX || max_members < 1 || max_members > 64) {
+        return fail("invalid lobby parameters");
+    }
     if (!p_SteamMatchmaking || !p_CreateLobby) return fail("SteamMatchmaking CreateLobby unavailable");
+    if (!p_SteamUtils || !p_IsAPICallCompleted || !p_GetAPICallResult) {
+        return fail("SteamUtils APICall interface unavailable");
+    }
     void *m = p_SteamMatchmaking();
     if (!m) return fail("SteamMatchmaking singleton null");
-    return (xu_int)p_CreateLobby(m, (int)visibility, (int)max_members);
+    uint64_t call = p_CreateLobby(m, (int)visibility, (int)max_members);
+    if (call == 0) return fail("CreateLobby returned invalid APICall handle");
+    g_pending_create_call = call;
+    g_pending_join_call = 0;
+    g_resolved_lobby_id = 0;
+    g_lobby_event_kind = 0;
+    if (p_RunCallbacks) p_RunCallbacks();
+    poll_pending_lobby_calls();
+    if (g_lobby_event_kind == 1 && g_resolved_lobby_id > 0) {
+        uint64_t lid = g_resolved_lobby_id;
+        g_resolved_lobby_id = 0;
+        g_lobby_event_kind = 0;
+        return (xu_int)lid;
+    }
+    if (g_lobby_event_kind == -1) {
+        g_lobby_event_kind = 0;
+        return -1;
+    }
+    return 0;
 }
 
 xu_int API(lobby_join)(xu_int lobby_id) {
     if (!require_init()) return -1;
+    if (lobby_id <= 0) return fail("invalid Steam lobby_id");
     if (!p_SteamMatchmaking || !p_JoinLobby) return fail("SteamMatchmaking JoinLobby unavailable");
+    if (!p_SteamUtils || !p_IsAPICallCompleted || !p_GetAPICallResult) {
+        return fail("SteamUtils APICall interface unavailable");
+    }
     void *m = p_SteamMatchmaking();
     if (!m) return fail("SteamMatchmaking singleton null");
-    return (xu_int)p_JoinLobby(m, (uint64_t)lobby_id);
+    uint64_t call = p_JoinLobby(m, (uint64_t)lobby_id);
+    if (call == 0) return fail("JoinLobby returned invalid APICall handle");
+    g_pending_join_call = call;
+    g_pending_create_call = 0;
+    g_resolved_lobby_id = 0;
+    g_lobby_event_kind = 0;
+    if (p_RunCallbacks) p_RunCallbacks();
+    poll_pending_lobby_calls();
+    if (g_lobby_event_kind == 2 && g_resolved_lobby_id > 0) {
+        uint64_t lid = g_resolved_lobby_id;
+        g_resolved_lobby_id = 0;
+        g_lobby_event_kind = 0;
+        return (xu_int)lid;
+    }
+    if (g_lobby_event_kind == -1) {
+        g_lobby_event_kind = 0;
+        return -1;
+    }
+    return 0;
+}
+
+xu_int API(lobby_poll_resolved)(void) {
+    if (!require_init()) return -1;
+    poll_pending_lobby_calls();
+    if (g_lobby_event_kind == -1) {
+        g_lobby_event_kind = 0;
+        return -1;
+    }
+    if ((g_lobby_event_kind == 1 || g_lobby_event_kind == 2) && g_resolved_lobby_id > 0) {
+        uint64_t lid = g_resolved_lobby_id;
+        g_resolved_lobby_id = 0;
+        g_lobby_event_kind = 0;
+        return (xu_int)lid;
+    }
+    return 0;
 }
 
 xu_int API(lobby_leave)(xu_int lobby_id) {

@@ -205,8 +205,16 @@ static bool load_taptap(void) {
 
 static bool copy_cstr(const xu_u8_span *s, char *out, size_t cap) {
     if (!out || cap == 0) return false;
-    if (!s || !s->data || s->len < 0) {
+    if (!s || s->len < 0) {
         fail("invalid string span");
+        return false;
+    }
+    if (s->len == 0) {
+        out[0] = '\0';
+        return true;
+    }
+    if (!s->data) {
+        fail("null string span data");
         return false;
     }
     size_t n = (size_t)s->len;
@@ -214,7 +222,11 @@ static bool copy_cstr(const xu_u8_span *s, char *out, size_t cap) {
         fail("string argument exceeds buffer limit");
         return false;
     }
-    if (n > 0) memcpy(out, s->data, n);
+    if (memchr(s->data, 0, n) != NULL) {
+        fail("embedded NUL in string span");
+        return false;
+    }
+    memcpy(out, s->data, n);
     out[n] = '\0';
     return true;
 }
@@ -282,8 +294,10 @@ xu_int API(poll_events)(const xu_i64_span_mut *events_out) {
     if (!require_init()) return -1;
     if (!events_out || !events_out->data || events_out->len <= 0) return fail("invalid events span");
     if (!p_poll) return 0;
-    int n = p_poll((int64_t *)(void *)events_out->data, (int)events_out->len);
-    return n < 0 ? 0 : (xu_int)n;
+    int cap = events_out->len > 16 * 1024 * 1024 ? 16 * 1024 * 1024 : (int)events_out->len;
+    int n = p_poll((int64_t *)(void *)events_out->data, cap);
+    if (n < 0 || n > cap) return fail("poll_events returned invalid count");
+    return (xu_int)n;
 }
 
 xu_int API(login)(const xu_u8_span *scopes) {
@@ -406,10 +420,11 @@ xu_int API(cloud_read)(const xu_u8_span *name, const xu_u8_span_mut *out) {
     if (!require_init()) return -1;
     char nbuf[192];
     if (!copy_cstr(name, nbuf, sizeof(nbuf))) return -1;
-    if (!out || !out->data || out->len <= 0) return fail("invalid cloud read span");
+    if (!out || !out->data || out->len <= 0 || out->len > 16 * 1024 * 1024) return fail("invalid cloud read span");
     if (!p_cloud_read) return fail("driver missing cloud_read");
-    int n = p_cloud_read(nbuf, out->data, (int)out->len);
-    if (n < 0) return fail("cloud_read failed");
+    int cap = (int)out->len;
+    int n = p_cloud_read(nbuf, out->data, cap);
+    if (n < 0 || n > cap) return fail("cloud_read failed");
     return (xu_int)n;
 }
 

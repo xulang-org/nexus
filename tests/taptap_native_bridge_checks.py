@@ -134,6 +134,28 @@ def main() -> int:
         env_live['NEXUS_EXPECT_NATIVE_TAPTAP'] = '1'
         subprocess.run([str(binary)], cwd=ROOT, env=env_live, check=True)
 
+        # 3. Verify empty span acceptance & embedded NUL rejection in copy_cstr
+        edge_xu = ROOT / 'build/taptap_edge_check_tmp.xu'
+        edge_xu.write_text('''@main
+plat #"github.com/xulang-org/nexus/platform/taptap"
+fn main() int {
+    cid := plat.str_to_u8(&"tap_nat_01")
+    ctok := plat.str_to_u8(&"tap_nat_tok")
+    assert(plat.raw_init(&cid, &ctok, 0, 0) == 0)
+    empty := []u8{}
+    assert(plat.raw_open_moment(&empty) == 0)
+    with_nul := [u8(97), u8(0), u8(98)]
+    assert(plat.raw_open_moment(&with_nul) == -1)
+    assert(plat.raw_shutdown() == 0)
+    println("PASS: taptap copy_cstr empty span & embedded NUL checks")
+    << 0
+}
+''', encoding='utf-8')
+        try:
+            subprocess.run([args.xu, 'run', str(edge_xu)], cwd=ROOT, env=env_live, check=True)
+        finally:
+            edge_xu.unlink(missing_ok=True)
+
     print('PASS: taptap_native_bridge_checks (fallback + live dlopen C ABI)')
     return 0
 

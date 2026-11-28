@@ -350,6 +350,73 @@ pub fn (ctx $&ScriptHostContext) run_physics_process(
     << 0.0
 }
 
+struct HostCallAttempt {
+    ok bool
+    value f64
+    err_msg string
+}
+
+struct CoroStepAttempt {
+    ok bool
+    outcome vm.StepOutcome
+}
+
+fn (ctx $&ScriptHostContext) try_eval_host_call(
+    node int,
+    fn_id int,
+    args &[]f64,
+    tree $&nexus.SceneTree,
+    input_map &inp.InputMap,
+    has_phys bool,
+    phys_world $&phys.RigidWorld3D,
+    has_audio bool,
+    audio_mixer $&mixer.Mixer,
+    has_nav bool,
+    nav_mesh &nav.NavMesh3D,
+    has_vfx2d bool,
+    vfx2d $&vfx.ParticleSystem2D
+) HostCallAttempt {
+    res := ctx.eval_host_call(node, fn_id, args, tree, input_map,
+        has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>> (err) {
+        << HostCallAttempt{ok: false, value: 0.0, err_msg: err.msg()}
+    }
+    << HostCallAttempt{ok: true, value: res, err_msg: ""}
+}
+
+fn empty_step_outcome() vm.StepOutcome {
+    << vm.StepOutcome{
+        status: vm.STEP_COMPLETED,
+        value: 0.0,
+        host_fn: 0,
+        host_arg_count: 0,
+        host_args: []f64{},
+        wait_signal: 0,
+        remaining_budget: 0
+    }
+}
+
+fn try_step_coro(scheduler $&host.CoroutineScheduler, scripts $&host.SceneScripts, handle int) CoroStepAttempt {
+    out := scheduler.step_task(scripts, handle) >>> (err) {
+        _ := err
+        << CoroStepAttempt{ok: false, outcome: empty_step_outcome()}
+    }
+    << CoroStepAttempt{ok: true, outcome: out}
+}
+
+fn try_provide_coro_host_result(scheduler $&host.CoroutineScheduler, handle int, value f64) string {
+    _ := scheduler.provide_host_result(handle, value) >>> (err) {
+        << err.msg()
+    }
+    << ""
+}
+
+fn fail_coro_ignore(scheduler $&host.CoroutineScheduler, handle int, reason string) {
+    _ := scheduler.fail_task(handle, reason) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
 pub fn (ctx $&ScriptHostContext) tick_coroutines(
     scheduler $&host.CoroutineScheduler,
     scripts $&host.SceneScripts,
@@ -368,21 +435,48 @@ pub fn (ctx $&ScriptHostContext) tick_coroutines(
     ctx.advance_time(dt) >>>
     handles := scheduler.prepare_tick(scripts, tree, dt) >>>
     for h in handles {
-        sid := scheduler.task_script_id(h) >>>
-        node := scripts.node_of(sid) >>>
+        if scheduler.cancel_if_dead(scripts, tree, h) { -> }
+        sid := scheduler.task_script_id(h) >>> (err) {
+            _ := err
+            ->
+        }
+        node := scripts.node_of(sid) >>> (err) {
+            _ := err
+            _ := scheduler.cancel_if_dead(scripts, tree, h)
+            ->
+        }
         $calls := 0
         $stepping := true
         while stepping {
-            out := scheduler.step_task(scripts, h) >>>
+            if scheduler.cancel_if_dead(scripts, tree, h) {
+                stepping = false
+                ->
+            }
+            attempt := try_step_coro(scheduler, scripts, h)
+            if !attempt.ok {
+                stepping = false
+                ->
+            }
+            out := &attempt.outcome
             if out.status == vm.STEP_HOST_CALL {
                 calls += 1
                 if calls > MAX_HOST_CALLS_PER_TICK {
                     scheduler.cancel(h) >>>
                     >> errors.new("XuScript host: coroutine per-tick host call limit exceeded")
                 }
-                res := ctx.eval_host_call(node, out.host_fn, &out.host_args, tree, input_map,
-                    has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
-                scheduler.provide_host_result(h, res) >>>
+                eval_res := ctx.try_eval_host_call(node, out.host_fn, &out.host_args, tree, input_map,
+                    has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d)
+                if !eval_res.ok {
+                    fail_coro_ignore(scheduler, h, eval_res.err_msg)
+                    stepping = false
+                    ->
+                }
+                prov_err := try_provide_coro_host_result(scheduler, h, eval_res.value)
+                if prov_err.len > 0 {
+                    fail_coro_ignore(scheduler, h, prov_err)
+                    stepping = false
+                    ->
+                }
             } else {
                 stepping = false
             }

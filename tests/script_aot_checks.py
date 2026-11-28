@@ -37,6 +37,11 @@ pub fn (self $&SwarmKernel) on_boost(amount f64) f64 {
     self.scale = self.scale + amount
     << self.scale
 }
+pub fn (self $&SwarmKernel) on_overflow_probe(x f64) f64 {
+    self.scale = 777.0
+    big := x * 1000000.0 * 1000000.0
+    << big / 1000000.0
+}
 """
 
 SWARM_SCHEMA = """{
@@ -52,7 +57,8 @@ SWARM_SCHEMA = """{
     {"id": 10, "name": "ping"}
   ],
   "handlers": [
-    {"id": 20, "name": "on_boost"}
+    {"id": 20, "name": "on_boost"},
+    {"id": 21, "name": "on_overflow_probe"}
   ]
 }
 """
@@ -69,6 +75,7 @@ pub fn (self $&SwarmKernel) physics_process(delta f64, axis f64) f64 {
     << self.acc
 }
 pub fn (self $&SwarmKernel) on_boost(amount f64) f64 { << self.scale + amount }
+pub fn (self $&SwarmKernel) on_overflow_probe(x f64) f64 { << x }
 """
 
 
@@ -144,6 +151,16 @@ fn expect_exec_err(inst $&runner.DualTrackRunner, dt f64, axis f64, budget int, 
 
 fn expect_static_sig_err(state $&[]f64, sig_ids $&[]int, sig_vals $&[]f64) bool {
     _ := runner.swarm_run_with_signals(0, 1.0 / 60.0, 0.5, 16384, 100000.0, state, sig_ids, sig_vals) >>> (err) { << true }
+    << false
+}
+
+fn expect_static_err(fn_idx int, arg_a f64, arg_b f64, budget int, lim f64, state $&[]f64) bool {
+    _ := runner.swarm_run(fn_idx, arg_a, arg_b, budget, lim, state) >>> (err) { << true }
+    << false
+}
+
+fn expect_vm_handler_err(inst $&vm.Instance, id int, val f64, budget int, lim f64) bool {
+    _ := inst.invoke_handler(id, val, budget, lim) >>> (err) { << true }
     << false
 }
 
@@ -246,6 +263,46 @@ fn run() int {
     assert(drained[1].epoch == 1 && drained[1].id == 10 && drained[1].call == pre_calls && near(drained[1].value, vm_emitted[1].value))
     assert(drained[2].epoch == 2 && drained[2].id == 10 && drained[2].call == pre_calls + 1 && near(drained[2].value, res2))
     assert(aot_inst.pending_signals() == 0)
+
+    // 3b. Regression test: static_xu valid_scalar rejects NaN/Inf/overflow on args, intermediate ops, and result_limit with full rollback.
+    nan_v := math.float64_from_bits(0x7ff8000000000000)
+    inf_v := math.float64_from_bits(0x7ff0000000000000)
+    $ovf_state := [1.0, 0.25, 1.25]
+    assert(expect_static_err(0, nan_v, 0.0, 4096, 1000.0, $&ovf_state))
+    assert(expect_static_err(0, 0.016, inf_v, 4096, 1000.0, $&ovf_state))
+    assert(expect_static_err(0, 0.016, 0.0, 4096, 2000000000.0, $&ovf_state))
+    assert(expect_static_err(2, 2.0, 0.0, 4096, 1000.0, $&ovf_state))
+    assert(near(ovf_state[2], 1.25))
+    // Verify VM and C-AOT also reject intermediate overflow (handler 21 = fn_idx 2) and roll back scale!
+    $vm_ovf := vm.instantiate(bc.decode(&raw) >>>) >>>
+    $aot_ovf := runner.new_dual_track(bc.decode(&raw) >>>) >>>
+    assert(expect_vm_handler_err($&vm_ovf, 21, 2.0, 4096, 1000.0))
+    assert(expect_handler_err($&aot_ovf, 21, 2.0, 4096, 1000.0))
+    assert(near(vm_ovf.state(3) >>>, 1.25) && near(aot_ovf.state(3) >>>, 1.25))
+
+    // 3c. Regression test: DualTrackRunner.reload preserves global MAX_PENDING_SIGNALS (128) cap across r.pending + fallback.signals.
+    $cap_runner := runner.new_dual_track(bc.decode(&raw) >>>) >>>
+    cap_runner.set_state(3, 2000.0) >>>
+    for _ in 0:127 {
+        _ := cap_runner.execute(1.0 / 60.0, 0.5, 16384, 100000.0) >>>
+    }
+    assert(cap_runner.pending_signals() == 127)
+    _ := cap_runner.reload(bc.decode(&raw2) >>>) >>>
+    assert(!cap_runner.is_aot() && cap_runner.pending_signals() == 127)
+    // 128th signal succeeds across AOT-pending + VM-fallback boundary.
+    _ := cap_runner.execute(1.0 / 60.0, 0.0, 4096, 100000.0) >>>
+    assert(cap_runner.pending_signals() == 128)
+    saved_cap_acc := cap_runner.state(1) >>>
+    saved_cap_calls := cap_runner.calls()
+    // 129th signal must fail and roll back VM fallback state and call count!
+    assert(expect_exec_err($&cap_runner, 1.0 / 60.0, 0.0, 4096, 100000.0))
+    assert(near(cap_runner.state(1) >>>, saved_cap_acc) && cap_runner.calls() == saved_cap_calls && cap_runner.pending_signals() == 128)
+    // A non-emitting callback still succeeds while outbox is at 128.
+    assert(near(cap_runner.invoke_handler(20, 2.0, 4096, 100000.0) >>>, 2002.0))
+    cap_drained := cap_runner.drain_signals() >>>
+    assert(cap_drained.len == 128 && cap_runner.pending_signals() == 0)
+    _ := cap_runner.execute(1.0 / 60.0, 0.0, 4096, 100000.0) >>>
+    assert(cap_runner.pending_signals() == 1)
 
     // 4. Performance benchmark (Release-compiled VM vs Native C-AOT across 2000 ticks * 200 loop iters = 400k loop ops).
     $vm_bench := vm.instantiate(bc.decode(&raw) >>>) >>>

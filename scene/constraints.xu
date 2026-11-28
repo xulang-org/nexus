@@ -215,31 +215,44 @@ fn decompose_trs_3d(m fm.Mat4) Trs3D {
     c1 := m.basis_y()
     c2 := m.basis_z()
     $sx := c0.length()
-    $sy := c1.length()
-    $sz := c2.length()
     det := c0.dot(c1.cross(c2))
 
     $rx := fm.vec3(1.0, 0.0, 0.0)
     if sx > 1e-6 {
         rx = c0.scaled(1.0 / sx)
     } else {
-        sx = 1.0
+        yz_cross := c1.cross(c2)
+        if yz_cross.length_sq() > 1e-12 {
+            rx = safe_norm_or(yz_cross, rx)
+        } else if c1.length_sq() > 1e-12 {
+            rx = ortho_perp_3d(c1)
+        } else if c2.length_sq() > 1e-12 {
+            rx = ortho_perp_3d(c2)
+        }
     }
     if det < 0.0 {
-        sx = -sx
+        if sx > 0.0 { sx = -sx }
         rx = rx.neg()
     }
 
-    if sy <= 1e-6 { sy = 1.0 }
-    if sz <= 1e-6 { sz = 1.0 }
-
     // Gram-Schmidt orthonormalization removes shear while keeping right-handed basis (det > 0).
     proj_y := c1.sub(rx.scaled(c1.dot(rx)))
+    sy := proj_y.length()
     $ry := ortho_perp_3d(rx)
+    $rz := fm.vec3(0.0, 0.0, 1.0)
     if proj_y.length_sq() > 1e-12 {
         ry = safe_norm_or(proj_y, ry)
+        rz = safe_norm_or(rx.cross(ry), fm.vec3(0.0, 0.0, 1.0))
+    } else {
+        proj_z := c2.sub(rx.scaled(c2.dot(rx)))
+        if proj_z.length_sq() > 1e-12 {
+            rz = safe_norm_or(proj_z, fm.vec3(0.0, 0.0, 1.0))
+            ry = safe_norm_or(rz.cross(rx), ry)
+        } else {
+            rz = safe_norm_or(rx.cross(ry), fm.vec3(0.0, 0.0, 1.0))
+        }
     }
-    rz := safe_norm_or(rx.cross(ry), fm.vec3(0.0, 0.0, 1.0))
+    sz := c2.dot(rz)
     << Trs3D{
         pos: pos,
         rot: basis_to_quat(rx, ry, rz),
@@ -261,11 +274,20 @@ fn try_flush_transforms(tree $&SceneTree) int {
     }
 }
 
-fn try_affine_inverse(m fm.Mat4) fm.Mat4 {
-    << m.affine_inverse() >>> (err) {
+fn try_is_ancestor_of(tree &SceneTree, ancestor_id int, descendant_id int) bool {
+    if !tree.is_alive(ancestor_id) || !tree.is_alive(descendant_id) { << false }
+    << tree.is_ancestor_of(ancestor_id, descendant_id) >>> (err) {
         _ := err
-        << fm.identity_3d()
+        << false
     }
+}
+
+fn constraint_depends_on(tree &SceneTree, u &Constraint3DEntry, v &Constraint3DEntry) bool {
+    tu := u.target_id
+    if tu == v.source_id { << true }
+    if try_is_ancestor_of(tree, tu, v.source_id) { << true }
+    if try_is_ancestor_of(tree, tu, v.target_id) { << true }
+    << false
 }
 
 fn parent_world_3d(tree &SceneTree, id int) fm.Mat4 {
@@ -299,15 +321,18 @@ fn parent_world_3d(tree &SceneTree, id int) fm.Mat4 {
     << fm.identity_3d()
 }
 
-fn apply_world_transform_3d(tree $&SceneTree, id int, desired_world fm.Mat4) int {
+fn apply_world_transform_3d(tree $&SceneTree, id int, desired_world fm.Mat4) bool {
     parent_w := parent_world_3d(tree, id)
-    inv_p := try_affine_inverse(parent_w)
+    inv_p := parent_w.affine_inverse() >>> (err) {
+        _ := err
+        << false
+    }
     local_m := inv_p.multiply(desired_world)
     tree.set_transform_3d(id, local_m) >>>
-    << 0
+    << true
 }
 
-fn topo_sort_priority_group(constraints &[]Constraint3DEntry, order $&[]int, start int, end int) {
+fn topo_sort_priority_group(tree &SceneTree, constraints &[]Constraint3DEntry, order $&[]int, start int, end int) {
     g_len := end - start
     if g_len <= 1 { << }
     $group := []int{}
@@ -318,11 +343,12 @@ fn topo_sort_priority_group(constraints &[]Constraint3DEntry, order $&[]int, sta
         in_deg.push(0)
         used.push(false)
     }
-    // Dependency edge u -> v when u writes target_id that v reads as source_id.
+    // Dependency edge u -> v when u writes target_id (or ancestor of v's source/target).
     for u in 0:g_len {
-        tu := constraints[group[u]].target_id
+        gu := group[u]
         for v in 0:g_len {
-            if u != v && tu == constraints[group[v]].source_id {
+            gv := group[v]
+            if u != v && constraint_depends_on(tree, &constraints[gu], &constraints[gv]) {
                 in_deg[v] = in_deg[v] + 1
             }
         }
@@ -344,10 +370,11 @@ fn topo_sort_priority_group(constraints &[]Constraint3DEntry, order $&[]int, sta
             }
         }
         used[pick] = true
-        order[start + out_pos] = group[pick]
-        tp := constraints[group[pick]].target_id
+        gpick := group[pick]
+        order[start + out_pos] = gpick
         for v in 0:g_len {
-            if !used[v] && pick != v && tp == constraints[group[v]].source_id {
+            gv := group[v]
+            if !used[v] && pick != v && constraint_depends_on(tree, &constraints[gpick], &constraints[gv]) {
                 in_deg[v] = in_deg[v] - 1
             }
         }
@@ -378,7 +405,7 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
         order[j + 1] = key_idx
     }
 
-    // Topologically order equal-priority groups by source_id -> target_id dependency.
+    // Topologically order equal-priority groups by source_id/ancestor -> target_id dependency.
     $g_start := 0
     while g_start < order.len {
         prio := s.constraints[order[g_start]].priority
@@ -386,7 +413,7 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
         while g_end < order.len && s.constraints[order[g_end]].priority == prio {
             g_end += 1
         }
-        topo_sort_priority_group(&s.constraints, $&order, g_start, g_end)
+        topo_sort_priority_group(tree, &s.constraints, $&order, g_start, g_end)
         g_start = g_end
     }
 
@@ -394,25 +421,29 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
     for oi in 0:order.len {
         c := s.constraints[order[oi]]
         if !tree.is_alive(c.target_id) || !tree.is_alive(c.source_id) { -> }
-        tkind := try_node_kind(tree, c.target_id)
-        skind := try_node_kind(tree, c.source_id)
-        if tkind != NODE_3D || skind != NODE_3D { -> }
+        tinfo := tree.node_info(c.target_id) >>>
+        sinfo := tree.node_info(c.source_id) >>>
+        if tinfo.queued_free || sinfo.queued_free { -> }
+        if tinfo.kind != NODE_3D || sinfo.kind != NODE_3D { -> }
         if c.weight <= 0.0 { -> }
 
         target_w := tree.global_transform_3d(c.target_id) >>>
         source_w := tree.global_transform_3d(c.source_id) >>>
-        target_trs := decompose_trs_3d(target_w)
-        target_pos := target_trs.pos
-        target_scale := target_trs.scale
-        target_rot := target_trs.rot
 
         if c.kind == CONSTRAINT_FOLLOW_3D {
+            target_pos := target_w.translation()
             goal_pos := source_w.translation().add(c.offset)
             next_pos := target_pos.lerp(goal_pos, c.weight)
-            desired_w := fm.from_trs(next_pos, target_rot, target_scale) >>>
-            _ := apply_world_transform_3d(tree, c.target_id, desired_w) >>>
-            applied += 1
+            $desired_w := target_w
+            desired_w.c3 = fm.vec4(next_pos.x, next_pos.y, next_pos.z, 1.0)
+            if apply_world_transform_3d(tree, c.target_id, desired_w) >>> {
+                applied += 1
+            }
         } else if c.kind == CONSTRAINT_AIM_3D {
+            target_trs := decompose_trs_3d(target_w)
+            target_pos := target_trs.pos
+            target_scale := target_trs.scale
+            target_rot := target_trs.rot
             delta := source_w.translation().sub(target_pos)
             if delta.length_sq() <= 1e-12 { -> }
             dir := delta.normalized() >>>
@@ -422,16 +453,22 @@ pub fn (s &ConstraintSolver3D) solve(tree $&SceneTree) int {
             goal_rot := look_neg_z.mul(axis_offset).normalized() >>>
             next_rot := target_rot.slerp(goal_rot, c.weight) >>>
             desired_w := fm.from_trs(target_pos, next_rot, target_scale) >>>
-            _ := apply_world_transform_3d(tree, c.target_id, desired_w) >>>
-            applied += 1
+            if apply_world_transform_3d(tree, c.target_id, desired_w) >>> {
+                applied += 1
+            }
         } else if c.kind == CONSTRAINT_PARENT_3D {
+            target_trs := decompose_trs_3d(target_w)
+            target_pos := target_trs.pos
+            target_scale := target_trs.scale
+            target_rot := target_trs.rot
             src_trs := decompose_trs_3d(source_w)
             goal_pos := source_w.transform_point(c.offset)
             next_pos := target_pos.lerp(goal_pos, c.weight)
             next_rot := target_rot.slerp(src_trs.rot, c.weight) >>>
             desired_w := fm.from_trs(next_pos, next_rot, target_scale) >>>
-            _ := apply_world_transform_3d(tree, c.target_id, desired_w) >>>
-            applied += 1
+            if apply_world_transform_3d(tree, c.target_id, desired_w) >>> {
+                applied += 1
+            }
         }
     }
     _ := try_flush_transforms(tree)
