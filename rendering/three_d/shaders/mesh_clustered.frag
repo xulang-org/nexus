@@ -202,12 +202,12 @@ float point_shadow_visibility(vec3 wpos, vec3 nrm, vec4 light_bias, vec4 shadow_
 vec2 cascade_gradient(vec3 pt) {
     vec3 n = unit_safe(cross(dFdx(pt), dFdy(pt)));
     if (abs(n.z) <= 0.00001) return vec2(0.0);
-    return vec2(-2.0 * n.x, 2.0 * n.y) / n.z;
+    return clamp(vec2(-2.0 * n.x, 2.0 * n.y) / n.z, vec2(-8.0), vec2(8.0));
 }
 
 float pcss_fract(float x) { return x - floor(x); }
 float pcss_contact_hardened(vec2 uv, float receiver_z, vec2 gradient, float bias,
-    float texel, vec2 atlas_offset, vec2 atlas_size, float pcss_radius) {
+    float texel, vec2 atlas_offset, vec2 atlas_size, float pcss_radius, vec2 depth_xy) {
     vec2 cell = floor(uv / texel);
     float ign = pcss_fract(52.9829189 * pcss_fract(dot(cell, vec2(0.06711056, 0.00583715))));
     float ang = 6.2831853 * ign;
@@ -220,15 +220,20 @@ float pcss_contact_hardened(vec2 uv, float receiver_z, vec2 gradient, float bias
         vec2 at = clamp(uv + vec2(cos(theta), sin(theta)) * (r * search_r), vec2(0.5 * texel), vec2(1.0 - 0.5 * texel));
         vec2 atlas = (at + atlas_offset) / atlas_size;
         float sample_d = textureLod(shadow_texture, atlas, 0.0).r;
-        if (sample_d > receiver_z + dot(gradient, at - uv) + bias) {
+        if (sample_d > receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias) {
             blocker_sum += sample_d;
             blocker_count += 1.0;
         }
     }
     if (blocker_count < 0.5) return 1.0;
     float avg_blocker = blocker_sum / blocker_count;
-    float blocker_gap = max(0.0, avg_blocker - receiver_z);
-    float penumbra_texels = clamp(0.75 + blocker_gap * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
+    float blocker_factor = max(0.0, avg_blocker - receiver_z);
+    if (abs(depth_xy.y) > 0.00001) {
+        float d_recv = depth_xy.x / max(receiver_z + depth_xy.y, 0.00001);
+        float d_blk = depth_xy.x / max(avg_blocker + depth_xy.y, 0.00001);
+        blocker_factor = max(0.0, d_recv - d_blk) / max(d_blk, 0.0001);
+    }
+    float penumbra_texels = clamp(0.75 + blocker_factor * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
     float filter_r = penumbra_texels * texel;
     float vis = 0.0;
     for (int k = 0; k < 16; ++k) {
@@ -237,7 +242,7 @@ float pcss_contact_hardened(vec2 uv, float receiver_z, vec2 gradient, float bias
         vec2 at = uv + vec2(cos(theta), sin(theta)) * (r * filter_r);
         if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { vis += 1.0; continue; }
         vec2 atlas = (at + atlas_offset) / atlas_size;
-        vis += (receiver_z + dot(gradient, at - uv) + bias >= textureLod(shadow_texture, atlas, 0.0).r) ? 1.0 : 0.0;
+        vis += (receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, atlas, 0.0).r) ? 1.0 : 0.0;
     }
     return vis / 16.0;
 }
@@ -247,7 +252,7 @@ float cascade_sample(vec3 pt, vec2 gradient, int layer, float bias, float texel,
     bias += max(abs(gradient.x), abs(gradient.y)) * texel * raster_bias;
     vec2 uv = vec2(pt.x * 0.5 + 0.5, 0.5 - pt.y * 0.5);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened(uv, pt.z, gradient, bias, texel, vec2(float(layer % 2), float(layer / 2)), atlas_size, pcss_radius);
+        return pcss_contact_hardened(uv, pt.z, gradient, bias, texel, vec2(float(layer % 2), float(layer / 2)), atlas_size, pcss_radius, vec2(0.0));
     }
     float visible = 0.0, total = 0.0;
     for (int y = -1; y <= 1; ++y) {
@@ -259,7 +264,7 @@ float cascade_sample(vec3 pt, vec2 gradient, int layer, float bias, float texel,
             if (weight <= 0.0) continue;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { visible += weight; continue; }
             vec2 atlas = (at + vec2(float(layer % 2), float(layer / 2))) / atlas_size;
-            visible += (pt.z + dot(gradient, at - uv) + bias >= textureLod(shadow_texture, atlas, 0.0).r ? 1.0 : 0.0) * weight;
+            visible += (pt.z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, atlas, 0.0).r ? 1.0 : 0.0) * weight;
         }
     }
     return visible / total;
@@ -271,7 +276,9 @@ float cascade_shadow_visibility(vec3 wpos, vec3 nrm) {
     vec3 p2 = (s.mvp[2] * vec4(wpos, 1.0)).xyz;
     vec3 p3 = (s.mvp[3] * vec4(wpos, 1.0)).xyz;
     vec2 g0 = cascade_gradient(p0);
-    vec2 g1 = g0 * s.gradient_scales.y, g2 = g0 * s.gradient_scales.z, g3 = g0 * s.gradient_scales.w;
+    vec2 g1 = clamp(g0 * s.gradient_scales.y, vec2(-8.0), vec2(8.0));
+    vec2 g2 = clamp(g0 * s.gradient_scales.z, vec2(-8.0), vec2(8.0));
+    vec2 g3 = clamp(g0 * s.gradient_scales.w, vec2(-8.0), vec2(8.0));
     float dist = dot(s.camera_depth, vec4(wpos, 1.0));
     if (dist < s.limits.x || dist > s.limits.y) return 1.0;
     int layer = 0;
@@ -302,7 +309,7 @@ float shadow_visibility(vec3 wpos, vec3 nrm) {
     vec3 pt = projected.xyz / max(projected.w, 0.000001);
     vec3 n = unit_safe(cross(dFdx(pt), dFdy(pt)));
     vec2 gradient = vec2(0.0);
-    if (abs(n.z) > 0.00001) gradient = vec2(-2.0 * n.x, 2.0 * n.y) / n.z;
+    if (abs(n.z) > 0.00001) gradient = clamp(vec2(-2.0 * n.x, 2.0 * n.y) / n.z, vec2(-8.0), vec2(8.0));
     if (projected.w <= 0.000001 || pt.x < -1.0 || pt.x > 1.0 || pt.y < -1.0 || pt.y > 1.0 || pt.z < 0.0 || pt.z > 1.0) return 1.0;
     vec2 uv = vec2(pt.x * 0.5 + 0.5, 0.5 - pt.y * 0.5);
     vec3 toward_light = s.direction_bias.xyz;
@@ -310,14 +317,14 @@ float shadow_visibility(vec3 wpos, vec3 nrm) {
     float bias = s.direction_bias.w + s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(nrm), toward_light)));
     float pcss_radius = max(0.0, -s.gradient_scales.x);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened(uv, pt.z, gradient, bias, s.shadow_filter.x, vec2(0.0), vec2(1.0), pcss_radius);
+        return pcss_contact_hardened(uv, pt.z, gradient, bias, s.shadow_filter.x, vec2(0.0), vec2(1.0), pcss_radius, s.depth.xy);
     }
     float visibility = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             vec2 at = (floor(uv / s.shadow_filter.x) + vec2(float(x), float(y)) + vec2(0.5)) * s.shadow_filter.x;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) visibility += 1.0;
-            else visibility += (pt.z + dot(gradient, at - uv) + bias >= textureLod(shadow_texture, at, 0.0).r) ? 1.0 : 0.0;
+            else visibility += (pt.z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, at, 0.0).r) ? 1.0 : 0.0;
         }
     }
     return visibility / 9.0;

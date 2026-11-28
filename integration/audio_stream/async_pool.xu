@@ -78,6 +78,7 @@ struct AsyncStreamSlot {
     inflight int
     eof_submitted bool
     eof_fed bool
+    errored bool
     closed bool
     pending []PendingChunk
 }
@@ -86,6 +87,8 @@ pub struct AsyncAudioPool {
     config AsyncAudioConfig
     jobs chan DecodeJob
     results chan DecodeResult
+    job_slots chan int
+    result_slots chan int
     stop chan int
     worker_done chan int
     streams []AsyncStreamSlot
@@ -171,16 +174,53 @@ fn decode_chunk_job(worker_id int, job &DecodeJob) DecodeResult {
     }
 }
 
-fn audio_decode_worker(worker_id int, jobs chan DecodeJob, results chan DecodeResult, stop chan int, done chan int) {
+fn try_send_result(results chan DecodeResult, result_slots chan int, stop chan int, res DecodeResult) bool {
+    $got_slot := false
+    while !got_slot {
+        select {
+            _ := <-stop {
+                << false
+            }
+            _ := <-result_slots {
+                got_slot = true
+            }
+        }
+    }
+    results <- res
+    << true
+}
+
+fn audio_decode_worker(
+    worker_id int,
+    jobs chan DecodeJob,
+    results chan DecodeResult,
+    job_slots chan int,
+    result_slots chan int,
+    stop chan int,
+    done chan int
+) {
     $running := true
     while running {
         select {
             _ := <-stop {
                 running = false
             }
+            else {}
+        }
+        if !running { <- }
+        select {
+            _ := <-stop {
+                running = false
+            }
             job := <-jobs {
+                select {
+                    job_slots <- 1 {}
+                    else {}
+                }
                 res := decode_chunk_job(worker_id, &job)
-                results <- res
+                if !try_send_result(results, result_slots, stop, res) {
+                    running = false
+                }
             }
         }
     }
@@ -191,17 +231,25 @@ pub fn open_pool(cfg AsyncAudioConfig) AsyncAudioPool {
     validate_config(&cfg) >>>
     jobs := chan DecodeJob{cap: 256}
     results := chan DecodeResult{cap: 256}
+    job_slots := chan int{cap: 256}
+    result_slots := chan int{cap: 256}
+    for _ in 0:256 {
+        job_slots <- 1
+        result_slots <- 1
+    }
     stop := chan int{cap: 16}
     worker_done := chan int{cap: 16}
 
     for wid in 0:cfg.worker_count {
-        xu audio_decode_worker(wid, jobs, results, stop, worker_done)
+        xu audio_decode_worker(wid, jobs, results, job_slots, result_slots, stop, worker_done)
     }
 
     << AsyncAudioPool{
         config: cfg,
         jobs: jobs,
         results: results,
+        job_slots: job_slots,
+        result_slots: result_slots,
         stop: stop,
         worker_done: worker_done,
         streams: []AsyncStreamSlot{},
@@ -239,6 +287,7 @@ pub fn (pool $&AsyncAudioPool) open_stream(mixer $&mix.Mixer, path string, capac
         inflight: 0,
         eof_submitted: false,
         eof_fed: false,
+        errored: false,
         closed: false,
         pending: []PendingChunk{}
     })
@@ -299,7 +348,14 @@ fn (pool $&AsyncAudioPool) ingest_result(msg DecodeResult) int {
         << 0
     }
     if slot.inflight > 0 { slot.inflight -= 1 }
+    if slot.errored {
+        << 0
+    }
     if msg.error_text.len > 0 {
+        slot.errored = true
+        slot.eof_submitted = true
+        slot.eof_fed = true
+        slot.pending = []PendingChunk{}
         >> errors.new(msg.error_text)
     }
     pool.completed_chunks += 1
@@ -329,7 +385,7 @@ fn drop_pending_at(src &[]PendingChunk, remove_idx int) []PendingChunk {
 
 fn (pool $&AsyncAudioPool) schedule_stream(mixer &mix.Mixer, handle int) int {
     slot := $&pool.streams[handle]
-    if slot.closed || slot.eof_submitted { << 0 }
+    if slot.closed || slot.errored || slot.eof_submitted { << 0 }
     info := mixer.stream_info(slot.source) >>>
     $pending_frames := 0
     for c in slot.pending { pending_frames += c.frames }
@@ -359,6 +415,14 @@ fn (pool $&AsyncAudioPool) schedule_stream(mixer &mix.Mixer, handle int) int {
             looping: slot.looping,
             finished: finished
         }
+        $sent := false
+        select {
+            _ := <-pool.job_slots {
+                sent = true
+            }
+            else {}
+        }
+        if !sent { <- }
         pool.jobs <- job
         slot.next_seq += 1
         slot.inflight += 1
@@ -381,6 +445,10 @@ pub fn (pool $&AsyncAudioPool) pump(mixer $&mix.Mixer) int {
     while draining {
         select {
             msg := <-pool.results {
+                select {
+                    pool.result_slots <- 1 {}
+                    else {}
+                }
                 pool.ingest_result(msg) >>>
             }
             else {
@@ -391,7 +459,7 @@ pub fn (pool $&AsyncAudioPool) pump(mixer $&mix.Mixer) int {
 
     $newly_fed := 0
     for i in 0:pool.streams.len {
-        if pool.streams[i].closed { -> }
+        if pool.streams[i].closed || pool.streams[i].errored { -> }
         // Feed contiguous chunks matching next_commit_seq while mixer ring has room.
         $progressed := true
         while progressed {
@@ -436,7 +504,9 @@ pub fn (pool $&AsyncAudioPool) wait_and_pump(mixer $&mix.Mixer, min_new_frames i
     if pool.closed { >> errors.new("nexus async_audio: pool is closed") }
     $fed_total := pool.pump(mixer) >>>
     $waits := 0
-    while fed_total < min_new_frames && waits < max_waits {
+    $stale_drains := 0
+    max_stale_drains := 1024
+    while fed_total < min_new_frames && waits < max_waits && stale_drains < max_stale_drains {
         $has_inflight := false
         for i in 0:pool.streams.len {
             if !pool.streams[i].closed && pool.streams[i].inflight > 0 {
@@ -445,10 +515,20 @@ pub fn (pool $&AsyncAudioPool) wait_and_pump(mixer $&mix.Mixer, min_new_frames i
             }
         }
         if !has_inflight { <- }
+        stale_before := pool.discarded_stale_chunks
         msg := <-pool.results
+        select {
+            pool.result_slots <- 1 {}
+            else {}
+        }
         pool.ingest_result(msg) >>>
+        was_stale := pool.discarded_stale_chunks > stale_before
         fed_total += pool.pump(mixer) >>>
-        waits += 1
+        if was_stale {
+            stale_drains += 1
+        } else {
+            waits += 1
+        }
     }
     << fed_total
 }
@@ -462,17 +542,21 @@ pub fn (pool $&AsyncAudioPool) seek_frames(mixer $&mix.Mixer, handle int, frame 
     }
     $target := frame
     if slot.looping && target == slot.total_frames { target = 0 }
-    mixer.reset_stream(slot.source, &[]int{}, false, false) >>>
+    at_eof := !slot.looping && target == slot.total_frames
+    mixer.reset_stream(slot.source, &[]int{}, at_eof, false) >>>
     slot.generation += 1
     slot.issue_cursor = target
     slot.commit_cursor = target
     slot.next_seq = 0
     slot.next_commit_seq = 0
     slot.inflight = 0
-    slot.eof_submitted = false
-    slot.eof_fed = false
+    slot.errored = false
+    slot.eof_submitted = at_eof
+    slot.eof_fed = at_eof
     slot.pending = []PendingChunk{}
-    pool.schedule_stream(mixer, handle) >>>
+    if !at_eof {
+        pool.schedule_stream(mixer, handle) >>>
+    }
     << target
 }
 
@@ -505,11 +589,51 @@ pub fn (pool $&AsyncAudioPool) close_stream(mixer $&mix.Mixer, handle int) int {
 
 pub fn (pool $&AsyncAudioPool) close(mixer $&mix.Mixer) int {
     if pool.closed { << 0 }
+    // Drain queued jobs before signaling stop so workers don't start unnecessary decodes.
+    $draining_jobs := true
+    while draining_jobs {
+        select {
+            _ := <-pool.jobs {
+                select {
+                    pool.job_slots <- 1 {}
+                    else {}
+                }
+            }
+            else {
+                draining_jobs = false
+            }
+        }
+    }
     for _ in 0:pool.config.worker_count {
         pool.stop <- 1
     }
-    for _ in 0:pool.config.worker_count {
-        _ := <-pool.worker_done
+    $remaining_workers := pool.config.worker_count
+    while remaining_workers > 0 {
+        select {
+            _ := <-pool.worker_done {
+                remaining_workers -= 1
+            }
+            _ := <-pool.results {
+                select {
+                    pool.result_slots <- 1 {}
+                    else {}
+                }
+            }
+        }
+    }
+    $draining_results := true
+    while draining_results {
+        select {
+            _ := <-pool.results {
+                select {
+                    pool.result_slots <- 1 {}
+                    else {}
+                }
+            }
+            else {
+                draining_results = false
+            }
+        }
     }
     for i in 0:pool.streams.len {
         if !pool.streams[i].closed {
