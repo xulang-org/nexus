@@ -121,11 +121,24 @@ struct DirtyEntityRecord {
     mask int
 }
 
-pub fn encode_snapshot_delta(
+fn dirty_record_bits(mask int) int {
+    $bits := 39 // net_id (32) + mask (7)
+    if (mask & FIELD_META) != 0 { bits += 48 }
+    if (mask & FIELD_POS) != 0 { bits += 54 }
+    if (mask & FIELD_VEL) != 0 { bits += 42 }
+    if (mask & FIELD_YAW) != 0 { bits += 12 }
+    if (mask & FIELD_PITCH) != 0 { bits += 12 }
+    if (mask & FIELD_HEALTH) != 0 { bits += 12 }
+    if (mask & FIELD_FLAGS) != 0 { bits += 16 }
+    << bits
+}
+
+fn encode_snapshot_delta_impl(
     curr &WorldSnapshot,
     baseline &WorldSnapshot,
     has_baseline bool,
-    bounds &SnapshotBounds
+    bounds &SnapshotBounds,
+    max_bytes int
 ) []u8 {
     $bw := new_bit_writer()
     bw.write_u32(curr.tick) >>>
@@ -164,13 +177,39 @@ pub fn encode_snapshot_delta(
         }
     }
 
+    if max_bytes > 0 {
+        rem_cap := (max_bytes * 8 - bw.bit_len() - 32) / 32
+        if rem_cap < 0 {
+            removed = []int{}
+        } else if removed.len > rem_cap {
+            $trimmed_rem := []int{}
+            for i in 0:rem_cap { trimmed_rem.push(removed[i]) }
+            removed = trimmed_rem
+        }
+    }
+
     bw.write_u16(removed.len) >>>
     for i in 0:removed.len {
         bw.write_u32(removed[i]) >>>
     }
 
-    bw.write_u16(dirty.len) >>>
-    for i in 0:dirty.len {
+    $emit_count := dirty.len
+    if max_bytes > 0 {
+        $used_bits := bw.bit_len() + 16
+        $fit := 0
+        for i in 0:dirty.len {
+            rb := dirty_record_bits(dirty[i].mask)
+            if (used_bits + rb + 7) / 8 > max_bytes {
+                <-
+            }
+            used_bits += rb
+            fit += 1
+        }
+        emit_count = fit
+    }
+
+    bw.write_u16(emit_count) >>>
+    for i in 0:emit_count {
         rec := &dirty[i]
         e := &rec.ent
         m := rec.mask
@@ -200,6 +239,28 @@ pub fn encode_snapshot_delta(
         }
     }
     << bw.finish()
+}
+
+pub fn encode_snapshot_delta(
+    curr &WorldSnapshot,
+    baseline &WorldSnapshot,
+    has_baseline bool,
+    bounds &SnapshotBounds
+) []u8 {
+    << encode_snapshot_delta_impl(curr, baseline, has_baseline, bounds, 0) >>>
+}
+
+pub fn encode_snapshot_delta_bounded(
+    curr &WorldSnapshot,
+    baseline &WorldSnapshot,
+    has_baseline bool,
+    bounds &SnapshotBounds,
+    max_bytes int
+) []u8 {
+    if max_bytes < 16 {
+        >> errors.new("nexus net: snapshot max_bytes must be >= 16")
+    }
+    << encode_snapshot_delta_impl(curr, baseline, has_baseline, bounds, max_bytes) >>>
 }
 
 pub fn peek_snapshot_base_tick(raw &[]u8) int {
@@ -347,13 +408,29 @@ struct ScoredEntity {
     rec_idx int
 }
 
-pub fn (im $&InterestManager) filter_snapshot(
+fn (im $&InterestManager) prune_absent_records(full_entities &[]NetEntityState) {
+    $kept := []EntityPriorityRecord{}
+    for i in 0:im.records.len {
+        if find_entity_idx(full_entities, im.records[i].net_id) >= 0 {
+            kept.push(im.records[i])
+        }
+    }
+    im.records = kept
+}
+
+pub fn (im &InterestManager) record_count() int { << im.records.len }
+
+fn (im $&InterestManager) filter_snapshot_impl(
     full_entities &[]NetEntityState,
     owner_peer int,
     observer_pos fm.Vec3,
     tick int,
-    ack_input_seq int
+    ack_input_seq int,
+    baseline &WorldSnapshot,
+    preserve_relevant_from_baseline bool
 ) WorldSnapshot {
+    im.prune_absent_records(full_entities)
+
     $candidates := []ScoredEntity{}
     enter_r2 := im.cfg.aoi_radius * im.cfg.aoi_radius
     exit_r := im.cfg.aoi_radius + im.cfg.hysteresis_margin
@@ -383,7 +460,11 @@ pub fn (im $&InterestManager) filter_snapshot(
         if vis {
             dist_factor := math.max(1.0, im.cfg.aoi_radius + 1.0 - math.sqrt(d2))
             im.records[ridx].accum_priority += dist_factor
-            candidates.push(ScoredEntity{idx: i, score: im.records[ridx].accum_priority, rec_idx: ridx})
+            $score := im.records[ridx].accum_priority
+            if preserve_relevant_from_baseline && find_entity_idx(&baseline.entities, e.net_id) < 0 {
+                score += 10000.0
+            }
+            candidates.push(ScoredEntity{idx: i, score: score, rec_idx: ridx})
         } else {
             im.records[ridx].accum_priority = 0.0
         }
@@ -410,9 +491,42 @@ pub fn (im $&InterestManager) filter_snapshot(
         out.push(full_entities[c.idx])
         im.records[c.rec_idx].accum_priority = 0.0
     }
+    if preserve_relevant_from_baseline {
+        // Retain remaining relevant entities at their baseline state so they stay in AOI without churn.
+        for k in limit:candidates.len {
+            c := candidates[k]
+            bidx := find_entity_idx(&baseline.entities, full_entities[c.idx].net_id)
+            if bidx >= 0 {
+                out.push(baseline.entities[bidx])
+            }
+        }
+    }
     << WorldSnapshot{
         tick: tick,
         ack_input_seq: ack_input_seq,
         entities: out
     }
+}
+
+pub fn (im $&InterestManager) filter_snapshot_with_relevance(
+    full_entities &[]NetEntityState,
+    owner_peer int,
+    observer_pos fm.Vec3,
+    tick int,
+    ack_input_seq int,
+    baseline &WorldSnapshot,
+    has_baseline bool
+) WorldSnapshot {
+    << im.filter_snapshot_impl(full_entities, owner_peer, observer_pos, tick, ack_input_seq, baseline, has_baseline)
+}
+
+pub fn (im $&InterestManager) filter_snapshot(
+    full_entities &[]NetEntityState,
+    owner_peer int,
+    observer_pos fm.Vec3,
+    tick int,
+    ack_input_seq int
+) WorldSnapshot {
+    empty_base := new_world_snapshot(0, 0)
+    << im.filter_snapshot_impl(full_entities, owner_peer, observer_pos, tick, ack_input_seq, &empty_base, false)
 }

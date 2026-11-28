@@ -2,6 +2,7 @@
 
 fm #"github.com/xulang-org/nexus/foundation/math"
 #errors
+#math
 
 pub const MSG_INPUT_BATCH = 1
 pub const MSG_SNAPSHOT = 2
@@ -225,20 +226,25 @@ pub fn (s $&ServerSession) build_outbound_for_peer(
     $out := ch0.poll_retransmits(now_ms) >>>
 
     ack_seq := s.peers[pidx].last_input_seq
+    use_baseline := s.peers[pidx].has_baseline && (tick - s.peers[pidx].baseline.tick < 24)
     im := $&s.peers[pidx].interest
-    snap := im.filter_snapshot(&s.entities, peer_id, observer_pos, tick, ack_seq)
+    snap := im.filter_snapshot_with_relevance(
+        &s.entities, peer_id, observer_pos, tick, ack_seq, &s.peers[pidx].baseline, use_baseline
+    )
 
-    // Store snapshot in fixed-size 32-entry ring buffer without per-tick re-cloning.
+    delta := encode_snapshot_delta_bounded(&snap, &s.peers[pidx].baseline, use_baseline, &s.bounds, 1340) >>>
+    effective := decode_snapshot_delta(&delta, &s.peers[pidx].baseline, &s.bounds) >>>
+
+    // Store the exact wire-effective (quantized + budget-emitted) snapshot so server and client baselines stay bit-identical.
     p := $&s.peers[pidx]
     if p.sent_history.len < 32 {
-        p.sent_history.push(clone_snapshot(&snap))
+        p.sent_history.push(clone_snapshot(&effective))
     } else {
         pos := p.sent_history_pos % 32
-        p.sent_history[pos] = clone_snapshot(&snap)
+        p.sent_history[pos] = clone_snapshot(&effective)
         p.sent_history_pos = (pos + 1) % 32
     }
 
-    delta := encode_snapshot_delta(&snap, &s.peers[pidx].baseline, s.peers[pidx].has_baseline, &s.bounds) >>>
     $bw := new_bit_writer()
     bw.write_u8(MSG_SNAPSHOT) >>>
     bw.write_bytes(&delta) >>>
@@ -263,6 +269,12 @@ pub fn (s &ServerSession) peer_stats(peer_id int) ChannelStats {
     << s.peers[pidx].channel.stats()
 }
 
+pub fn (s &ServerSession) peer_interest_record_count(peer_id int) int {
+    pidx := s.find_peer_idx(peer_id)
+    if pidx < 0 { >> errors.new("nexus net: unknown peer_id") }
+    << s.peers[pidx].interest.record_count()
+}
+
 // --- Client Session ---
 struct RemoteInterpEntry {
     net_id int
@@ -277,9 +289,16 @@ pub struct ClientSession {
     predictor ClientPredictor
     has_baseline bool
     baseline WorldSnapshot
+    pinned_base_tick int
     baseline_history []WorldSnapshot
     baseline_history_pos int
     last_snap_time_s f64
+    has_tick_clock bool
+    fixed_tick_dt bool
+    first_clock_tick int
+    first_clock_time_s f64
+    est_tick_dt_s f64
+    clock_offset_s f64
     interp_delay_s f64
     max_extrap_s f64
     remotes []RemoteInterpEntry
@@ -302,15 +321,31 @@ pub fn new_client_session(
         predictor: new_client_predictor(initial),
         has_baseline: false,
         baseline: new_world_snapshot(0, 0),
+        pinned_base_tick: 0,
         baseline_history: []WorldSnapshot{},
         baseline_history_pos: 0,
         last_snap_time_s: 0.0,
+        has_tick_clock: false,
+        fixed_tick_dt: false,
+        first_clock_tick: 0,
+        first_clock_time_s: 0.0,
+        est_tick_dt_s: 0.0,
+        clock_offset_s: 0.0,
         interp_delay_s: interp_delay_s,
         max_extrap_s: max_extrap_s,
         remotes: []RemoteInterpEntry{},
         recent_inputs: []PlayerInputCmd{},
         rpcs: []NetRpcEvent{}
     }
+}
+
+pub fn (cs $&ClientSession) set_server_tick_dt(dt_s f64) int {
+    if !fm.finite(dt_s) || dt_s <= 0.0 || dt_s > 1.0 {
+        >> errors.new("nexus net: invalid server tick dt")
+    }
+    cs.est_tick_dt_s = dt_s
+    cs.fixed_tick_dt = true
+    << 0
 }
 
 fn (cs &ClientSession) find_baseline_by_tick(tick int) int {
@@ -329,16 +364,20 @@ fn (cs $&ClientSession) push_baseline(snap &WorldSnapshot) {
     if cs.baseline_history.len < 32 {
         cs.baseline_history.push(clone_snapshot(snap))
     } else {
-        pos := cs.baseline_history_pos % 32
+        $pos := cs.baseline_history_pos % 32
+        if cs.pinned_base_tick > 0 && cs.baseline_history[pos].tick == cs.pinned_base_tick && snap.tick != cs.pinned_base_tick {
+            pos = (pos + 1) % 32
+        }
         cs.baseline_history[pos] = clone_snapshot(snap)
         cs.baseline_history_pos = (pos + 1) % 32
     }
 }
 
 pub fn (cs $&ClientSession) step_local_input(cmd PlayerInputCmd, now_ms f64) []u8 {
+    qcmd := quantize_player_input(&cmd)
     pred := $&cs.predictor
-    _ := pred.record_and_predict(cmd)
-    cs.recent_inputs.push(cmd)
+    _ := pred.record_and_predict(qcmd)
+    cs.recent_inputs.push(qcmd)
     if cs.recent_inputs.len > 4 {
         $trimmed := []PlayerInputCmd{}
         start_r := cs.recent_inputs.len - 4
@@ -352,6 +391,58 @@ pub fn (cs $&ClientSession) step_local_input(cmd PlayerInputCmd, now_ms f64) []u
     payload := encode_input_batch_payload(ack_tick, &cs.recent_inputs) >>>
     ch := $&cs.channel
     << ch.send(CHANNEL_UNRELIABLE, PKT_DATA, &payload, now_ms) >>>
+}
+
+pub fn (cs $&ClientSession) send_snapshot_ack(now_ms f64) []u8 {
+    $ack_tick := 0
+    if cs.has_baseline { ack_tick = cs.baseline.tick }
+    empty_inputs := []PlayerInputCmd{}
+    payload := encode_input_batch_payload(ack_tick, &empty_inputs) >>>
+    ch := $&cs.channel
+    << ch.send(CHANNEL_UNRELIABLE, PKT_DATA, &payload, now_ms) >>>
+}
+
+fn (cs $&ClientSession) smooth_sample_time_s(tick int, client_time_s f64) f64 {
+    if !cs.has_tick_clock {
+        cs.has_tick_clock = true
+        cs.first_clock_tick = tick
+        cs.first_clock_time_s = client_time_s
+        if cs.fixed_tick_dt {
+            cs.clock_offset_s = client_time_s - f64(tick) * cs.est_tick_dt_s
+        }
+        << client_time_s
+    }
+    dt_ticks := tick - cs.first_clock_tick
+    if dt_ticks <= 0 {
+        << cs.last_snap_time_s + 0.0001
+    }
+    if !cs.fixed_tick_dt {
+        // Refine average tick interval over early snapshots, then filter jitter offset.
+        if dt_ticks <= 8 || cs.est_tick_dt_s <= 0.0 {
+            span_obs := client_time_s - cs.first_clock_time_s
+            if span_obs > 1e-6 {
+                cs.est_tick_dt_s = span_obs / f64(dt_ticks)
+                cs.clock_offset_s = cs.first_clock_time_s - f64(cs.first_clock_tick) * cs.est_tick_dt_s
+            }
+            $t_early := f64(tick) * cs.est_tick_dt_s + cs.clock_offset_s
+            if t_early <= cs.last_snap_time_s {
+                t_early = cs.last_snap_time_s + 0.0001
+            }
+            << t_early
+        }
+    }
+    pred_t := f64(tick) * cs.est_tick_dt_s + cs.clock_offset_s
+    err_t := client_time_s - pred_t
+    if math.abs(err_t) > 0.25 {
+        cs.clock_offset_s = client_time_s - f64(tick) * cs.est_tick_dt_s
+    } else {
+        cs.clock_offset_s += err_t * 0.08
+    }
+    $out_t := f64(tick) * cs.est_tick_dt_s + cs.clock_offset_s
+    if out_t <= cs.last_snap_time_s {
+        out_t = cs.last_snap_time_s + 0.0001
+    }
+    << out_t
 }
 
 fn (cs $&ClientSession) push_remote_state(ent &NetEntityState, tick int, time_s f64) {
@@ -400,11 +491,17 @@ pub fn (cs $&ClientSession) on_packet_from_server(raw &[]u8, now_ms f64, client_
                 }
                 snap = decode_snapshot_delta(&snap_bytes, &cs.baseline_history[bidx], &cs.bounds) >>>
             }
+            if base_tick >= 0 {
+                cs.pinned_base_tick = base_tick
+            } else {
+                cs.pinned_base_tick = snap.tick
+            }
             cs.push_baseline(&snap)
             if !cs.has_baseline || snap.tick > cs.baseline.tick {
+                sample_t := cs.smooth_sample_time_s(snap.tick, client_time_s)
                 cs.baseline = clone_snapshot(&snap)
                 cs.has_baseline = true
-                cs.last_snap_time_s = client_time_s
+                cs.last_snap_time_s = sample_t
                 snaps_applied += 1
 
                 for ei in 0:snap.entities.len {
@@ -419,7 +516,7 @@ pub fn (cs $&ClientSession) on_packet_from_server(raw &[]u8, now_ms f64, client_
                         pred := $&cs.predictor
                         _ := pred.reconcile(auth, snap.ack_input_seq, 2.0)
                     } else {
-                        cs.push_remote_state(e, snap.tick, client_time_s)
+                        cs.push_remote_state(e, snap.tick, sample_t)
                     }
                 }
 

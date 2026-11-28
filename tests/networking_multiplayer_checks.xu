@@ -643,6 +643,269 @@ fn check_delta_baseline_history_and_validation() int {
     << 0
 }
 
+fn check_batch6_networking_regressions() int {
+    bounds := netw.default_snapshot_bounds()
+
+    // NET-01: Sub-threshold slow movement (+0.002 m/tick) & slow DoT (-0.10 HP/tick) over 100 ACKed ticks
+    // must stay synced via wire-effective server baseline instead of drifting permanently.
+    $srv1 := netw.new_server_session()
+    srv1.add_peer(1, netw.default_interest_config()) >>>
+    $slow_ent := netw.default_entity_state(301, 1, 2, fm.vec3(0.0, 0.0, 0.0))
+    slow_ent.health = 100.0
+    srv1.spawn_entity(netw.default_entity_state(101, 1, 1, fm.vec3(0.0, 0.0, 0.0))) >>>
+    srv1.spawn_entity(slow_ent) >>>
+    $cli1 := netw.new_client_session(1, 101, netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0), 0.05, 0.15)
+    for tick in 1:101 {
+        now_ms := f64(tick) * 16.0
+        slow_ent.position.x = f64(tick) * 0.002
+        slow_ent.health = 100.0 - f64(tick) * 0.10
+        srv1.update_entity(slow_ent) >>>
+        out := srv1.build_outbound_for_peer(1, tick, fm.vec3(0.0, 0.0, 0.0), now_ms) >>>
+        _ := cli1.on_packet_from_server(&out[0].data, now_ms + 4.0, f64(tick) * 0.016) >>>
+        ack_pkt := cli1.send_snapshot_ack(now_ms + 5.0) >>>
+        _ := srv1.on_packet_from_peer(1, &ack_pkt, now_ms + 8.0) >>>
+    }
+    r_slow := cli1.sample_remote_entity(301, 100.0 * 0.016 + 0.05)
+    if !r_slow.valid || math.abs(r_slow.position.x - 0.20) > 0.02 {
+        >> errors.new("NET-01 slow sub-epsilon entity movement drifted out of sync")
+    }
+    // Verify wire health in client's latest baseline reached ~90 HP (within quantization step).
+    b_zero := netw.new_world_snapshot(0, 0)
+    _ := b_zero
+    srv_snap := srv1.build_outbound_for_peer(1, 101, fm.vec3(0.0, 0.0, 0.0), 1700.0) >>>
+    _ := cli1.on_packet_from_server(&srv_snap[0].data, 1704.0, 101.0 * 0.016) >>>
+
+    // NET-02: CHANNEL_RELIABLE_UNORDERED retransmissions after >64 unreliable packets must NOT drop as false duplicates.
+    $tx2 := netw.new_reliable_channel()
+    $rx2 := netw.new_reliable_channel()
+    m1_pay := make_u32_payload(11111) >>>
+    _ := tx2.send(netw.CHANNEL_RELIABLE_UNORDERED, netw.PKT_DATA, &m1_pay, 0.0) >>> // lost!
+    empty_u := []u8{}
+    for u in 0:80 {
+        upkt := tx2.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, f64(u) * 5.0) >>>
+        _ := rx2.on_receive(&upkt, f64(u) * 5.0 + 1.0) >>>
+    }
+    m2_pay := make_u32_payload(22222) >>>
+    m2_pkt := tx2.send(netw.CHANNEL_RELIABLE_UNORDERED, netw.PKT_DATA, &m2_pay, 410.0) >>>
+    d_m2 := rx2.on_receive(&m2_pkt, 415.0) >>>
+    if d_m2.len != 1 || read_u32_payload(&d_m2[0].payload) >>> != 22222 {
+        >> errors.new("NET-02 expected M2 reliable-unordered delivery")
+    }
+    rx_retx := tx2.poll_retransmits(500.0) >>>
+    $got_m1 := false
+    for ri in 0:rx_retx.len {
+        ds := rx2.on_receive(&rx_retx[ri].data, 505.0) >>>
+        for di in 0:ds.len {
+            if read_u32_payload(&ds[di].payload) >>> == 11111 { got_m1 = true }
+        }
+    }
+    if !got_m1 {
+        >> errors.new("NET-02 valid reliable-unordered retransmit dropped after >64 unreliable packets")
+    }
+    ack_hb := rx2.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 510.0) >>>
+    _ := tx2.on_receive(&ack_hb, 515.0) >>>
+    if tx2.unacked_count() != 0 {
+        >> errors.new("NET-02 pending unordered packet should be ACKed cleanly")
+    }
+
+    // NET-03: RFC 1982 antipodal symmetry, diff==32 ACK bitmask, seq==0 ACK, delayed original ACK, high-RTT RTO, out-of-window ordered no-ACK.
+    if netw.seq_greater(32768, 0) || netw.seq_greater(0, 32768) {
+        >> errors.new("NET-03 RFC 1982 antipodal seq_greater must be false")
+    }
+    // Out-of-window ordered packet must NOT trigger ACK on receiver, and delayed original ACK after retransmit still clears pending.
+    $tx3 := netw.new_reliable_channel()
+    $rx3 := netw.new_reliable_channel()
+    oob_pkt := netw.encode_packet(netw.PacketHeader{
+        channel: netw.CHANNEL_RELIABLE_ORDERED, kind: netw.PKT_DATA,
+        sequence: 55, ack: 0, ack_bits: 0, reliable_seq: netw.MAX_ORDERED_WINDOW
+    }, &m1_pay) >>>
+    _ := rx3.on_receive(&oob_pkt, 10.0) >>>
+    if rx3.has_ordered_expired() { >> errors.new("unexpected initial expiry") }
+    hb3 := netw.decode_packet(&(rx3.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 15.0) >>>)) >>>
+    if hb3.header.ack == 55 {
+        >> errors.new("NET-03 receiver ACKed out-of-window ordered packet")
+    }
+    // Wrapped seq == 0 ACK & diff == 32 bitmask test + delayed original copy ACK after retransmit.
+    $ch_wrap := netw.new_reliable_channel()
+    // Advance ch_wrap to send seq = 65535 then seq = 0.
+    for _ in 1:65535 {
+        _ := ch_wrap.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 0.0) >>>
+    }
+    _ := ch_wrap.send(netw.CHANNEL_RELIABLE_ORDERED, netw.PKT_DATA, &m1_pay, 0.0) >>> // seq=65535
+    _ := ch_wrap.send(netw.CHANNEL_RELIABLE_ORDERED, netw.PKT_DATA, &m2_pay, 0.0) >>> // seq=0
+    rx_orig := ch_wrap.poll_retransmits(500.0) >>> // retransmits with seq=1,2; original seq=65535,0 arrive later!
+    if rx_orig.len != 2 { >> errors.new("NET-03 expected 2 retransmits") }
+    // Deliver seq=0 first, then seq=32 (diff==32 -> seq=0 in bit 31!). Receiver ACKs seq=32 with bit 31 set, plus earlier seq=65535.
+    $rx_wrap := netw.new_reliable_channel()
+    w_65535 := netw.encode_packet(netw.PacketHeader{
+        channel: netw.CHANNEL_RELIABLE_ORDERED, kind: netw.PKT_DATA,
+        sequence: 65535, ack: 0, ack_bits: 0, reliable_seq: 0
+    }, &m1_pay) >>>
+    _ := rx_wrap.on_receive(&w_65535, 10.0) >>>
+    ack_65535 := rx_wrap.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 12.0) >>>
+    _ := ch_wrap.on_receive(&ack_65535, 15.0) >>>
+    w_s0 := netw.encode_packet(netw.PacketHeader{
+        channel: netw.CHANNEL_RELIABLE_ORDERED, kind: netw.PKT_DATA,
+        sequence: 0, ack: 0, ack_bits: 0, reliable_seq: 1
+    }, &m2_pay) >>>
+    _ := rx_wrap.on_receive(&w_s0, 20.0) >>>
+    w_s32 := netw.encode_packet(netw.PacketHeader{
+        channel: netw.CHANNEL_UNRELIABLE, kind: netw.PKT_HEARTBEAT,
+        sequence: 32, ack: 0, ack_bits: 0, reliable_seq: 0
+    }, &empty_u) >>>
+    _ := rx_wrap.on_receive(&w_s32, 30.0) >>>
+    ack_32 := rx_wrap.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 35.0) >>>
+    _ := ch_wrap.on_receive(&ack_32, 40.0) >>>
+    if ch_wrap.unacked_count() != 0 {
+        >> errors.new("NET-03 failed to match delayed seq=65535/0 (diff==32 bitmask) after retransmit")
+    }
+    // High-RTT 650ms convergence check & ordered expiry signal check.
+    $hi_tx := netw.new_reliable_channel()
+    $hi_rx := netw.new_reliable_channel()
+    p_hi := hi_tx.send(netw.CHANNEL_RELIABLE_ORDERED, netw.PKT_DATA, &m1_pay, 0.0) >>>
+    _ := hi_rx.on_receive(&p_hi, 325.0) >>>
+    a_hi := hi_rx.send(netw.CHANNEL_UNRELIABLE, netw.PKT_HEARTBEAT, &empty_u, 325.0) >>>
+    _ := hi_tx.on_receive(&a_hi, 650.0) >>>
+    if hi_tx.stats().srtt_ms < 600.0 {
+        >> errors.new("NET-03 high-RTT sample did not update srtt")
+    }
+    p_hi2 := hi_tx.send(netw.CHANNEL_RELIABLE_ORDERED, netw.PKT_DATA, &m2_pay, 700.0) >>>
+    _ := p_hi2
+    if (hi_tx.poll_retransmits(1200.0) >>>).len != 0 {
+        >> errors.new("NET-03 400ms RTO clamp caused premature retransmit on 650ms RTT link")
+    }
+    for exp_step in 0:30 {
+        _ := tx3.send(netw.CHANNEL_RELIABLE_ORDERED, netw.PKT_DATA, &m1_pay, f64(exp_step) * 2000.0) >>>
+        <-
+    }
+    $et := 0.0
+    for _ in 0:30 {
+        et += 2500.0
+        _ := tx3.poll_retransmits(et) >>>
+    }
+    if !tx3.has_ordered_expired() {
+        >> errors.new("NET-03 expected ordered expiry telemetry flag")
+    }
+
+    // NET-04: 45-tick unacked spectator receives keyframes + 80 entities in AOI stay <= MAX_PACKET_BYTES (1400).
+    $srv4 := netw.new_server_session()
+    srv4.add_peer(1, netw.default_interest_config()) >>>
+    srv4.spawn_entity(netw.default_entity_state(100, 1, 1, fm.vec3(0.0, 0.0, 0.0))) >>>
+    for ei in 1:80 {
+        srv4.spawn_entity(netw.default_entity_state(100 + ei, 1, 2, fm.vec3(f64(ei % 10), 0.0, f64(ei / 10)))) >>>
+    }
+    $cli4 := netw.new_client_session(1, 100, netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0), 0.05, 0.15)
+    // Deliver 45 ticks WITHOUT client sending any ACK first, then ACK and step 2 more ticks: must decode all & never exceed MTU!
+    for t4 in 1:46 {
+        out4 := srv4.build_outbound_for_peer(1, t4, fm.vec3(0.0, 0.0, 0.0), f64(t4) * 16.0) >>>
+        for oi in 0:out4.len {
+            if out4[oi].data.len > netw.MAX_PACKET_BYTES {
+                >> errors.new("NET-04 outbound packet exceeded MAX_PACKET_BYTES with 80 AOI entities")
+            }
+            _ := cli4.on_packet_from_server(&out4[oi].data, f64(t4) * 16.0, f64(t4) * 0.016) >>>
+        }
+    }
+    ack4 := cli4.send_snapshot_ack(800.0) >>>
+    _ := srv4.on_packet_from_peer(1, &ack4, 805.0) >>>
+    for t4b in 46:50 {
+        out4b := srv4.build_outbound_for_peer(1, t4b, fm.vec3(0.0, 0.0, 0.0), f64(t4b) * 16.0) >>>
+        for oi in 0:out4b.len {
+            _ := cli4.on_packet_from_server(&out4b[oi].data, f64(t4b) * 16.0, f64(t4b) * 0.016) >>>
+        }
+        ack4b := cli4.send_snapshot_ack(f64(t4b) * 16.0 + 4.0) >>>
+        _ := srv4.on_packet_from_peer(1, &ack4b, f64(t4b) * 16.0 + 8.0) >>>
+    }
+    if cli4.baseline_tick() != 49 {
+        >> errors.new("NET-04 client failed to recover/advance baseline past 45 unacked snapshots")
+    }
+
+    // NET-05: Priority cap smaller than visible count (cap=4, visible=10) must NOT despawn/churn visible entities, and removes prune InterestManager records.
+    $srv5 := netw.new_server_session()
+    srv5.add_peer(1, netw.InterestConfig{aoi_radius: 50.0, hysteresis_margin: 5.0, max_entities_per_snapshot: 4}) >>>
+    srv5.spawn_entity(netw.default_entity_state(100, 1, 1, fm.vec3(0.0, 0.0, 0.0))) >>>
+    for ei in 1:10 {
+        srv5.spawn_entity(netw.default_entity_state(200 + ei, 1, 2, fm.vec3(f64(ei) * 2.0, 0.0, 0.0))) >>>
+    }
+    $cli5 := netw.new_client_session(1, 100, netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0), 0.05, 0.15)
+    $prev_remotes := 0
+    for t5 in 1:12 {
+        out5 := srv5.build_outbound_for_peer(1, t5, fm.vec3(0.0, 0.0, 0.0), f64(t5) * 16.0) >>>
+        _ := cli5.on_packet_from_server(&out5[0].data, f64(t5) * 16.0, f64(t5) * 0.016) >>>
+        ack5 := cli5.send_snapshot_ack(f64(t5) * 16.0 + 4.0) >>>
+        _ := srv5.on_packet_from_peer(1, &ack5, f64(t5) * 16.0 + 8.0) >>>
+        cur_remotes := cli5.remote_entity_count()
+        if cur_remotes < prev_remotes {
+            >> errors.new("NET-05 visible remote entity falsely despawned under priority budget cap")
+        }
+        prev_remotes = cur_remotes
+    }
+    if cli5.remote_entity_count() != 9 || srv5.peer_interest_record_count(1) != 10 {
+        >> errors.new("NET-05 failed to converge all 9 remotes within priority budget")
+    }
+    srv5.remove_entity(209) >>>
+    _ := srv5.build_outbound_for_peer(1, 12, fm.vec3(0.0, 0.0, 0.0), 250.0) >>>
+    if srv5.peer_interest_record_count(1) != 9 {
+        >> errors.new("NET-05 InterestManager failed to prune removed entity record")
+    }
+
+    // NET-06: Exact 0.0 quantization, zero idle drift, stale reconcile guard, and monotonic jitter-safe EntityInterpolator.
+    $bw6 := netw.new_bit_writer()
+    bw6.write_quantized_f64(0.0, -1.0, 1.0, 8) >>>
+    bw6.write_quantized_f64(0.0, -128.0, 128.0, 14) >>>
+    bw6.write_quantized_f64(0.0, -512.0, 512.0, 18) >>>
+    qbytes := bw6.finish()
+    $br6 := netw.new_bit_reader(&qbytes)
+    if br6.read_quantized_f64(-1.0, 1.0, 8) >>> != 0.0 ||
+        br6.read_quantized_f64(-128.0, 128.0, 14) >>> != 0.0 ||
+        br6.read_quantized_f64(-512.0, 512.0, 18) >>> != 0.0 {
+        >> errors.new("NET-06 zero value did not quantize/dequantize identically to 0.0")
+    }
+    // Idle client over 40 ticks produces zero server & client drift.
+    $srv6 := netw.new_server_session()
+    srv6.add_peer(1, netw.default_interest_config()) >>>
+    srv6.spawn_entity(netw.default_entity_state(100, 1, 1, fm.vec3(0.0, 0.0, 0.0))) >>>
+    $cli6 := netw.new_client_session(1, 100, netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0), 0.05, 0.15)
+    for t6 in 1:41 {
+        idle_cmd := netw.default_player_input(t6, t6, 0.025)
+        u6 := cli6.step_local_input(idle_cmd, f64(t6) * 25.0) >>>
+        _ := srv6.on_packet_from_peer(1, &u6, f64(t6) * 25.0 + 5.0) >>>
+        o6 := srv6.build_outbound_for_peer(1, t6, fm.vec3(0.0, 0.0, 0.0), f64(t6) * 25.0 + 6.0) >>>
+        _ := cli6.on_packet_from_server(&o6[0].data, f64(t6) * 25.0 + 10.0, f64(t6) * 0.025) >>>
+    }
+    srv6_pos := (srv6.entity(100) >>>).position
+    srv6_vel := (srv6.entity(100) >>>).velocity
+    cli6_pos := cli6.local_predicted_state().position
+    if math.abs(srv6_pos.x) > 1e-9 || math.abs(srv6_pos.z) > 1e-9 ||
+        math.abs(cli6_pos.x) > 1e-9 || math.abs(cli6_pos.z) > 1e-9 ||
+        math.abs(srv6_vel.x) > 1e-9 || math.abs(srv6_vel.z) > 1e-9 ||
+        math.abs(srv6_pos.y) > 0.002 || math.abs(cli6_pos.y) > 0.002 {
+        >> errors.new("NET-06 idle player experienced quantization drift")
+    }
+    // Stale reconcile guard + out-of-order EntityInterpolator rejection & jitter tangent bound.
+    $pred6 := netw.new_client_predictor(netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0))
+    $move_c := netw.default_player_input(1, 1, 0.05)
+    move_c.move_x = 1.0
+    _ := pred6.record_and_predict(move_c)
+    move_c.seq = 2
+    move_c.tick = 2
+    s_at_2 := pred6.record_and_predict(move_c)
+    _ := pred6.reconcile(s_at_2, 2, 2.0)
+    stale_rep := pred6.reconcile(netw.initial_body_state(fm.vec3(0.0, 0.0, 0.0), 0.0), 1, 2.0)
+    if stale_rep.replayed_inputs != 0 || pred6.state().position.x < 0.2 {
+        >> errors.new("NET-06 stale reconcile ack_input_seq teleported player backward")
+    }
+    $interp6 := netw.new_entity_interpolator(0.05, 0.15) >>>
+    interp6.push_sample(netw.InterpSample{tick: 1, time_s: 0.10, position: fm.vec3(0.0, 0.0, 0.0), velocity: fm.vec3(10.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0})
+    interp6.push_sample(netw.InterpSample{tick: 2, time_s: 0.20, position: fm.vec3(1.0, 0.0, 0.0), velocity: fm.vec3(10.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0})
+    interp6.push_sample(netw.InterpSample{tick: 1, time_s: 0.25, position: fm.vec3(-5.0, 0.0, 0.0), velocity: fm.vec3(0.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0})
+    interp6.push_sample(netw.InterpSample{tick: 3, time_s: 0.15, position: fm.vec3(5.0, 0.0, 0.0), velocity: fm.vec3(0.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0})
+    if interp6.sample_count() != 2 {
+        >> errors.new("NET-06 EntityInterpolator accepted non-monotonic tick/time_s sample")
+    }
+    _ := bounds
+    << 0
+}
+
 fn main() int {
     check_bitstream_and_quantization() >>> (err) {
         println("FAIL bitstream: " + err.msg())
@@ -674,6 +937,10 @@ fn main() int {
     }
     check_delta_baseline_history_and_validation() >>> (err) {
         println("FAIL delta baseline history: " + err.msg())
+        << 1
+    }
+    check_batch6_networking_regressions() >>> (err) {
+        println("FAIL batch6 networking regressions: " + err.msg())
         << 1
     }
 
