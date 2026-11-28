@@ -54,7 +54,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float3 g2 = soft_threshold((d + e + g + h) * 0.25, thresh, knee);
         float3 g3 = soft_threshold((e + f + h + i) * 0.25, thresh, knee);
         float3 g4 = soft_threshold((j + k + l + m) * 0.25, thresh, knee);
-        float w0 = karis_weight(g0), w1 = karis_weight(g1), w2 = karis_weight(g2), w3 = karis_weight(g3), w4 = karis_weight(g4);
+        float w0 = 0.125 * karis_weight(g0), w1 = 0.125 * karis_weight(g1), w2 = 0.125 * karis_weight(g2), w3 = 0.125 * karis_weight(g3), w4 = 0.5 * karis_weight(g4);
         out_rgb = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
     } else {
         out_rgb = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;

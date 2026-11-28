@@ -10,21 +10,26 @@ layout(set=3,binding=0,std140) uniform Lighting2DUniform {
     vec4 tuning;
     vec4 lights[128];
     vec4 occluders[128];
+    uvec4 light_meta[32];
+    uvec4 occluder_meta[128];
 } u;
 layout(location=0) out vec4 color;
 
-bool seg_occluded_2d(vec2 from_p, vec2 to_p, int occ_count, float bias) {
+bool seg_occluded_2d(vec2 from_p, vec2 to_p, int occ_count, float bias, uint light_mask) {
     vec2 delta = to_p - from_p;
     float dist = length(delta);
     if (dist <= bias + 1e-4) return false;
     vec2 dir = delta / dist;
     float max_t = dist - bias;
     for (int i = 0; i < 128 && i < occ_count; ++i) {
+        uvec4 meta = u.occluder_meta[i];
+        if ((meta.x & light_mask) == 0u) continue;
         vec4 seg = u.occluders[i];
         float sx = seg.z - seg.x;
         float sy = seg.w - seg.y;
         float denom = dir.x * sy - dir.y * sx;
         if (abs(denom) <= 1e-7) continue;
+        if (meta.y == 0u && denom > 0.0) continue;
         float qx = seg.x - from_p.x;
         float qy = seg.y - from_p.y;
         float t = (qx * sy - qy * sx) / denom;
@@ -36,12 +41,12 @@ bool seg_occluded_2d(vec2 from_p, vec2 to_p, int occ_count, float bias) {
     return false;
 }
 
-float shadow_factor_2d(vec2 light_pos, vec2 world_pos, float softness, int occ_count, float bias) {
+float shadow_factor_2d(vec2 light_pos, vec2 world_pos, float softness, int occ_count, float bias, uint light_mask) {
     vec2 delta = world_pos - light_pos;
     float dist = length(delta);
     if (dist <= bias + 1e-4) return 1.0;
     if (softness <= 0.0001) {
-        return seg_occluded_2d(light_pos, world_pos, occ_count, bias) ? 0.0 : 1.0;
+        return seg_occluded_2d(light_pos, world_pos, occ_count, bias, light_mask) ? 0.0 : 1.0;
     }
     vec2 perp = vec2(-delta.y / dist, delta.x / dist);
     float vis = 0.0;
@@ -49,7 +54,8 @@ float shadow_factor_2d(vec2 light_pos, vec2 world_pos, float softness, int occ_c
     float weights[9] = float[9](0.0190, 0.0558, 0.1209, 0.1922, 0.2242, 0.1922, 0.1209, 0.0558, 0.0190);
     for (int k = 0; k < 9; ++k) {
         vec2 tap = light_pos + perp * (offsets[k] * softness);
-        if (!seg_occluded_2d(tap, world_pos, occ_count, bias)) vis += weights[k];
+        if (!seg_occluded_2d(light_pos, tap, occ_count, 0.0, light_mask) &&
+            !seg_occluded_2d(tap, world_pos, occ_count, bias, light_mask)) vis += weights[k];
     }
     return vis;
 }
@@ -99,8 +105,11 @@ void main() {
         if (norm_u <= 0.0) atten = 0.0;
 
         if (kind == 1) {
-            vec2 out_dir = dist > 1e-6 ? (-to_light / dist) : vec2(1.0, 0.0);
-            float cos_a = dot(d1.xy, out_dir);
+            float cos_a = 1.0;
+            if (dist > 1e-4) {
+                vec2 out_dir = -to_light / dist;
+                cos_a = dot(d1.xy, out_dir);
+            }
             atten *= smoothstep(d3.x, d2.w, cos_a);
         }
         if (atten <= 0.0) continue;
@@ -111,7 +120,7 @@ void main() {
 
         float vis = 1.0;
         if (d3.y > 0.5) {
-            vis = shadow_factor_2d(d0.xy, world_pos, d3.z, ocount, bias);
+            vis = shadow_factor_2d(d0.xy, world_pos, d3.z, ocount, bias, u.light_meta[i].x);
         }
         float term = ndotl;
         if (spec_strength > 0.0) {

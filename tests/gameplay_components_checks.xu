@@ -36,6 +36,37 @@ fn equip_fails(eq $&gp.EquipmentLoadout, inv $&gp.Inventory, reg &gp.ItemRegistr
     << false
 }
 
+fn apply_status_fails(sm $&gp.StatusManager, spec &gp.StatusSpec, stats $&gp.StatSheet) bool {
+    _ := sm.apply(spec, stats) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn register_ability_fails(ab $&gp.AbilitySet, def gp.AbilityDef) bool {
+    _ := ab.register(def) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn apply_damage_fails(
+    hp $&gp.HealthComponent,
+    team int,
+    st &gp.StatSheet,
+    sm &gp.StatusManager,
+    spec &gp.DamageSpec,
+    rng $&gp.GameplayRng
+) bool {
+    _ := gp.apply_damage(hp, team, st, sm, spec, rng) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
 fn test_stats_and_statuses() int {
     $s := gp.new_stat_sheet()
     s.define("attack", 100.0, 0.0, 500.0) >>>
@@ -121,6 +152,25 @@ fn test_stats_and_statuses() int {
     _ := sm.step(1.0, $&s) >>>
     check(!sm.has_effect("fury") && !sm.has_effect("poison") && !sm.has_tag(gp.TAG_SILENCED), "all statuses should expire cleanly after 2.1s") >>>
     check(near(s.get("attack") >>>, 216.0, 1e-6), "expired fury status must clean its attack modifiers from StatSheet") >>>
+
+    // P0 #19: StatusManager rejects sub-1e-4 / non-finite tick_interval and caps ticks per step at 1024.
+    tiny_dot := gp.StatusSpec{
+        id: "tiny_dot", category: gp.STATUS_CAT_DEBUFF, stack_policy: gp.STACK_REFRESH,
+        max_stacks: 1, duration: 5.0, max_duration: 5.0,
+        tick_interval: 1e-6, tick_damage: 1.0, tick_heal: 0.0,
+        damage_element: gp.DMG_POISON, tags: []string{}, modifiers: []gp.StatModifier{}
+    }
+    check(apply_status_fails($&sm, &tiny_dot, $&s), "tick_interval < 1e-4 must be rejected") >>>
+
+    fast_dot := gp.StatusSpec{
+        id: "fast_dot", category: gp.STATUS_CAT_DEBUFF, stack_policy: gp.STACK_REFRESH,
+        max_stacks: 1, duration: 10.0, max_duration: 10.0,
+        tick_interval: 1e-4, tick_damage: 1.0, tick_heal: 0.0,
+        damage_element: gp.DMG_POISON, tags: []string{}, modifiers: []gp.StatModifier{}
+    }
+    _ := sm.apply(&fast_dot, $&s) >>>
+    capped_ticks := sm.step(1.0, $&s) >>>
+    check(capped_ticks.len == 1024, "StatusManager.step must cap per-step ticks at 1024") >>>
     << 0
 }
 
@@ -214,6 +264,23 @@ fn test_combat_and_abilities() int {
     check(ab.charges("slash") == 2, "both slash charges must recharge sequentially") >>>
     c_reset := ab.try_cast("slash", 50.0, false)
     check(c_reset.started && c_reset.combo_step == 1, "expired combo window must reset combo_step back to 1") >>>
+
+    // P0 #19: Zero-cooldown ability must NOT permanently exhaust charges; NaN floats rejected.
+    ab.step(0.5)
+    ab.register(gp.AbilityDef{id: "jab", cooldown: 0.0, max_charges: 1, cost: 0.0, cast_time: 0.0, gcd: 0.0, combo_steps: 1, combo_window: 0.0}) >>>
+    jab1 := ab.try_cast("jab", 0.0, false)
+    jab2 := ab.try_cast("jab", 0.0, false)
+    check(jab1.started && jab2.started && ab.charges("jab") == 1, "zero-cooldown ability must keep charges available") >>>
+
+    nan_val := 0.0 / 0.0
+    check(register_ability_fails($&ab, gp.AbilityDef{id: "bad_ab", cooldown: nan_val, max_charges: 1, cost: 0.0, cast_time: 0.0, gcd: 0.0, combo_steps: 1, combo_window: 0.0}),
+        "AbilitySet.register must reject NaN cooldown") >>>
+
+    $bad_dmg := gp.default_damage_spec(2, gp.TEAM_PLAYER, 10.0)
+    bad_dmg.attack_id = 999
+    bad_dmg.crit_rate = nan_val
+    check(apply_damage_fails($&hp, gp.TEAM_ENEMY, &st, &sm, &bad_dmg, $&rng),
+        "apply_damage must reject NaN crit_rate") >>>
     << 0
 }
 
@@ -347,6 +414,12 @@ fn test_quests_dialogue_camera_and_world() int {
     }
     // Max focus X = 400 - 80 = 320, max focus Y = 300 - 60 = 240
     check(f_edge.position.x <= 320.01 && f_edge.position.y <= 240.01, "FollowCamera2D bounds clamp exceeded") >>>
+    // P1: Shake offset must also be clamped within bounds!
+    fc.add_trauma(1.0)
+    for _ in 0:5 {
+        f_shk := fc.step(fm.vec2(395.0, 295.0), fm.vec2(0.0, 0.0), 0.016)
+        check(f_shk.position.x <= 320.0001 && f_shk.position.y <= 240.0001, "FollowCamera2D shaken position must stay within bounds") >>>
+    }
 
     $oc := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
     wall := [fm.aabb3(fm.vec3(-4.0, -1.0, 2.5), fm.vec3(4.0, 4.0, 3.5)) >>>]
@@ -358,6 +431,31 @@ fn test_quests_dialogue_camera_and_world() int {
         p_occ = oc.step(fm.vec3(0.0, 0.0, 0.0), &wall, 0.033)
     }
     check(p_occ.occluded && p_occ.arm_distance < 2.6, "wall behind anchor must pull OrbitCamera3D spring arm inward") >>>
+    // P1: Shaken eye must remain clamped in front of occluder wall, and roll must tilt up vector.
+    oc.add_trauma(1.0)
+    $saw_tilted_up := false
+    for _ in 0:6 {
+        p_wall_shk := oc.step(fm.vec3(0.0, 0.0, 0.0), &wall, 0.016)
+        check(p_wall_shk.eye.z <= 2.2801, "OrbitCamera3D shaken eye must not penetrate occluder wall") >>>
+        if math.abs(p_wall_shk.up.x) > 1e-4 { saw_tilted_up = true }
+    }
+    check(saw_tilted_up, "OrbitCamera3D shake roll_rad must rotate up vector") >>>
+
+    // P1: Framerate-independent spring-arm pull-in (no 0.008s dt snap), yaw wrap [-pi, pi], pitch clamp [-1.55, 1.55], finite guards.
+    $oc_60 := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
+    $oc_240 := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
+    $p60 := oc_60.step(fm.vec3(0.0, 0.0, 0.0), &wall, 1.0 / 60.0)
+    $p240 := p60
+    for _ in 0:4 {
+        p240 = oc_240.step(fm.vec3(0.0, 0.0, 0.0), &wall, 1.0 / 240.0)
+    }
+    check(near(p60.arm_distance, p240.arm_distance, 1e-4), "OrbitCamera3D pull-in must be framerate-independent") >>>
+    oc_60.add_input(10.0, 5.0)
+    check(oc_60.yaw >= -3.141593 && oc_60.yaw <= 3.141593 && oc_60.pitch <= 1.55, "OrbitCamera3D yaw wrap / pitch clamp failed") >>>
+    oc_60.add_input(0.0 / 0.0, 0.0 / 0.0)
+    p_nan := oc_60.step(fm.vec3(0.0 / 0.0, 0.0, 0.0), &empty_b, 0.0 / 0.0)
+    check(p_nan.eye.is_finite() && p_nan.up.is_finite(), "OrbitCamera3D must guard non-finite inputs") >>>
+
     oc.add_trauma(0.9)
     p_shaken := oc.step(fm.vec3(0.0, 0.0, 0.0), &empty_b, 0.016)
     check(p_shaken.eye.sub(fm.vec3(p_clear.eye.x, p_clear.eye.y, p_shaken.eye.z)).length() > 0.001 || oc.shake_trauma() > 0.7,

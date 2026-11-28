@@ -9,6 +9,13 @@ fn commit_rejected(mixer $&mix.Mixer, block &mix.MixBlock) bool { mixer.commit(b
     << false }
 fn play_rejected(mixer $&mix.Mixer, clip int, volume f64) bool { mixer.play(clip, 0, volume, 0.0, false) >>> (err) { << true }
     << false }
+fn binaural_rejected(mixer $&mix.Mixer, voice int, itd int) bool {
+    mixer.set_binaural(voice, itd, 1.0, 1.0, 18000.0, 18000.0) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
 fn run() int {
     $mixer := mix.new_mixer(48000, 4) >>>
     source := make_clip(24000, 1, [0, 10000, 20000, 30000]) >>>
@@ -65,6 +72,78 @@ fn run() int {
         assert(old != fresh && !mixer.is_voice(old))
         mixer.stop(fresh) >>>
     }
+    // Regression: DSP render() matches prepare()+commit(), and DSP mutation invalidates prepared receipt.
+    $m_ren := mix.new_mixer(48000, 4) >>>
+    $m_prep := mix.new_mixer(48000, 4) >>>
+    dsp_clip_a := make_clip(48000, 1, [16000, -16000, 16000, -16000, 16000, -16000, 16000, -16000]) >>>
+    dsp_clip_b := make_clip(48000, 1, [16000, -16000, 16000, -16000, 16000, -16000, 16000, -16000]) >>>
+    c_ren := m_ren.add_clip(dsp_clip_a) >>>
+    c_prep := m_prep.add_clip(dsp_clip_b) >>>
+    m_ren.enable_bus_lowpass(0, 1500.0, 0.707) >>>
+    m_prep.enable_bus_lowpass(0, 1500.0, 0.707) >>>
+    m_ren.enable_bus_delay(0, 0.01, 0.4, 0.5) >>>
+    m_prep.enable_bus_delay(0, 0.01, 0.4, 0.5) >>>
+    _ := m_ren.play(c_ren, 0, 1.0, 0.0, false) >>>
+    _ := m_prep.play(c_prep, 0, 1.0, 0.0, false) >>>
+    out_ren := m_ren.render(16) >>>
+    blk_prep := m_prep.prepare(16) >>>
+    m_prep.commit(&blk_prep) >>>
+    assert(out_ren.len == blk_prep.samples.len)
+    for k in 0:out_ren.len { assert(out_ren[k] == blk_prep.samples[k]) }
+    blk_stale := m_prep.prepare(8) >>>
+    m_prep.disable_bus_delay(0) >>>
+    assert(commit_rejected($&m_prep, &blk_stale))
+
+    // Regression: active delay+reverb+biquad+limiter begin_pump_block + rollback_pump_block is bit-identical to untouched mixer, and commit advances cleanly.
+    $m_untouched := mix.new_mixer(48000, 4) >>>
+    $m_rollback := mix.new_mixer(48000, 4) >>>
+    $pump_samples := []int{}
+    $pump_samples_b := []int{}
+    for i in 0:512 {
+        $v := 12000
+        if (i / 16) % 2 == 1 { v = -12000 }
+        pump_samples.push(v)
+        pump_samples_b.push(v)
+    }
+    p_clip_a := make_clip(48000, 1, pump_samples) >>>
+    p_clip_b := make_clip(48000, 1, pump_samples_b) >>>
+    ca := m_untouched.add_clip(p_clip_a) >>>
+    cb := m_rollback.add_clip(p_clip_b) >>>
+    m_untouched.enable_bus_lowpass(0, 2200.0, 0.707) >>>
+    m_rollback.enable_bus_lowpass(0, 2200.0, 0.707) >>>
+    m_untouched.enable_bus_delay(0, 0.005, 0.5, 0.55) >>>
+    m_rollback.enable_bus_delay(0, 0.005, 0.5, 0.55) >>>
+    m_untouched.enable_bus_reverb(0, 0.80, 0.30, 0.50) >>>
+    m_rollback.enable_bus_reverb(0, 0.80, 0.30, 0.50) >>>
+    m_untouched.enable_bus_limiter(0, -6.0, -0.5, 40.0) >>>
+    m_rollback.enable_bus_limiter(0, -6.0, -0.5, 40.0) >>>
+    va := m_untouched.play(ca, 0, 1.0, 0.0, false) >>>
+    vb := m_rollback.play(cb, 0, 1.0, 0.0, false) >>>
+    // Warm up delay/reverb ring buffers & commit first block.
+    warm_ref := m_untouched.render(128) >>>
+    warm_pb := m_rollback.begin_pump_block(128) >>>
+    m_rollback.commit_pump_block() >>>
+    assert(warm_ref.len == warm_pb.samples.len)
+    for k in 0:warm_ref.len { assert(warm_ref[k] == warm_pb.samples[k]) }
+    assert((m_untouched.position_frames(va) >>>) == (m_rollback.position_frames(vb) >>>))
+    // Failed submission triggers rollback_pump_block -> restores exact bit-identical state.
+    _ := m_rollback.begin_pump_block(300) >>>
+    m_rollback.rollback_pump_block() >>>
+    assert((m_untouched.position_frames(va) >>>) == (m_rollback.position_frames(vb) >>>))
+    for blk in 0:6 {
+        s_ref := m_untouched.render(128) >>>
+        s_pb := m_rollback.begin_pump_block(128) >>>
+        m_rollback.commit_pump_block() >>>
+        assert(s_ref.len == s_pb.samples.len)
+        for k in 0:s_ref.len { assert(s_ref[k] == s_pb.samples[k]) }
+    }
+    // P1: Binaural ITD range expanded up to +-160 frames for 192kHz support and rejects +-161.
+    $m_itd := mix.new_mixer(192000, 4) >>>
+    c_itd := m_itd.add_clip(make_clip(192000, 1, [10000, 10000, 10000, 10000]) >>>) >>>
+    v_itd := m_itd.play(c_itd, 0, 1.0, 0.0, true) >>>
+    m_itd.set_binaural(v_itd, 154, 1.0, 1.0, 18000.0, 18000.0) >>>
+    assert(binaural_rejected($&m_itd, v_itd, 161) && binaural_rejected($&m_itd, v_itd, -161))
+
     println("PASS: pure Xu stereo mixer, linear resampling, hierarchical gain/pan, clipping, looping, pause/mute, stale receipts and 100 voice reuse cycles")
     << 0
 }

@@ -114,18 +114,29 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         return;
     }
 
-    if (hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && any_near_straddle == 0u) {
-        float3 axis_w = normalize(mul(inst.normals, float4(m.cone.xyz, 0.0)).xyz);
-        if (isfinite(axis_w.x) && isfinite(axis_w.y) && isfinite(axis_w.z)) {
-            float3 view_vec = center_w - eye_info.xyz;
-            float dist = length(view_vec);
-            if (dist > radius_w + 1e-4) {
-                float3 vdir = view_vec / dist;
-                if (dot(vdir, axis_w) >= m.cone.w + radius_w / dist) {
-                    commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
-                    commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
-                    results[gid] = 3u;
-                    return;
+    if (hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
+        float cutoff = m.cone.w;
+        float kappa = inst.scale_info.z;
+        bool allow_cone = true;
+        if (kappa > 1.001) {
+            float s2 = cutoff * cutoff;
+            float ks = kappa * cutoff;
+            cutoff = ks / sqrt(max(1.0 - s2, 0.0) + ks * ks);
+            if (cutoff >= 0.999) allow_cone = false;
+        }
+        if (allow_cone) {
+            float3 axis_w = normalize(mul(inst.normals, float4(m.cone.xyz, 0.0)).xyz);
+            if (isfinite(axis_w.x) && isfinite(axis_w.y) && isfinite(axis_w.z)) {
+                float3 view_vec = center_w - eye_info.xyz;
+                float dist = length(view_vec);
+                if (dist > radius_w + 1e-4) {
+                    float3 vdir = view_vec / dist;
+                    if (dot(vdir, axis_w) >= cutoff + radius_w / dist) {
+                        commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
+                        commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
+                        results[gid] = 3u;
+                        return;
+                    }
                 }
             }
         }

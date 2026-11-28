@@ -44,6 +44,7 @@ pub struct XpbdWorld3D {
     aero_triangles []XpbdAeroTriangle
     wind_velocity fm.Vec3
     air_density f64
+    sap_state SapBroadphaseState
 }
 
 pub fn new_xpbd_world_3d(
@@ -105,7 +106,8 @@ pub fn new_xpbd_world_3d(
         bend_constraints: []XpbdDihedralBendConstraint{},
         aero_triangles: []XpbdAeroTriangle{},
         wind_velocity: zero(),
-        air_density: 1.225
+        air_density: 1.225,
+        sap_state: new_sap_state()
     }
 }
 
@@ -289,8 +291,27 @@ fn apply_contact_friction(world $&XpbdWorld3D, id int, n fm.Vec3, pen f64, mu f6
     vt := delta.sub(n.scaled(vn))
     tlen := vt.length()
     if tlen > 1e-12 && mu > 0.0 {
-        damp := clamp_f(mu * pen / tlen, 0.0, 0.9)
+        damp := clamp_f(mu * pen / tlen, 0.0, 1.0)
         world.positions[id] = world.positions[id].sub(vt.scaled(damp))
+    }
+}
+
+fn apply_pair_friction(world $&XpbdWorld3D, a int, b int, n fm.Vec3, pen f64, mu f64) {
+    wa := world.inv_mass[a]
+    wb := world.inv_mass[b]
+    wsum := wa + wb
+    if wsum <= 0.0 || pen <= 0.0 || mu <= 0.0 { << }
+    da := world.positions[a].sub(world.prev_positions[a])
+    db := world.positions[b].sub(world.prev_positions[b])
+    rel_delta := da.sub(db)
+    vn := rel_delta.dot(n)
+    vt := rel_delta.sub(n.scaled(vn))
+    tlen := vt.length()
+    if tlen > 1e-12 {
+        damp := clamp_f(mu * pen / tlen, 0.0, 1.0)
+        corr := vt.scaled(damp / wsum)
+        if wa > 0.0 { world.positions[a] = world.positions[a].sub(corr.scaled(wa)) }
+        if wb > 0.0 { world.positions[b] = world.positions[b].add(corr.scaled(wb)) }
     }
 }
 
@@ -374,19 +395,18 @@ fn solve_static_box_contact(world $&XpbdWorld3D, id int, box fm.Aabb3) {
     apply_contact_friction(world, id, n, pen, world.frictions[id])
 }
 
+fn support_radius_along(world &XpbdWorld3D, id int, n fm.Vec3) f64 {
+    if !world.is_box[id] { << world.radii[id] }
+    h := world.half_extents[id]
+    << math.abs(n.x) * h.x + math.abs(n.y) * h.y + math.abs(n.z) * h.z
+}
+
 fn solve_static_triangle_contact(world $&XpbdWorld3D, id int, tri StaticTriangle3D) {
     if world.inv_mass[id] <= 0.0 { << }
     p := world.positions[id]
-    // For sphere/particle or box, approximate conservative support along triangle normal/closest point.
-    $r := world.radii[id]
-    if world.is_box[id] {
-        h := world.half_extents[id]
-        r = h.y
-    }
     q := closest_on_triangle(p, tri.a, tri.b, tri.c)
     diff := p.sub(q)
     d2 := diff.dot(diff)
-    if d2 >= r * r { << }
     tn := tri.b.sub(tri.a).cross(tri.c.sub(tri.a))
     tlen := tn.length()
     $tri_n := fm.vec3(0.0, 1.0, 0.0)
@@ -394,14 +414,77 @@ fn solve_static_triangle_contact(world $&XpbdWorld3D, id int, tri StaticTriangle
     if d2 > 1e-16 {
         d := math.sqrt(d2)
         $n := diff.scaled(1.0 / d)
-        // Prefer front-facing triangle normal if particle crossed slightly below mid-plane.
-        if n.dot(tri_n) < 0.0 && d < r * 0.25 { n = tri_n }
-        pen := r - d
+        $r := support_radius_along(world, id, n)
+        $pen := r - d
+        // Prefer front-facing triangle normal if body crossed slightly below mid-plane.
+        r_tri := support_radius_along(world, id, tri_n)
+        if n.dot(tri_n) < 0.0 && d < r_tri * 0.25 {
+            n = tri_n
+            r = r_tri
+            pen = r + d
+        }
+        if pen <= 0.0 { << }
         world.positions[id] = p.add(n.scaled(pen))
         apply_contact_friction(world, id, n, pen, world.frictions[id])
     } else {
+        r := support_radius_along(world, id, tri_n)
         world.positions[id] = p.add(tri_n.scaled(r))
         apply_contact_friction(world, id, tri_n, r, world.frictions[id])
+    }
+}
+
+fn solve_dynamic_box_sphere(world $&XpbdWorld3D, box_id int, sph_id int) {
+    wa := world.inv_mass[box_id]
+    wb := world.inv_mass[sph_id]
+    wsum := wa + wb
+    if wsum <= 0.0 { << }
+
+    pa := world.positions[box_id]
+    pb := world.positions[sph_id]
+    ha := world.half_extents[box_id]
+    rb := world.radii[sph_id]
+
+    cx := clamp_f(pb.x, pa.x - ha.x, pa.x + ha.x)
+    cy := clamp_f(pb.y, pa.y - ha.y, pa.y + ha.y)
+    cz := clamp_f(pb.z, pa.z - ha.z, pa.z + ha.z)
+    diff := pb.sub(fm.vec3(cx, cy, cz))
+    d2 := diff.dot(diff)
+    if d2 >= rb * rb { << }
+
+    $n := fm.vec3(0.0, 1.0, 0.0)
+    $pen := rb
+    if d2 > 1e-16 {
+        d := math.sqrt(d2)
+        n = diff.scaled(1.0 / d)
+        pen = rb - d
+    } else {
+        // Sphere center is inside or on the box surface: push out along the shallowest box face.
+        dx := pb.x - pa.x
+        dy := pb.y - pa.y
+        dz := pb.z - pa.z
+        px := math.max(0.0, ha.x - math.abs(dx))
+        py := math.max(0.0, ha.y - math.abs(dy))
+        pz := math.max(0.0, ha.z - math.abs(dz))
+
+        $best_dist := px
+        if dx >= 0.0 { n = fm.vec3(1.0, 0.0, 0.0) } else { n = fm.vec3(-1.0, 0.0, 0.0) }
+        if py < best_dist {
+            best_dist = py
+            if dy >= 0.0 { n = fm.vec3(0.0, 1.0, 0.0) } else { n = fm.vec3(0.0, -1.0, 0.0) }
+        }
+        if pz < best_dist {
+            best_dist = pz
+            if dz >= 0.0 { n = fm.vec3(0.0, 0.0, 1.0) } else { n = fm.vec3(0.0, 0.0, -1.0) }
+        }
+        pen = best_dist + rb
+    }
+
+    corr := n.scaled(pen / wsum)
+    world.positions[sph_id] = pb.add(corr.scaled(wb))
+    world.positions[box_id] = pa.sub(corr.scaled(wa))
+    mu := math.min(world.frictions[box_id], world.frictions[sph_id])
+    if mu > 0.0 {
+        apply_pair_friction(world, box_id, sph_id, n, pen, mu)
     }
 }
 
@@ -440,36 +523,22 @@ fn solve_dynamic_pair(world $&XpbdWorld3D, a int, b int) {
         world.positions[b] = pb.sub(corr.scaled(wb))
         mu := math.min(world.frictions[a], world.frictions[b])
         if mu > 0.0 {
-            apply_contact_friction(world, a, n, pen * (wa / wsum), mu)
-            apply_contact_friction(world, b, n.scaled(-1.0), pen * (wb / wsum), mu)
+            apply_pair_friction(world, a, b, n, pen, mu)
         }
         <<
     }
 
-    // Sphere-sphere or box-sphere pair fallback using conservative radii/extents.
-    rsum := world.radii[a] + world.radii[b]
     if world.is_box[a] && !world.is_box[b] {
-        // Clamp b center against box a.
-        ha := world.half_extents[a]
-        rb := world.radii[b]
-        cx := clamp_f(pb.x, pa.x - ha.x, pa.x + ha.x)
-        cy := clamp_f(pb.y, pa.y - ha.y, pa.y + ha.y)
-        cz := clamp_f(pb.z, pa.z - ha.z, pa.z + ha.z)
-        diff := pb.sub(fm.vec3(cx, cy, cz))
-        d2 := diff.dot(diff)
-        if d2 >= rb * rb { << }
-        $n := fm.vec3(0.0, 1.0, 0.0)
-        $pen := rb
-        if d2 > 1e-16 {
-            d := math.sqrt(d2)
-            n = diff.scaled(1.0 / d)
-            pen = rb - d
-        }
-        corr := n.scaled(pen / wsum)
-        world.positions[b] = pb.add(corr.scaled(wb))
-        world.positions[a] = pa.sub(corr.scaled(wa))
+        solve_dynamic_box_sphere(world, a, b)
         <<
     }
+    if !world.is_box[a] && world.is_box[b] {
+        solve_dynamic_box_sphere(world, b, a)
+        <<
+    }
+
+    // Sphere-sphere pair.
+    rsum := world.radii[a] + world.radii[b]
     diff := pb.sub(pa)
     d2 := diff.dot(diff)
     if d2 >= rsum * rsum { << }
@@ -483,6 +552,10 @@ fn solve_dynamic_pair(world $&XpbdWorld3D, a int, b int) {
     corr := n.scaled(pen / wsum)
     world.positions[a] = pa.sub(corr.scaled(wa))
     world.positions[b] = pb.add(corr.scaled(wb))
+    mu := math.min(world.frictions[a], world.frictions[b])
+    if mu > 0.0 {
+        apply_pair_friction(world, a, b, n, pen, mu)
+    }
 }
 
 pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
@@ -493,7 +566,7 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
     if n == 0 { << 0 }
     h := dt / f64(substeps)
     inv_h2 := 1.0 / (h * h)
-    damp_factor := math.max(0.0, 1.0 - world.linear_damping * h)
+    damp_factor := math.exp(-world.linear_damping * h)
 
     $lambdas := []f64{}
     for _ in 0:world.constraints.len { lambdas.push(0.0) }
@@ -521,8 +594,13 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
 
         // Compute dynamic broadphase pairs via SAP once per substep (padded by velocity margin).
         $dyn_bounds := []fm.Aabb3{}
-        for i in 0:n { dyn_bounds.push(world.body_aabb(i)) }
-        sap_pairs := sap_broadphase_pairs(&dyn_bounds)
+        for i in 0:n {
+            bb := world.body_aabb(i)
+            v := world.velocities[i]
+            pad := fm.vec3(math.abs(v.x) * h + 0.02, math.abs(v.y) * h + 0.02, math.abs(v.z) * h + 0.02)
+            dyn_bounds.push(fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)})
+        }
+        sap_pairs := sap_broadphase_pairs_cached($&world.sap_state, &dyn_bounds)
 
         // 2. XPBD Gauss-Seidel constraint + contact iterations.
         for _ in 0:solver_iters {
@@ -535,11 +613,17 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
                 delta := world.positions[c.a].sub(world.positions[c.b])
                 dist := delta.length()
                 if dist <= 1e-12 { -> }
-                if c.is_max_only && dist <= c.rest_length { -> }
                 err_val := dist - c.rest_length
+                if c.is_max_only && err_val <= 0.0 && lambdas[ci] >= 0.0 { -> }
                 alpha_tilde := c.compliance * inv_h2
-                d_lambda := (-err_val - alpha_tilde * lambdas[ci]) / (wsum + alpha_tilde)
-                lambdas[ci] += d_lambda
+                $d_lambda := (-err_val - alpha_tilde * lambdas[ci]) / (wsum + alpha_tilde)
+                if c.is_max_only {
+                    new_lambda := math.min(0.0, lambdas[ci] + d_lambda)
+                    d_lambda = new_lambda - lambdas[ci]
+                    lambdas[ci] = new_lambda
+                } else {
+                    lambdas[ci] += d_lambda
+                }
                 grad := delta.scaled(1.0 / dist)
                 corr := grad.scaled(d_lambda)
                 if wa > 0.0 { world.positions[c.a] = world.positions[c.a].add(corr.scaled(wa)) }

@@ -101,11 +101,23 @@ void main() {
     float scene_d = textureLod(scene_depth_tex, uv, 0.0).r;
     float ndc_x = uv.x * 2.0 - 1.0, ndc_y = 1.0 - uv.y * 2.0;
     if (scene_d <= 1e-6) {
+        vec3 sky_rgb = vec3(0.0);
+        if (u.eye_flags.w >= 0.5) {
+            vec4 far4 = u.inv_vp * vec4(ndc_x, ndc_y, 0.001, 1.0);
+            vec3 far_p = far4.xyz / max(far4.w, 1e-6);
+            vec3 rd = normalize(far_p - u.eye_flags.xyz);
+            sky_rgb = compute_physical_sky(rd);
+        }
+        if (u.sun_dir_fog.w > 0.5) {
+            vec4 fog = sample_froxel_trilinear(uv, 1.0, uint(u.grid_far.x), uint(u.grid_far.y), uint(u.grid_far.z));
+            float trans = clamp(fog.a, 0.0, 1.0);
+            vec3 out_rgb = max(sky_rgb * trans + fog.rgb, vec3(0.0));
+            float out_a = (u.eye_flags.w >= 0.5) ? 1.0 : clamp(1.0 - trans, 0.0, 1.0);
+            output_color = vec4(out_rgb, out_a);
+            return;
+        }
         if (u.eye_flags.w < 0.5) { output_color = vec4(0.0); return; }
-        vec4 far4 = u.inv_vp * vec4(ndc_x, ndc_y, 0.001, 1.0);
-        vec3 far_p = far4.xyz / max(far4.w, 1e-6);
-        vec3 rd = normalize(far_p - u.eye_flags.xyz);
-        output_color = vec4(compute_physical_sky(rd), 1.0);
+        output_color = vec4(sky_rgb, 1.0);
         return;
     }
     if (u.sun_dir_fog.w < 0.5) { output_color = vec4(0.0); return; }

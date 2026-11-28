@@ -169,6 +169,89 @@ fn run() int {
     // Hard separation guarantee across all 300 frames: agents maintain diameter >= 0.68m (2 * 0.35m)!
     assert(min_pair_dist >= 0.65)
 
+    // 4. Crowd slot reuse regression: >256 spawn/remove cycles must reuse freed slots without leaking capacity.
+    $reuse_crowd := nav.new_crowd_solver_3d()
+    for _ in 0:300 {
+        aid := reuse_crowd.add_agent(&arena, fm.vec3(2.0, 0.0, 2.0), 0.35, 4.0, 12.0, 1, &costs_normal) >>>
+        assert(aid >= 0 && aid < nav.MAX_CROWD_AGENTS)
+        reuse_crowd.remove_agent(aid) >>>
+    }
+    $full_ids := []int{}
+    for _ in 0:nav.MAX_CROWD_AGENTS {
+        aid := reuse_crowd.add_agent(&arena, fm.vec3(2.0, 0.0, 2.0), 0.35, 4.0, 12.0, 1, &costs_normal) >>>
+        full_ids.push(aid)
+    }
+    assert(full_ids.len == nav.MAX_CROWD_AGENTS)
+    reuse_crowd.remove_agent(full_ids[42]) >>>
+    reused_id := reuse_crowd.add_agent(&arena, fm.vec3(4.0, 0.0, 4.0), 0.35, 4.0, 12.0, 1, &costs_normal) >>>
+    assert(reused_id == full_ids[42])
+
+    // 5. 2-agent head-on crowd avoidance steers cleanly without collision.
+    $headon_crowd := nav.new_crowd_solver_3d()
+    h0 := headon_crowd.add_agent(&arena, fm.vec3(2.0, 0.0, 8.0), 0.4, 4.0, 16.0, 1, &costs_normal) >>>
+    h1 := headon_crowd.add_agent(&arena, fm.vec3(14.0, 0.0, 8.0), 0.4, 4.0, 16.0, 1, &costs_normal) >>>
+    headon_crowd.set_agent_target(&arena, h0, fm.vec3(14.0, 0.0, 8.0)) >>>
+    headon_crowd.set_agent_target(&arena, h1, fm.vec3(2.0, 0.0, 8.0)) >>>
+    $headon_min_sep := 1e30
+    $headon_max_lat := 0.0
+    for _ in 0:300 {
+        headon_crowd.step(1.0 / 60.0, &arena) >>>
+        p0 := headon_crowd.agent_position(h0) >>>
+        p1 := headon_crowd.agent_position(h1) >>>
+        dx := p0.x - p1.x
+        dz := p0.z - p1.z
+        d := math.sqrt(dx * dx + dz * dz)
+        if d < headon_min_sep { headon_min_sep = d }
+        lat0 := math.abs(p0.z - 8.0)
+        if lat0 > headon_max_lat { headon_max_lat = lat0 }
+    }
+    assert(headon_crowd.agent_arrived(h0) >>> && headon_crowd.agent_arrived(h1) >>>)
+    assert(headon_min_sep >= 0.75)
+    assert(headon_max_lat > 0.25)
+
+    // 6. TiledNavMesh3D multi-tile L-shaped query returns taut funnel path strictly shorter than raw polygon-center path.
+    $tn := nav.new_tiled_navmesh(10.0, 0.78, 0.05, 0.5) >>>
+    tile_coords := [[0, 0], [1, 0], [1, 1]]
+    for tci in 0:tile_coords.len {
+        tx := tile_coords[tci][0]
+        tz := tile_coords[tci][1]
+        $tv := []fm.Vec3{}
+        $ti := []int{}
+        $ta := []int{}
+        $tf := []int{}
+        x0 := f64(tx) * 10.0
+        z0 := f64(tz) * 10.0
+        // 2x2 grid of quads per tile (8 triangles) so polygon centers zigzag heavily around corners.
+        add_quad($&tv, $&ti, $&ta, $&tf, x0, z0, x0 + 5.0, z0 + 5.0, 0.0, 0.0, 0, 1)
+        add_quad($&tv, $&ti, $&ta, $&tf, x0 + 5.0, z0, x0 + 10.0, z0 + 5.0, 0.0, 0.0, 0, 1)
+        add_quad($&tv, $&ti, $&ta, $&tf, x0, z0 + 5.0, x0 + 5.0, z0 + 10.0, 0.0, 0.0, 0, 1)
+        add_quad($&tv, $&ti, $&ta, $&tf, x0 + 5.0, z0 + 5.0, x0 + 10.0, z0 + 10.0, 0.0, 0.0, 0, 1)
+        assert(tn.build_tile(tx, tz, &tv, &ti, &ta, &tf) == 8)
+    }
+    // 6a. Diagonal L-corridor query: (2,2) -> (10,10) -> (18,18) matches exact taut distance 2*sqrt(128) = 22.627m.
+    t_diag := tn.find_path(fm.vec3(2.0, 0.0, 2.0), fm.vec3(18.0, 0.0, 18.0), &[]f64{}) >>>
+    assert(t_diag.found && t_diag.tiles_traversed == 3)
+    diag_len := path_length(&t_diag.waypoints)
+    assert(math.abs(diag_len - 2.0 * math.sqrt(128.0)) < 0.02)
+    assert(diag_len < t_diag.total_cost - 0.5)
+
+    // 6b. Non-collinear L-bend query: (2,5) -> (15,15) bends tautly around corner (10,10) with length sqrt(89)+sqrt(50) = 16.505m.
+    t_start := fm.vec3(2.0, 0.0, 5.0)
+    t_goal := fm.vec3(15.0, 0.0, 15.0)
+    t_path := tn.find_path(t_start, t_goal, &[]f64{}) >>>
+    assert(t_path.found && t_path.tiles_traversed == 3)
+    funnel_len := path_length(&t_path.waypoints)
+    expected_l := math.sqrt(89.0) + math.sqrt(50.0)
+    assert(math.abs(funnel_len - expected_l) < 0.02)
+    assert(funnel_len < t_path.total_cost - 0.5)
+    $has_corner := false
+    for wp in t_path.waypoints {
+        if math.abs(wp.x - 10.0) < 0.05 && math.abs(wp.z - 10.0) < 0.05 {
+            has_corner = true
+        }
+    }
+    assert(has_corner)
+
     println("PASS: 3D NavMesh + A* Area Costs + Funnel Smoothing (U=" + str(int(len_u * 100.0)) +
         "cm) + RVO Crowd (" + str(arrived_cnt) + "/" + str(agents.len) + " arrived, min_sep=" +
         str(int(min_pair_dist * 100.0)) + "cm)")

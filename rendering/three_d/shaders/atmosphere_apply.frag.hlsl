@@ -104,11 +104,22 @@ float4 main(Input input) : SV_Target0 {
     float scene_d = scene_depth_tex.SampleLevel(depth_samp, input.uv, 0.0).r;
     float ndc_x = input.uv.x * 2.0 - 1.0, ndc_y = 1.0 - input.uv.y * 2.0;
     if (scene_d <= 1e-6) {
+        float3 sky_rgb = float3(0.0, 0.0, 0.0);
+        if (eye_flags.w >= 0.5) {
+            float4 far4 = mul(inv_vp, float4(ndc_x, ndc_y, 0.001, 1.0));
+            float3 far_p = far4.xyz / max(far4.w, 1e-6);
+            float3 rd = normalize(far_p - eye_flags.xyz);
+            sky_rgb = compute_physical_sky(rd);
+        }
+        if (sun_dir_fog.w > 0.5) {
+            float4 fog = sample_froxel_trilinear(input.uv, 1.0, uint(grid_far.x), uint(grid_far.y), uint(grid_far.z));
+            float trans = clamp(fog.a, 0.0, 1.0);
+            float3 out_rgb = max(sky_rgb * trans + fog.rgb, float3(0.0, 0.0, 0.0));
+            float out_a = (eye_flags.w >= 0.5) ? 1.0 : clamp(1.0 - trans, 0.0, 1.0);
+            return float4(out_rgb, out_a);
+        }
         if (eye_flags.w < 0.5) return float4(0.0, 0.0, 0.0, 0.0);
-        float4 far4 = mul(inv_vp, float4(ndc_x, ndc_y, 0.001, 1.0));
-        float3 far_p = far4.xyz / max(far4.w, 1e-6);
-        float3 rd = normalize(far_p - eye_flags.xyz);
-        return float4(compute_physical_sky(rd), 1.0);
+        return float4(sky_rgb, 1.0);
     }
     if (sun_dir_fog.w < 0.5) return float4(0.0, 0.0, 0.0, 0.0);
     float4 wp4 = mul(inv_vp, float4(ndc_x, ndc_y, scene_d, 1.0));

@@ -2,6 +2,7 @@
 
 dev #"github.com/xulang-org/nexus/script/development"
 bc #"github.com/xulang-org/nexus/script/bytecode"
+sc #"github.com/xulang-org/nexus/script/compiler"
 vm #"github.com/xulang-org/nexus/script/vm"
 host #"github.com/xulang-org/nexus/script/host"
 files #"github.com/xulang-org/nexus/internal/file_snapshot"
@@ -41,6 +42,44 @@ fn host_rejected(script $&host.NodeScript, tree &nexus.SceneTree) bool {
     script.physics_process(tree, 1.0 / 60.0, 1.0) >>> (err) { << true }
     << false
 }
+fn resume_must_fail(machine $&vm.Instance, fiber $&vm.Fiber, expected string) bool {
+    machine.resume_fiber(fiber) >>> (err) {
+        message := err.msg()
+        << strings.contains(&message, expected)
+    }
+    << false
+}
+fn test_commit_fiber_state_atomic_overflow() int {
+    src := "@fiber_atom\nstruct FiberAtom {\n    acc f64\n}\n" +
+        "pub fn (self \$&FiberAtom) physics_process(delta f64, axis f64) f64 {\n" +
+        "    emit_signal(\"ping\", delta + axis)\n" +
+        "    << axis\n}\n" +
+        "pub fn (self \$&FiberAtom) worker(v f64) f64 {\n" +
+        "    emit_signal(\"ping\", v)\n" +
+        "    self.acc = 999.0\n" +
+        "    h := host_call(1, 0.0)\n" +
+        "    << self.acc + h\n}\n"
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"fiber_atom\",\"class\":\"FiberAtom\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"acc\",\"type\":\"f64\",\"default\":10.0}]," +
+        "\"signals\":[{\"id\":10,\"name\":\"ping\"}]," +
+        "\"coroutines\":[{\"id\":100,\"name\":\"worker\"}]}"
+    mod := sc.compile(src, schema, "fiber_atom.xus") >>>
+    $m := vm.instantiate(mod) >>>
+    $fb := m.start_coroutine_fiber(100, 42.0, vm.DEFAULT_BUDGET, 1024.0) >>>
+    step1 := m.resume_fiber($&fb) >>>
+    assert(step1.status == vm.STEP_HOST_CALL)
+    // Fill instance outbox to MAX_PENDING_SIGNALS while fiber holds 1 uncommitted signal and acc=999.0.
+    for _ in 0:vm.MAX_PENDING_SIGNALS {
+        _ := m.execute(0.016, 1.0, vm.DEFAULT_BUDGET, 1024.0) >>>
+    }
+    assert(m.pending_signals() == vm.MAX_PENDING_SIGNALS && near(m.state(1) >>>, 10.0))
+    fb.provide_host_result(0.0) >>>
+    assert(resume_must_fail($&m, $&fb, "signal outbox limit exceeded"))
+    // Atomic rollback: instance.values and instance.signals must remain completely unmutated!
+    assert(near(m.state(1) >>>, 10.0))
+    assert(m.pending_signals() == vm.MAX_PENDING_SIGNALS)
+    << 0
+}
 fn zero_program_rejected() bool { vm.instantiate(bc.Module{}) >>> (err) { << true }
     << false }
 fn zero_instance_rejected() bool {
@@ -50,6 +89,7 @@ fn zero_instance_rejected() bool {
 }
 fn run() int {
     assert(zero_program_rejected() && zero_instance_rejected())
+    test_commit_fiber_state_atomic_overflow() >>>
     program := load("v1") >>>
     raw := program.encode() >>>
     again := bc.decode(&raw) >>>

@@ -16,6 +16,12 @@ struct BiquadState {
     b2 f64
     a1 f64
     a2 f64
+    tb0 f64
+    tb1 f64
+    tb2 f64
+    ta1 f64
+    ta2 f64
+    ramp_remaining int
     z1_l f64
     z2_l f64
     z1_r f64
@@ -123,9 +129,29 @@ fn default_limiter_state() LimiterState {
     }
 }
 
+fn default_biquad() BiquadState {
+    << BiquadState{
+        mode: DSP_FILTER_NONE,
+        b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+        tb0: 1.0, tb1: 0.0, tb2: 0.0, ta1: 0.0, ta2: 0.0,
+        ramp_remaining: 0,
+        z1_l: 0.0, z2_l: 0.0, z1_r: 0.0, z2_r: 0.0
+    }
+}
+
+fn clone_biquad(src &BiquadState) BiquadState {
+    << BiquadState{
+        mode: src.mode,
+        b0: src.b0, b1: src.b1, b2: src.b2, a1: src.a1, a2: src.a2,
+        tb0: src.tb0, tb1: src.tb1, tb2: src.tb2, ta1: src.ta1, ta2: src.ta2,
+        ramp_remaining: src.ramp_remaining,
+        z1_l: src.z1_l, z2_l: src.z2_l, z1_r: src.z1_r, z2_r: src.z2_r
+    }
+}
+
 fn default_bus_dsp() BusDsp {
     << BusDsp{
-        filter: BiquadState{mode: DSP_FILTER_NONE, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1_l: 0.0, z2_l: 0.0, z1_r: 0.0, z2_r: 0.0},
+        filter: default_biquad(),
         delay: DelayState{enabled: false, samples: 0, feedback: 0.0, wet: 0.0, cursor: 0, buf_l: []f64{}, buf_r: []f64{}},
         reverb: ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
             comb_l: empty_comb_bank(), comb_r: empty_comb_bank(),
@@ -136,12 +162,23 @@ fn default_bus_dsp() BusDsp {
 }
 
 fn clone_bus_dsp(src &BusDsp) BusDsp {
+    if !src.active() {
+        << BusDsp{
+            filter: clone_biquad(&src.filter),
+            delay: DelayState{enabled: false, samples: 0, feedback: 0.0, wet: 0.0, cursor: 0, buf_l: []f64{}, buf_r: []f64{}},
+            reverb: ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
+                comb_l: empty_comb_bank(), comb_r: empty_comb_bank(),
+                ap_l: empty_comb_bank(), ap_r: empty_comb_bank()},
+            limiter: src.limiter,
+            epoch: src.epoch
+        }
+    }
     $bl := []f64{}
     $br := []f64{}
     for v in src.delay.buf_l { bl.push(v) }
     for v in src.delay.buf_r { br.push(v) }
     << BusDsp{
-        filter: src.filter,
+        filter: clone_biquad(&src.filter),
         delay: DelayState{enabled: src.delay.enabled, samples: src.delay.samples, feedback: src.delay.feedback, wet: src.delay.wet, cursor: src.delay.cursor, buf_l: bl, buf_r: br},
         reverb: ReverbState{
             enabled: src.reverb.enabled, feedback: src.reverb.feedback, damp: src.reverb.damp, wet: src.reverb.wet,
@@ -190,7 +227,13 @@ fn make_biquad(mode int, rate int, cutoff_hz f64, q f64) BiquadState {
     }
     a1 := (-2.0 * cos_w) / a0
     a2 := (1.0 - alpha) / a0
-    << BiquadState{mode: mode, b0: b0, b1: b1, b2: b2, a1: a1, a2: a2, z1_l: 0.0, z2_l: 0.0, z1_r: 0.0, z2_r: 0.0}
+    << BiquadState{
+        mode: mode,
+        b0: b0, b1: b1, b2: b2, a1: a1, a2: a2,
+        tb0: b0, tb1: b1, tb2: b2, ta1: a1, ta2: a2,
+        ramp_remaining: 0,
+        z1_l: 0.0, z2_l: 0.0, z1_r: 0.0, z2_r: 0.0
+    }
 }
 
 fn comb_bank_tick(bank $&CombBank, input f64, fb f64, damp f64) f64 {
@@ -211,11 +254,13 @@ fn comb_bank_tick(bank $&CombBank, input f64, fb f64, damp f64) f64 {
 
 fn allpass_bank_tick(bank $&CombBank, input f64) f64 {
     $cur := input
+    g := 0.5
+    g2_comp := 1.0 - g * g
     for i in 0:bank.sizes.len {
         idx := bank.offsets[i] + bank.cursors[i]
         bufout := bank.buf[idx]
-        out := -cur + bufout
-        bank.buf[idx] = flush_denormal(cur + bufout * 0.5)
+        out := -g * cur + g2_comp * bufout
+        bank.buf[idx] = flush_denormal(cur + bufout * g)
         $next_c := bank.cursors[i] + 1
         if next_c >= bank.sizes[i] { next_c = 0 }
         bank.cursors[i] = next_c
@@ -239,21 +284,43 @@ fn soft_ceiling_sample(x f64, ceil_amp f64) f64 {
     << limited
 }
 
+fn biquad_tick(f $&BiquadState, left $&[]f64, right $&[]f64, i int) {
+    if f.ramp_remaining > 0 {
+        if f.ramp_remaining == 1 {
+            f.b0 = f.tb0
+            f.b1 = f.tb1
+            f.b2 = f.tb2
+            f.a1 = f.ta1
+            f.a2 = f.ta2
+            f.ramp_remaining = 0
+        } else {
+            inv := 1.0 / f64(f.ramp_remaining)
+            f.b0 += (f.tb0 - f.b0) * inv
+            f.b1 += (f.tb1 - f.b1) * inv
+            f.b2 += (f.tb2 - f.b2) * inv
+            f.a1 += (f.ta1 - f.a1) * inv
+            f.a2 += (f.ta2 - f.a2) * inv
+            f.ramp_remaining -= 1
+        }
+    }
+    xl := left[i]
+    yl := f.b0 * xl + f.z1_l
+    f.z1_l = flush_denormal(f.b1 * xl - f.a1 * yl + f.z2_l)
+    f.z2_l = flush_denormal(f.b2 * xl - f.a2 * yl)
+    left[i] = yl
+
+    xr := right[i]
+    yr := f.b0 * xr + f.z1_r
+    f.z1_r = flush_denormal(f.b1 * xr - f.a1 * yr + f.z2_r)
+    f.z2_r = flush_denormal(f.b2 * xr - f.a2 * yr)
+    right[i] = yr
+}
+
 fn process_bus_dsp(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
     if dsp.filter.mode != DSP_FILTER_NONE {
         f := $&dsp.filter
         for i in 0:frames {
-            xl := left[i]
-            yl := f.b0 * xl + f.z1_l
-            f.z1_l = flush_denormal(f.b1 * xl - f.a1 * yl + f.z2_l)
-            f.z2_l = flush_denormal(f.b2 * xl - f.a2 * yl)
-            left[i] = yl
-
-            xr := right[i]
-            yr := f.b0 * xr + f.z1_r
-            f.z1_r = flush_denormal(f.b1 * xr - f.a1 * yr + f.z2_r)
-            f.z2_r = flush_denormal(f.b2 * xr - f.a2 * yr)
-            right[i] = yr
+            biquad_tick(f, left, right, i)
         }
     }
     if dsp.delay.enabled && dsp.delay.samples > 0 {
@@ -331,36 +398,41 @@ fn process_bus_dsp(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
     }
 }
 
-pub fn (mixer $&Mixer) enable_bus_lowpass(bus int, cutoff_hz f64, q f64) int {
+fn (mixer $&Mixer) set_bus_biquad(bus int, mode int, freq_hz f64, q f64) int {
     mixer.bus_index(bus) >>>
-    flt := make_biquad(DSP_FILTER_LOWPASS, mixer.rate, cutoff_hz, q) >>>
-    mixer.buses[bus].dsp.filter = flt
+    flt := make_biquad(mode, mixer.rate, freq_hz, q) >>>
+    cur := $&mixer.buses[bus].dsp.filter
+    if cur.mode != DSP_FILTER_NONE {
+        cur.mode = mode
+        cur.tb0 = flt.tb0
+        cur.tb1 = flt.tb1
+        cur.tb2 = flt.tb2
+        cur.ta1 = flt.ta1
+        cur.ta2 = flt.ta2
+        cur.ramp_remaining = 64
+    } else {
+        mixer.buses[bus].dsp.filter = flt
+    }
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
     << 0
+}
+
+pub fn (mixer $&Mixer) enable_bus_lowpass(bus int, cutoff_hz f64, q f64) int {
+    << mixer.set_bus_biquad(bus, DSP_FILTER_LOWPASS, cutoff_hz, q) >>>
 }
 
 pub fn (mixer $&Mixer) enable_bus_highpass(bus int, cutoff_hz f64, q f64) int {
-    mixer.bus_index(bus) >>>
-    flt := make_biquad(DSP_FILTER_HIGHPASS, mixer.rate, cutoff_hz, q) >>>
-    mixer.buses[bus].dsp.filter = flt
-    mixer.buses[bus].dsp.epoch += 1
-    mixer.revision += 1
-    << 0
+    << mixer.set_bus_biquad(bus, DSP_FILTER_HIGHPASS, cutoff_hz, q) >>>
 }
 
 pub fn (mixer $&Mixer) enable_bus_bandpass(bus int, center_hz f64, q f64) int {
-    mixer.bus_index(bus) >>>
-    flt := make_biquad(DSP_FILTER_BANDPASS, mixer.rate, center_hz, q) >>>
-    mixer.buses[bus].dsp.filter = flt
-    mixer.buses[bus].dsp.epoch += 1
-    mixer.revision += 1
-    << 0
+    << mixer.set_bus_biquad(bus, DSP_FILTER_BANDPASS, center_hz, q) >>>
 }
 
 pub fn (mixer $&Mixer) disable_bus_filter(bus int) int {
     mixer.bus_index(bus) >>>
-    mixer.buses[bus].dsp.filter = BiquadState{mode: DSP_FILTER_NONE, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1_l: 0.0, z2_l: 0.0, z1_r: 0.0, z2_r: 0.0}
+    mixer.buses[bus].dsp.filter = default_biquad()
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
     << 0
@@ -475,4 +547,175 @@ pub fn (mixer &Mixer) bus_limiter_gain_reduction_db(bus int) f64 {
     if !lim.enabled || lim.gain_reduction_min >= 1.0 { << 0.0 }
     g := math.max(lim.gain_reduction_min, 1e-6)
     << -20.0 * (math.log(g) / 2.302585092994046)
+}
+
+struct DelayUndo {
+    enabled bool
+    cursor int
+    saved_count int
+    buf_l []f64
+    buf_r []f64
+}
+
+struct CombBankUndo {
+    line_count int
+    cursors []int
+    lp []f64
+    saved_counts []int
+    buf_vals []f64
+}
+
+struct BusDspUndo {
+    saved bool
+    filter BiquadState
+    limiter LimiterState
+    delay DelayUndo
+    reverb_enabled bool
+    comb_l CombBankUndo
+    comb_r CombBankUndo
+    ap_l CombBankUndo
+    ap_r CombBankUndo
+}
+
+fn default_delay_undo() DelayUndo {
+    << DelayUndo{enabled: false, cursor: 0, saved_count: 0, buf_l: []f64{}, buf_r: []f64{}}
+}
+
+fn default_comb_bank_undo() CombBankUndo {
+    << CombBankUndo{line_count: 0, cursors: []int{}, lp: []f64{}, saved_counts: []int{}, buf_vals: []f64{}}
+}
+
+fn default_bus_dsp_undo() BusDspUndo {
+    << BusDspUndo{
+        saved: false,
+        filter: default_biquad(),
+        limiter: default_limiter_state(),
+        delay: default_delay_undo(),
+        reverb_enabled: false,
+        comb_l: default_comb_bank_undo(),
+        comb_r: default_comb_bank_undo(),
+        ap_l: default_comb_bank_undo(),
+        ap_r: default_comb_bank_undo()
+    }
+}
+
+fn save_delay_undo(u $&DelayUndo, d &DelayState, frames int) {
+    if !d.enabled || d.samples <= 0 {
+        u.enabled = false
+        u.saved_count = 0
+        <<
+    }
+    u.enabled = true
+    u.cursor = d.cursor
+    $cnt := frames
+    if cnt > d.samples { cnt = d.samples }
+    u.saved_count = cnt
+    while u.buf_l.len < cnt {
+        u.buf_l.push(0.0)
+        u.buf_r.push(0.0)
+    }
+    n := d.samples
+    if n <= 0 { << }
+    c0 := d.cursor
+    for k in 0:cnt {
+        idx := (c0 + k) % n
+        u.buf_l[k] = d.buf_l[idx]
+        u.buf_r[k] = d.buf_r[idx]
+    }
+}
+
+fn restore_delay_undo(u &DelayUndo, d $&DelayState) {
+    if !u.enabled { << }
+    n := d.samples
+    if n <= 0 { << }
+    d.cursor = u.cursor
+    c0 := u.cursor
+    for k in 0:u.saved_count {
+        idx := (c0 + k) % n
+        d.buf_l[idx] = u.buf_l[k]
+        d.buf_r[idx] = u.buf_r[k]
+    }
+}
+
+fn save_comb_bank_undo(u $&CombBankUndo, bank &CombBank, frames int) {
+    nlines := bank.sizes.len
+    u.line_count = nlines
+    while u.cursors.len < nlines {
+        u.cursors.push(0)
+        u.lp.push(0.0)
+        u.saved_counts.push(0)
+    }
+    $pos := 0
+    for j in 0:nlines {
+        c0 := bank.cursors[j]
+        u.cursors[j] = c0
+        u.lp[j] = bank.lp[j]
+        sz := bank.sizes[j]
+        if sz <= 0 {
+            u.saved_counts[j] = 0
+            ->
+        }
+        $cnt := frames
+        if cnt > sz { cnt = sz }
+        u.saved_counts[j] = cnt
+        off := bank.offsets[j]
+        for k in 0:cnt {
+            idx := off + ((c0 + k) % sz)
+            val := bank.buf[idx]
+            if pos < u.buf_vals.len {
+                u.buf_vals[pos] = val
+            } else {
+                u.buf_vals.push(val)
+            }
+            pos += 1
+        }
+    }
+}
+
+fn restore_comb_bank_undo(u &CombBankUndo, bank $&CombBank) {
+    $pos := 0
+    for j in 0:u.line_count {
+        c0 := u.cursors[j]
+        bank.cursors[j] = c0
+        bank.lp[j] = u.lp[j]
+        cnt := u.saved_counts[j]
+        sz := bank.sizes[j]
+        if sz <= 0 { -> }
+        off := bank.offsets[j]
+        for k in 0:cnt {
+            idx := off + ((c0 + k) % sz)
+            bank.buf[idx] = u.buf_vals[pos]
+            pos += 1
+        }
+    }
+}
+
+fn save_bus_dsp_undo(u $&BusDspUndo, dsp &BusDsp, frames int) {
+    u.saved = true
+    u.filter = clone_biquad(&dsp.filter)
+    u.limiter = dsp.limiter
+    save_delay_undo($&u.delay, &dsp.delay, frames)
+    if dsp.reverb.enabled {
+        u.reverb_enabled = true
+        save_comb_bank_undo($&u.comb_l, &dsp.reverb.comb_l, frames)
+        save_comb_bank_undo($&u.comb_r, &dsp.reverb.comb_r, frames)
+        save_comb_bank_undo($&u.ap_l, &dsp.reverb.ap_l, frames)
+        save_comb_bank_undo($&u.ap_r, &dsp.reverb.ap_r, frames)
+    } else {
+        u.reverb_enabled = false
+    }
+}
+
+fn restore_bus_dsp_undo(u &BusDspUndo, dsp $&BusDsp) {
+    if !u.saved { << }
+    dsp.filter = clone_biquad(&u.filter)
+    dsp.limiter = u.limiter
+    restore_delay_undo(&u.delay, $&dsp.delay)
+    if u.reverb_enabled && dsp.reverb.enabled {
+        rv := $&dsp.reverb
+        restore_comb_bank_undo(&u.comb_l, $&rv.comb_l)
+        restore_comb_bank_undo(&u.comb_r, $&rv.comb_r)
+        restore_comb_bank_undo(&u.ap_l, $&rv.ap_l)
+        restore_comb_bank_undo(&u.ap_r, $&rv.ap_r)
+    }
 }

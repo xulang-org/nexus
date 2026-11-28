@@ -108,6 +108,14 @@ void main() {
     if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) discard;
 
     vec2 duv = vec2(local.x + 0.5, local.z + 0.5);
+    vec2 grad_x = dFdx(duv);
+    vec2 grad_y = dFdy(duv);
+    float gx_len = length(grad_x);
+    if (isnan(gx_len) || isinf(gx_len)) grad_x = vec2(0.0);
+    else if (gx_len > 0.125) grad_x *= (0.125 / gx_len);
+    float gy_len = length(grad_y);
+    if (isnan(gy_len) || isinf(gy_len)) grad_y = vec2(0.0);
+    else if (gy_len > 0.125) grad_y *= (0.125 / gy_len);
     vec3 scene_n_raw = textureLod(scene_normal_tex, screen_uv, 0.0).xyz;
     vec3 decal_up = unit_safe(u.decal_up_angle.xyz);
     vec3 n = length(scene_n_raw) > 1e-4 ? unit_safe(scene_n_raw) : decal_up;
@@ -135,7 +143,7 @@ void main() {
         shape_a = smoothstep(inner, inner + 0.10, r) * (1.0 - smoothstep(0.88, 1.0, r));
     }
 
-    vec4 texel = texture(albedo_tex, duv);
+    vec4 texel = textureGrad(albedo_tex, duv, grad_x, grad_y);
     float alpha = clamp(u.albedo_opacity.w * texel.a * shape_a * afade * yfade, 0.0, 1.0);
     if (alpha <= 1e-4) discard;
 
