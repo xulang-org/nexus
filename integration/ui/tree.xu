@@ -212,11 +212,28 @@ pub fn (t $&UiControlTree) add_modal(parent int, rect layout.Rect, title string,
     << id
 }
 
+fn (t $&UiControlTree) recompute_active_modal() {
+    $modal_id := 0
+    for i in 0:t.nodes.len {
+        n := t.nodes[i]
+        if n.kind == UI_MODAL && n.modal_trap && t.is_effectively_visible(n.id) {
+            modal_id = n.id
+        }
+    }
+    t.active_modal_id = modal_id
+    if t.focused_id > 0 {
+        if !t.is_effectively_enabled(t.focused_id) ||
+           (modal_id > 0 && !t.is_in_subtree(modal_id, t.focused_id)) {
+            t.focused_id = 0
+        }
+    }
+}
+
 pub fn (t $&UiControlTree) set_visible(id int, visible bool) int {
     idx := validate_node_id(t, id) >>>
     t.nodes[idx].visible = visible
     if !visible && t.focused_id == id { t.focused_id = 0 }
-    if !visible && t.active_modal_id == id { t.active_modal_id = 0 }
+    if !visible && t.active_modal_id == id { t.recompute_active_modal() }
     << 0
 }
 
@@ -471,23 +488,13 @@ fn layout_children_only(t $&UiControlTree, parent_id int) {
 
 pub fn (t $&UiControlTree) compute_layout(viewport_w f64, viewport_h f64) int {
     vp := layout.Rect{x: 0.0, y: 0.0, width: math.max(0.0, viewport_w), height: math.max(0.0, viewport_h)}
-    $modal_id := 0
     for i in 0:t.nodes.len {
         n := t.nodes[i]
         if n.parent == -1 && n.visible {
             layout_subtree(t, n.id, vp, true)
         }
-        if n.kind == UI_MODAL && n.modal_trap && t.is_effectively_visible(n.id) {
-            modal_id = n.id
-        }
     }
-    t.active_modal_id = modal_id
-    if t.focused_id > 0 {
-        if !t.is_effectively_enabled(t.focused_id) ||
-           (modal_id > 0 && !t.is_in_subtree(modal_id, t.focused_id)) {
-            t.focused_id = 0
-        }
-    }
+    t.recompute_active_modal()
     << 0
 }
 
@@ -565,13 +572,45 @@ pub fn (t $&UiControlTree) focus_prev() int {
     << last_id
 }
 
+fn collect_dfs_subtree(t &UiControlTree, id int, skip_modal int, out $&[]int) {
+    if !t.nodes[id - 1].visible { << }
+    if skip_modal > 0 && id == skip_modal { << }
+    out.push(id)
+    for i in 0:t.nodes.len {
+        child := t.nodes[i]
+        if child.parent == id {
+            collect_dfs_subtree(t, child.id, skip_modal, out)
+        }
+    }
+}
+
+fn collect_paint_order(t &UiControlTree, include_non_modal bool) []int {
+    $order := []int{}
+    if include_non_modal {
+        for i in 0:t.nodes.len {
+            n := t.nodes[i]
+            if n.parent == -1 {
+                collect_dfs_subtree(t, n.id, t.active_modal_id, $&order)
+            }
+        }
+    }
+    if t.active_modal_id > 0 && t.is_effectively_visible(t.active_modal_id) {
+        collect_dfs_subtree(t, t.active_modal_id, 0, $&order)
+    }
+    << order
+}
+
 fn (t &UiControlTree) hit_test(x f64, y f64) int {
-    $i := t.nodes.len - 1
+    order := collect_paint_order(t, t.active_modal_id == 0)
+    $i := order.len - 1
     while i >= 0 {
-        n := t.nodes[i]
-        if n.kind != UI_PANEL && n.kind != UI_LABEL && n.kind != UI_MODAL &&
+        n := t.nodes[order[i] - 1]
+        if n.kind == UI_PANEL || n.kind == UI_MODAL {
+            if (n.bg_color.value() & 255) > 0 && n.computed.contains(x, y) {
+                << 0
+            }
+        } else if n.kind != UI_LABEL &&
            t.is_effectively_enabled(n.id) &&
-           (t.active_modal_id == 0 || t.is_in_subtree(t.active_modal_id, n.id)) &&
            n.computed.contains(x, y) {
             << n.id
         }
@@ -585,9 +624,11 @@ fn update_slider_from_pointer(t $&UiControlTree, id int, px f64) f64 {
     r := t.nodes[idx].computed
     lo := t.nodes[idx].min_val
     hi := t.nodes[idx].max_val
+    $inset := 8.0
+    if t.nodes[idx].slider_integrated { inset = 1.0 }
     $ratio := 0.0
-    if r.width > 12.0 {
-        ratio = (px - (r.x + 6.0)) / (r.width - 12.0)
+    if r.width > inset * 2.0 {
+        ratio = (px - (r.x + inset)) / (r.width - inset * 2.0)
     } else if r.width > 0.0 {
         ratio = (px - r.x) / r.width
     }
@@ -600,12 +641,18 @@ fn update_slider_from_pointer(t $&UiControlTree, id int, px f64) f64 {
 pub fn (t $&UiControlTree) handle_event(ev &wev.Event) UiTreeAction {
     $act := empty_tree_action()
     k := ev.kind
+    if k == wev.EVENT_FOCUS_LOST || k == wev.EVENT_INPUT_RESET {
+        t.pressed_id = 0
+        t.dragging_id = 0
+        t.hovered_id = 0
+        << act
+    }
     if k == wev.EVENT_KEY_DOWN {
         if ev.physical_key == wev.KEY_ESCAPE && t.active_modal_id > 0 {
             modal_id := t.active_modal_id
             t.nodes[modal_id - 1].visible = false
-            t.active_modal_id = 0
             t.focused_id = 0
+            t.recompute_active_modal()
             act.kind = UI_ACTION_TOGGLE
             act.node_id = modal_id
             act.consumed = true
@@ -843,20 +890,10 @@ fn render_node_self(t &UiControlTree, frame $&UiFrame, n &UiNode) int {
 }
 
 pub fn (t &UiControlTree) render(frame $&UiFrame) int {
-    // Draw non-modal nodes first, then modal nodes on top.
-    for i in 0:t.nodes.len {
-        n := t.nodes[i]
-        if !t.is_effectively_visible(n.id) { -> }
-        if t.active_modal_id > 0 && t.is_in_subtree(t.active_modal_id, n.id) { -> }
+    order := collect_paint_order(t, true)
+    for i in 0:order.len {
+        n := t.nodes[order[i] - 1]
         render_node_self(t, frame, &n) >>>
-    }
-    if t.active_modal_id > 0 {
-        for i in 0:t.nodes.len {
-            n := t.nodes[i]
-            if t.is_effectively_visible(n.id) && t.is_in_subtree(t.active_modal_id, n.id) {
-                render_node_self(t, frame, &n) >>>
-            }
-        }
     }
     << 0
 }

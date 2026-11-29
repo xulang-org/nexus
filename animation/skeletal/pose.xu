@@ -88,7 +88,7 @@ pub fn quat_from_to(from_dir fm.Vec3, to_dir fm.Vec3) fm.Vec4 {
     u := from_dir.normalized() >>>
     v := to_dir.normalized() >>>
     d := clamp_f(u.dot(v), -1.0, 1.0)
-    if d > 0.999999 {
+    if d > 1.0 - 1e-12 {
         << quat_identity()
     }
     if d < -0.999999 {
@@ -121,18 +121,22 @@ pub fn mat4_rotation_quat(m fm.Mat4) fm.Vec4 {
 
     tr := m00 + m11 + m22
     if tr > 0.0 {
-        s := math.sqrt(tr + 1.0) * 2.0
+        s := math.sqrt(math.max(0.0, tr + 1.0)) * 2.0
+        if s <= 1e-12 { << quat_identity() }
         << quat_norm(fm.vec4((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)) >>>
     }
     if m00 > m11 && m00 > m22 {
-        s := math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        s := math.sqrt(math.max(0.0, 1.0 + m00 - m11 - m22)) * 2.0
+        if s <= 1e-12 { << quat_identity() }
         << quat_norm(fm.vec4(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)) >>>
     }
     if m11 > m22 {
-        s := math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        s := math.sqrt(math.max(0.0, 1.0 + m11 - m00 - m22)) * 2.0
+        if s <= 1e-12 { << quat_identity() }
         << quat_norm(fm.vec4((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)) >>>
     }
-    s := math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+    s := math.sqrt(math.max(0.0, 1.0 + m22 - m00 - m11)) * 2.0
+    if s <= 1e-12 { << quat_identity() }
     << quat_norm(fm.vec4((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)) >>>
 }
 
@@ -254,6 +258,14 @@ pub fn blend_poses_masked(base &[]gltf.NodeTrs, overlay &[]gltf.NodeTrs, mask &B
     << out
 }
 
+fn additive_scale_axis(b f64, a f64, r f64, w f64) f64 {
+    if r > 1e-6 {
+        ratio := a / r
+        << b * (1.0 + (ratio - 1.0) * w)
+    }
+    << b
+}
+
 // Applies additive delta = (additive - reference) on top of base pose with weight in [0, 1].
 pub fn apply_additive_pose(base &[]gltf.NodeTrs, additive &[]gltf.NodeTrs, reference &[]gltf.NodeTrs, weight f64) []gltf.NodeTrs {
     if base.len != additive.len || base.len != reference.len || !fm.finite(weight) || weight < 0.0 || weight > 1.0 {
@@ -271,11 +283,15 @@ pub fn apply_additive_pose(base &[]gltf.NodeTrs, additive &[]gltf.NodeTrs, refer
         dt := a.translation.sub(r.translation).scaled(weight)
         dq_full := quat_mul(a.rotation, quat_conj(r.rotation))
         dq_weighted := quat_slerp(quat_identity(), dq_full, weight) >>>
-        ds := a.scale.sub(r.scale).scaled(weight)
+        out_scale := fm.vec3(
+            additive_scale_axis(b.scale.x, a.scale.x, r.scale.x, weight),
+            additive_scale_axis(b.scale.y, a.scale.y, r.scale.y, weight),
+            additive_scale_axis(b.scale.z, a.scale.z, r.scale.z, weight)
+        )
         out.push(gltf.NodeTrs{
             translation: b.translation.add(dt),
             rotation: quat_norm(quat_mul(dq_weighted, b.rotation)) >>>,
-            scale: b.scale.add(ds),
+            scale: out_scale,
             is_matrix: false
         })
     }
@@ -291,7 +307,7 @@ pub fn zero_root_motion() RootMotionDelta {
     << RootMotionDelta{delta_translation: fm.vec3(0.0, 0.0, 0.0), delta_yaw: 0.0}
 }
 
-pub fn extract_root_motion(
+pub fn extract_root_motion_with_yaw(
     asset &gltf.GlbGeometry,
     clip int,
     prev_time f64,
@@ -300,7 +316,8 @@ pub fn extract_root_motion(
     root_node int,
     pose $&[]gltf.NodeTrs,
     lock_xz bool,
-    lock_y bool
+    lock_y bool,
+    lock_yaw bool
 ) RootMotionDelta {
     if clip < 0 || clip >= asset.animation_count() || root_node < 0 || root_node >= pose.len || pose.len != asset.node_count() {
         >> errors.new("nexus anim: invalid clip or root_node for root motion")
@@ -320,9 +337,10 @@ pub fn extract_root_motion(
         p_curr := asset.sample_trs_pose(clip, t1) >>>
         dt1 := p_end[root_node].translation.sub(p_prev[root_node].translation)
         dt2 := p_curr[root_node].translation.sub(p_start[root_node].translation)
-        dt_trans = dt1.add(dt2)
         dy1 := wrap_angle(quat_yaw(p_end[root_node].rotation) - quat_yaw(p_prev[root_node].rotation))
         dy2 := wrap_angle(quat_yaw(p_curr[root_node].rotation) - quat_yaw(p_start[root_node].rotation))
+        q_dy1 := quat_from_axis_angle(fm.vec3(0.0, 1.0, 0.0), dy1) >>>
+        dt_trans = dt1.add(quat_rotate_vec3(q_dy1, dt2))
         d_yaw = wrap_angle(dy1 + dy2)
     } else {
         p_prev := asset.sample_trs_pose(clip, t0) >>>
@@ -330,21 +348,43 @@ pub fn extract_root_motion(
         dt_trans = p_curr[root_node].translation.sub(p_prev[root_node].translation)
         d_yaw = wrap_angle(quat_yaw(p_curr[root_node].rotation) - quat_yaw(p_prev[root_node].rotation))
     }
-    if lock_xz || lock_y {
+    if lock_xz || lock_y || lock_yaw {
         rest := asset.sample_trs_pose(-1, 0.0) >>>
-        cur_t := pose[root_node].translation
-        rest_t := rest[root_node].translation
-        $nx := cur_t.x
-        $ny := cur_t.y
-        $nz := cur_t.z
-        if lock_xz {
-            nx = rest_t.x
-            nz = rest_t.z
+        if lock_xz || lock_y {
+            cur_t := pose[root_node].translation
+            rest_t := rest[root_node].translation
+            $nx := cur_t.x
+            $ny := cur_t.y
+            $nz := cur_t.z
+            if lock_xz {
+                nx = rest_t.x
+                nz = rest_t.z
+            }
+            if lock_y {
+                ny = rest_t.y
+            }
+            pose[root_node].translation = fm.vec3(nx, ny, nz)
         }
-        if lock_y {
-            ny = rest_t.y
+        if lock_yaw {
+            cur_q := pose[root_node].rotation
+            strip := wrap_angle(quat_yaw(rest[root_node].rotation) - quat_yaw(cur_q))
+            q_strip := quat_from_axis_angle(fm.vec3(0.0, 1.0, 0.0), strip) >>>
+            pose[root_node].rotation = quat_norm(quat_mul(q_strip, cur_q)) >>>
         }
-        pose[root_node].translation = fm.vec3(nx, ny, nz)
     }
     << RootMotionDelta{delta_translation: dt_trans, delta_yaw: d_yaw}
+}
+
+pub fn extract_root_motion(
+    asset &gltf.GlbGeometry,
+    clip int,
+    prev_time f64,
+    curr_time f64,
+    looping bool,
+    root_node int,
+    pose $&[]gltf.NodeTrs,
+    lock_xz bool,
+    lock_y bool
+) RootMotionDelta {
+    << extract_root_motion_with_yaw(asset, clip, prev_time, curr_time, looping, root_node, pose, lock_xz, lock_y, false) >>>
 }

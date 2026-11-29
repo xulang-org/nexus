@@ -61,9 +61,16 @@ struct LimiterState {
     enabled bool
     threshold f64
     ceiling f64
+    attack_coeff f64
     release_coeff f64
     envelope f64
     gain_reduction_min f64
+    la_samples int
+    la_cursor int
+    la_buf_l []f64
+    la_buf_r []f64
+    la_pk []f64
+    ring_max f64
 }
 
 struct BusDsp {
@@ -123,9 +130,57 @@ fn default_limiter_state() LimiterState {
         enabled: false,
         threshold: 32767.0,
         ceiling: 32767.0,
+        attack_coeff: 0.9,
         release_coeff: 0.999,
         envelope: 0.0,
-        gain_reduction_min: 1.0
+        gain_reduction_min: 1.0,
+        la_samples: 0,
+        la_cursor: 0,
+        la_buf_l: []f64{},
+        la_buf_r: []f64{},
+        la_pk: []f64{},
+        ring_max: 0.0
+    }
+}
+
+fn clone_limiter_state(src &LimiterState) LimiterState {
+    if !src.enabled || src.la_samples <= 0 {
+        << LimiterState{
+            enabled: src.enabled,
+            threshold: src.threshold,
+            ceiling: src.ceiling,
+            attack_coeff: src.attack_coeff,
+            release_coeff: src.release_coeff,
+            envelope: src.envelope,
+            gain_reduction_min: src.gain_reduction_min,
+            la_samples: 0,
+            la_cursor: 0,
+            la_buf_l: []f64{},
+            la_buf_r: []f64{},
+            la_pk: []f64{},
+            ring_max: 0.0
+        }
+    }
+    $bl := []f64{}
+    $br := []f64{}
+    $pk := []f64{}
+    for v in src.la_buf_l { bl.push(v) }
+    for v in src.la_buf_r { br.push(v) }
+    for v in src.la_pk { pk.push(v) }
+    << LimiterState{
+        enabled: src.enabled,
+        threshold: src.threshold,
+        ceiling: src.ceiling,
+        attack_coeff: src.attack_coeff,
+        release_coeff: src.release_coeff,
+        envelope: src.envelope,
+        gain_reduction_min: src.gain_reduction_min,
+        la_samples: src.la_samples,
+        la_cursor: src.la_cursor,
+        la_buf_l: bl,
+        la_buf_r: br,
+        la_pk: pk,
+        ring_max: src.ring_max
     }
 }
 
@@ -169,7 +224,7 @@ fn clone_bus_dsp(src &BusDsp) BusDsp {
             reverb: ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
                 comb_l: empty_comb_bank(), comb_r: empty_comb_bank(),
                 ap_l: empty_comb_bank(), ap_r: empty_comb_bank()},
-            limiter: src.limiter,
+            limiter: clone_limiter_state(&src.limiter),
             epoch: src.epoch
         }
     }
@@ -185,7 +240,7 @@ fn clone_bus_dsp(src &BusDsp) BusDsp {
             comb_l: clone_comb_bank(&src.reverb.comb_l), comb_r: clone_comb_bank(&src.reverb.comb_r),
             ap_l: clone_comb_bank(&src.reverb.ap_l), ap_r: clone_comb_bank(&src.reverb.ap_r)
         },
-        limiter: src.limiter,
+        limiter: clone_limiter_state(&src.limiter),
         epoch: src.epoch
     }
 }
@@ -269,9 +324,9 @@ fn allpass_bank_tick(bank $&CombBank, input f64) f64 {
     << cur
 }
 
-fn soft_ceiling_sample(x f64, ceil_amp f64) f64 {
+fn soft_ceiling_sample(x f64, thresh f64, ceil_amp f64) f64 {
     ax := math.abs(x)
-    knee := ceil_amp * 0.85
+    knee := math.min(ceil_amp, math.max(thresh, ceil_amp * 0.96))
     if ax <= knee { << x }
     span := ceil_amp - knee
     if span <= 1e-9 {
@@ -316,7 +371,7 @@ fn biquad_tick(f $&BiquadState, left $&[]f64, right $&[]f64, i int) {
     right[i] = yr
 }
 
-fn process_bus_dsp(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
+fn process_bus_effects(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
     if dsp.filter.mode != DSP_FILTER_NONE {
         f := $&dsp.filter
         for i in 0:frames {
@@ -361,41 +416,73 @@ fn process_bus_dsp(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
             right[i] = xr * dry_mix + ar * wet
         }
     }
-    if dsp.limiter.enabled {
-        lim := $&dsp.limiter
-        thresh := lim.threshold
-        ceil_amp := lim.ceiling
-        rel := lim.release_coeff
-        knee_lo := thresh * 0.75
-        $min_gain := 1.0
-        for i in 0:frames {
-            pk := math.max(math.abs(left[i]), math.abs(right[i]))
-            if pk > lim.envelope {
-                lim.envelope = pk
-            } else {
-                lim.envelope = flush_denormal(lim.envelope * rel + pk * (1.0 - rel))
-            }
-            $gain := 1.0
-            if lim.envelope > knee_lo && lim.envelope > 1e-9 {
-                $target_lvl := lim.envelope
-                if lim.envelope < thresh * 1.25 {
-                    span := thresh * 0.5
-                    u := (lim.envelope - knee_lo) / span
-                    // Smooth quadratic soft-knee interpolation approaching threshold.
-                    target_lvl = knee_lo + span * (u - 0.5 * u * u) * 0.8 + thresh * 0.1
-                    if target_lvl > lim.envelope { target_lvl = lim.envelope }
-                    if target_lvl > thresh { target_lvl = thresh }
-                } else {
-                    target_lvl = thresh
+}
+
+fn process_bus_limiter(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
+    if !dsp.limiter.enabled { << }
+    lim := $&dsp.limiter
+    thresh := lim.threshold
+    ceil_amp := lim.ceiling
+    att := lim.attack_coeff
+    rel := lim.release_coeff
+    knee_lo := thresh * 0.75
+    span := thresh * 0.5
+    la_n := lim.la_samples
+    $min_gain := 1.0
+    for i in 0:frames {
+        in_l := left[i]
+        in_r := right[i]
+        pk := math.max(math.abs(in_l), math.abs(in_r))
+        $out_l := in_l
+        $out_r := in_r
+        $la_pk := pk
+        if la_n > 0 {
+            cur := lim.la_cursor
+            out_l = lim.la_buf_l[cur]
+            out_r = lim.la_buf_r[cur]
+            old_pk := lim.la_pk[cur]
+            lim.la_buf_l[cur] = in_l
+            lim.la_buf_r[cur] = in_r
+            lim.la_pk[cur] = pk
+            $next_c := cur + 1
+            if next_c >= la_n { next_c = 0 }
+            lim.la_cursor = next_c
+            if pk >= lim.ring_max {
+                lim.ring_max = pk
+            } else if old_pk >= lim.ring_max - 1e-12 {
+                $rm := 0.0
+                for k in 0:la_n {
+                    if lim.la_pk[k] > rm { rm = lim.la_pk[k] }
                 }
-                gain = math.min(1.0, target_lvl / lim.envelope)
+                lim.ring_max = rm
             }
-            if gain < min_gain { min_gain = gain }
-            left[i] = soft_ceiling_sample(left[i] * gain, ceil_amp)
-            right[i] = soft_ceiling_sample(right[i] * gain, ceil_amp)
+            la_pk = lim.ring_max
         }
-        lim.gain_reduction_min = min_gain
+        if la_pk > lim.envelope {
+            lim.envelope = flush_denormal(lim.envelope * att + la_pk * (1.0 - att))
+        } else {
+            lim.envelope = flush_denormal(lim.envelope * rel + la_pk * (1.0 - rel))
+        }
+        $gain := 1.0
+        if lim.envelope > knee_lo && lim.envelope > 1e-9 {
+            $target_lvl := thresh
+            if lim.envelope < thresh * 1.25 {
+                u := (lim.envelope - knee_lo) / span
+                // Exact C1 quadratic soft-knee smoothly joining slope 1 at u=0 to slope 0 at u=1.
+                target_lvl = knee_lo + span * (u - 0.5 * u * u)
+            }
+            gain = math.min(1.0, target_lvl / lim.envelope)
+        }
+        if gain < min_gain { min_gain = gain }
+        left[i] = soft_ceiling_sample(out_l * gain, thresh, ceil_amp)
+        right[i] = soft_ceiling_sample(out_r * gain, thresh, ceil_amp)
     }
+    lim.gain_reduction_min = min_gain
+}
+
+fn process_bus_dsp(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
+    process_bus_effects(dsp, left, right, frames)
+    process_bus_limiter(dsp, left, right, frames)
 }
 
 fn (mixer $&Mixer) set_bus_biquad(bus int, mode int, freq_hz f64, q f64) int {
@@ -519,14 +606,33 @@ pub fn (mixer $&Mixer) enable_bus_limiter(bus int, threshold_db f64, ceiling_db 
     }
     thresh_amp := 32767.0 * math.pow_f64(10.0, threshold_db / 20.0)
     ceil_amp := 32767.0 * math.pow_f64(10.0, ceiling_db / 20.0)
+    att_coeff := math.exp(-1.0 / (0.00025 * f64(mixer.rate)))
     rel_coeff := math.exp(-1.0 / (release_ms * 0.001 * f64(mixer.rate)))
+    $la_n := int(math.round_to_even(0.0015 * f64(mixer.rate)))
+    if la_n < 8 { la_n = 8 }
+    if la_n > 384 { la_n = 384 }
+    $la_l := []f64{}
+    $la_r := []f64{}
+    $la_pk := []f64{}
+    for _ in 0:la_n {
+        la_l.push(0.0)
+        la_r.push(0.0)
+        la_pk.push(0.0)
+    }
     mixer.buses[bus].dsp.limiter = LimiterState{
         enabled: true,
         threshold: thresh_amp,
         ceiling: ceil_amp,
+        attack_coeff: att_coeff,
         release_coeff: rel_coeff,
         envelope: 0.0,
-        gain_reduction_min: 1.0
+        gain_reduction_min: 1.0,
+        la_samples: la_n,
+        la_cursor: 0,
+        la_buf_l: la_l,
+        la_buf_r: la_r,
+        la_pk: la_pk,
+        ring_max: 0.0
     }
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
@@ -565,16 +671,32 @@ struct CombBankUndo {
     buf_vals []f64
 }
 
+struct LimiterUndo {
+    enabled bool
+    envelope f64
+    gain_reduction_min f64
+    la_cursor int
+    ring_max f64
+    saved_count int
+    buf_l []f64
+    buf_r []f64
+    buf_pk []f64
+}
+
 struct BusDspUndo {
     saved bool
     filter BiquadState
-    limiter LimiterState
+    limiter LimiterUndo
     delay DelayUndo
     reverb_enabled bool
     comb_l CombBankUndo
     comb_r CombBankUndo
     ap_l CombBankUndo
     ap_r CombBankUndo
+}
+
+fn default_limiter_undo() LimiterUndo {
+    << LimiterUndo{enabled: false, envelope: 0.0, gain_reduction_min: 1.0, la_cursor: 0, ring_max: 0.0, saved_count: 0, buf_l: []f64{}, buf_r: []f64{}, buf_pk: []f64{}}
 }
 
 fn default_delay_undo() DelayUndo {
@@ -589,13 +711,63 @@ fn default_bus_dsp_undo() BusDspUndo {
     << BusDspUndo{
         saved: false,
         filter: default_biquad(),
-        limiter: default_limiter_state(),
+        limiter: default_limiter_undo(),
         delay: default_delay_undo(),
         reverb_enabled: false,
         comb_l: default_comb_bank_undo(),
         comb_r: default_comb_bank_undo(),
         ap_l: default_comb_bank_undo(),
         ap_r: default_comb_bank_undo()
+    }
+}
+
+fn save_limiter_undo(u $&LimiterUndo, lim &LimiterState, frames int) {
+    if !lim.enabled {
+        u.enabled = false
+        u.saved_count = 0
+        <<
+    }
+    u.enabled = true
+    u.envelope = lim.envelope
+    u.gain_reduction_min = lim.gain_reduction_min
+    u.la_cursor = lim.la_cursor
+    u.ring_max = lim.ring_max
+    n := lim.la_samples
+    if n <= 0 {
+        u.saved_count = 0
+        <<
+    }
+    $cnt := frames
+    if cnt > n { cnt = n }
+    u.saved_count = cnt
+    while u.buf_l.len < cnt {
+        u.buf_l.push(0.0)
+        u.buf_r.push(0.0)
+        u.buf_pk.push(0.0)
+    }
+    c0 := lim.la_cursor
+    for k in 0:cnt {
+        idx := (c0 + k) % n
+        u.buf_l[k] = lim.la_buf_l[idx]
+        u.buf_r[k] = lim.la_buf_r[idx]
+        u.buf_pk[k] = lim.la_pk[idx]
+    }
+}
+
+fn restore_limiter_undo(u &LimiterUndo, lim $&LimiterState) {
+    if !u.enabled || !lim.enabled { << }
+    lim.envelope = u.envelope
+    lim.gain_reduction_min = u.gain_reduction_min
+    lim.la_cursor = u.la_cursor
+    lim.ring_max = u.ring_max
+    n := lim.la_samples
+    if n <= 0 { << }
+    c0 := u.la_cursor
+    for k in 0:u.saved_count {
+        idx := (c0 + k) % n
+        lim.la_buf_l[idx] = u.buf_l[k]
+        lim.la_buf_r[idx] = u.buf_r[k]
+        lim.la_pk[idx] = u.buf_pk[k]
     }
 }
 
@@ -693,7 +865,7 @@ fn restore_comb_bank_undo(u &CombBankUndo, bank $&CombBank) {
 fn save_bus_dsp_undo(u $&BusDspUndo, dsp &BusDsp, frames int) {
     u.saved = true
     u.filter = clone_biquad(&dsp.filter)
-    u.limiter = dsp.limiter
+    save_limiter_undo($&u.limiter, &dsp.limiter, frames)
     save_delay_undo($&u.delay, &dsp.delay, frames)
     if dsp.reverb.enabled {
         u.reverb_enabled = true
@@ -709,7 +881,7 @@ fn save_bus_dsp_undo(u $&BusDspUndo, dsp &BusDsp, frames int) {
 fn restore_bus_dsp_undo(u &BusDspUndo, dsp $&BusDsp) {
     if !u.saved { << }
     dsp.filter = clone_biquad(&u.filter)
-    dsp.limiter = u.limiter
+    restore_limiter_undo(&u.limiter, $&dsp.limiter)
     restore_delay_undo(&u.delay, $&dsp.delay)
     if u.reverb_enabled && dsp.reverb.enabled {
         rv := $&dsp.reverb
