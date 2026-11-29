@@ -81,6 +81,9 @@ pub struct MeshletVisRenderer3D {
     pipelines []gpu.GraphicsPipeline // [0]=CULL_BACK, [1]=CULL_NONE
     textures []gpu.Texture // [0]=vis_tex (R32_UINT)
     buffers []gpu.Buffer // [0]=verts, [1]=indices, [2]=meshlets, [3]=instances, [4]=commands, [5]=results, [6]=dummy_probe, [7]=draw_ids
+    rt_budget []chan RtBudgetTracker
+    rt_alloc_bytes int
+    rt_alloc_count int
     meshes []MeshletProtoEntry
     instances []MeshletInstanceEntry
     instance_dirty []bool
@@ -352,8 +355,8 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
     h := device.target_height * device.render_scale
     stats := dev.stats() >>>
     internal_bytes := device.target_width * device.target_height * 8 + 4
-    if stats.texture_count + 1 > 513 + device.targets.len || w * h * 4 > 67108864 - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus 3D: visibility buffer exceeds texture count or 64 MiB VRAM budget")
+    if stats.texture_count + 1 > 513 + device.targets.len || w * h * 4 > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
+        >> errors.new("nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     cdesc := gpu.ComputeResourcesDesc{
@@ -393,7 +396,7 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         samplers: 0,
         storage_textures: 0,
         storage_buffers: 2,
-        uniform_sizes: [128]
+        uniform_sizes: [144]
     }
     fs_desc := gpu.ShaderResourcesDesc{
         stage: gpu.FRAGMENT,
@@ -435,6 +438,8 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         width: w, height: h, levels: 1,
         usage: gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ
     }) >>>
+    ab := vis_tex.size_bytes()
+    rt_budget_add(device.rt_budget, ab, 1)
 
     << MeshletVisRenderer3D{
         owner: device.reference(),
@@ -442,6 +447,9 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         pipelines: [p_back, p_none],
         textures: [vis_tex],
         buffers: []gpu.Buffer{},
+        rt_budget: [device.rt_budget],
+        rt_alloc_bytes: ab,
+        rt_alloc_count: 1,
         meshes: []MeshletProtoEntry{},
         instances: []MeshletInstanceEntry{},
         instance_dirty: []bool{},
@@ -943,6 +951,9 @@ pub fn (mv $&MeshletVisRenderer3D) cull(
         pipelines: []gpu.ComputePipeline{},
         samplers: []gpu.Sampler{},
         mips: []gpu.Texture{},
+        rt_budget: []chan RtBudgetTracker{},
+        rt_alloc_bytes: 0,
+        rt_alloc_count: 0,
         mip_widths: []int{},
         mip_heights: []int{},
         source_width: 0,
@@ -1096,7 +1107,7 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     $use_cull_none := two_sided
     if !use_cull_none {
         for i in 0:mv.instances.len {
-            if (mv.instances[i].world.determinant_sign() >>>) < 0 {
+            if mv.instances[i].material.surface_mode == 1 || (mv.instances[i].world.determinant_sign() >>>) < 0 {
                 use_cull_none = true
                 <-
             }
@@ -1110,6 +1121,9 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     $vw := []int{}
     for w in matrix_words(view_projection) >>> { vw.push(w) }
     for w in matrix_words(view) >>> { vw.push(w) }
+    $two_sided_f := 0.0
+    if two_sided { two_sided_f = 1.0 }
+    for v in [two_sided_f, 0.0, 0.0, 0.0] { vw.push(scalar_word(v) >>>) }
     v_ubytes := word_bytes(&vw) >>>
 
     rpass.vertex_buffer(0, &mv.buffers[0], 0) >>>
@@ -1260,6 +1274,45 @@ pub fn (mv &MeshletVisRenderer3D) readback_cull_stats(device &Device3D) MeshletC
 pub fn (mv &MeshletVisRenderer3D) meshlet_count() int { << mv.total_meshlets }
 pub fn (mv &MeshletVisRenderer3D) instance_count() int { << mv.instances.len }
 
+pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus meshlet: resize renderer outside a frame") }
+    if !device.is_gpu() { >> errors.new("nexus meshlet: requires GPU backend") }
+    if mv.closed || !mv.owner.matches(device) {
+        >> errors.new("nexus meshlet: closed or foreign renderer")
+    }
+    target_size(w, h) >>>
+    if mv.width == w && mv.height == h { << 0 }
+
+    dev := device.gpu_device() >>>
+    stats := dev.stats() >>>
+    internal_bytes := device.target_width * device.target_height * 8 + 4
+    old_bytes := mv.width * mv.height * 4
+    if stats.texture_count > 513 + device.targets.len || w * h * 4 > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
+        >> errors.new("nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget")
+    }
+
+    for i in 0:mv.textures.len {
+        t := $&mv.textures[i]
+        t.close() >>>
+    }
+    $vis_tex := dev.texture_2d(gpu.Texture2DDesc{
+        format: layout.R32_UINT,
+        width: w, height: h, levels: 1,
+        usage: gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ
+    }) >>>
+    nb := vis_tex.size_bytes()
+    mv.textures = [vis_tex]
+    if mv.rt_budget.len > 0 {
+        rt_budget_add(mv.rt_budget[0], nb - mv.rt_alloc_bytes, 1 - mv.rt_alloc_count)
+    }
+    mv.rt_alloc_bytes = nb
+    mv.rt_alloc_count = 1
+    mv.width = w
+    mv.height = h
+    << 0
+}
+
 pub fn (mv $&MeshletVisRenderer3D) close() int {
     if mv.closed { << 0 }
     for i in 0:mv.compute.len {
@@ -1282,6 +1335,11 @@ pub fn (mv $&MeshletVisRenderer3D) close() int {
     mv.pipelines = []gpu.GraphicsPipeline{}
     mv.textures = []gpu.Texture{}
     mv.buffers = []gpu.Buffer{}
+    if mv.rt_budget.len > 0 && (mv.rt_alloc_bytes > 0 || mv.rt_alloc_count > 0) {
+        rt_budget_add(mv.rt_budget[0], -mv.rt_alloc_bytes, -mv.rt_alloc_count)
+        mv.rt_alloc_bytes = 0
+        mv.rt_alloc_count = 0
+    }
     mv.committed = false
     mv.culled = false
     mv.closed = true

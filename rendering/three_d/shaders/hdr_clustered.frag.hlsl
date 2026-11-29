@@ -248,7 +248,7 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
         alpha *= base_texel.a;
     }
     alpha *= p.pbr_ext0.x;
-    if (p.surface.w > 0.0) clip(alpha - p.surface.w);
+    bool cutout_discard = (p.surface.w > 0.0 && alpha < p.surface.w);
 
     float clearcoat = clamp(p.pbr_ext0.y, 0.0, 1.0);
     float clearcoat_roughness = max(0.045, p.pbr_ext0.z);
@@ -281,11 +281,13 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
     if ((mask & 4) != 0) emission *= emission_texture.Sample(emission_sampler, sample_uv).rgb;
 
     if (p.surface.z < 0.5) {
+        if (cutout_discard) discard;
         output.hdr_color = float4(input.vertex_color.rgb, alpha);
         output.normal_roughness = float4(shading_normal, roughness);
         return output;
     }
     if (p.surface.z > 1.5) {
+        if (cutout_discard) discard;
         output.hdr_color = float4(max(base + emission, float3(0.0, 0.0, 0.0)), alpha);
         output.normal_roughness = float4(shading_normal, roughness);
         return output;
@@ -365,6 +367,7 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
         }
     }
 
+    if (cutout_discard) discard;
     output.hdr_color = float4(max(linear_color, float3(0.0, 0.0, 0.0)), alpha);
     output.normal_roughness = float4(shading_normal, roughness);
     return output;
