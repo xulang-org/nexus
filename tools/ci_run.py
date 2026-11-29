@@ -89,6 +89,7 @@ def run_contracts(xu_bin: str | None, env: dict[str, str]) -> None:
     for script in (
         "tools/check_layers.py",
         "tests/layer_rules_checks.py",
+        "tools/check_isolation_deps.py",
         "tests/shader_cross_backend_checks.py",
     ):
         run_step([py, script], env, script)
@@ -124,8 +125,11 @@ def run_test(xu_bin: str, env: dict[str, str]) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
     run_step([sys.executable, "tests/make_glb_fixtures.py"], env, "Generate GLB fixtures")
     run_step([sys.executable, "tests/make_glb_material_fixtures.py"], env, "Generate GLB material fixtures")
+    run_step([sys.executable, "tests/make_gltf_animation_fixtures.py"], env, "Generate glTF animation fixtures")
+    run_step([sys.executable, "tests/make_mesh_format_fixtures.py"], env, "Generate mesh format fixtures")
     run_step([sys.executable, "tests/make_audio_fixtures.py"], env, "Generate audio fixtures")
     run_step([sys.executable, "tests/make_scene_fixtures.py"], env, "Generate scene fixtures")
+    run_step([sys.executable, "tests/make_scene_lighting_fixtures.py"], env, "Generate scene lighting fixtures")
     run_step([sys.executable, "tests/make_scene_asset_fixtures.py"], env, "Generate scene asset fixtures")
     run_step([sys.executable, "tests/make_scene_audio_fixtures.py"], env, "Generate scene audio fixtures")
     scriptc_bin = build_dir / exe_name("xu-nexus-script")
@@ -146,8 +150,17 @@ def run_test(xu_bin: str, env: dict[str, str]) -> None:
         "Generate scene-script fixture",
     )
     run_step([sys.executable, "tests/make_scene_script_fixtures.py"], env, "Generate scene script fixtures")
-    for py_iso in ("tests/layer_headless_checks.py", "tests/canvas_isolation.py", "tests/scene_process_checks.py"):
+    for py_iso in (
+        "tests/layer_headless_checks.py",
+        "tests/canvas_isolation.py",
+        "tests/scene_process_checks.py",
+        "tests/mesh_isolation.py",
+        "tests/mesh_format_isolation.py",
+        "tests/gltf_animation_isolation.py",
+        "tests/scene_lighting_isolation.py",
+    ):
         run_step([sys.executable, py_iso], env, py_iso)
+    run_step([sys.executable, "tests/audio_isolation.py", "--core-only"], env, "tests/audio_isolation.py --core-only")
 
     for src, out_stem, extra_args, extra_env in HEADLESS_TESTS:
         out_bin = build_dir / exe_name(out_stem)

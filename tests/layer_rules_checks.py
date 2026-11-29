@@ -281,3 +281,9 @@ rejects(changed('integration/modeling/mod.xu', 'os'), 'forbidden external import
 rejects(changed('integration/modeling/mod.xu', 'gpu'), 'forbidden external import')
 rejects(changed('integration/modeling/mod.xu', 'nexus_audio_native'), 'native audio import must stay')
 print('PASS: resources/modeling, modeling, and integration/modeling respect CPU/OS/GPU/native/scene boundaries')
+
+assert not layers.const_placement(ROOT)
+assert not layers.check_source_const_placement('@main\npub const A = 1\npub struct S { pub x int }\nfn f() { }\n', 'ok.xu')
+const_errs = layers.check_source_const_placement('@main\npub struct S { pub x int }\npub const BAD = 2\n', 'bad.xu')
+assert len(const_errs) == 1 and 'const declaration must appear before' in const_errs[0], const_errs
+print('PASS: repo-wide top-level const placement gate accepts valid ordering and rejects const-after-struct')
