@@ -310,10 +310,10 @@ void main() {
                 XU_MUL(s.mvp[0], XU_VEC4(world, 1.0)), XU_MUL(s.mvp[1], XU_VEC4(world, 1.0)),
                 XU_MUL(s.mvp[2], XU_VEC4(world, 1.0)), XU_MUL(s.mvp[3], XU_VEC4(world, 1.0)),
                 s.camera_depth, s.ranges[0], s.ranges[1], s.ranges[2], s.ranges[3], s.limits,
-                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, shadow_texture);
+                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, gl_FragCoord.xy, shadow_texture);
         } else {
             shadow_vis = shadow_visibility(world, world_normal, s.mvp[0], s.direction_bias,
-                s.shadow_filter, s.depth, s.gradient_scales.x, shadow_texture);
+                s.shadow_filter, s.depth, s.gradient_scales.x, gl_FragCoord.xy, shadow_texture);
         }
     }
 

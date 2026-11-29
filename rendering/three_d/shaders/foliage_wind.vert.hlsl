@@ -72,7 +72,7 @@ Output main(Input input, uint iid : SV_InstanceID) {
     world_pos.xz += wdir * disp_main + perp * disp_cross;
     world_pos.y -= min(abs(disp_main) * 0.18, s_y * 0.35 * h_frac);
 
-    float3 bent_n = normalize(rot_n + float3(wdir.x * disp_main, 0.35, wdir.y * disp_main));
+    float3 bent_n = normalize(rot_n + float3(wdir.x * disp_main, min(abs(disp_main) * 0.5, 0.35), wdir.y * disp_main));
 
     Output output;
     output.position = mul(view_proj, float4(world_pos, 1.0));

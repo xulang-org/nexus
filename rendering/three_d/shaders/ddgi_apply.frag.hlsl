@@ -100,8 +100,9 @@ float4 main(Input input) : SV_Target0 {
                         float p_cheb = var / (var + diff * diff);
                         cheb = max(p_cheb * p_cheb * p_cheb, 0.0);
                     }
-                    w = w_tri * w_bf * cheb;
-                    if (w < 0.2) w *= (w * w) / 0.04;
+                    float w_vis = w_bf * cheb;
+                    if (w_vis < 0.2) w_vis *= (w_vis * w_vis) / 0.04;
+                    w = w_tri * w_vis;
                 }
                 sum_irr += max(sh.dc.xyz + sh.px.xyz * N.x + sh.py.xyz * N.y + sh.pz.xyz * N.z, float3(0.0, 0.0, 0.0)) * w;
                 sum_w += w;

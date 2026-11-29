@@ -65,8 +65,14 @@ float3 material_direct(float3 base, float metallic, float roughness,
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
     float factor = pow(1.0 - vh, 5.0);
     float3 fresnel = f0 + (float3(1.0, 1.0, 1.0) - f0) * factor;
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    float4 r_ms = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    float2 ab_ms = float2(-1.04, 1.04) * a004 + r_ms.zw;
+    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
+    float3 ms_comp = float3(1.0, 1.0, 1.0) + f0 * (1.0 / ess - 1.0);
     float3 diffuse = (float3(1.0, 1.0, 1.0) - fresnel) * (1.0 - metallic) * base / 3.14159265359;
-    return (diffuse + distribution * visibility * fresnel) * radiance * nl;
+    return (diffuse + distribution * visibility * fresnel * ms_comp) * radiance * nl;
 }
 
 float3 source_direct(float3 base, float metallic, float roughness,
@@ -97,19 +103,26 @@ float3 finish_lighting(float3 linear_color, float exposure) {
 }
 
 float4 main(Input input, bool is_front : SV_IsFrontFace) : SV_Target0 {
+    bool surface_front = is_front;
+    if (input.orientation < 0.0) surface_front = !surface_front;
+    if (log_info.y > 0.5 && !surface_front) discard;
+
     MaterialGpu p = materials[input.material_id];
     if (p.surface.z < 0.5) return input.vertex_color;
     float3 base = p.base_metallic.xyz * input.vertex_color.xyz;
     float alpha = input.vertex_color.a;
-    if (p.surface.w > 0.0) clip(alpha - p.surface.w);
+    float out_alpha = 1.0;
+    if (p.surface.w < -0.5) {
+        out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
+    } else if (p.surface.w > 0.0) {
+        clip(alpha - p.surface.w);
+    }
     if (p.surface.z > 1.5) {
         float3 clamped = saturate(base);
-        return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), 1.0);
+        return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
     }
 
     float3 shading_normal = input.world_normal;
-    bool surface_front = is_front;
-    if (input.orientation < 0.0) surface_front = !surface_front;
     if (p.maps_normal.w == 1.0 && !surface_front) shading_normal = -shading_normal;
 
     float metallic = p.base_metallic.w;
@@ -144,5 +157,5 @@ float4 main(Input input, bool is_front : SV_IsFrontFace) : SV_Target0 {
         }
     }
 
-    return float4(finish_lighting(linear_color, eye_exposure.w), 1.0);
+    return float4(finish_lighting(linear_color, eye_exposure.w), out_alpha);
 }

@@ -160,21 +160,22 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         int ty0 = clamp(int(floor(v0 * mh)), 0, int(mh) - 1);
         int ty1 = clamp(int(floor(max(v1 * mh - 1e-5, v0 * mh))), ty0, int(mh) - 1);
 
-        float hiz_min = 1.0;
-        float2 inv_m = float2(1.0 / mw, 1.0 / mh);
-        int max_x = min(tx1, tx0 + 15), max_y = min(ty1, ty0 + 15);
-        for (int y = ty0; y <= max_y; ++y) {
-            for (int x = tx0; x <= max_x; ++x) {
-                float2 uv = (float2(float(x), float(y)) + 0.5) * inv_m;
-                hiz_min = min(hiz_min, sample_hiz_level(chosen, uv));
+        if ((tx1 - tx0) <= 15 && (ty1 - ty0) <= 15) {
+            float hiz_min = 1.0;
+            float2 inv_m = float2(1.0 / mw, 1.0 / mh);
+            for (int y = ty0; y <= ty1; ++y) {
+                for (int x = tx0; x <= tx1; ++x) {
+                    float2 uv = (float2(float(x), float(y)) + 0.5) * inv_m;
+                    hiz_min = min(hiz_min, sample_hiz_level(chosen, uv));
+                }
             }
-        }
-        float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
-        if (obj_nearest_z + hiz_info.z < hiz_min) {
-            commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
-            commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
-            results[gid] = 4u;
-            return;
+            float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
+            if (obj_nearest_z + hiz_info.z < hiz_min) {
+                commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
+                commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
+                results[gid] = 4u;
+                return;
+            }
         }
     }
 

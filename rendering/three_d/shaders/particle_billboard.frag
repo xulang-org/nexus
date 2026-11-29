@@ -25,6 +25,8 @@ float reconstruct_view_dist(mat4 inv_proj, vec2 uv, float depth) {
 }
 
 void main() {
+    vec2 duv_dx = dFdx(atlas_uv);
+    vec2 duv_dy = dFdy(atlas_uv);
     vec2 screen_uv = clamp(gl_FragCoord.xy / max(u.vp_soft_mode.xy, vec2(1.0)), vec2(0.0), vec2(1.0));
     float soft_fade = 1.0;
     if (u.flags.x > 0.5) {
@@ -38,7 +40,7 @@ void main() {
         }
     }
 
-    vec4 tex_c = texture(sprite_tex, atlas_uv);
+    vec4 tex_c = textureGrad(sprite_tex, atlas_uv, duv_dx, duv_dy);
     vec2 centered = local_uv * 2.0 - 1.0;
     float r2 = dot(centered, centered), shape_a = 1.0;
     int vmode = int(u.vp_soft_mode.w + 0.5);

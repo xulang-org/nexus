@@ -73,26 +73,40 @@ float3 unit_safe(float3 value) {
     return scaled / sqrt(dot(scaled, scaled));
 }
 
-float3 eval_probe(uint idx, float3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0, 0.0, 0.0));
-}
-
 float3 sample_irradiance(float3 wpos, float3 n) {
     int nx = int(origin_nx.w), ny = int(spacing_ny.w), nz = int(dims_mode.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) return float3(0.0, 0.0, 0.0);
     float3 rel = (wpos - origin_nx.xyz) / max(spacing_ny.xyz, float3(1e-4, 1e-4, 1e-4));
-    float fx = clamp(rel.x, 0.0, float(max(nx - 1, 0))), fy = clamp(rel.y, 0.0, float(max(ny - 1, 0))), fz = clamp(rel.z, 0.0, float(max(nz - 1, 0)));
-    int x0 = min(int(floor(fx)), max(nx - 1, 0)), y0 = min(int(floor(fy)), max(ny - 1, 0)), z0 = min(int(floor(fz)), max(nz - 1, 0));
-    int x1 = min(x0 + 1, max(nx - 1, 0)), y1 = min(y0 + 1, max(ny - 1, 0)), z1 = min(z0 + 1, max(nz - 1, 0));
-    float tx = fx - float(x0), ty = fy - float(y0), tz = fz - float(z0);
-    uint nxy = uint(nx * ny), ux = uint(nx);
-    float3 c000 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x0), n), c100 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c010 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x0), n), c110 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c001 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x0), n), c101 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c011 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x0), n), c111 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c00 = lerp(c000, c100, tx), c10 = lerp(c010, c110, tx), c01 = lerp(c001, c101, tx), c11 = lerp(c011, c111, tx);
-    return lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz);
+    int x0 = clamp(int(floor(rel.x)), 0, nx - 1);
+    int y0 = clamp(int(floor(rel.y)), 0, ny - 1);
+    int z0 = clamp(int(floor(rel.z)), 0, nz - 1);
+    int x1 = min(x0 + 1, nx - 1);
+    int y1 = min(y0 + 1, ny - 1);
+    int z1 = min(z0 + 1, nz - 1);
+    float tx = clamp(rel.x - float(x0), 0.0, 1.0);
+    float ty = clamp(rel.y - float(y0), 0.0, 1.0);
+    float tz = clamp(rel.z - float(z0), 0.0, 1.0);
+    float3 sum_irr = float3(0.0, 0.0, 0.0);
+    float sum_w = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = (dz == 0) ? z0 : z1;
+        float wz = (dz == 0) ? (1.0 - tz) : tz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = (dy == 0) ? y0 : y1;
+            float wy = (dy == 0) ? (1.0 - ty) : ty;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = (dx == 0) ? x0 : x1;
+                float wx = (dx == 0) ? (1.0 - tx) : tx;
+                ProbeShGpu sh = probes[uint((iz * ny + iy) * nx + ix)];
+                if (sh.dc.w < 0.5) continue;
+                float w = wx * wy * wz;
+                float3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0, 0.0, 0.0));
+                sum_irr += irr_c * w;
+                sum_w += w;
+            }
+        }
+    }
+    return (sum_w > 1e-5) ? (sum_irr / sum_w) : float3(0.0, 0.0, 0.0);
 }
 
 float3 pbr_direct(float3 base, float metallic, float roughness, float3 normal, float3 position, float3 eye, float3 light, float3 radiance) {
@@ -102,8 +116,14 @@ float3 pbr_direct(float3 base, float metallic, float roughness, float3 normal, f
     float d = a2 / (3.14159265359 * max(denom * denom, 1e-12));
     float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic), f = f0 + (float3(1.0, 1.0, 1.0) - f0) * pow(1.0 - vh, 5.0);
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    float4 r_ms = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    float2 ab_ms = float2(-1.04, 1.04) * a004 + r_ms.zw;
+    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
+    float3 ms_comp = float3(1.0, 1.0, 1.0) + f0 * (1.0 / ess - 1.0);
     float3 diff = (float3(1.0, 1.0, 1.0) - f) * (1.0 - metallic) * base / 3.14159265359;
-    return (diff + d * vis * f) * radiance * nl;
+    return (diff + d * vis * f * ms_comp) * radiance * nl;
 }
 
 float3 light_contrib(float3 base, float metallic, float roughness, float3 normal, float3 position, float3 eye, LightGpu src) {
@@ -130,13 +150,21 @@ float srgb_channel(float value) {
 }
 
 float3 aces_srgb(float3 hdr_rgb, float exposure) {
-    float3 c = max(hdr_rgb * exposure, float3(0.0, 0.0, 0.0));
+    float3 c = max(hdr_rgb * exposure * 0.6, float3(0.0, 0.0, 0.0));
     float3 mapped = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
     return float3(srgb_channel(mapped.x), srgb_channel(mapped.y), srgb_channel(mapped.z));
 }
 
 Output main(Input input) {
-    float2 suv = terrain_info1.y > 0.5 ? clamp((input.world.xz - terrain_info0.xy) * terrain_info0.zw, float2(0.0, 0.0), float2(1.0, 1.0)) : input.splat_uv;
+    float2 suv = input.splat_uv;
+    if (terrain_info1.y > 0.5) {
+        float2 norm_uv = clamp((input.world.xz - terrain_info0.xy) * terrain_info0.zw, float2(0.0, 0.0), float2(1.0, 1.0));
+        uint sw = 1u;
+        uint sh = 1u;
+        splat_tex.GetDimensions(sw, sh);
+        float2 tex_size = max(float2(float(sw), float(sh)), float2(1.0, 1.0));
+        suv = (norm_uv * (tex_size - float2(1.0, 1.0)) + float2(0.5, 0.5)) / tex_size;
+    }
     float4 w = max(splat_tex.Sample(splat_samp, suv), float4(0.0, 0.0, 0.0, 0.0));
     float3 a0 = layer_albedo[0].rgb * layer0_tex.Sample(layer0_samp, input.world.xz * layer_albedo[0].w).rgb;
     float3 a1 = layer_albedo[1].rgb * layer1_tex.Sample(layer1_samp, input.world.xz * layer_albedo[1].w).rgb;

@@ -327,10 +327,10 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
                 XU_MUL(s.mvp[0], XU_VEC4(input.world, 1.0)), XU_MUL(s.mvp[1], XU_VEC4(input.world, 1.0)),
                 XU_MUL(s.mvp[2], XU_VEC4(input.world, 1.0)), XU_MUL(s.mvp[3], XU_VEC4(input.world, 1.0)),
                 s.camera_depth, s.ranges[0], s.ranges[1], s.ranges[2], s.ranges[3], s.limits,
-                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, shadow_texture, shadow_sampler);
+                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, input.position.xy, shadow_texture, shadow_sampler);
         } else {
             shadow_vis = shadow_visibility(input.world, input.world_normal, s.mvp[0], s.direction_bias,
-                s.shadow_filter, s.depth, s.gradient_scales.x, shadow_texture, shadow_sampler);
+                s.shadow_filter, s.depth, s.gradient_scales.x, input.position.xy, shadow_texture, shadow_sampler);
         }
     }
 
