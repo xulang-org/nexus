@@ -2,16 +2,22 @@
 
 layout(set = 0, binding = 0) uniform sampler2D src_ao;
 layout(set = 0, binding = 1) uniform sampler2D src_depth;
+layout(set = 0, binding = 2) uniform sampler2D src_normal;
 layout(set = 1, binding = 0, r16f) uniform writeonly image2D dst_ao;
 
 layout(set = 2, binding = 0, std140) uniform BlurParams {
+    mat4 inv_proj;
     vec4 info;
 } params;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-float linearize_reverse_z(float d, float z_near, float z_far) {
-    return (z_near * z_far) / max(z_near + d * (z_far - z_near), 1e-5);
+float linear_view_depth(mat4 inv_proj, vec2 uv, float d) {
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    float vz = inv_proj[0].z * ndc_x + inv_proj[1].z * ndc_y + inv_proj[2].z * d + inv_proj[3].z;
+    float vw = inv_proj[0].w * ndc_x + inv_proj[1].w * ndc_y + inv_proj[2].w * d + inv_proj[3].w;
+    return -(vz / max(vw, 1e-6));
 }
 
 void main() {
@@ -28,25 +34,34 @@ void main() {
         return;
     }
 
-    float z_near = max(params.info.z, 1e-4);
-    float z_far = max(params.info.w, z_near + 0.1);
-    float center_lin = linearize_reverse_z(center_d, z_near, z_far);
-    float norm_scale = 1.0 / max(center_lin * 0.05, 0.04);
+    float center_lin = linear_view_depth(params.inv_proj, uv, center_d);
+    float norm_scale = 1.0 / max(abs(center_lin) * 0.05, 0.04);
+    vec3 cn_raw = textureLod(src_normal, uv, 0.0).xyz;
+    float cn_len = length(cn_raw);
+    vec3 center_n = (cn_len > 1e-4) ? (cn_raw / cn_len) : vec3(0.0, 1.0, 0.0);
+
+    vec2 dir = params.info.zw;
+    if (abs(dir.x) + abs(dir.y) < 0.5) dir = vec2(1.0, 0.0);
+    vec2 step_uv = dir * inv_res;
 
     float sum_ao = 0.0, sum_w = 0.0;
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_res, vec2(0.0001), vec2(0.9999));
-            float sd = textureLod(src_depth, suv, 0.0).r;
-            if (sd <= 1e-6) continue;
-            float sao = textureLod(src_ao, suv, 0.0).r;
-            float lin_sd = linearize_reverse_z(sd, z_near, z_far);
-            float depth_diff = abs(lin_sd - center_lin) * norm_scale;
-            float spatial = exp(-float(dx * dx + dy * dy) * 0.2);
-            float weight = spatial * exp(-depth_diff * depth_diff);
-            sum_ao += sao * weight;
-            sum_w += weight;
+    for (int i = -2; i <= 2; ++i) {
+        vec2 suv = clamp(uv + step_uv * float(i), vec2(0.0001), vec2(0.9999));
+        float sd = textureLod(src_depth, suv, 0.0).r;
+        if (sd <= 1e-6) continue;
+        float sao = textureLod(src_ao, suv, 0.0).r;
+        float lin_sd = linear_view_depth(params.inv_proj, suv, sd);
+        float depth_diff = abs(lin_sd - center_lin) * norm_scale;
+        float normal_w = 1.0;
+        if (cn_len > 1e-4) {
+            vec3 sn_raw = textureLod(src_normal, suv, 0.0).xyz;
+            float sn_len = length(sn_raw);
+            normal_w = (sn_len > 1e-4) ? pow(max(dot(center_n, sn_raw / sn_len), 0.0), 8.0) : 0.0;
         }
+        float spatial = exp(-float(i * i) * 0.2);
+        float weight = spatial * exp(-depth_diff * depth_diff) * normal_w;
+        sum_ao += sao * weight;
+        sum_w += weight;
     }
     float out_ao = (sum_w > 1e-5) ? (sum_ao / sum_w) : center_ao;
     imageStore(dst_ao, ivec2(gid), vec4(clamp(out_ao, 0.0, 1.0), 0.0, 0.0, 1.0));

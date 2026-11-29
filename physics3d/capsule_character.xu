@@ -6,8 +6,14 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 
 pub struct CapsuleWorld3D {
     boxes []StaticBox3D
+    box_bounds []fm.Aabb3
+    box_bvh StaticBvh3D
     ramps []StaticRamp3D
+    ramp_bounds []fm.Aabb3
+    ramp_bvh StaticBvh3D
     triangles []StaticTriangle3D
+    triangle_bounds []fm.Aabb3
+    triangle_bvh StaticBvh3D
 }
 
 pub struct CapsuleController3D {
@@ -35,12 +41,27 @@ pub struct CapsuleMotion3D {
 pub fn new_capsule_mesh_world(boxes []StaticBox3D, ramps []StaticRamp3D, triangles []StaticTriangle3D) CapsuleWorld3D {
     if boxes.len + ramps.len + triangles.len > MAX_COLLIDERS { >> errors.new("nexus physics3d: static capsule world budget exceeded") }
     check_static_boxes(&boxes) >>>
+    $box_bounds := []fm.Aabb3{}
+    for box in boxes { box_bounds.push(box.bounds) }
+    $ramp_bounds := []fm.Aabb3{}
     for ramp in ramps {
         check_ramp(ramp) >>>
         if ramp.layer <= 0 || ramp.layer > 0x7fffffff { >> errors.new("nexus physics3d: invalid ramp collision layer") }
+        ramp_bounds.push(ramp.bounds)
     }
-    for tri in triangles { check_triangle(tri) >>> }
-    << CapsuleWorld3D{boxes: boxes, ramps: ramps, triangles: triangles}
+    $tri_bounds := []fm.Aabb3{}
+    for tri in triangles {
+        check_triangle(tri) >>>
+        tri_bounds.push(triangle_bounds_unchecked(tri))
+    }
+    bbvh := build_static_bvh(&box_bounds)
+    rbvh := build_static_bvh(&ramp_bounds)
+    tbvh := build_static_bvh(&tri_bounds)
+    << CapsuleWorld3D{
+        boxes: boxes, box_bounds: box_bounds, box_bvh: bbvh,
+        ramps: ramps, ramp_bounds: ramp_bounds, ramp_bvh: rbvh,
+        triangles: triangles, triangle_bounds: tri_bounds, triangle_bvh: tbvh
+    }
 }
 
 pub fn new_capsule_world(boxes []StaticBox3D, ramps []StaticRamp3D) CapsuleWorld3D {
@@ -55,42 +76,119 @@ struct CapsuleContact {
 
 fn no_capsule_contact() CapsuleContact { << CapsuleContact{sweep: capsule_miss(), ramp: -1, triangle: -1} }
 
+fn pad_aabb_3d(b fm.Aabb3, pad f64) fm.Aabb3 {
+    << fm.Aabb3{
+        minimum: fm.vec3(b.minimum.x - pad, b.minimum.y - pad, b.minimum.z - pad),
+        maximum: fm.vec3(b.maximum.x + pad, b.maximum.y + pad, b.maximum.z + pad)
+    }
+}
+
+fn depenetrate_capsule(world &CapsuleWorld3D, body Capsule3D, solid_mask int, max_pen f64) Capsule3D {
+    $cur := body
+    eps := contact_epsilon()
+    inner := (cur.radius - eps) * (cur.radius - eps)
+    pad := max_pen + eps * 2.0 + 0.001
+    for _pass in 0:4 {
+        $moved := false
+        qbox := pad_aabb_3d(capsule_aabb(cur), pad)
+        if world.boxes.len > 0 {
+            for bi in world.box_bvh.query_aabb(qbox, &world.box_bounds) {
+                box := world.boxes[bi]
+                if box.trigger || (box.layer & solid_mask) == 0 { -> }
+                delta := hull_delta(cur.center, capsule_hull(box.bounds, 0, cur.half_segment))
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
+                }
+            }
+        }
+        if world.ramps.len > 0 {
+            for ri in world.ramp_bvh.query_aabb(qbox, &world.ramp_bounds) {
+                ramp := world.ramps[ri]
+                if (ramp.layer & solid_mask) == 0 { -> }
+                delta := hull_delta(cur.center, capsule_hull(ramp.bounds, ramp.direction, cur.half_segment))
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
+                }
+            }
+        }
+        if world.triangles.len > 0 {
+            for ti in world.triangle_bvh.query_aabb(qbox, &world.triangle_bounds) {
+                tri := world.triangles[ti]
+                if (tri.layer & solid_mask) == 0 { -> }
+                delta := segment_triangle_delta(cur.center, cur.half_segment, tri)
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
+                }
+            }
+        }
+        if !moved { <- }
+    }
+    << cur
+}
+
 fn nearest_capsule(world &CapsuleWorld3D, body Capsule3D, motion fm.Vec3, solid_mask int) CapsuleContact {
     $nearest := no_capsule_contact()
-    for box in world.boxes {
-        if box.trigger || (box.layer & solid_mask) == 0 { -> }
-        hit := sweep_hull(body, motion, capsule_hull(box.bounds, 0, body.half_segment)) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static box") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: -1}
+    swept := pad_aabb_3d(swept_aabb(capsule_aabb(body), motion), contact_epsilon() * 4.0)
+    if world.boxes.len > 0 {
+        for bi in world.box_bvh.query_aabb(swept, &world.box_bounds) {
+            box := world.boxes[bi]
+            if box.trigger || (box.layer & solid_mask) == 0 { -> }
+            hit := sweep_hull(body, motion, capsule_hull(box.bounds, 0, body.half_segment)) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static box") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: -1}
+            }
         }
     }
-    for i in 0:world.ramps.len {
-        ramp := world.ramps[i]
-        if (ramp.layer & solid_mask) == 0 { -> }
-        hit := sweep_hull(body, motion, capsule_hull(ramp.bounds, ramp.direction, body.half_segment)) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static ramp") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: i, triangle: -1}
+    if world.ramps.len > 0 {
+        for i in world.ramp_bvh.query_aabb(swept, &world.ramp_bounds) {
+            ramp := world.ramps[i]
+            if (ramp.layer & solid_mask) == 0 { -> }
+            hit := sweep_hull(body, motion, capsule_hull(ramp.bounds, ramp.direction, body.half_segment)) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static ramp") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: i, triangle: -1}
+            }
         }
     }
-    for i in 0:world.triangles.len {
-        tri := world.triangles[i]
-        if (tri.layer & solid_mask) == 0 { -> }
-        hit := sweep_capsule_triangle_unchecked(body, motion, tri) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static triangle") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: i}
+    if world.triangles.len > 0 {
+        for i in world.triangle_bvh.query_aabb(swept, &world.triangle_bounds) {
+            tri := world.triangles[i]
+            if (tri.layer & solid_mask) == 0 { -> }
+            hit := sweep_capsule_triangle_unchecked(body, motion, tri) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static triangle") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: i}
+            }
         }
     }
     << nearest
 }
 
 pub fn (world &CapsuleWorld3D) overlap_capsule_triggers(body Capsule3D, mask int) []int {
-    body.bounds() >>>
+    bb := body.bounds() >>>
     check_mask(mask) >>>
     $overlaps := []int{}
-    for i in 0:world.boxes.len {
+    if world.boxes.len == 0 { << overlaps }
+    for i in world.box_bvh.query_aabb(bb, &world.box_bounds) {
         box := world.boxes[i]
         if !box.trigger || (box.layer & mask) == 0 { -> }
         delta := hull_delta(body.center, capsule_hull(box.bounds, 0, body.half_segment))
@@ -112,17 +210,30 @@ fn plane_slide(motion fm.Vec3, normal fm.Vec3, floor_y f64) fm.Vec3 {
     into := motion.dot(normal)
     if into >= 0.0 { << motion }
     if normal.y >= floor_y {
-        // Preserve the commanded horizontal motion on a walkable floor.
-        // Adjust only Y so gravity alone never drifts down a walkable slope.
-        << fm.vec3(motion.x, motion.y - into / normal.y, motion.z)
+        // Preserve the commanded horizontal motion on a walkable floor,
+        // while preventing 1/normal.y vertical launches on steep walkable slopes.
+        slide := fm.vec3(motion.x, motion.y - into / normal.y, motion.z)
+        horiz_len := math.sqrt(motion.x * motion.x + motion.z * motion.z)
+        max_rise := math.max(motion.y, 0.0) + horiz_len * 1.75
+        if slide.y > max_rise {
+            orth := motion.sub(normal.scaled(into))
+            if orth.y > max_rise && orth.y > 1e-12 {
+                << orth.scaled(max_rise / orth.y)
+            }
+            << orth
+        }
+        << slide
     }
     $next := motion
     if normal.y > 0.0 {
         // Remove uphill input on a steep slope, then allow a falling
         // capsule to slide downhill under its vertical motion.
-        side := fm.vec3(normal.x, 0.0, normal.z).normalized() >>>
-        uphill := next.dot(side)
-        if uphill < 0.0 { next = next.sub(side.scaled(uphill)) }
+        horiz_n := fm.vec3(normal.x, 0.0, normal.z)
+        if horiz_n.length_sq() > 1e-12 {
+            side := horiz_n.scaled(1.0 / horiz_n.length())
+            uphill := next.dot(side)
+            if uphill < 0.0 { next = next.sub(side.scaled(uphill)) }
+        }
     }
     rest := next.dot(normal)
     if rest < 0.0 { next = next.sub(normal.scaled(rest)) }
@@ -138,7 +249,11 @@ fn slide_capsule(world &CapsuleWorld3D, body Capsule3D, motion fm.Vec3, policy C
     $ceiling := false
     $step_wall := false
     $collisions := 0
+    $hit_normals := []fm.Vec3{}
     for pass in 0:8 {
+        if pass > 0 {
+            current = depenetrate_capsule(world, current, policy.solid_mask, 0.005)
+        }
         contact := nearest_capsule(world, current, remaining, policy.solid_mask) >>>
         hit := contact.sweep
         if !hit.hit {
@@ -147,15 +262,58 @@ fn slide_capsule(world &CapsuleWorld3D, body Capsule3D, motion fm.Vec3, policy C
         }
         current = advance_capsule(current, remaining.scaled(hit.time))
         leftover := remaining.scaled(1.0 - hit.time)
+        $has_n := false
+        for prev_n in hit_normals {
+            if prev_n.dot(hit.normal) > 0.9999 { has_n = true }
+        }
+        if !has_n { hit_normals.push(hit.normal) }
         remaining = plane_slide(leftover, hit.normal, policy.min_floor_y) >>>
+        $violated := -1
+        for hi in 0:hit_normals.len {
+            if remaining.dot(hit_normals[hi]) < -1e-6 {
+                violated = hi
+                <-
+            }
+        }
+        if violated >= 0 {
+            $best_proj := zero()
+            $best_len2 := -1.0
+            for a in 0:hit_normals.len {
+                for b in (a + 1):hit_normals.len {
+                    crease := hit_normals[a].cross(hit_normals[b])
+                    c_len2 := crease.length_sq()
+                    if c_len2 <= 1e-12 { -> }
+                    c_dir := crease.scaled(1.0 / math.sqrt(c_len2))
+                    proj := c_dir.scaled(leftover.dot(c_dir))
+                    $ok := true
+                    for hi in 0:hit_normals.len {
+                        if proj.dot(hit_normals[hi]) < -1e-6 {
+                            ok = false
+                            <-
+                        }
+                    }
+                    p_len2 := proj.dot(proj)
+                    if ok && p_len2 > best_len2 {
+                        best_len2 = p_len2
+                        best_proj = proj
+                    }
+                }
+            }
+            if best_len2 >= 0.0 {
+                remaining = best_proj
+            } else {
+                remaining = zero()
+            }
+        }
         ceiling = ceiling || hit.normal.y <= -policy.min_floor_y
         wall_contact := hit.normal.y < policy.min_floor_y && hit.normal.y > -policy.min_floor_y
         wall = wall || wall_contact
-        step_wall = step_wall || (wall_contact && contact.ramp < 0 && contact.triangle < 0)
+        step_wall = step_wall || (wall_contact && contact.ramp < 0)
         collisions += 1
         if remaining.dot(remaining) <= 0.0000000000000001 { <- }
         advance_capsule(current, remaining).bounds() >>>
     }
+    current = depenetrate_capsule(world, current, policy.solid_mask, 0.005)
     current.bounds() >>>
     nearest_capsule(world, current, zero(), policy.solid_mask) >>>
     << CapsuleSlide{body: current, collisions: collisions, wall: wall, ceiling: ceiling, step_wall: step_wall}
@@ -169,12 +327,12 @@ fn floor_cast(world &CapsuleWorld3D, body Capsule3D, distance f64, policy Capsul
     << contact
 }
 
-fn step_landing(world &CapsuleWorld3D, body Capsule3D, raised Capsule3D, flat fm.Vec3, policy CapsuleController3D,
+fn step_landing(world &CapsuleWorld3D, body Capsule3D, raised Capsule3D, rise f64, flat fm.Vec3, policy CapsuleController3D,
     direct CapsuleSlide) CapsuleSlide {
     endpoint := capsule_aabb(advance_capsule(raised, flat))
     if !valid_point(endpoint.minimum) || !valid_point(endpoint.maximum) { << direct }
     across := slide_capsule(world, raised, flat, policy) >>>
-    distance := policy.step_height + policy.ground_snap
+    distance := rise + policy.ground_snap
     floor := floor_cast(world, across.body, distance, policy) >>>
     if !floor.sweep.hit { << direct }
     landed := advance_capsule(across.body, fm.vec3(0.0, -distance * floor.sweep.time, 0.0))
@@ -189,22 +347,27 @@ fn step_landing(world &CapsuleWorld3D, body Capsule3D, raised Capsule3D, flat fm
 
 fn capsule_step(world &CapsuleWorld3D, body Capsule3D, motion fm.Vec3, policy CapsuleController3D,
     direct CapsuleSlide) CapsuleSlide {
-    up := fm.vec3(0.0, policy.step_height, 0.0)
     flat := fm.vec3(motion.x, 0.0, motion.z)
-    if flat.length() <= contact_epsilon() { << direct }
-    raised := advance_capsule(body, up)
-    if !valid_point(capsule_aabb(raised).maximum) { << direct }
+    flat_len := flat.length()
+    if flat_len <= contact_epsilon() { << direct }
+    up := fm.vec3(0.0, policy.step_height, 0.0)
+    if !valid_point(capsule_aabb(advance_capsule(body, up)).maximum) { << direct }
     blocker := nearest_capsule(world, body, up, policy.solid_mask) >>>
-    if blocker.sweep.hit { << direct }
-    attempt := step_landing(world, body, raised, flat, policy, direct) >>>
+    $rise := policy.step_height
+    if blocker.sweep.hit {
+        rise = policy.step_height * blocker.sweep.time
+    }
+    if rise <= contact_epsilon() { << direct }
+    raised := advance_capsule(body, fm.vec3(0.0, rise, 0.0))
+    attempt := step_landing(world, body, raised, rise, flat, policy, direct) >>>
     if attempt.body.center.y > direct.body.center.y { << attempt }
 
     // A short frame can stop over the rounded lip before the cap reaches a
-    // walkable landing. Allow a bounded forward assist along the same input.
-    // The full assisted path and its vertical landing are still swept.
-    extra := math.min(body.radius * 0.5, policy.step_height)
-    direction := flat.normalized() >>>
-    << step_landing(world, body, raised, flat.add(direction.scaled(extra)), policy, direct) >>>
+    // walkable landing. Allow a bounded forward assist along the same input,
+    // capped by flat_len so short movements do not teleport forward.
+    extra := math.min(flat_len, math.min(body.radius * 0.5, policy.step_height))
+    direction := flat.scaled(1.0 / flat_len)
+    << step_landing(world, body, raised, rise, flat.add(direction.scaled(extra)), policy, direct) >>>
 }
 
 pub fn (world &CapsuleWorld3D) move_capsule(body Capsule3D, motion fm.Vec3, policy CapsuleController3D) CapsuleMotion3D {
@@ -216,16 +379,17 @@ pub fn (world &CapsuleWorld3D) move_capsule(body Capsule3D, motion fm.Vec3, poli
         !fm.finite(policy.min_floor_y) || policy.min_floor_y < 0.1 || policy.min_floor_y > 1.0 {
         >> errors.new("nexus physics3d: invalid capsule step, floor snap or slope limit")
     }
-    $moved := slide_capsule(world, body, motion, policy) >>>
+    start_body := depenetrate_capsule(world, body, policy.solid_mask, 0.005)
+    $moved := slide_capsule(world, start_body, motion, policy) >>>
     $stepped := false
     $grounded := false
     $floor_normal := zero()
     $floor_ramp := -1
     $floor_triangle := -1
     if motion.y <= 0.0 {
-        before := floor_cast(world, body, policy.ground_snap, policy) >>>
+        before := floor_cast(world, start_body, policy.ground_snap, policy) >>>
         if before.sweep.hit && moved.step_wall && policy.step_height > 0.0 {
-            candidate := capsule_step(world, body, motion, policy, moved) >>>
+            candidate := capsule_step(world, start_body, motion, policy, moved) >>>
             stepped = candidate.body.center.y > moved.body.center.y
             moved = candidate
         }
@@ -240,6 +404,7 @@ pub fn (world &CapsuleWorld3D) move_capsule(body Capsule3D, motion fm.Vec3, poli
             floor_triangle = floor.triangle
         }
     }
+    moved.body = depenetrate_capsule(world, moved.body, policy.solid_mask, 0.005)
     moved.body.bounds() >>>
     nearest_capsule(world, moved.body, zero(), policy.solid_mask) >>>
     triggers := world.overlap_capsule_triggers(moved.body, policy.trigger_mask) >>>

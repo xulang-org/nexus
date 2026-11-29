@@ -10,6 +10,22 @@ fn assert(ok bool, msg string) int {
     << 0
 }
 
+fn rejects_nan_source(rec $&inp.InputRecorder) bool {
+    _ := rec.record_source(0, 1, 0.0 / 0.0) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn rejects_bad_tape_json(raw string) bool {
+    _ := inp.decode_tape_json(&raw) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
 fn run() int {
     // 1. Input rebinding + JSON roundtrip + gamepad deadzone shaping.
     $src_map := inp.new_input_map()
@@ -76,6 +92,129 @@ fn run() int {
     clk.set_paused(true)
     st_pause := clk.advance(0.05) >>>
     assert(st_pause.steps == 0 && st_pause.paused, "pause freezes scaled steps") >>>
+
+    // 4. P1: Replay NaN rejection, decode_tape_json validation, catch-up apply_frame <= frame.
+    assert(rejects_nan_source($&rec), "record_source must reject NaN") >>>
+    assert(rejects_bad_tape_json("{\"format\":\"nexus.input.tape\",\"version\":1,\"events\":[{\"frame\":-1,\"kind\":0,\"code\":10,\"pressed\":true,\"value\":1.0}]}"), "decode_tape_json rejects negative frame") >>>
+    assert(rejects_bad_tape_json("{\"format\":\"nexus.input.tape\",\"version\":1,\"events\":[{\"frame\":0,\"kind\":99,\"code\":0,\"pressed\":true,\"value\":1.0}]}"), "decode_tape_json rejects invalid kind") >>>
+    assert(rejects_bad_tape_json("{\"format\":\"nexus.input.tape\",\"version\":1,\"events\":[{\"frame\":0,\"kind\":1,\"code\":9999,\"pressed\":true,\"value\":0.5}]}"), "decode_tape_json rejects out-of-range source code") >>>
+    assert(rejects_bad_tape_json("{\"format\":\"nexus.input.tape\",\"version\":1,\"events\":[{\"frame\":0,\"kind\":1,\"code\":1,\"pressed\":true,\"value\":2.5}]}"), "decode_tape_json rejects out-of-range value") >>>
+
+    $skip_rep := inp.decode_tape_json(&tape_json) >>>
+    $skip_map := inp.new_input_map()
+    skip_map.import_bindings_json(&exported) >>>
+    skip_map.begin_frame()
+    assert((skip_rep.apply_frame(0, $&skip_map) >>>) == 1, "skip_rep frame 0") >>>
+    skip_map.begin_frame()
+    // Skipping frame 1 -> apply_frame(2) must apply both frame 1 source and frame 2 key release!
+    assert((skip_rep.apply_frame(2, $&skip_map) >>>) == 2, "apply_frame(2) applies events with frame <= 2") >>>
+    assert(math.abs((skip_map.value("move_right") >>>) - 0.75) < 1e-6 && (skip_map.just_released("jump") >>>), "skipped frame 1 event applied") >>>
+
+    // 5. P1: ScaledClock preserves alpha on pause/hitstop and consumes post-hitstop excess delta.
+    $clk_p1 := timing.new_scaled_clock(60, 8) >>>
+    _ := clk_p1.advance(0.008) >>> // accumulator = 0.008 -> alpha = 0.48
+    clk_p1.trigger_hitstop(0.02) >>>
+    st_hs1 := clk_p1.advance(0.01) >>>
+    assert(st_hs1.in_hitstop && math.abs(st_hs1.alpha - 0.48) < 1e-6, "hitstop preserves accumulator alpha") >>>
+    clk_p1.set_paused(true)
+    st_p1 := clk_p1.advance(0.01) >>>
+    assert(st_p1.paused && math.abs(st_p1.alpha - 0.48) < 1e-6, "pause preserves accumulator alpha") >>>
+    clk_p1.set_paused(false)
+    // Remaining hitstop = 0.01s; advance by 0.03s -> excess 0.02s + 0.008s = 0.028s -> 1 step (1/60s)!
+    st_ex := clk_p1.advance(0.03) >>>
+    assert(!st_ex.in_hitstop && st_ex.steps == 1 && math.abs(st_ex.scaled_delta - 0.02) < 1e-6, "post-hitstop excess delta consumed") >>>
+
+    // 6. P1: TimerScheduler wraps excess repeating debt past 64-fire cap without debt burst on next frame.
+    $ts := timing.new_timer_scheduler()
+    _ := ts.every(0.01, 0, "tick", 1, false) >>>
+    f_big := ts.step(5.0, 5.0) >>>
+    assert(f_big.len == 64, "repeating timer caps single-step fires at 64") >>>
+    f_next := ts.step(0.001, 0.001) >>>
+    assert(f_next.len == 0, "wrapped timer debt does not re-fire on tiny follow-up step") >>>
+
+    // 7. P1: BudgetedJobQueue dispatches oversized job when dispatched.len == 0 && used_units == 0 even with in-flight job.
+    $jq := timing.new_job_queue(4, 2) >>>
+    j_small := jq.enqueue("small", 1, 2, []int{}, 0) >>>
+    j_big := jq.enqueue("big", 5, 10, []int{}, 0) >>>
+    d_t1 := jq.dispatch_tick()
+    // j_big (priority 5 > 1) runs first as oversized_first; complete it and re-test while small is running.
+    assert(d_t1.len == 1 && d_t1[0] == j_big, "high-priority oversized dispatches first") >>>
+    jq.complete(j_big) >>>
+    d_t2 := jq.dispatch_tick()
+    assert(d_t2.len == 1 && d_t2[0] == j_small, "small job dispatches") >>>
+    j_big2 := jq.enqueue("big2", 10, 10, []int{}, 0) >>>
+    // Now j_small is still JOB_RUNNING (running == 1 < max_in_flight 2), j_big2 (cost 10 > budget 4) must STILL dispatch!
+    d_t3 := jq.dispatch_tick()
+    assert(d_t3.len == 1 && d_t3[0] == j_big2, "oversized job dispatches while another job is running") >>>
+
+    // 8. ScaledClock 10x fast-forward at 30 Hz loses zero simulation time and tracks simulated delta accurately.
+    $ff_clk := timing.new_scaled_clock(60, 8) >>>
+    ff_clk.set_time_scale(10.0) >>>
+    $ff_steps := 0
+    for _ in 0:30 {
+        st := ff_clk.advance(1.0 / 30.0) >>>
+        assert(st.dropped_seconds == 0.0, "10x at 30Hz must not drop simulation time") >>>
+        ff_steps += st.steps
+    }
+    assert(ff_steps == 600, "30 frames at 30Hz * 10x scale = 10s = 600 fixed steps at 60Hz") >>>
+    assert(math.abs(ff_clk.unscaled_elapsed() - 1.0) < 1e-6, "unscaled_elapsed == 1.0s") >>>
+    assert(math.abs(ff_clk.scaled_elapsed() - 10.0) < 1e-6, "scaled_elapsed == 10.0s with zero divergence") >>>
+
+    // Stall frame (raw_delta = 1.0s > max_frame_delta 0.25s) clamps raw_delta before scaling and subtracts dropped time.
+    $stall_clk := timing.new_scaled_clock(60, 8) >>>
+    stall_clk.set_time_scale(2.0) >>>
+    st_stall := stall_clk.advance(1.0) >>>
+    assert(st_stall.steps == 30 && math.abs(st_stall.scaled_delta - 0.5) < 1e-6, "stall clamped to 0.25s * 2.0 = 0.5s") >>>
+    assert(math.abs(st_stall.dropped_seconds - 1.5) < 1e-6, "dropped_seconds accounts for pre-scale stall clamp") >>>
+    assert(math.abs(stall_clk.scaled_elapsed() - 0.5) < 1e-6, "scaled_elapsed tracks simulated delta only") >>>
+
+    // 9. BudgetedJobQueue: prune_terminal() keeps referenced deps and periodic auto-pruning bounds queue size.
+    $pq := timing.new_job_queue(100, 100) >>>
+    j_done := pq.enqueue("dep", 1, 1, []int{}, 0) >>>
+    _ := pq.dispatch_tick()
+    pq.complete(j_done) >>>
+    j_wait := pq.enqueue("wait", 1, 1, [j_done], 0) >>>
+    j_free := pq.enqueue("free", 1, 1, []int{}, 0) >>>
+    _ := pq.dispatch_tick()
+    pq.complete(j_free) >>>
+    // Wait until j_wait finishes before j_done can be pruned!
+    pruned_1 := pq.prune_terminal()
+    assert(pruned_1 == 1 && pq.tracked_count() == 2, "prune_terminal keeps terminal dep referenced by running job") >>>
+    pq.complete(j_wait) >>>
+    pruned_2 := pq.prune_terminal()
+    assert(pruned_2 == 2 && pq.tracked_count() == 0, "prune_terminal clears unreferenced terminal jobs") >>>
+
+    // Enqueue depending on already-failed job cancels immediately without needing dispatch_tick scan.
+    j_bad := pq.enqueue("bad", 1, 1, []int{}, 0) >>>
+    _ := pq.dispatch_tick()
+    _ := pq.fail(j_bad) >>>
+    j_dep_bad := pq.enqueue("dep_bad", 1, 1, [j_bad], 0) >>>
+    assert((pq.status(j_dep_bad) >>>) == timing.JOB_CANCELLED, "enqueue on failed dep cancels immediately") >>>
+
+    // Auto-pruning bounds tracked_count across 320 completed jobs.
+    for _ in 0:320 {
+        jid := pq.enqueue("batch", 1, 1, []int{}, 0) >>>
+        _ := pq.dispatch_tick()
+        pq.complete(jid) >>>
+    }
+    assert(pq.tracked_count() < 256, "periodic auto-pruning bounds tracked job entries") >>>
+
+    // 10. decode_tape_json stably sorts out-of-order events by frame while preserving same-frame order.
+    unsorted_json := "{\"format\":\"nexus.input.tape\",\"version\":1,\"events\":[" +
+        "{\"frame\":2,\"kind\":0,\"code\":87,\"pressed\":false,\"value\":0.0}," +
+        "{\"frame\":0,\"kind\":0,\"code\":87,\"pressed\":true,\"value\":1.0}," +
+        "{\"frame\":1,\"kind\":1,\"code\":2,\"pressed\":true,\"value\":0.25}," +
+        "{\"frame\":1,\"kind\":1,\"code\":2,\"pressed\":true,\"value\":0.75}" +
+        "]}"
+    $rep_sorted := inp.decode_tape_json(&unsorted_json) >>>
+    $map_sorted := inp.new_input_map()
+    map_sorted.import_bindings_json(&exported) >>>
+    map_sorted.begin_frame()
+    assert((rep_sorted.apply_frame(0, $&map_sorted) >>>) == 1 && (map_sorted.just_pressed("jump") >>>), "sorted frame 0 key press") >>>
+    map_sorted.begin_frame()
+    assert((rep_sorted.apply_frame(1, $&map_sorted) >>>) == 2 && math.abs((map_sorted.value("move_right") >>>) - 0.75) < 1e-6, "sorted frame 1 preserves relative order (0.25 then 0.75)") >>>
+    map_sorted.begin_frame()
+    assert((rep_sorted.apply_frame(2, $&map_sorted) >>>) == 1 && (map_sorted.just_released("jump") >>>) && rep_sorted.is_finished(), "sorted frame 2 key release") >>>
 
     println("PASS: input_replay_timing_checks")
     << 0

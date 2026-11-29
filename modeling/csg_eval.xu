@@ -5,9 +5,10 @@ rm #"github.com/xulang-org/nexus/resources/modeling"
 #errors
 #math
 
-fn csg_eps() f64 { << 0.00001 }
 const MAX_CSG_POLYS = 16384
-const MAX_BSP_DEPTH = 96
+const MAX_BSP_DEPTH = 4096
+
+fn csg_eps() f64 { << 0.00001 }
 
 struct BspVertex {
     pos fm.Vec3
@@ -59,12 +60,27 @@ fn clone_bsp_poly(p &BspPoly) BspPoly {
     << BspPoly{verts: vs, plane: p.plane, material_slot: p.material_slot, smoothing_group: p.smoothing_group}
 }
 
-fn try_make_bsp_poly(verts []BspVertex, mat_slot int, sm int, dst $&[]BspPoly) {
-    p := make_bsp_poly(verts, mat_slot, sm) >>> (err) {
-        _ := err
-        <<
+fn newell_normal_vec(verts &[]BspVertex) fm.Vec3 {
+    $nx := 0.0
+    $ny := 0.0
+    $nz := 0.0
+    n := verts.len
+    for i in 0:n {
+        $ni := i + 1
+        if ni >= n { ni = 0 }
+        p := verts[i].pos
+        q := verts[ni].pos
+        nx += (p.y - q.y) * (p.z + q.z)
+        ny += (p.z - q.z) * (p.x + q.x)
+        nz += (p.x - q.x) * (p.y + q.y)
     }
-    dst.push(p)
+    << fm.vec3(nx, ny, nz)
+}
+
+fn try_make_split_poly(verts []BspVertex, plane fm.Plane3D, mat_slot int, sm int, dst $&[]BspPoly) {
+    if verts.len < 3 { << }
+    if newell_normal_vec(&verts).length_sq() <= 1e-18 { << }
+    dst.push(BspPoly{verts: verts, plane: plane, material_slot: mat_slot, smoothing_group: sm})
 }
 
 fn flip_bsp_poly(p &BspPoly) BspPoly {
@@ -83,21 +99,7 @@ fn make_bsp_poly(verts []BspVertex, material_slot int, smoothing_group int) BspP
     if verts.len < 3 {
         >> errors.new("nexus CSG: degenerate polygon")
     }
-    // Newell normal for robust plane fitting
-    $nx := 0.0
-    $ny := 0.0
-    $nz := 0.0
-    n := verts.len
-    for i in 0:n {
-        $ni := i + 1
-        if ni >= n { ni = 0 }
-        p := verts[i].pos
-        q := verts[ni].pos
-        nx += (p.y - q.y) * (p.z + q.z)
-        ny += (p.z - q.z) * (p.x + q.x)
-        nz += (p.x - q.x) * (p.y + q.y)
-    }
-    raw := fm.vec3(nx, ny, nz)
+    raw := newell_normal_vec(&verts)
     if raw.length_sq() <= 1e-18 {
         >> errors.new("nexus CSG: zero-area polygon")
     }
@@ -105,11 +107,35 @@ fn make_bsp_poly(verts []BspVertex, material_slot int, smoothing_group int) BspP
     << BspPoly{verts: verts, plane: pl, material_slot: material_slot, smoothing_group: smoothing_group}
 }
 
+fn clamp_csg_byte(v f64) int {
+    iv := int(math.round(v))
+    if iv < 0 { << 0 }
+    if iv > 255 { << 255 }
+    << iv
+}
+
+fn lerp_rgba_csg(c0 int, c1 int, t f64) int {
+    if c0 == c1 { << c0 }
+    r0 := f64((c0 >> 24) & 255)
+    g0 := f64((c0 >> 16) & 255)
+    b0 := f64((c0 >> 8) & 255)
+    a0 := f64(c0 & 255)
+    r1 := f64((c1 >> 24) & 255)
+    g1 := f64((c1 >> 16) & 255)
+    b1 := f64((c1 >> 8) & 255)
+    a1 := f64(c1 & 255)
+    r := clamp_csg_byte(r0 + (r1 - r0) * t)
+    g := clamp_csg_byte(g0 + (g1 - g0) * t)
+    b := clamp_csg_byte(b0 + (b1 - b0) * t)
+    a := clamp_csg_byte(a0 + (a1 - a0) * t)
+    << (r << 24) | (g << 16) | (b << 8) | a
+}
+
 fn lerp_bsp_vert(a &BspVertex, b &BspVertex, t f64) BspVertex {
     << BspVertex{
         pos: a.pos.lerp(b.pos, t),
         uv: a.uv.lerp(b.uv, t),
-        color: a.color
+        color: lerp_rgba_csg(a.color, b.color, t)
     }
 }
 
@@ -175,109 +201,307 @@ fn split_polygon(
             b_verts.push(mid)
         }
     }
-    try_make_bsp_poly(f_verts, poly.material_slot, poly.smoothing_group, front)
-    try_make_bsp_poly(b_verts, poly.material_slot, poly.smoothing_group, back)
+    try_make_split_poly(f_verts, poly.plane, poly.material_slot, poly.smoothing_group, front)
+    try_make_split_poly(b_verts, poly.plane, poly.material_slot, poly.smoothing_group, back)
+}
+
+struct BuildFrame {
+    node_idx int
+    parent_idx int
+    is_front bool
+    polys []BspPoly
+    depth int
+}
+
+struct ClipFrame {
+    node_idx int
+    polys []BspPoly
+}
+
+fn push_bsp_stack(stack $&[]int, sp int, val int) int {
+    if sp >= stack.len {
+        stack.push(val)
+    } else {
+        stack[sp] = val
+    }
+    << sp + 1
+}
+
+// Naylor (1990) bounded splitting-plane heuristic over up to K=16 evenly spaced candidates.
+fn select_split_plane(polys &[]BspPoly) int {
+    n := polys.len
+    if n <= 2 {
+        << 0
+    }
+    eps := csg_eps()
+    $cand_limit := n
+    if cand_limit > 16 { cand_limit = 16 }
+    $eval_limit := n
+    if eval_limit > 256 { eval_limit = 256 }
+
+    $best_idx := 0
+    $best_score := 2147483647
+    for ci in 0:cand_limit {
+        $cand_idx := ci
+        if n > 16 {
+            cand_idx = ci * n / 16
+        }
+        cand := polys[cand_idx].plane
+        $front := 0
+        $back := 0
+        $splits := 0
+        for ei in 0:eval_limit {
+            $eval_idx := ei
+            if n > 256 {
+                eval_idx = ei * n / 256
+            }
+            p := &polys[eval_idx]
+            $ptype := 0
+            for v in p.verts {
+                d := cand.signed_distance(v.pos)
+                if d < -eps {
+                    ptype = ptype | 2
+                } else if d > eps {
+                    ptype = ptype | 1
+                }
+                if ptype == 3 { <- }
+            }
+            if ptype == 1 { front += 1 }
+            else if ptype == 2 { back += 1 }
+            else if ptype == 3 { splits += 1 }
+        }
+        $diff := front - back
+        if diff < 0 { diff = -diff }
+        score := splits * 8 + diff
+        if score < best_score {
+            best_score = score
+            best_idx = cand_idx
+            if best_score == 0 { <- }
+        }
+    }
+    << best_idx
 }
 
 fn (t $&BspTree) build_into(node_idx int, polys &[]BspPoly, depth int) int {
     if polys.len == 0 { << node_idx }
-    if depth >= MAX_BSP_DEPTH || t.nodes.len >= MAX_CSG_POLYS * 2 {
-        >> errors.new("nexus CSG: BSP depth or node budget exceeded")
+    $init_polys := []BspPoly{}
+    for i in 0:polys.len { init_polys.push(clone_bsp_poly(&polys[i])) }
+    $stack := [BuildFrame{
+        node_idx: node_idx,
+        parent_idx: -1,
+        is_front: false,
+        polys: ~init_polys,
+        depth: depth
+    }]
+    $sp := 1
+    $out_root := node_idx
+    while sp > 0 {
+        sp -= 1
+        f_node := stack[sp].node_idx
+        f_parent := stack[sp].parent_idx
+        f_is_front := stack[sp].is_front
+        f_depth := stack[sp].depth
+        if stack[sp].polys.len == 0 { -> }
+        if f_depth >= MAX_BSP_DEPTH || t.nodes.len >= MAX_CSG_POLYS * 2 {
+            >> errors.new("nexus CSG: BSP depth or node budget exceeded")
+        }
+        $nid := f_node
+        if nid < 0 { nid = t.alloc_node() }
+        if f_parent >= 0 {
+            if f_is_front { t.nodes[f_parent].front = nid }
+            else { t.nodes[f_parent].back = nid }
+        } else {
+            out_root = nid
+        }
+        $best_idx := -1
+        if !t.nodes[nid].has_plane {
+            best_idx = select_split_plane(&stack[sp].polys)
+            t.nodes[nid].plane = stack[sp].polys[best_idx].plane
+            t.nodes[nid].has_plane = true
+        }
+        pl := t.nodes[nid].plane
+        $front_list := []BspPoly{}
+        $back_list := []BspPoly{}
+        for i in 0:stack[sp].polys.len {
+            if i == best_idx {
+                t.nodes[nid].coplanar.push(clone_bsp_poly(&stack[sp].polys[i]))
+                ->
+            }
+            split_polygon(pl, &stack[sp].polys[i], $&t.nodes[nid].coplanar, $&t.nodes[nid].coplanar, $&front_list, $&back_list)
+        }
+        stack[sp].polys = []BspPoly{}
+        if back_list.len > 0 {
+            bf := BuildFrame{
+                node_idx: t.nodes[nid].back,
+                parent_idx: nid,
+                is_front: false,
+                polys: ~back_list,
+                depth: f_depth + 1
+            }
+            if sp >= stack.len { stack.push(~bf) } else { stack[sp] = ~bf }
+            sp += 1
+        }
+        if front_list.len > 0 {
+            ff := BuildFrame{
+                node_idx: t.nodes[nid].front,
+                parent_idx: nid,
+                is_front: true,
+                polys: ~front_list,
+                depth: f_depth + 1
+            }
+            if sp >= stack.len { stack.push(~ff) } else { stack[sp] = ~ff }
+            sp += 1
+        }
     }
-    $nid := node_idx
-    if nid < 0 { nid = t.alloc_node() }
-    if !t.nodes[nid].has_plane {
-        t.nodes[nid].plane = polys[0].plane
-        t.nodes[nid].has_plane = true
-    }
-    pl := t.nodes[nid].plane
-    $front_list := []BspPoly{}
-    $back_list := []BspPoly{}
-    for i in 0:polys.len {
-        split_polygon(pl, &polys[i], $&t.nodes[nid].coplanar, $&t.nodes[nid].coplanar, $&front_list, $&back_list)
-    }
-    if front_list.len > 0 {
-        f_child := t.build_into(t.nodes[nid].front, &front_list, depth + 1) >>>
-        t.nodes[nid].front = f_child
-    }
-    if back_list.len > 0 {
-        b_child := t.build_into(t.nodes[nid].back, &back_list, depth + 1) >>>
-        t.nodes[nid].back = b_child
-    }
-    << nid
+    << out_root
 }
 
 fn (t &BspTree) clip_polygons(node_idx int, polys &[]BspPoly) []BspPoly {
-    if node_idx < 0 || !t.nodes[node_idx].has_plane {
-        $copied := []BspPoly{}
-        for i in 0:polys.len { copied.push(clone_bsp_poly(&polys[i])) }
-        << copied
+    if polys.len == 0 { << []BspPoly{} }
+    $init_polys := []BspPoly{}
+    for i in 0:polys.len { init_polys.push(clone_bsp_poly(&polys[i])) }
+    $stack := [ClipFrame{node_idx: node_idx, polys: ~init_polys}]
+    $sp := 1
+    $kept := []BspPoly{}
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp].node_idx
+        if stack[sp].polys.len == 0 { -> }
+        if nid < 0 || !t.nodes[nid].has_plane {
+            for i in 0:stack[sp].polys.len {
+                kept.push(clone_bsp_poly(&stack[sp].polys[i]))
+            }
+            stack[sp].polys = []BspPoly{}
+            ->
+        }
+        node := &t.nodes[nid]
+        $front := []BspPoly{}
+        $back := []BspPoly{}
+        for i in 0:stack[sp].polys.len {
+            split_polygon(node.plane, &stack[sp].polys[i], $&front, $&back, $&front, $&back)
+        }
+        stack[sp].polys = []BspPoly{}
+        if back.len > 0 && node.back >= 0 {
+            bf := ClipFrame{node_idx: node.back, polys: ~back}
+            if sp >= stack.len { stack.push(~bf) } else { stack[sp] = ~bf }
+            sp += 1
+        }
+        if front.len > 0 {
+            if node.front >= 0 {
+                ff := ClipFrame{node_idx: node.front, polys: ~front}
+                if sp >= stack.len { stack.push(~ff) } else { stack[sp] = ~ff }
+                sp += 1
+            } else {
+                for i in 0:front.len {
+                    kept.push(clone_bsp_poly(&front[i]))
+                }
+            }
+        }
     }
-    node := &t.nodes[node_idx]
-    $front := []BspPoly{}
-    $back := []BspPoly{}
-    for i in 0:polys.len {
-        split_polygon(node.plane, &polys[i], $&front, $&back, $&front, $&back)
-    }
-    if node.front >= 0 {
-        front = t.clip_polygons(node.front, &front)
-    }
-    if node.back >= 0 {
-        back = t.clip_polygons(node.back, &back)
-    } else {
-        back = []BspPoly{}
-    }
-    for p in back { front.push(clone_bsp_poly(&p)) }
-    << front
+    << kept
 }
 
 fn (t $&BspTree) clip_node_to(node_idx int, other &BspTree) {
     if node_idx < 0 { << }
-    t.nodes[node_idx].coplanar = other.clip_polygons(other.root, &t.nodes[node_idx].coplanar)
-    if t.nodes[node_idx].front >= 0 { t.clip_node_to(t.nodes[node_idx].front, other) }
-    if t.nodes[node_idx].back >= 0 { t.clip_node_to(t.nodes[node_idx].back, other) }
+    $stack := [node_idx]
+    $sp := 1
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp]
+        t.nodes[nid].coplanar = other.clip_polygons(other.root, &t.nodes[nid].coplanar)
+        if t.nodes[nid].back >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].back) }
+        if t.nodes[nid].front >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].front) }
+    }
 }
 
 fn (t $&BspTree) invert_node(node_idx int) {
     if node_idx < 0 { << }
-    $flipped := []BspPoly{}
-    $ci := 0
-    while ci < t.nodes[node_idx].coplanar.len {
-        nd := &t.nodes[node_idx]
-        flipped.push(flip_bsp_poly(&nd.coplanar[ci]))
-        ci += 1
+    $stack := [node_idx]
+    $sp := 1
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp]
+        $flipped := []BspPoly{}
+        $ci := 0
+        while ci < t.nodes[nid].coplanar.len {
+            nd := &t.nodes[nid]
+            flipped.push(flip_bsp_poly(&nd.coplanar[ci]))
+            ci += 1
+        }
+        t.nodes[nid].coplanar = ~flipped
+        if t.nodes[nid].has_plane {
+            pl := t.nodes[nid].plane
+            t.nodes[nid].plane = fm.Plane3D{normal: pl.normal.neg(), d: -pl.d}
+        }
+        tmp := t.nodes[nid].front
+        t.nodes[nid].front = t.nodes[nid].back
+        t.nodes[nid].back = tmp
+        if t.nodes[nid].back >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].back) }
+        if t.nodes[nid].front >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].front) }
     }
-    t.nodes[node_idx].coplanar = flipped
-    if t.nodes[node_idx].has_plane {
-        pl := t.nodes[node_idx].plane
-        t.nodes[node_idx].plane = fm.Plane3D{normal: pl.normal.neg(), d: -pl.d}
-    }
-    if t.nodes[node_idx].front >= 0 { t.invert_node(t.nodes[node_idx].front) }
-    if t.nodes[node_idx].back >= 0 { t.invert_node(t.nodes[node_idx].back) }
-    tmp := t.nodes[node_idx].front
-    t.nodes[node_idx].front = t.nodes[node_idx].back
-    t.nodes[node_idx].back = tmp
 }
 
 fn (t &BspTree) collect_polygons(node_idx int, out $&[]BspPoly) int {
     if node_idx < 0 { << 0 }
-    if out.len + t.nodes[node_idx].coplanar.len > MAX_CSG_POLYS {
-        >> errors.new("nexus CSG: output polygon budget exceeded")
+    $stack := [node_idx]
+    $sp := 1
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp]
+        if out.len + t.nodes[nid].coplanar.len > MAX_CSG_POLYS {
+            >> errors.new("nexus CSG: output polygon budget exceeded")
+        }
+        $ci := 0
+        while ci < t.nodes[nid].coplanar.len {
+            nd := &t.nodes[nid]
+            out.push(clone_bsp_poly(&nd.coplanar[ci]))
+            ci += 1
+        }
+        if t.nodes[nid].back >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].back) }
+        if t.nodes[nid].front >= 0 { sp = push_bsp_stack($&stack, sp, t.nodes[nid].front) }
     }
-    $ci := 0
-    while ci < t.nodes[node_idx].coplanar.len {
-        nd := &t.nodes[node_idx]
-        out.push(clone_bsp_poly(&nd.coplanar[ci]))
-        ci += 1
-    }
-    if t.nodes[node_idx].front >= 0 { t.collect_polygons(t.nodes[node_idx].front, out) >>> }
-    if t.nodes[node_idx].back >= 0 { t.collect_polygons(t.nodes[node_idx].back, out) >>> }
     << 0
+}
+
+fn face_is_convex(m &rm.EditableMesh, face_id int) bool {
+    f := &m.faces[face_id]
+    n := f.corners.len
+    if n <= 3 { << true }
+    fnorm := m.face_normal(face_id) >>> (err) {
+        _ := err
+        << false
+    }
+    p0 := m.vertices[m.corners[f.corners[0]].vertex].position
+    for i in 0:n {
+        pi := m.vertices[m.corners[f.corners[i]].vertex].position
+        if math.abs(pi.sub(p0).dot(fnorm)) > 1e-5 { << false }
+        $prev_i := i - 1
+        if prev_i < 0 { prev_i = n - 1 }
+        $next_i := i + 1
+        if next_i >= n { next_i = 0 }
+        pa := m.vertices[m.corners[f.corners[prev_i]].vertex].position
+        pc := m.vertices[m.corners[f.corners[next_i]].vertex].position
+        if pi.sub(pa).cross(pc.sub(pi)).dot(fnorm) < -1e-9 { << false }
+    }
+    << true
+}
+
+fn push_face_to_bsp(verts &[]BspVertex, mat_slot int, sm int, polys $&[]BspPoly) {
+    $copy := []BspVertex{}
+    for v in verts {
+        copy.push(BspVertex{pos: v.pos, uv: v.uv, color: v.color})
+    }
+    p := make_bsp_poly(~copy, mat_slot, sm) >>> (err) {
+        _ := err
+        <<
+    }
+    polys.push(p)
 }
 
 fn editable_to_bsp(m &rm.EditableMesh) BspTree {
     $polys := []BspPoly{}
-    for f in m.faces {
+    for fi in 0:m.faces.len {
+        f := &m.faces[fi]
         $verts := []BspVertex{}
         for cid in f.corners {
             c := &m.corners[cid]
@@ -285,11 +509,21 @@ fn editable_to_bsp(m &rm.EditableMesh) BspTree {
             v := &m.vertices[vid]
             verts.push(BspVertex{pos: v.position, uv: c.uv, color: v.color})
         }
-        p := make_bsp_poly(verts, f.material_slot, f.smoothing_group) >>> (err) {
-            _ := err
-            ->
+        if f.corners.len > 3 && !face_is_convex(m, fi) {
+            tris := triangulate_face_indices(m, fi)
+            $ti := 0
+            while ti + 2 < tris.len {
+                tri_verts := [
+                    verts[tris[ti]],
+                    verts[tris[ti + 1]],
+                    verts[tris[ti + 2]]
+                ]
+                push_face_to_bsp(&tri_verts, f.material_slot, f.smoothing_group, $&polys)
+                ti += 3
+            }
+        } else {
+            push_face_to_bsp(&verts, f.material_slot, f.smoothing_group, $&polys)
         }
-        polys.push(p)
     }
     $tree := new_bsp_tree()
     root_id := tree.build_into(-1, &polys, 0) >>>
@@ -352,12 +586,137 @@ fn bsp_to_editable(name string, polys &[]BspPoly) rm.EditableMesh {
             }
         }
         if vids.len >= 3 {
-            m.add_polygon(~vids, ~uvs, true, p.plane.normal, true, p.material_slot, p.smoothing_group) >>>
+            // Validate welded face Newell normal against p.plane.normal to drop inverted/zero slivers.
+            $wnx := 0.0
+            $wny := 0.0
+            $wnz := 0.0
+            vc := vids.len
+            for wi in 0:vc {
+                $wni := wi + 1
+                if wni >= vc { wni = 0 }
+                pa := m.vertices[vids[wi]].position
+                pb := m.vertices[vids[wni]].position
+                wnx += (pa.y - pb.y) * (pa.z + pb.z)
+                wny += (pa.z - pb.z) * (pa.x + pb.x)
+                wnz += (pa.x - pb.x) * (pa.y + pb.y)
+            }
+            wn := fm.vec3(wnx, wny, wnz)
+            if wn.length_sq() > 1e-18 && wn.dot(p.plane.normal) > 0.0 {
+                m.add_polygon(~vids, ~uvs, true, p.plane.normal, true, p.material_slot, p.smoothing_group) >>>
+            }
         }
     }
     if m.faces.len == 0 {
         >> errors.new("nexus CSG: boolean result collapsed to empty mesh")
     }
+
+    // Resolve BSP-induced T-junctions by splicing collinear split vertices into face edges.
+    $vx_order := []int{}
+    for vi in 0:m.vertices.len { vx_order.push(vi) }
+    for si in 1:vx_order.len {
+        key_v := vx_order[si]
+        key_x := m.vertices[key_v].position.x
+        $sj := si - 1
+        while sj >= 0 && m.vertices[vx_order[sj]].position.x > key_x {
+            vx_order[sj + 1] = vx_order[sj]
+            sj -= 1
+        }
+        vx_order[sj + 1] = key_v
+    }
+    tj_eps := 1e-5
+    tj_eps_sq := tj_eps * tj_eps
+    for fi in 0:m.faces.len {
+        orig_c := ~m.faces[fi].corners
+        nc := orig_c.len
+        if nc < 3 { -> }
+        $face_vset := map[int]bool{}
+        for cid in orig_c { face_vset[m.corners[cid].vertex] = true }
+        $new_cids := []int{}
+        $changed := false
+        for k in 0:nc {
+            $nxt := k + 1
+            if nxt >= nc { nxt = 0 }
+            cid_a := orig_c[k]
+            cid_b := orig_c[nxt]
+            new_cids.push(cid_a)
+            va := m.corners[cid_a].vertex
+            vb := m.corners[cid_b].vertex
+            pa := m.vertices[va].position
+            pb := m.vertices[vb].position
+            ab := pb.sub(pa)
+            len_sq := ab.length_sq()
+            if len_sq <= 1e-14 { -> }
+            min_x := math.min(pa.x, pb.x) - tj_eps
+            max_x := math.max(pa.x, pb.x) + tj_eps
+            min_y := math.min(pa.y, pb.y) - tj_eps
+            max_y := math.max(pa.y, pb.y) + tj_eps
+            min_z := math.min(pa.z, pb.z) - tj_eps
+            max_z := math.max(pa.z, pb.z) + tj_eps
+            // Binary search lower bound in vx_order
+            $lo := 0
+            $hi := vx_order.len
+            while lo < hi {
+                mid := (lo + hi) / 2
+                if m.vertices[vx_order[mid]].position.x < min_x { lo = mid + 1 } else { hi = mid }
+            }
+            $hits_v := []int{}
+            $hits_t := []f64{}
+            $si := lo
+            while si < vx_order.len {
+                vc := vx_order[si]
+                pc := m.vertices[vc].position
+                if pc.x > max_x { <- }
+                si += 1
+                if vc == va || vc == vb || face_vset.has(vc) { -> }
+                if pc.y < min_y || pc.y > max_y || pc.z < min_z || pc.z > max_z { -> }
+                t := pc.sub(pa).dot(ab) / len_sq
+                if t > 1e-5 && t < 1.0 - 1e-5 {
+                    proj := pa.add(ab.scaled(t))
+                    if proj.distance_sq(pc) <= tj_eps_sq {
+                        hits_v.push(vc)
+                        hits_t.push(t)
+                    }
+                }
+            }
+            if hits_v.len > 0 {
+                changed = true
+                for hi_i in 1:hits_v.len {
+                    kv := hits_v[hi_i]
+                    kt := hits_t[hi_i]
+                    $hj := hi_i - 1
+                    while hj >= 0 && hits_t[hj] > kt {
+                        hits_v[hj + 1] = hits_v[hj]
+                        hits_t[hj + 1] = hits_t[hj]
+                        hj -= 1
+                    }
+                    hits_v[hj + 1] = kv
+                    hits_t[hj + 1] = kt
+                }
+                ca := &m.corners[cid_a]
+                cb := &m.corners[cid_b]
+                has_uv := ca.has_uv && cb.has_uv
+                has_n := ca.has_normal && cb.has_normal
+                uva := ca.uv
+                uvb := cb.uv
+                na := ca.normal
+                nb := cb.normal
+                for hi_i in 0:hits_v.len {
+                    vc := hits_v[hi_i]
+                    t := hits_t[hi_i]
+                    face_vset[vc] = true
+                    muv := uva.lerp(uvb, t)
+                    $mn := fm.vec3(0.0, 0.0, 0.0)
+                    if has_n { mn = na.lerp(nb, t).normalized_or_zero() }
+                    mid_cid := m.add_corner(vc, muv, has_uv, mn, has_n) >>>
+                    new_cids.push(mid_cid)
+                }
+            }
+        }
+        if changed {
+            m.faces[fi].corners = ~new_cids
+        }
+    }
+
     compute_normals($&m) >>>
     << m
 }

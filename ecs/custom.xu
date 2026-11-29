@@ -171,79 +171,19 @@ fn migrate_entity(world $&EcsWorld, h EntityHandle, new_mask int) int {
 
     new_ai := world.ensure_archetype(new_mask) >>>
     dst_arch := $&world.archetypes[new_ai]
-    $dst_ci := dst_arch.chunks.len - 1
-    $need_new := dst_ci < 0
-    if !need_new {
-        dchk := &dst_arch.chunks[dst_ci]
-        dmeta := <-dchk.meta
-        if dmeta.count >= CHUNK_CAPACITY { need_new = true }
-        dchk.meta <- dmeta
-    }
-    if need_new {
-        dst_arch.chunks.push(new_chunk(new_mask))
-        dst_ci = dst_arch.chunks.len - 1
-    }
+    dst_ci := find_or_add_chunk(dst_arch, new_mask)
     dst_chk := &dst_arch.chunks[dst_ci]
     dst_row := append_default_row(dst_chk, new_mask, h.id)
     write_row_snapshot(dst_chk, new_mask, old_mask, dst_row, &snap)
+    dst_arch.chunk_counts[dst_ci] += 1
     dst_arch.entity_count += 1
 
-    // Remove old row via swap-pop without altering live_count or generation.
+    // Remove old row via O(1) in-place swap-pop without altering live_count or generation.
     src_arch := $&world.archetypes[old_ai]
     src_chk := &src_arch.chunks[old_ci]
-    $smeta := <-src_chk.meta
-    last := smeta.count - 1
-    $moved_eid := -1
-    if old_row < last {
-        moved_eid = smeta.entity_ids[last]
-        smeta.entity_ids[old_row] = moved_eid
-    }
-    smeta.entity_ids = truncate_ints(&smeta.entity_ids, last)
-    smeta.count = last
-    src_chk.meta <- smeta
-
-    if (old_mask & COMP_TRANSFORM) != 0 {
-        $tc := <-src_chk.transforms
-        tc.positions = swap_pop_vec3(&tc.positions, old_row, last)
-        tc.scales = swap_pop_vec3(&tc.scales, old_row, last)
-        tc.world_mats = swap_pop_mat4(&tc.world_mats, old_row, last)
-        src_chk.transforms <- tc
-    }
-    if (old_mask & COMP_VELOCITY) != 0 {
-        $vc := <-src_chk.velocities
-        vc.lin = swap_pop_vec3(&vc.lin, old_row, last)
-        vc.ang = swap_pop_vec3(&vc.ang, old_row, last)
-        src_chk.velocities <- vc
-    }
-    if (old_mask & COMP_BOUNDS) != 0 {
-        $bc := <-src_chk.bounds
-        bc.local = swap_pop_aabb(&bc.local, old_row, last)
-        bc.world = swap_pop_aabb(&bc.world, old_row, last)
-        src_chk.bounds <- bc
-    }
-    if (old_mask & COMP_HEALTH) != 0 {
-        $hc := <-src_chk.healths
-        hc.hp = swap_pop_f64(&hc.hp, old_row, last)
-        hc.max_hp = swap_pop_f64(&hc.max_hp, old_row, last)
-        hc.regen = swap_pop_f64(&hc.regen, old_row, last)
-        hc.alive = swap_pop_bool(&hc.alive, old_row, last)
-        src_chk.healths <- hc
-    }
-    if (old_mask & COMP_PARTICLE) != 0 {
-        $pc := <-src_chk.particles
-        pc.age = swap_pop_f64(&pc.age, old_row, last)
-        pc.lifetime = swap_pop_f64(&pc.lifetime, old_row, last)
-        pc.damping = swap_pop_f64(&pc.damping, old_row, last)
-        pc.alive = swap_pop_bool(&pc.alive, old_row, last)
-        src_chk.particles <- pc
-    }
-    if (old_mask & COMP_AUDIO) != 0 {
-        $ac := <-src_chk.audios
-        ac.max_dist = swap_pop_f64(&ac.max_dist, old_row, last)
-        ac.gain = swap_pop_f64(&ac.gain, old_row, last)
-        ac.attenuated = swap_pop_f64(&ac.attenuated, old_row, last)
-        src_chk.audios <- ac
-    }
+    moved_eid := remove_chunk_row(src_chk, old_mask, old_row)
+    src_arch.chunk_counts[old_ci] -= 1
+    if old_ci < src_arch.non_full_hint { src_arch.non_full_hint = old_ci }
     src_arch.entity_count -= 1
     if moved_eid >= 0 {
         world.slots[moved_eid].row = old_row
@@ -284,18 +224,51 @@ struct EntityTagEntry {
 
 pub struct EcsTagSet {
     entries []EntityTagEntry
+    count int
     id_to_idx map[int]int
 }
 
 pub fn new_tag_set() EcsTagSet {
-    << EcsTagSet{entries: []EntityTagEntry{}, id_to_idx: map[int]int{}}
+    << EcsTagSet{entries: []EntityTagEntry{}, count: 0, id_to_idx: map[int]int{}}
+}
+
+fn valid_handle_shape(h EntityHandle) bool {
+    << h.id >= 0 && h.generation >= 1
+}
+
+fn (ts $&EcsTagSet) swap_remove_at(idx int, id int) {
+    last := ts.count - 1
+    if idx != last {
+        moved_h := ts.entries[last].handle
+        $moved_tags := []string{}
+        for t in ts.entries[last].tags { moved_tags.push(t + "") }
+        ts.entries[idx] = EntityTagEntry{handle: moved_h, tags: moved_tags}
+        ts.id_to_idx[moved_h.id] = idx
+    }
+    ts.entries[last] = EntityTagEntry{handle: EntityHandle{id: -1, generation: -1}, tags: []string{}}
+    ts.count = last
+    m := $&ts.id_to_idx
+    m.delete(id)
+    if ts.entries.len > 64 && ts.count * 2 <= ts.entries.len {
+        $compacted := []EntityTagEntry{}
+        for i in 0:ts.count {
+            $ct := []string{}
+            for t in ts.entries[i].tags { ct.push(t + "") }
+            compacted.push(EntityTagEntry{handle: ts.entries[i].handle, tags: ct})
+        }
+        ts.entries = compacted
+    }
 }
 
 pub fn (ts $&EcsTagSet) add(h EntityHandle, tag string) int {
+    if !valid_handle_shape(h) { >> errors.new("nexus ecs: invalid entity handle") }
     if tag.len == 0 { >> errors.new("nexus ecs: tag cannot be empty") }
     if ts.id_to_idx.has(h.id) {
         idx := ts.id_to_idx[h.id]
-        if ts.entries[idx].handle.generation != h.generation {
+        if h.generation < ts.entries[idx].handle.generation {
+            >> errors.new("nexus ecs: stale entity handle in tag set")
+        }
+        if h.generation > ts.entries[idx].handle.generation {
             ts.entries[idx].handle = h
             ts.entries[idx].tags = [tag + ""]
             << 0
@@ -304,48 +277,62 @@ pub fn (ts $&EcsTagSet) add(h EntityHandle, tag string) int {
         ts.entries[idx].tags.push(tag + "")
         << 0
     }
-    idx := ts.entries.len
-    ts.entries.push(EntityTagEntry{handle: h, tags: [tag + ""]})
+    idx := ts.count
+    if idx < ts.entries.len {
+        ts.entries[idx] = EntityTagEntry{handle: h, tags: [tag + ""]}
+    } else {
+        ts.entries.push(EntityTagEntry{handle: h, tags: [tag + ""]})
+    }
+    ts.count = idx + 1
     ts.id_to_idx[h.id] = idx
     << 0
 }
 
+fn (ts &EcsTagSet) lookup_entry_idx(h EntityHandle) int {
+    if !valid_handle_shape(h) || !ts.id_to_idx.has(h.id) { << -1 }
+    idx := ts.id_to_idx[h.id]
+    if idx < 0 || idx >= ts.count { << -1 }
+    e := &ts.entries[idx]
+    if e.handle.id != h.id || e.handle.generation != h.generation { << -1 }
+    << idx
+}
+
 pub fn (ts &EcsTagSet) has(h EntityHandle, tag string) bool {
-    if !ts.id_to_idx.has(h.id) { << false }
-    ti := ts.id_to_idx[h.id]
-    e := &ts.entries[ti]
-    if e.handle.generation != h.generation { << false }
-    for t in e.tags { if t == tag { << true } }
+    ti := ts.lookup_entry_idx(h)
+    if ti < 0 { << false }
+    for t in ts.entries[ti].tags { if t == tag { << true } }
     << false
 }
 
 pub fn (ts $&EcsTagSet) remove(h EntityHandle, tag string) bool {
-    if !ts.id_to_idx.has(h.id) { << false }
-    idx := ts.id_to_idx[h.id]
-    if ts.entries[idx].handle.generation != h.generation { << false }
+    idx := ts.lookup_entry_idx(h)
+    if idx < 0 { << false }
     $next := []string{}
     $removed := false
     for t in ts.entries[idx].tags {
         if t == tag { removed = true } else { next.push(t) }
     }
     if !removed { << false }
+    if next.len == 0 {
+        ts.swap_remove_at(idx, h.id)
+        << true
+    }
     ts.entries[idx].tags = next
     << true
 }
 
 pub fn (ts &EcsTagSet) tags_of(h EntityHandle) []string {
-    if !ts.id_to_idx.has(h.id) { << []string{} }
-    ti := ts.id_to_idx[h.id]
-    e := &ts.entries[ti]
-    if e.handle.generation != h.generation { << []string{} }
+    ti := ts.lookup_entry_idx(h)
+    if ti < 0 { << []string{} }
     $out := []string{}
-    for t in e.tags { out.push(t + "") }
+    for t in ts.entries[ti].tags { out.push(t + "") }
     << out
 }
 
 pub fn (ts &EcsTagSet) entities_with(tag string) []EntityHandle {
     $out := []EntityHandle{}
-    for e in ts.entries {
+    for i in 0:ts.count {
+        e := &ts.entries[i]
         for t in e.tags {
             if t == tag {
                 out.push(e.handle)
@@ -357,10 +344,9 @@ pub fn (ts &EcsTagSet) entities_with(tag string) []EntityHandle {
 }
 
 pub fn (ts $&EcsTagSet) remove_entity(h EntityHandle) bool {
-    if !ts.id_to_idx.has(h.id) { << false }
-    idx := ts.id_to_idx[h.id]
-    if ts.entries[idx].handle.generation != h.generation { << false }
-    ts.entries[idx].tags = []string{}
+    idx := ts.lookup_entry_idx(h)
+    if idx < 0 { << false }
+    ts.swap_remove_at(idx, h.id)
     << true
 }
 
@@ -368,7 +354,8 @@ pub fn (ts $&EcsTagSet) prune_dead(world &EcsWorld) int {
     $kept := []EntityTagEntry{}
     $next_map := map[int]int{}
     $pruned := 0
-    for e in ts.entries {
+    for i in 0:ts.count {
+        e := &ts.entries[i]
         if e.tags.len > 0 && world.is_alive(e.handle) {
             idx := kept.len
             $copied_tags := []string{}
@@ -380,6 +367,7 @@ pub fn (ts $&EcsTagSet) prune_dead(world &EcsWorld) int {
         }
     }
     ts.entries = kept
+    ts.count = ts.entries.len
     ts.id_to_idx = next_map
     << pruned
 }
@@ -387,29 +375,40 @@ pub fn (ts $&EcsTagSet) prune_dead(world &EcsWorld) int {
 pub struct EcsIntStore {
     handles []EntityHandle
     values []int
+    count int
     id_to_idx map[int]int
 }
 
 pub fn new_int_store() EcsIntStore {
-    << EcsIntStore{handles: []EntityHandle{}, values: []int{}, id_to_idx: map[int]int{}}
+    << EcsIntStore{handles: []EntityHandle{}, values: []int{}, count: 0, id_to_idx: map[int]int{}}
 }
 
 pub fn (s $&EcsIntStore) set(h EntityHandle, value int) {
+    if !valid_handle_shape(h) { << }
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
+        if h.generation < s.handles[idx].generation { << }
         s.handles[idx] = h
         s.values[idx] = value
         <<
     }
-    idx := s.handles.len
-    s.handles.push(h)
-    s.values.push(value)
+    idx := s.count
+    if idx < s.handles.len {
+        s.handles[idx] = h
+        s.values[idx] = value
+    } else {
+        s.handles.push(h)
+        s.values.push(value)
+    }
+    s.count = idx + 1
     s.id_to_idx[h.id] = idx
 }
 
 pub fn (s &EcsIntStore) has(h EntityHandle) bool {
-    if !s.id_to_idx.has(h.id) { << false }
-    << s.handles[s.id_to_idx[h.id]].generation == h.generation
+    if !valid_handle_shape(h) || !s.id_to_idx.has(h.id) { << false }
+    idx := s.id_to_idx[h.id]
+    if idx < 0 || idx >= s.count { << false }
+    << s.handles[idx].id == h.id && s.handles[idx].generation == h.generation
 }
 
 pub fn (s &EcsIntStore) get(h EntityHandle) int {
@@ -419,7 +418,18 @@ pub fn (s &EcsIntStore) get(h EntityHandle) int {
 
 pub fn (s $&EcsIntStore) remove(h EntityHandle) bool {
     if !s.has(h) { << false }
-    s.handles[s.id_to_idx[h.id]] = EntityHandle{id: -1, generation: -1}
+    idx := s.id_to_idx[h.id]
+    last := s.count - 1
+    if idx != last {
+        moved := s.handles[last]
+        s.handles[idx] = moved
+        s.values[idx] = s.values[last]
+        s.id_to_idx[moved.id] = idx
+    }
+    s.handles[last] = EntityHandle{id: -1, generation: -1}
+    s.count = last
+    m := $&s.id_to_idx
+    m.delete(h.id)
     << true
 }
 
@@ -428,7 +438,7 @@ pub fn (s $&EcsIntStore) prune_dead(world &EcsWorld) int {
     $nv := []int{}
     $nm := map[int]int{}
     $pruned := 0
-    for i in 0:s.handles.len {
+    for i in 0:s.count {
         h := s.handles[i]
         if h.id >= 0 && world.is_alive(h) {
             idx := nh.len
@@ -439,50 +449,64 @@ pub fn (s $&EcsIntStore) prune_dead(world &EcsWorld) int {
             pruned += 1
         }
     }
+    kept_count := nh.len
     s.handles = nh
     s.values = nv
+    s.count = kept_count
     s.id_to_idx = nm
     << pruned
 }
 
 pub fn (s &EcsIntStore) len() int {
-    $n := 0
-    for h in s.handles { if h.id >= 0 { n += 1 } }
-    << n
+    << s.count
 }
 
 pub fn (s &EcsIntStore) entries() []EntityHandle {
     $out := []EntityHandle{}
-    for h in s.handles { if h.id >= 0 { out.push(h) } }
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 { out.push(h) }
+    }
     << out
 }
 
 pub struct EcsFloatStore {
     handles []EntityHandle
     values []f64
+    count int
     id_to_idx map[int]int
 }
 
 pub fn new_float_store() EcsFloatStore {
-    << EcsFloatStore{handles: []EntityHandle{}, values: []f64{}, id_to_idx: map[int]int{}}
+    << EcsFloatStore{handles: []EntityHandle{}, values: []f64{}, count: 0, id_to_idx: map[int]int{}}
 }
 
 pub fn (s $&EcsFloatStore) set(h EntityHandle, value f64) {
+    if !valid_handle_shape(h) { << }
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
+        if h.generation < s.handles[idx].generation { << }
         s.handles[idx] = h
         s.values[idx] = value
         <<
     }
-    idx := s.handles.len
-    s.handles.push(h)
-    s.values.push(value)
+    idx := s.count
+    if idx < s.handles.len {
+        s.handles[idx] = h
+        s.values[idx] = value
+    } else {
+        s.handles.push(h)
+        s.values.push(value)
+    }
+    s.count = idx + 1
     s.id_to_idx[h.id] = idx
 }
 
 pub fn (s &EcsFloatStore) has(h EntityHandle) bool {
-    if !s.id_to_idx.has(h.id) { << false }
-    << s.handles[s.id_to_idx[h.id]].generation == h.generation
+    if !valid_handle_shape(h) || !s.id_to_idx.has(h.id) { << false }
+    idx := s.id_to_idx[h.id]
+    if idx < 0 || idx >= s.count { << false }
+    << s.handles[idx].id == h.id && s.handles[idx].generation == h.generation
 }
 
 pub fn (s &EcsFloatStore) get(h EntityHandle) f64 {
@@ -492,7 +516,18 @@ pub fn (s &EcsFloatStore) get(h EntityHandle) f64 {
 
 pub fn (s $&EcsFloatStore) remove(h EntityHandle) bool {
     if !s.has(h) { << false }
-    s.handles[s.id_to_idx[h.id]] = EntityHandle{id: -1, generation: -1}
+    idx := s.id_to_idx[h.id]
+    last := s.count - 1
+    if idx != last {
+        moved := s.handles[last]
+        s.handles[idx] = moved
+        s.values[idx] = s.values[last]
+        s.id_to_idx[moved.id] = idx
+    }
+    s.handles[last] = EntityHandle{id: -1, generation: -1}
+    s.count = last
+    m := $&s.id_to_idx
+    m.delete(h.id)
     << true
 }
 
@@ -501,7 +536,7 @@ pub fn (s $&EcsFloatStore) prune_dead(world &EcsWorld) int {
     $nv := []f64{}
     $nm := map[int]int{}
     $pruned := 0
-    for i in 0:s.handles.len {
+    for i in 0:s.count {
         h := s.handles[i]
         if h.id >= 0 && world.is_alive(h) {
             idx := nh.len
@@ -512,50 +547,64 @@ pub fn (s $&EcsFloatStore) prune_dead(world &EcsWorld) int {
             pruned += 1
         }
     }
+    kept_count := nh.len
     s.handles = nh
     s.values = nv
+    s.count = kept_count
     s.id_to_idx = nm
     << pruned
 }
 
 pub fn (s &EcsFloatStore) len() int {
-    $n := 0
-    for h in s.handles { if h.id >= 0 { n += 1 } }
-    << n
+    << s.count
 }
 
 pub fn (s &EcsFloatStore) entries() []EntityHandle {
     $out := []EntityHandle{}
-    for h in s.handles { if h.id >= 0 { out.push(h) } }
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 { out.push(h) }
+    }
     << out
 }
 
 pub struct EcsStringStore {
     handles []EntityHandle
     values []string
+    count int
     id_to_idx map[int]int
 }
 
 pub fn new_string_store() EcsStringStore {
-    << EcsStringStore{handles: []EntityHandle{}, values: []string{}, id_to_idx: map[int]int{}}
+    << EcsStringStore{handles: []EntityHandle{}, values: []string{}, count: 0, id_to_idx: map[int]int{}}
 }
 
 pub fn (s $&EcsStringStore) set(h EntityHandle, value string) {
+    if !valid_handle_shape(h) { << }
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
+        if h.generation < s.handles[idx].generation { << }
         s.handles[idx] = h
         s.values[idx] = value + ""
         <<
     }
-    idx := s.handles.len
-    s.handles.push(h)
-    s.values.push(value + "")
+    idx := s.count
+    if idx < s.handles.len {
+        s.handles[idx] = h
+        s.values[idx] = value + ""
+    } else {
+        s.handles.push(h)
+        s.values.push(value + "")
+    }
+    s.count = idx + 1
     s.id_to_idx[h.id] = idx
 }
 
 pub fn (s &EcsStringStore) has(h EntityHandle) bool {
-    if !s.id_to_idx.has(h.id) { << false }
-    << s.handles[s.id_to_idx[h.id]].generation == h.generation
+    if !valid_handle_shape(h) || !s.id_to_idx.has(h.id) { << false }
+    idx := s.id_to_idx[h.id]
+    if idx < 0 || idx >= s.count { << false }
+    << s.handles[idx].id == h.id && s.handles[idx].generation == h.generation
 }
 
 pub fn (s &EcsStringStore) get(h EntityHandle) string {
@@ -565,7 +614,19 @@ pub fn (s &EcsStringStore) get(h EntityHandle) string {
 
 pub fn (s $&EcsStringStore) remove(h EntityHandle) bool {
     if !s.has(h) { << false }
-    s.handles[s.id_to_idx[h.id]] = EntityHandle{id: -1, generation: -1}
+    idx := s.id_to_idx[h.id]
+    last := s.count - 1
+    if idx != last {
+        moved := s.handles[last]
+        s.handles[idx] = moved
+        s.values[idx] = s.values[last] + ""
+        s.id_to_idx[moved.id] = idx
+    }
+    s.handles[last] = EntityHandle{id: -1, generation: -1}
+    s.values[last] = ""
+    s.count = last
+    m := $&s.id_to_idx
+    m.delete(h.id)
     << true
 }
 
@@ -574,7 +635,7 @@ pub fn (s $&EcsStringStore) prune_dead(world &EcsWorld) int {
     $nv := []string{}
     $nm := map[int]int{}
     $pruned := 0
-    for i in 0:s.handles.len {
+    for i in 0:s.count {
         h := s.handles[i]
         if h.id >= 0 && world.is_alive(h) {
             idx := nh.len
@@ -585,50 +646,64 @@ pub fn (s $&EcsStringStore) prune_dead(world &EcsWorld) int {
             pruned += 1
         }
     }
+    kept_count := nh.len
     s.handles = nh
     s.values = nv
+    s.count = kept_count
     s.id_to_idx = nm
     << pruned
 }
 
 pub fn (s &EcsStringStore) len() int {
-    $n := 0
-    for h in s.handles { if h.id >= 0 { n += 1 } }
-    << n
+    << s.count
 }
 
 pub fn (s &EcsStringStore) entries() []EntityHandle {
     $out := []EntityHandle{}
-    for h in s.handles { if h.id >= 0 { out.push(h) } }
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 { out.push(h) }
+    }
     << out
 }
 
 pub struct EcsVec3Store {
     handles []EntityHandle
     values []fm.Vec3
+    count int
     id_to_idx map[int]int
 }
 
 pub fn new_vec3_store() EcsVec3Store {
-    << EcsVec3Store{handles: []EntityHandle{}, values: []fm.Vec3{}, id_to_idx: map[int]int{}}
+    << EcsVec3Store{handles: []EntityHandle{}, values: []fm.Vec3{}, count: 0, id_to_idx: map[int]int{}}
 }
 
 pub fn (s $&EcsVec3Store) set(h EntityHandle, value fm.Vec3) {
+    if !valid_handle_shape(h) { << }
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
+        if h.generation < s.handles[idx].generation { << }
         s.handles[idx] = h
         s.values[idx] = value
         <<
     }
-    idx := s.handles.len
-    s.handles.push(h)
-    s.values.push(value)
+    idx := s.count
+    if idx < s.handles.len {
+        s.handles[idx] = h
+        s.values[idx] = value
+    } else {
+        s.handles.push(h)
+        s.values.push(value)
+    }
+    s.count = idx + 1
     s.id_to_idx[h.id] = idx
 }
 
 pub fn (s &EcsVec3Store) has(h EntityHandle) bool {
-    if !s.id_to_idx.has(h.id) { << false }
-    << s.handles[s.id_to_idx[h.id]].generation == h.generation
+    if !valid_handle_shape(h) || !s.id_to_idx.has(h.id) { << false }
+    idx := s.id_to_idx[h.id]
+    if idx < 0 || idx >= s.count { << false }
+    << s.handles[idx].id == h.id && s.handles[idx].generation == h.generation
 }
 
 pub fn (s &EcsVec3Store) get(h EntityHandle) fm.Vec3 {
@@ -638,7 +713,18 @@ pub fn (s &EcsVec3Store) get(h EntityHandle) fm.Vec3 {
 
 pub fn (s $&EcsVec3Store) remove(h EntityHandle) bool {
     if !s.has(h) { << false }
-    s.handles[s.id_to_idx[h.id]] = EntityHandle{id: -1, generation: -1}
+    idx := s.id_to_idx[h.id]
+    last := s.count - 1
+    if idx != last {
+        moved := s.handles[last]
+        s.handles[idx] = moved
+        s.values[idx] = s.values[last]
+        s.id_to_idx[moved.id] = idx
+    }
+    s.handles[last] = EntityHandle{id: -1, generation: -1}
+    s.count = last
+    m := $&s.id_to_idx
+    m.delete(h.id)
     << true
 }
 
@@ -647,7 +733,7 @@ pub fn (s $&EcsVec3Store) prune_dead(world &EcsWorld) int {
     $nv := []fm.Vec3{}
     $nm := map[int]int{}
     $pruned := 0
-    for i in 0:s.handles.len {
+    for i in 0:s.count {
         h := s.handles[i]
         if h.id >= 0 && world.is_alive(h) {
             idx := nh.len
@@ -658,20 +744,23 @@ pub fn (s $&EcsVec3Store) prune_dead(world &EcsWorld) int {
             pruned += 1
         }
     }
+    kept_count := nh.len
     s.handles = nh
     s.values = nv
+    s.count = kept_count
     s.id_to_idx = nm
     << pruned
 }
 
 pub fn (s &EcsVec3Store) len() int {
-    $n := 0
-    for h in s.handles { if h.id >= 0 { n += 1 } }
-    << n
+    << s.count
 }
 
 pub fn (s &EcsVec3Store) entries() []EntityHandle {
     $out := []EntityHandle{}
-    for h in s.handles { if h.id >= 0 { out.push(h) } }
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 { out.push(h) }
+    }
     << out
 }

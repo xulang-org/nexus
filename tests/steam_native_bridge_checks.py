@@ -29,11 +29,32 @@ static int32_t g_cloud_len = 0;
 static char g_lobby_k[256] = {0};
 static char g_lobby_v[512] = {0};
 static int g_dummy_iface = 1;
+static bool g_create_done = false;
+static bool g_join_pending = false;
+static int g_join_ticks = 0;
+
+#if defined(_WIN32)
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 4)
+#endif
+typedef struct {
+    int32_t m_eResult;
+    uint64_t m_ulSteamIDLobby;
+} FakeLobbyCreated;
+
+typedef struct {
+    uint64_t m_ulSteamIDLobby;
+    uint32_t m_rgfChatPermissions;
+    uint8_t m_bLocked;
+    uint32_t m_EChatRoomEnterResponse;
+} FakeLobbyEnter;
+#pragma pack(pop)
 
 bool SteamAPI_RestartAppIfNecessary(uint32_t unOwnAppID) { (void)unOwnAppID; return false; }
 int SteamAPI_InitFlat(char *pOutErrMsg) { if (pOutErrMsg) pOutErrMsg[0] = 0; g_initialized = true; return 0; }
-void SteamAPI_Shutdown(void) { g_initialized = false; }
-void SteamAPI_RunCallbacks(void) {}
+void SteamAPI_Shutdown(void) { g_initialized = false; g_create_done = false; g_join_pending = false; g_join_ticks = 0; }
+void SteamAPI_RunCallbacks(void) { if (g_join_pending) g_join_ticks++; }
 bool SteamAPI_IsSteamRunning(void) { return g_initialized; }
 
 void *SteamAPI_SteamUser_v023(void) { return &g_dummy_iface; }
@@ -112,25 +133,75 @@ uint32_t SteamAPI_ISteamUtils_GetAppID(void *self) { (void)self; return g_app_id
 bool SteamAPI_ISteamUtils_IsOverlayEnabled(void *self) { (void)self; return true; }
 bool SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck(void *self) { (void)self; return true; }
 bool SteamAPI_ISteamUtils_IsSteamInBigPictureMode(void *self) { (void)self; return true; }
+bool SteamAPI_ISteamUtils_IsAPICallCompleted(void *self, uint64_t hSteamAPICall, bool *pbFailed) {
+    (void)self;
+    if (pbFailed) *pbFailed = false;
+    if (hSteamAPICall == 42ULL) return g_create_done;
+    if (hSteamAPICall == 43ULL) return g_join_pending && g_join_ticks >= 2;
+    return false;
+}
+bool SteamAPI_ISteamUtils_GetAPICallResult(void *self, uint64_t hSteamAPICall, void *pCallback, int cubCallback, int iCallbackExpected, bool *pbFailed) {
+    (void)self;
+    if (pbFailed) *pbFailed = false;
+    if (!pCallback) return false;
+    if (hSteamAPICall == 42ULL) {
+        if (iCallbackExpected != 513 || cubCallback < (int)sizeof(FakeLobbyCreated)) return false;
+        FakeLobbyCreated res;
+        res.m_eResult = 1;
+        res.m_ulSteamIDLobby = 777001ULL;
+        memcpy(pCallback, &res, sizeof(res));
+        g_create_done = false;
+        return true;
+    }
+    if (hSteamAPICall == 43ULL) {
+        if (iCallbackExpected != 504 || cubCallback < (int)sizeof(FakeLobbyEnter)) return false;
+        FakeLobbyEnter res;
+        res.m_ulSteamIDLobby = 777001ULL;
+        res.m_rgfChatPermissions = 0;
+        res.m_bLocked = 0;
+        res.m_EChatRoomEnterResponse = 1;
+        memcpy(pCallback, &res, sizeof(res));
+        g_join_pending = false;
+        g_join_ticks = 0;
+        return true;
+    }
+    return false;
+}
 
 void *SteamAPI_SteamMatchmaking_v009(void) { return &g_dummy_iface; }
 uint64_t SteamAPI_ISteamMatchmaking_CreateLobby(void *self, int eLobbyType, int cMaxMembers) {
-    (void)self; (void)eLobbyType; (void)cMaxMembers; return 777001ULL;
+    (void)self; (void)eLobbyType; (void)cMaxMembers;
+    g_create_done = true;
+    return 42ULL;
 }
-uint64_t SteamAPI_ISteamMatchmaking_JoinLobby(void *self, uint64_t steamIDLobby) { (void)self; return steamIDLobby; }
-void SteamAPI_ISteamMatchmaking_LeaveLobby(void *self, uint64_t steamIDLobby) { (void)self; (void)steamIDLobby; }
+uint64_t SteamAPI_ISteamMatchmaking_JoinLobby(void *self, uint64_t steamIDLobby) {
+    (void)self;
+    if (steamIDLobby != 777001ULL) return 0ULL;
+    g_join_pending = true;
+    g_join_ticks = 0;
+    return 43ULL;
+}
+void SteamAPI_ISteamMatchmaking_LeaveLobby(void *self, uint64_t steamIDLobby) {
+    (void)self;
+    if (steamIDLobby != 777001ULL) g_lobby_k[0] = '!';
+}
 bool SteamAPI_ISteamMatchmaking_SetLobbyData(void *self, uint64_t steamIDLobby, const char *pchKey, const char *pchValue) {
-    (void)self; (void)steamIDLobby;
+    (void)self;
+    if (steamIDLobby != 777001ULL) return false;
     snprintf(g_lobby_k, sizeof(g_lobby_k), "%s", pchKey ? pchKey : "");
     snprintf(g_lobby_v, sizeof(g_lobby_v), "%s", pchValue ? pchValue : "");
     return true;
 }
 const char *SteamAPI_ISteamMatchmaking_GetLobbyData(void *self, uint64_t steamIDLobby, const char *pchKey) {
-    (void)self; (void)steamIDLobby;
+    (void)self;
+    if (steamIDLobby != 777001ULL) return "";
     if (pchKey && strcmp(g_lobby_k, pchKey) == 0) return g_lobby_v;
     return "";
 }
-int SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(void *self, uint64_t steamIDLobby) { (void)self; (void)steamIDLobby; return 1; }
+int SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(void *self, uint64_t steamIDLobby) {
+    (void)self;
+    return steamIDLobby == 777001ULL ? 1 : -1;
+}
 
 void *SteamAPI_SteamUGC_v020(void) { return &g_dummy_iface; }
 uint32_t SteamAPI_ISteamUGC_GetNumSubscribedItems(void *self) { (void)self; return 1; }

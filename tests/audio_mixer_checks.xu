@@ -9,6 +9,13 @@ fn commit_rejected(mixer $&mix.Mixer, block &mix.MixBlock) bool { mixer.commit(b
     << false }
 fn play_rejected(mixer $&mix.Mixer, clip int, volume f64) bool { mixer.play(clip, 0, volume, 0.0, false) >>> (err) { << true }
     << false }
+fn binaural_rejected(mixer $&mix.Mixer, voice int, itd int) bool {
+    mixer.set_binaural(voice, itd, 1.0, 1.0, 18000.0, 18000.0) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
 fn run() int {
     $mixer := mix.new_mixer(48000, 4) >>>
     source := make_clip(24000, 1, [0, 10000, 20000, 30000]) >>>
@@ -65,6 +72,148 @@ fn run() int {
         assert(old != fresh && !mixer.is_voice(old))
         mixer.stop(fresh) >>>
     }
+    // Regression: DSP render() matches prepare()+commit(), and DSP mutation invalidates prepared receipt.
+    $m_ren := mix.new_mixer(48000, 4) >>>
+    $m_prep := mix.new_mixer(48000, 4) >>>
+    dsp_clip_a := make_clip(48000, 1, [16000, -16000, 16000, -16000, 16000, -16000, 16000, -16000]) >>>
+    dsp_clip_b := make_clip(48000, 1, [16000, -16000, 16000, -16000, 16000, -16000, 16000, -16000]) >>>
+    c_ren := m_ren.add_clip(dsp_clip_a) >>>
+    c_prep := m_prep.add_clip(dsp_clip_b) >>>
+    m_ren.enable_bus_lowpass(0, 1500.0, 0.707) >>>
+    m_prep.enable_bus_lowpass(0, 1500.0, 0.707) >>>
+    m_ren.enable_bus_delay(0, 0.01, 0.4, 0.5) >>>
+    m_prep.enable_bus_delay(0, 0.01, 0.4, 0.5) >>>
+    _ := m_ren.play(c_ren, 0, 1.0, 0.0, false) >>>
+    _ := m_prep.play(c_prep, 0, 1.0, 0.0, false) >>>
+    out_ren := m_ren.render(16) >>>
+    blk_prep := m_prep.prepare(16) >>>
+    m_prep.commit(&blk_prep) >>>
+    assert(out_ren.len == blk_prep.samples.len)
+    for k in 0:out_ren.len { assert(out_ren[k] == blk_prep.samples[k]) }
+    blk_stale := m_prep.prepare(8) >>>
+    m_prep.disable_bus_delay(0) >>>
+    assert(commit_rejected($&m_prep, &blk_stale))
+
+    // Regression: active delay+reverb+biquad+limiter begin_pump_block + rollback_pump_block is bit-identical to untouched mixer, and commit advances cleanly.
+    $m_untouched := mix.new_mixer(48000, 4) >>>
+    $m_rollback := mix.new_mixer(48000, 4) >>>
+    $pump_samples := []int{}
+    $pump_samples_b := []int{}
+    for i in 0:512 {
+        $v := 12000
+        if (i / 16) % 2 == 1 { v = -12000 }
+        pump_samples.push(v)
+        pump_samples_b.push(v)
+    }
+    p_clip_a := make_clip(48000, 1, pump_samples) >>>
+    p_clip_b := make_clip(48000, 1, pump_samples_b) >>>
+    ca := m_untouched.add_clip(p_clip_a) >>>
+    cb := m_rollback.add_clip(p_clip_b) >>>
+    m_untouched.enable_bus_lowpass(0, 2200.0, 0.707) >>>
+    m_rollback.enable_bus_lowpass(0, 2200.0, 0.707) >>>
+    m_untouched.enable_bus_delay(0, 0.005, 0.5, 0.55) >>>
+    m_rollback.enable_bus_delay(0, 0.005, 0.5, 0.55) >>>
+    m_untouched.enable_bus_reverb(0, 0.80, 0.30, 0.50) >>>
+    m_rollback.enable_bus_reverb(0, 0.80, 0.30, 0.50) >>>
+    m_untouched.enable_bus_limiter(0, -6.0, -0.5, 40.0) >>>
+    m_rollback.enable_bus_limiter(0, -6.0, -0.5, 40.0) >>>
+    va := m_untouched.play(ca, 0, 1.0, 0.0, false) >>>
+    vb := m_rollback.play(cb, 0, 1.0, 0.0, false) >>>
+    // Warm up delay/reverb ring buffers & commit first block.
+    warm_ref := m_untouched.render(128) >>>
+    warm_pb := m_rollback.begin_pump_block(128) >>>
+    m_rollback.commit_pump_block() >>>
+    assert(warm_ref.len == warm_pb.samples.len)
+    for k in 0:warm_ref.len { assert(warm_ref[k] == warm_pb.samples[k]) }
+    assert((m_untouched.position_frames(va) >>>) == (m_rollback.position_frames(vb) >>>))
+    // Failed submission triggers rollback_pump_block -> restores exact bit-identical state.
+    _ := m_rollback.begin_pump_block(300) >>>
+    m_rollback.rollback_pump_block() >>>
+    assert((m_untouched.position_frames(va) >>>) == (m_rollback.position_frames(vb) >>>))
+    for blk in 0:6 {
+        s_ref := m_untouched.render(128) >>>
+        s_pb := m_rollback.begin_pump_block(128) >>>
+        m_rollback.commit_pump_block() >>>
+        assert(s_ref.len == s_pb.samples.len)
+        for k in 0:s_ref.len { assert(s_ref[k] == s_pb.samples[k]) }
+    }
+    // P1: Binaural ITD range expanded up to +-160 frames for 192kHz support and rejects +-161.
+    $m_itd := mix.new_mixer(192000, 4) >>>
+    c_itd := m_itd.add_clip(make_clip(192000, 1, [10000, 10000, 10000, 10000]) >>>) >>>
+    v_itd := m_itd.play(c_itd, 0, 1.0, 0.0, true) >>>
+    m_itd.set_binaural(v_itd, 154, 1.0, 1.0, 18000.0, 18000.0) >>>
+    assert(binaural_rejected($&m_itd, v_itd, 161) && binaural_rejected($&m_itd, v_itd, -161))
+
+    // P2 #2.5: Exact ZOH one_pole_alpha at 20 Hz on 48 kHz vs 192 kHz (unclamped below 0.005, rate-invariant step response).
+    $dc_48 := []int{}
+    for _ in 0:256 { dc_48.push(30000) }
+    $dc_192 := []int{}
+    for _ in 0:1024 { dc_192.push(30000) }
+    $m_lpf_48 := mix.new_mixer(48000, 2) >>>
+    c_lpf_48 := m_lpf_48.add_clip(make_clip(48000, 1, dc_48) >>>) >>>
+    v_lpf_48 := m_lpf_48.play(c_lpf_48, 0, 1.0, 0.0, false) >>>
+    m_lpf_48.set_voice_lowpass(v_lpf_48, 20.0, 20.0) >>>
+    out_lpf_48 := m_lpf_48.render(250) >>>
+
+    $m_lpf_192 := mix.new_mixer(192000, 2) >>>
+    c_lpf_192 := m_lpf_192.add_clip(make_clip(192000, 1, dc_192) >>>) >>>
+    v_lpf_192 := m_lpf_192.play(c_lpf_192, 0, 1.0, 0.0, false) >>>
+    m_lpf_192.set_voice_lowpass(v_lpf_192, 20.0, 20.0) >>>
+    out_lpf_192 := m_lpf_192.render(1000) >>>
+
+    // Frame 0: 30000*(1-exp(-2*pi*20/48000)) ~ 78, 30000*(1-exp(-2*pi*20/192000)) ~ 20 (old 0.005 clamp gave 150).
+    assert(out_lpf_192[0] > 0 && out_lpf_192[0] < 40 && out_lpf_48[0] > 60 && out_lpf_48[0] < 100)
+    assert(out_lpf_192[0] < out_lpf_48[0])
+    // After identical elapsed time (250/48000 == 1000/192000 s), ZOH responses match tightly (~14411).
+    assert(math.abs(f64(out_lpf_48[249 * 2] - out_lpf_192[999 * 2])) <= 2.0)
+
+    // Master bus gain (> 1.0) applied BEFORE Master limiter in render, prepare, and begin_pump_block.
+    ceil_master := int(math.round_to_even(32767.0 * math.pow_f64(10.0, -0.5 / 20.0)))
+    $m_m1 := mix.new_mixer(48000, 2) >>>
+    $m_m2 := mix.new_mixer(48000, 2) >>>
+    $m_m3 := mix.new_mixer(48000, 2) >>>
+    for m_cur in [$&m_m1, $&m_m2, $&m_m3] {
+        $hot_clip_s := []int{}
+        for _ in 0:512 { hot_clip_s.push(20000) }
+        cm := m_cur.add_clip(make_clip(48000, 1, hot_clip_s) >>>) >>>
+        m_cur.enable_bus_limiter(0, -6.0, -0.5, 40.0) >>>
+        m_cur.set_bus_volume(0, 2.0) >>>
+        _ := m_cur.play(cm, 0, 1.0, 0.0, true) >>>
+    }
+    r_m1 := m_m1.render(256) >>>
+    p_m2 := m_m2.prepare(256) >>>
+    m_m2.commit(&p_m2) >>>
+    pb_m3 := m_m3.begin_pump_block(256) >>>
+    m_m3.commit_pump_block() >>>
+    for f in 0:256 {
+        assert(r_m1[f * 2] == p_m2.samples[f * 2] && r_m1[f * 2] == pb_m3.samples[f * 2])
+        $abs_v := r_m1[f * 2]
+        if abs_v < 0 { abs_v = -abs_v }
+        assert(abs_v <= ceil_master && abs_v < 32767)
+    }
+
+    // CUE_RANDOM on 2 clips must not strictly alternate 0, 1, 0, 1 (Xorshift32 PRNG).
+    $m_cue := mix.new_mixer(48000, 8) >>>
+    cue_c0 := m_cue.add_clip(make_clip(48000, 1, [1000, 1000]) >>>) >>>
+    cue_c1 := m_cue.add_clip(make_clip(48000, 1, [2000, 2000]) >>>) >>>
+    $bank := mix.new_cue_bank(42)
+    $rcue := mix.default_cue_spec([cue_c0, cue_c1], 0)
+    rcue.selection_mode = mix.CUE_RANDOM
+    bank.register_cue("rand2", rcue) >>>
+    $prev_c := -1
+    $saw_repeat := false
+    $saw_c0 := false
+    $saw_c1 := false
+    for _ in 0:24 {
+        res := bank.trigger($&m_cue, "rand2") >>>
+        if res.clip_id == cue_c0 { saw_c0 = true }
+        if res.clip_id == cue_c1 { saw_c1 = true }
+        if res.clip_id == prev_c { saw_repeat = true }
+        prev_c = res.clip_id
+        _ := m_cue.render(4) >>>
+    }
+    assert(saw_repeat && saw_c0 && saw_c1)
+
     println("PASS: pure Xu stereo mixer, linear resampling, hierarchical gain/pan, clipping, looping, pause/mute, stale receipts and 100 voice reuse cycles")
     << 0
 }

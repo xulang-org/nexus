@@ -8,7 +8,7 @@
 
 # Nexus Engine
 
-Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.2`。
+Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.3`。
 场景树、可复用场景、变换、相机、图集动画、输入、时钟、碰撞、画布和精灵逻辑使用 Xu。
 3D 向量、矩阵、透视相机、网格构建、父子变换、材质参数和场景绘制同样使用 Xu。
 音频资源、重采样、声像、IMA ADPCM（`0x0011`）编解码、每总线 DSP 效果架（RBJ Biquad 低通/高通/带通滤波、回声延迟与 Schroeder/Moorer 立体声混响）、总线混音和节点播放状态也由 Xu 实现；设备提交使用独立音频 C ABI。
@@ -41,7 +41,7 @@ export PATH="$NEXUS_XU_SDK/bin:$PATH"
 make sdk
 ```
 
-`make sdk` 应输出 `PASS: Xu SDK 0.14.2`。已有同一版本 SDK 时，直接设置上述环境变量或执行 `source /path/to/xu/env.sh` 即可。
+`make sdk` 应输出 `PASS: Xu SDK 0.14.4`。已有同一版本 SDK 时，直接设置上述环境变量或执行 `source /path/to/xu/env.sh` 即可。
 
 核心引擎突破与专项测试目标：
 - `make prefab-runtime-test`：验证 `integration/scene/prefabs.xu` 递归多级嵌套 Prefab 实例化、SHA-256 校验、循环引用拦截与节点可见性/位置覆盖应用。
@@ -86,9 +86,9 @@ make sdk
 
 ## CI 与版本发布
 
-- `python3 tools/ci_run.py --modes all --sdl-include <SDL3/include>`：跨平台 CI 入口，涵盖架构/边界/跨后端着色器与版本身份契约检查（`contracts`）、5 个原生 `.xulib` 桥接构建（`native`）、各后端着色器生成（`shaders`）、核心入口静态检查（`check`）、无窗口/无 GPU 核心回归测试集（`test`）及 7 个发行 CLI/Studio 工具构建（`build-tools`）。
+- `python3 tools/ci_run.py --modes all --sdl-include <SDL3/include>`：跨平台 CI 入口，涵盖架构/边界/跨后端着色器与版本身份契约检查（`contracts`）、5 个原生 `.xulib` 桥接构建（`native`）、各后端着色器生成（`shaders`）、核心入口静态检查（`check`）、无窗口/无 GPU 核心回归测试集（`test`）及 6 个发行 CLI/Studio 工具构建（`build-tools`）。
 - `python3 tools/check_release_identity.py`（或 `make release-identity-check`）：校验根 `xu.xun`、全仓子模块 `xu:`、`resources/project/mod.xu`、`README.md` 与 `RELEASES*.md` 版本一致性。
-- `.github/workflows/ci.yml` 在 `macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64` 与 `windows-x64` 五平台运行全量 CI；`.github/workflows/release.yml` 采用构建与发布隔离架构，在 Tag（`v*`）或手动触发时分平台构建工具与多平台原生 `.xulib` 归档，汇总校验 `SHA256SUMS` 与 `validation.json` 后发布 GitHub Release（发行记录见 [RELEASES.zh-CN.md](RELEASES.zh-CN.md) 与 [RELEASES.md](RELEASES.md)）。
+- `.github/workflows/ci.yml` 在 `macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64` 与 `windows-x64` 五平台运行架构契约、原生桥接、着色器生成、静态检查、无窗口/无 GPU 核心回归测试与发行工具构建（GPU 像素验证在 `macos-arm64` Metal 环境及可选/定时 `gpu-metal-smoke` 任务中运行）；`.github/workflows/release.yml` 采用构建与发布隔离架构，在 Tag（`v*`）或手动触发时分平台构建工具与多平台原生 `.xulib` 归档，汇总校验 `SHA256SUMS` 与 `validation.json` 后发布 GitHub Release（发行记录见 [RELEASES.zh-CN.md](RELEASES.zh-CN.md) 与 [RELEASES.md](RELEASES.md)）。
 
 ## Phone 原生 2D / 3D 示例
 
@@ -293,7 +293,7 @@ PNG 文件上传、最近邻/线性采样、透明混合、GPU 裁剪、有序�
 
 ## 运行
 
-需要 **Xu 0.14.2**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库。
+需要 **Xu 0.14.4**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库。
 默认通过 `pkg-config sdl3` 查找头文件；Windows 可显式传入包含 `SDL3/SDL.h` 的目录。
 桥接在运行时加载 SDL，不把 SDL 源码或二进制复制进本库。
 
@@ -346,7 +346,7 @@ make demo-glb-materials
 ./build/glb-materials --frames 120 --capture build/glb-materials.png
 ```
 
-`make sdk` 核对实际编译器版本。默认使用 PATH 中的 `xu`，也可用 `XU` 选择完整的 Xu 0.14.2 SDK。
+`make sdk` 核对实际编译器版本。默认使用 PATH 中的 `xu`，也可用 `XU` 选择完整的 Xu 0.14.4 SDK。
 修复内容属于编译器：解析 native 模块、校验归档/目标/ABI、生成 C 调用适配和链接，调用所选 SDK 的配套工具，
 并为资源所有者及资源数组生成自动析构。标准库新增 `gpu/layout` 统一纹理格式、mip 链、行 pitch 与 mip offset 的受检计算，UI 图片上传与引擎 2D/3D 纹理共用；标准 `gpu` 已提供无窗口设备、缓冲区与异步传输、fence/读回、纹理/采样器、Shader/Pipeline 和离屏 render pass，以及 compact `[]u8` 借用 ABI。标准窗口/呈现已补齐，2D/3D 均已迁移标准事件、资源和绘制命令；PBR、场景和游戏预算仍在引擎。
 完整 SDK 的编译器、标准库和包搜索路径必须一致：
@@ -1311,7 +1311,7 @@ make project-cli project-validator
 ./build/nexus-project steam-stage ./my_game/project.json --output ./my_game/build/stage-steam
 ```
 
-仅包含 `format`、`version`、`assets`、`scenes` 4 个字段的最小工程清单（如本仓库 `examples/*`）保持 100% 向后兼容。完整结构、字段与协作规范见 [GAME_PROJECT_STRUCTURE.zh-CN.md](docs/GAME_PROJECT_STRUCTURE.zh-CN.md)，自动化验收入口 `make project-scaffold-test`。
+仅包含 `format`、`version`、`assets`、`scenes` 4 个字段的最小工程清单（如本仓库 `examples/*`）保持 100% 向后兼容。完整结构定义见 [resources/project/mod.xu](resources/project/mod.xu)（或运行 `./build/nexus-project layout` 查看），自动化验收入口 `make project-scaffold-test`。
 
 ## 项目资源索引与场景编辑
 
@@ -1784,7 +1784,7 @@ report := scripts.dispatch(&tree, host.DEFAULT_DISPATCH_LIMIT) >>>
 ```yaml
 module: example/my_game
 version: !ver 0.1.0
-xu: !ver 0.14.2
+xu: !ver 0.14.4
 require:
   "github.com/xulang-org/nexus": file:/path/to/nexus
 ```
@@ -2516,3 +2516,68 @@ make native-taptap taptap-data-test taptap-test taptap-native-test
 ```sh
 make spatial-audio-test gamepad-test i18n-test anim-serialize-budget-test
 ```
+
+## 参考文献与致谢
+
+Nexus Engine 的渲染、几何、动画、物理、导航、AI 与音频子系统站在计算机图形学、物理仿真、数值计算与数字信号处理领域众多开创性研究之上。谨向以下论文、技术报告与公开文档的作者及学术社区（SIGGRAPH、EGSR、JCGT、HPG、MIG、GDC、W3C 等）致以诚挚感谢；除下文学术文献外，引擎架构与工程实践亦受益于 Godot 的 [Node / SceneTree](https://docs.godotengine.org/en/stable/tutorials/scripting/scene_tree.html) / [Resource](https://docs.godotengine.org/en/stable/tutorials/scripting/resources.html) 设计与 Google Filament 的 [Physically Based Rendering in Filament](https://google.github.io/filament/main/filament.html) 文档。
+
+### 实时渲染、PBR、全局光照与大气散射
+
+- **GGX 微表面 BRDF**：Bruce Walter, Stephen R. Marschner, Hongsong Li, Kenneth E. Torrance (EGSR 2007), [*Microfacet Models for Refraction through Rough Surfaces*](https://doi.org/10.2312/EGWR/EGSR07/195-206) — 对应 `rendering/three_d/shaders/lighting.inc`、`hdr_clustered.frag`、`mesh_clustered.frag` 与 `visbuffer_shade.comp`。
+- **高度相关 Smith 遮蔽阴影函数**：Eric Heitz (JCGT 2014), [*Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs*](https://jcgt.org/published/0003/02/03/) — 对应 `rendering/three_d/shaders/lighting.inc` 与 `ibl_brdf_lut.comp`。
+- **Schlick 菲涅尔近似**：Christophe Schlick (CGF 1994), [*An Inexpensive BRDF Model for Physically-Based Rendering*](https://doi.org/10.1111/1467-8659.1330233) — 对应 `rendering/three_d/shaders/lighting.inc` 与 `ssr.comp`。
+- **Principled PBR 与清漆（Clearcoat）模型**：Brent Burley (SIGGRAPH 2012 Courses), [*Physically-Based Shading at Disney*](https://blog.selfshadow.com/publications/s2012-shading-course/burley/s2012_pbs_disney_brdf_notes_v3.pdf) — 对应 `rendering/three_d/shaders/hdr_clustered.frag`。
+- **Split-Sum IBL 与实时 PBR**：Brian Karis (SIGGRAPH 2013 Courses), [*Real Shading in Unreal Engine 4*](https://blog.selfshadow.com/publications/s2013-shading-course/karis/s2013_pbs_epic_notes_v2.pdf) — 对应 `rendering/three_d/ibl3d.xu`、`ibl_brdf_lut.comp` 与 `ibl_prefilter_env.comp`。
+- **微表面多散射能量补偿**：Carmelo J. Fdez-Agüera (JCGT 2019), [*A Multiple-Scattering Microfacet Model for Real-Time Image Based Lighting*](https://jcgt.org/published/0008/01/03/)；并参考 Emmanuel Turquin (2019), [*Practical Multiple Scattering Compensation for Microfacet Models*](https://blog.selfshadow.com/publications/turquin/ms_comp_final.pdf) — 对应 `rendering/three_d/shaders/lighting.inc`、`hdr_clustered.frag`、`mesh_clustered.frag` 与 `visbuffer_shade.comp`。
+- **Charlie Sheen 织物微表面 BRDF**：Alejandro Conty Estevez & Christopher Kulla (SIGGRAPH 2017 Courses), [*Production Friendly Microfacet Sheen BRDF*](https://blog.selfshadow.com/publications/s2017-shading-course/imageworks/s2017_pbs_imageworks_sheen.pdf)；并参考 David Neubelt & Matt Pettineo (SIGGRAPH 2013 Courses), [*Crafting a Next-Gen Material Pipeline for The Order: 1886*](https://blog.selfshadow.com/publications/s2013-shading-course/rad/s2013_pbs_rad_notes.pdf) — 对应 `rendering/three_d/shaders/hdr_clustered.frag`。
+- **分簇前向着色（Clustered Forward Shading）**：Ola Olsson, Markus Billeter, Ulf Assarsson (HPG 2012), [*Clustered Deferred and Forward Shading*](https://doi.org/10.2312/EGGH/HPG12/087-096) — 对应 `rendering/three_d/shaders/cluster_lights.comp`、`hdr_clustered.frag` 与 `mesh_clustered.frag`。
+- **Visibility Buffer 解耦着色**：Christopher A. Burns & Warren A. Hunt (JCGT 2013), [*The Visibility Buffer: A Cache-Friendly Approach to Deferred Shading*](https://jcgt.org/published/0002/02/04/) — 对应 `rendering/three_d/meshlet3d.xu`、`visbuffer_geo.*` 与 `visbuffer_shade.comp`。
+- **二维齐次裁剪空间重心坐标**：Marc Olano & Trey Greer (HWWS 1997), [*Triangle Scan Conversion using 2D Homogeneous Coordinates*](https://doi.org/10.1145/253284.253303)（[作者 PDF](https://userpages.cs.umbc.edu/~olano/papers/2dh-tri/2dh-tri.pdf)） — 对应 `rendering/three_d/shaders/visbuffer_shade.comp`。
+- **动态漫反射全局光照（DDGI）**：Zander Majercik, Jean-Philippe Guertin, Derek Nowrouzezahrai, Morgan McGuire (JCGT 2019), [*Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields*](https://jcgt.org/published/0008/02/01/) — 对应 `rendering/three_d/ddgi3d.xu`、`ddgi_trace.comp`、`ddgi_update.comp` 与 `ddgi_apply.frag`。
+- **八面体单位向量编码（Octahedral Encoding）**：Zina H. Cigolle, Sam Donow, Daniel Evangelakos, Michael Mara, Morgan McGuire, Quirin Meyer (JCGT 2014), [*A Survey of Efficient Representations for Independent Unit Vectors*](https://jcgt.org/published/0003/02/01/) — 对应 `rendering/three_d/ddgi3d.xu`、`ddgi_update.comp` 与 `ddgi_apply.frag`。
+- **球谐辐照度环境贴图（Spherical Harmonics Irradiance）**：Ravi Ramamoorthi & Pat Hanrahan (SIGGRAPH 2001), [*An Efficient Representation for Irradiance Environment Maps*](https://doi.org/10.1145/383259.383317) — 对应 `rendering/three_d/irradiance3d.xu`。
+- **视锥体素体积雾（Volumetric Froxel Fog）**：Bart Wronski (SIGGRAPH 2014 Advances in Real-Time Rendering), [*Volumetric Fog: Unified Compute Shader-Based Solution to Atmospheric Scattering*](https://bartwronski.com/wp-content/uploads/2014/08/bwronski_volumetric_fog_siggraph2014.pdf) — 对应 `rendering/three_d/atmosphere3d.xu`、`froxel_scatter.comp` 与 `froxel_accum.comp`。
+- **大气散射天空与相函数**：Tomoyuki Nishita, Takao Sirai, Katsumi Tadamura, Eihachiro Nakamae (SIGGRAPH 1993), [*Display of the Earth Taking into Account Atmospheric Scattering*](https://doi.org/10.1145/166117.166140)；Sébastien Hillaire (EGSR / CGF 2020), [*A Scalable and Production Ready Sky and Atmosphere Rendering Technique*](https://doi.org/10.1111/cgf.14050)；Louis G. Henyey & Jesse L. Greenstein (ApJ 1941), [*Diffuse radiation in the Galaxy*](https://doi.org/10.1086/144246)；William M. Cornette & Joseph G. Shanks (Applied Optics 1992), [*Physically reasonable analytic expression for the single-scattering phase function*](https://doi.org/10.1364/AO.31.003152) — 对应 `rendering/three_d/atmosphere3d.xu`、`atmosphere_apply.frag` 与 `froxel_scatter.comp`。
+
+### 阴影与后处理管线
+
+- **平行分割 / 级联阴影贴图（PSSM / CSM）**：Fan Zhang, Hanqiu Sun, Leilei Xu, Lee Kit Lun (VRCIA 2006), [*Parallel-Split Shadow Maps for Large-Scale Virtual Environments*](https://doi.org/10.1145/1128923.1128975) — 对应 `resources/shadow/cascades.xu` 与 `rendering/three_d/shaders/shadow.inc`。
+- **百分比更近接触硬化软阴影（PCSS）**：Randima Fernando (SIGGRAPH 2005 Sketches), [*Percentage-Closer Soft Shadows*](https://doi.org/10.1145/1187112.1187153) — 对应 `rendering/three_d/shaders/shadow.inc`。
+- **GTAO 环境光遮蔽与多反弹彩色 AO**：Jorge Jimenez, Xian-Chun Wu, Angelo Pesce, Adrián Jarabo (SIGGRAPH 2016 Courses), [*Practical Real-Time Strategies for Accurate Indirect Occlusion*](https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf) — 对应 `rendering/three_d/shaders/gtao.comp`、`gtao_blur.comp` 与 `post_composite.frag`。
+- **13-Tap Bloom 下采样与交错梯度噪声（IGN）**：Jorge Jimenez (SIGGRAPH 2014 Advances in Real-Time Rendering), [*Next Generation Post Processing in Call of Duty: Advanced Warfare*](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/) — 对应 `rendering/three_d/shaders/bloom_down.comp`、`bloom_up.comp`、`gtao.comp`、`ssr.comp` 与 `taa_resolve.comp`。
+- **高质量时域抗锯齿（TAA）**：Brian Karis (SIGGRAPH 2014 Advances in Real-Time Rendering), [*High-Quality Temporal Supersampling*](https://de45xmedrsdbp.cloudfront.net/Resources/files/TemporalAA_small-59732822.pdf)（[课程页](https://advances.realtimerendering.com/s2014/)）；Marco Salvi (GDC 2016), [*An Excursion in Temporal Supersampling*](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf) — 对应 `rendering/three_d/shaders/taa_resolve.comp`。
+- **Hi-Z 屏幕空间反射（SSR）**：Yasin Uludag (GPU Pro 5, CRC Press, 2014), [*Hi-Z Screen-Space Cone-Traced Reflections*](https://doi.org/10.1201/b16668) — 对应 `rendering/three_d/shaders/ssr.comp` 与 `hiz_*.comp`。
+- **色调映射（Reinhard & ACES Filmic）**：Erik Reinhard, Michael Stark, Peter Shirley, James Ferwerda (SIGGRAPH 2002), [*Photographic Tone Reproduction for Digital Images*](https://doi.org/10.1145/566570.566575)；Krzysztof Narkowicz (2016), [*ACES Filmic Tone Mapping Curve*](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/) — 对应 `rendering/three_d/shaders/post_composite.frag` 与 `rendering/two_d/shaders/lighting_2d.frag`。
+
+### 几何、网格处理、数学与骨骼动画
+
+- **MikkTSpace 切线空间生成**：Morten S. Mikkelsen (Master's Thesis, University of Copenhagen / DIKU, 2008), *Simulation of Wrinkled Surfaces Revisited*（[官方参考实现 MikkTSpace](https://github.com/mmikk/MikkTSpace)） — 对应 `resources/mesh/mikktspace.xu`。
+- **基于二次误差度量的网格简化（QEM）**：Michael Garland & Paul S. Heckbert (SIGGRAPH 1997), [*Surface Simplification Using Quadric Error Metrics*](https://doi.org/10.1145/258734.258849) — 对应 `resources/mesh/qem.xu`。
+- **BSP 树多面体布尔运算（CSG）**：Bruce Naylor, John Amanatides, William Thibault (SIGGRAPH 1990), [*Merging BSP Trees Yields Polyhedral Set Operations*](https://doi.org/10.1145/97880.97892) — 对应 `modeling/csg_eval.xu`。
+- **水密射线-三角形相交**：Sven Woop, Carsten Benthin, Ingo Wald (JCGT 2013), [*Watertight Ray/Triangle Intersection*](https://jcgt.org/published/0002/01/05/) — 对应 `foundation/math/geometry.xu`。
+- **向心 Catmull-Rom 样条参数化**：Cem Yuksel, Scott Schaefer, John Keyser (Computer-Aided Design, 2011), [*Parameterization and Applications of Catmull-Rom Curves*](https://doi.org/10.1016/j.cad.2010.08.008) — 对应 `foundation/math/scalar_curves.xu`。
+- **四元数插值、均匀随机旋转与稳健角度计算**：Ken Shoemake (SIGGRAPH 1985), [*Animating Rotation with Quaternion Curves*](https://doi.org/10.1145/325165.325242)；Ken Shoemake (Graphics Gems III, 1992), [*Uniform Random Rotations*](https://doi.org/10.1016/B978-0-08-050755-2.50036-1)；Du Q. Huynh (JMIV 2009), [*Metrics for 3D Rotations: Comparison and Analysis*](https://doi.org/10.1007/s10851-009-0161-2)；William Kahan (UC Berkeley Technical Notes), [*Miscalculating Area and Angles of a Needle-like Triangle*](https://people.eecs.berkeley.edu/~wkahan/Triangle.pdf) — 对应 `foundation/math/quaternion.xu`、`foundation/math/math3d.xu` 与 `rendering/three_d/ddgi3d.xu`。
+- **曲线平行输运标架（Parallel Transport Frames）**：Richard L. Bishop (American Mathematical Monthly, 1975), [*There Is More Than One Way to Frame a Curve*](https://doi.org/10.1080/00029890.1975.11993807) — 对应 `vfx/ribbon.xu`。
+- **FABRIK 反向运动学**：Andreas Aristidou & Joan Lasenby (Graphical Models, 2011), [*FABRIK: A Fast, Iterative Solver for the Inverse Kinematics Problem*](https://doi.org/10.1016/j.gmod.2011.05.003) — 对应 `animation/skeletal/ik.xu`。
+- **双四元数蒙皮（DQS）与惯性动画过渡（Inertialization）**：Ladislav Kavan, Steven Collins, Jiří Žára, Carol O'Sullivan (ACM TOG, 2008), [*Geometric Skinning with Approximate Dual Quaternion Blending*](https://doi.org/10.1145/1409625.1409627)；David Bollo (GDC 2018), [*Inertialization: High-Performance Animation Transitions in 'Gears of War'*](https://www.gdcvault.com/play/1025331/Inertialization-High-Performance-) — 对应 `formats/gltf/skin_pose.xu` 与 `animation/skeletal/state_machine.xu`。
+
+### 物理仿真、载具动力学与空间加速结构
+
+- **扩展位置动力学（XPBD）与刚体/软体仿真**：Miles Macklin, Matthias Müller, Nuttapong Chentanez (MIG 2016), [*XPBD: Position-Based Simulation of Compliant Constrained Dynamics*](https://doi.org/10.1145/2994258.2994272)；Matthias Müller, Miles Macklin, Nuttapong Chentanez, Stefan Jeschke, Tae-Yong Kim (CGF / MIG 2020), [*Detailed Rigid Body Simulation with Extended Position Based Dynamics*](https://doi.org/10.1111/cgf.14105)；Miles Macklin & Matthias Müller (MIG 2021), [*A Constraint-based Formulation of Stable Neo-Hookean Materials*](https://matthias-research.github.io/pages/publications/neohookean.pdf) — 对应 `physics3d/xpbd.xu`、`physics3d/joints.xu` 与 `physics3d/softbody.xu`。
+- **SAH 静态 BVH 与动态 AABB 树**：Ingo Wald (IEEE/EG RT 2007), [*On fast Construction of SAH-based Bounding Volume Hierarchies*](https://doi.org/10.1109/RT.2007.4342588)；Erin Catto (GDC 2019), [*Dynamic Bounding Volume Hierarchies*](https://box2d.org/files/ErinCatto_DynamicBVH_Full.pdf) — 对应 `physics3d/bvh.xu` 与 `physics3d/dynamic_bvh.xu`。
+- **Pacejka 魔术公式轮胎动力学**：Hans B. Pacejka (Butterworth-Heinemann, 3rd ed., 2012), [*Tire and Vehicle Dynamics*](https://doi.org/10.1016/B978-0-08-097016-5.00001-2) — 对应 `physics3d/vehicle.xu`。
+
+### 导航、AI、噪声与程序化采样
+
+- **互惠速度障碍人群避障（RVO）**：Jur van den Berg, Ming Lin, Dinesh Manocha (ICRA 2008), [*Reciprocal Velocity Obstacles for Real-Time Multi-Agent Navigation*](https://doi.org/10.1109/ROBOT.2008.4543489) — 对应 `navigation/crowd.xu`。
+- **漏斗路径拉直算法（Funnel / String-Pulling）**：Der-Tsai Lee & Franco P. Preparata (Networks, 1984), [*Euclidean Shortest Paths in the Presence of Rectilinear Barriers*](https://doi.org/10.1002/net.3230140304)；Mikko Mononen (2010), [*Simple Stupid Funnel Algorithm*](https://digestingduck.blogspot.com/2010/03/simple-stupid-funnel-algorithm.html) — 对应 `navigation/mod.xu` 与 `navigation/tiles.xu`。
+- **响应式行为树（Reactive Behavior Trees）**：Michele Colledanchise & Petter Ögren (CRC Press, 2018), [*Behavior Trees in Robotics and AI: An Introduction*](https://doi.org/10.1201/9780429489105)（[arXiv 预印本](https://arxiv.org/abs/1709.00084)） — 对应 `ai/bt/mod.xu`。
+- **Perlin 梯度噪声**：Ken Perlin (SIGGRAPH 1985), [*An Image Synthesizer*](https://doi.org/10.1145/325334.325247)；Ken Perlin (SIGGRAPH 2002), [*Improving Noise*](https://doi.org/10.1145/566570.566636) — 对应 `foundation/math/noise.xu`。
+- **快速泊松盘采样**：Robert Bridson (SIGGRAPH 2007 Sketches), [*Fast Poisson Disk Sampling in Arbitrary Dimensions*](https://doi.org/10.1145/1278780.1278807) — 对应 `foundation/math/random.xu`。
+- **Xoshiro128++ 伪随机数生成器**：David Blackman & Sebastiano Vigna (ACM TOMS, 2021), [*Scrambled Linear Pseudorandom Number Generators*](https://doi.org/10.1145/3460772) — 对应 `foundation/math/random.xu`。
+
+### 音频 DSP 与 3D 空间音频
+
+- **人工混响（Schroeder & Moorer Reverberation）**：Manfred R. Schroeder (JAES 1962, 10(3): 219–223), [*Natural Sounding Artificial Reverberation*](https://www.aes.org/e-lib/browse.cfm?elib=659)；James A. Moorer (Computer Music Journal, 1979), [*About This Reverberation Business*](https://doi.org/10.2307/3680280) — 对应 `audio/mixer/dsp.xu`。
+- **双二阶音频均衡滤波器（Audio EQ Biquad Cookbook）**：Robert Bristow-Johnson (W3C Audio Working Group Note), [*Cookbook Formulae for Audio EQ Biquad Filter Coefficients*](https://www.w3.org/TR/audio-eq-cookbook/) — 对应 `audio/mixer/dsp.xu`。
+- **球面头模双耳时间差模型（Woodworth ITD）**：Robert S. Woodworth (1938), *Experimental Psychology*（Henry Holt & Co.）；以及球面头模方位角 ITD 理论分析 George F. Kuhn (JASA 1977), [*Model for the interaural time differences in the azimuthal plane*](https://doi.org/10.1121/1.381498) — 对应 `audio/mixer/spatial.xu`。

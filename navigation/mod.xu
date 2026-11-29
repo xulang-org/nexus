@@ -30,6 +30,7 @@ pub struct NavMesh3D {
     polys []NavPoly3D
     bounds_min fm.Vec3
     bounds_max fm.Vec3
+    flags_hash int
 }
 
 struct NavEdgeKey {
@@ -111,16 +112,48 @@ fn point_in_tri_xz(p fm.Vec3, a fm.Vec3, b fm.Vec3, c fm.Vec3) bool {
     << !(has_neg && has_pos)
 }
 
-fn canonical_vertex_index(verts $&[]fm.Vec3, p fm.Vec3) int {
-    // Merge vertices closer than 0.5mm so triangle soups stitch shared edges seamlessly.
-    for i in 0:verts.len {
-        diff := verts[i].sub(p)
-        if diff.dot(diff) <= 2.5e-7 {
-            << i
+struct VertexWeldGrid {
+    heads map[int]int
+    next []int
+}
+
+fn new_vertex_weld_grid() VertexWeldGrid {
+    << VertexWeldGrid{heads: map[int]int{}, next: []int{}}
+}
+
+fn weld_cell_hash(cx int, cy int, cz int) int {
+    << ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & 0x7FFFFFFF
+}
+
+fn canonical_vertex_index(verts $&[]fm.Vec3, grid $&VertexWeldGrid, p fm.Vec3) int {
+    // Merge vertices closer than 0.5mm via O(1) 27-neighbor spatial hash grid lookup.
+    cx := int(math.floor(p.x / 5e-4))
+    cy := int(math.floor(p.y / 5e-4))
+    cz := int(math.floor(p.z / 5e-4))
+    for dx in -1:2 {
+        for dy in -1:2 {
+            for dz in -1:2 {
+                h := weld_cell_hash(cx + dx, cy + dy, cz + dz)
+                if grid.heads.has(h) {
+                    $cur := grid.heads[h]
+                    while cur >= 0 {
+                        diff := verts[cur].sub(p)
+                        if diff.dot(diff) <= 2.5e-7 {
+                            << cur
+                        }
+                        cur = grid.next[cur]
+                    }
+                }
+            }
         }
     }
     idx := verts.len
     verts.push(p)
+    h0 := weld_cell_hash(cx, cy, cz)
+    $old := -1
+    if grid.heads.has(h0) { old = grid.heads[h0] }
+    grid.next.push(old)
+    grid.heads[h0] = idx
     << idx
 }
 
@@ -198,6 +231,7 @@ pub fn build_navmesh(
 
     min_ny := math.cos(max_slope_rad)
     $canon_verts := []fm.Vec3{}
+    $weld_grid := new_vertex_weld_grid()
     $polys := []NavPoly3D{}
     $edges := []NavEdgeKey{}
     $bmin := fm.vec3(1e30, 1e30, 1e30)
@@ -213,9 +247,9 @@ pub fn build_navmesh(
         ny := n_raw.y / n_len
         if ny < min_ny { -> }
 
-        va := canonical_vertex_index($&canon_verts, a_raw)
-        vb := canonical_vertex_index($&canon_verts, b_raw)
-        vc := canonical_vertex_index($&canon_verts, c_raw)
+        va := canonical_vertex_index($&canon_verts, $&weld_grid, a_raw)
+        vb := canonical_vertex_index($&canon_verts, $&weld_grid, b_raw)
+        vc := canonical_vertex_index($&canon_verts, $&weld_grid, c_raw)
         if va == vb || vb == vc || vc == va { -> }
 
         $aid := 0
@@ -276,7 +310,11 @@ pub fn build_navmesh(
         }
     }
 
-    << NavMesh3D{vertices: canon_verts, polys: polys, bounds_min: bmin, bounds_max: bmax}
+    $fhash := 17
+    for pi in 0:polys.len {
+        fhash = ((fhash * 1315423911) ^ (polys[pi].flags + pi * 31)) & 0x7FFFFFFF
+    }
+    << NavMesh3D{vertices: canon_verts, polys: polys, bounds_min: bmin, bounds_max: bmax, flags_hash: fhash}
 }
 
 pub fn (nav &NavMesh3D) poly_count() int { << nav.polys.len }
@@ -317,6 +355,43 @@ pub fn (nav &NavMesh3D) find_nearest_point(pos fm.Vec3, include_mask int) NavPoi
     << NavPoint3D{poly_id: best_poly, point: best_pt, distance: best_pt.sub(pos).length()}
 }
 
+fn (nav &NavMesh3D) find_nearest_point_hint(pos fm.Vec3, include_mask int, hint_poly int) NavPoint3D {
+    if !pos.is_finite() { >> errors.new("nexus nav: non-finite query position") }
+    if nav.polys.len == 0 { >> errors.new("nexus nav: empty navmesh") }
+    if hint_poly >= 0 && hint_poly < nav.polys.len {
+        hp := &nav.polys[hint_poly]
+        cands := [hint_poly, hp.n0, hp.n1, hp.n2]
+        $best_c := -1
+        $best_pt := pos
+        $best_d2 := 1e30
+        for ci in 0:4 {
+            pid := cands[ci]
+            if pid < 0 || pid >= nav.polys.len { -> }
+            p := &nav.polys[pid]
+            if (p.flags & include_mask) == 0 { -> }
+            a := nav.vertices[p.v0]
+            b := nav.vertices[p.v1]
+            c := nav.vertices[p.v2]
+            if point_in_tri_xz(pos, a, b, c) {
+                cp := closest_point_tri(pos, a, b, c)
+                if math.abs(cp.y - pos.y) <= 1.0 {
+                    diff := cp.sub(pos)
+                    d2 := diff.dot(diff)
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_c = pid
+                        best_pt = cp
+                    }
+                }
+            }
+        }
+        if best_c >= 0 {
+            << NavPoint3D{poly_id: best_c, point: best_pt, distance: math.sqrt(best_d2)}
+        }
+    }
+    << nav.find_nearest_point(pos, include_mask) >>>
+}
+
 fn portal_left_right(nav &NavMesh3D, from_poly int, to_poly int) PortalPair {
     p := &nav.polys[from_poly]
     for e in 0:3 {
@@ -334,23 +409,117 @@ fn portal_left_right(nav &NavMesh3D, from_poly int, to_poly int) PortalPair {
     << PortalPair{left: p.center, right: p.center}
 }
 
-fn string_pull_funnel(
-    nav &NavMesh3D,
-    poly_corridor &[]int,
+fn point_on_seg_xz(p fm.Vec3, a fm.Vec3, b fm.Vec3) bool {
+    if math.abs(turn_xz(p, a, b)) > 1e-6 { << false }
+    dx_a := a.x - p.x
+    dz_a := a.z - p.z
+    dx_b := b.x - p.x
+    dz_b := b.z - p.z
+    << (dx_a * dx_b + dz_a * dz_b) <= 1e-8
+}
+
+fn simplify_y_deviation(
+    pts &[]fm.Vec3,
+    ts &[]f64,
+    lo int,
+    hi int,
+    max_dev f64,
+    out $&[]fm.Vec3
+) {
+    if hi <= lo + 1 { << }
+    a := pts[lo]
+    b := pts[hi]
+    ta := ts[lo]
+    tb := ts[hi]
+    dt := tb - ta
+    $best_idx := -1
+    $best_dev := max_dev
+    for k in (lo + 1):hi {
+        $frac := 0.0
+        if dt > 1e-12 {
+            frac = (ts[k] - ta) / dt
+        }
+        y_lin := a.y + frac * (b.y - a.y)
+        dev := math.abs(pts[k].y - y_lin)
+        if dev > best_dev {
+            best_dev = dev
+            best_idx = k
+        }
+    }
+    if best_idx >= 0 {
+        simplify_y_deviation(pts, ts, lo, best_idx, max_dev, out)
+        if dist_xz2(out[out.len - 1], pts[best_idx]) > 1e-8 || math.abs(out[out.len - 1].y - pts[best_idx].y) > 1e-4 {
+            out.push(pts[best_idx])
+        }
+        simplify_y_deviation(pts, ts, best_idx, hi, max_dev, out)
+    }
+}
+
+fn append_elevation_crossings(
+    portals &[]PortalPair,
+    a fm.Vec3,
+    b fm.Vec3,
+    p_start int,
+    p_end int,
+    out $&[]fm.Vec3
+) {
+    if p_start >= p_end || dist_xz2(a, b) <= 1e-8 { << }
+    $cross_pts := []fm.Vec3{}
+    $cross_ts := []f64{}
+    dx := b.x - a.x
+    dz := b.z - a.z
+    for pj in p_start:p_end {
+        lpt := portals[pj].left
+        rpt := portals[pj].right
+        ex := rpt.x - lpt.x
+        ez := rpt.z - lpt.z
+        denom := dx * ez - dz * ex
+        if math.abs(denom) <= 1e-9 { -> }
+        qx := lpt.x - a.x
+        qz := lpt.z - a.z
+        t := (qx * ez - qz * ex) / denom
+        u := (qx * dz - qz * dx) / denom
+        if t > 1e-4 && t < 1.0 - 1e-4 && u >= -1e-3 && u <= 1.0 + 1e-3 {
+            uc := clamp_f(u, 0.0, 1.0)
+            pt := fm.vec3(a.x + t * dx, lpt.y + uc * (rpt.y - lpt.y), a.z + t * dz)
+            cross_pts.push(pt)
+            cross_ts.push(t)
+        }
+    }
+    if cross_pts.len == 0 { << }
+
+    // Insertion sort crossing points by t along segment a -> b.
+    for si in 1:cross_ts.len {
+        kt := cross_ts[si]
+        kp := cross_pts[si]
+        $sj := si - 1
+        while sj >= 0 && cross_ts[sj] > kt {
+            cross_ts[sj + 1] = cross_ts[sj]
+            cross_pts[sj + 1] = cross_pts[sj]
+            sj -= 1
+        }
+        cross_ts[sj + 1] = kt
+        cross_pts[sj + 1] = kp
+    }
+
+    $chain_pts := [a]
+    $chain_ts := [0.0]
+    for ci in 0:cross_pts.len {
+        chain_pts.push(cross_pts[ci])
+        chain_ts.push(cross_ts[ci])
+    }
+    chain_pts.push(b)
+    chain_ts.push(1.0)
+    simplify_y_deviation(&chain_pts, &chain_ts, 0, chain_pts.len - 1, 0.02, out)
+}
+
+fn funnel_from_portals(
+    portals &[]PortalPair,
     start fm.Vec3,
     goal fm.Vec3
 ) []fm.Vec3 {
-    if poly_corridor.len <= 1 {
-        << [start, goal]
-    }
-    $portals := [PortalPair{left: start, right: start}]
-    for i in 0:(poly_corridor.len - 1) {
-        pp := portal_left_right(nav, poly_corridor[i], poly_corridor[i + 1])
-        portals.push(pp)
-    }
-    portals.push(PortalPair{left: goal, right: goal})
-
     $out := [start]
+    $out_pidx := [0]
     $apex := start
     $p_left := start
     $p_right := start
@@ -364,16 +533,30 @@ fn string_pull_funnel(
         guard += 1
         left := portals[i].left
         right := portals[i].right
+
+        // Skip collinear interior portals when funnel wedge is still collapsed at apex.
+        if dist_xz2(apex, p_left) <= 1e-12 && dist_xz2(apex, p_right) <= 1e-12 &&
+           point_on_seg_xz(apex, left, right) &&
+           dist_xz2(apex, left) > 1e-12 && dist_xz2(apex, right) > 1e-12 {
+            i += 1
+            ->
+        }
+
         $restarted := false
 
         // Tighten right boundary inward (left of current right edge).
-        if dist_xz2(right, p_right) > 1e-10 && turn_xz(apex, p_right, right) <= 0.0 {
-            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, right) > 0.0 {
+        if dist_xz2(apex, right) > 1e-12 &&
+           (dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, right) <= 0.0) {
+            collinear_opp_r := dist_xz2(apex, p_left) > 1e-12 &&
+                math.abs(turn_xz(apex, p_left, right)) <= 1e-9 &&
+                ((right.x - apex.x) * (p_left.x - apex.x) + (right.z - apex.z) * (p_left.z - apex.z)) < 0.0
+            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, right) > 0.0 || collinear_opp_r {
                 p_right = right
                 right_idx = i
             } else {
-                if dist_xz2(out[out.len - 1], p_left) > 1e-8 {
+                if dist_xz2(out[out.len - 1], p_left) > 1e-8 || math.abs(out[out.len - 1].y - p_left.y) > 1e-4 {
                     out.push(p_left)
+                    out_pidx.push(left_idx)
                 }
                 apex = p_left
                 apex_idx = left_idx
@@ -386,15 +569,19 @@ fn string_pull_funnel(
             }
         }
 
-        if !restarted {
+        if !restarted && dist_xz2(apex, left) > 1e-12 {
             // Tighten left boundary inward (right of current left edge).
-            if dist_xz2(left, p_left) > 1e-10 && turn_xz(apex, p_left, left) >= 0.0 {
-                if dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, left) < 0.0 {
+            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, left) >= 0.0 {
+                collinear_opp_l := dist_xz2(apex, p_right) > 1e-12 &&
+                    math.abs(turn_xz(apex, p_right, left)) <= 1e-9 &&
+                    ((left.x - apex.x) * (p_right.x - apex.x) + (left.z - apex.z) * (p_right.z - apex.z)) < 0.0
+                if dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, left) < 0.0 || collinear_opp_l {
                     p_left = left
                     left_idx = i
                 } else {
-                    if dist_xz2(out[out.len - 1], p_right) > 1e-8 {
+                    if dist_xz2(out[out.len - 1], p_right) > 1e-8 || math.abs(out[out.len - 1].y - p_right.y) > 1e-4 {
                         out.push(p_right)
+                        out_pidx.push(right_idx)
                     }
                     apex = p_right
                     apex_idx = right_idx
@@ -413,63 +600,157 @@ fn string_pull_funnel(
         }
     }
 
+    last_idx := portals.len - 1
     if dist_xz2(out[out.len - 1], goal) > 1e-8 || math.abs(out[out.len - 1].y - goal.y) > 1e-4 {
         out.push(goal)
+        out_pidx.push(last_idx)
     } else {
         out[out.len - 1] = goal
+        out_pidx[out_pidx.len - 1] = last_idx
     }
-    << out
+
+    $elevated := [out[0]]
+    for seg_i in 0:(out.len - 1) {
+        a := out[seg_i]
+        b := out[seg_i + 1]
+        p_start := out_pidx[seg_i] + 1
+        $p_end := out_pidx[seg_i + 1]
+        if p_end > last_idx { p_end = last_idx }
+        append_elevation_crossings(portals, a, b, p_start, p_end, $&elevated)
+        if dist_xz2(elevated[elevated.len - 1], b) > 1e-8 || math.abs(elevated[elevated.len - 1].y - b.y) > 1e-4 {
+            elevated.push(b)
+        } else {
+            elevated[elevated.len - 1] = b
+        }
+    }
+    << elevated
 }
 
-// Finds an A* shortest cost path over NavMesh polygons and smooths it with 3D Funnel string pulling.
-// Returns an empty slice if start and goal are on disconnected islands.
-pub fn (nav &NavMesh3D) find_path(
+fn string_pull_funnel(
+    nav &NavMesh3D,
+    poly_corridor &[]int,
+    start fm.Vec3,
+    goal fm.Vec3
+) []fm.Vec3 {
+    if poly_corridor.len <= 1 {
+        << [start, goal]
+    }
+    $portals := [PortalPair{left: start, right: start}]
+    for i in 0:(poly_corridor.len - 1) {
+        pp := portal_left_right(nav, poly_corridor[i], poly_corridor[i + 1])
+        portals.push(pp)
+    }
+    portals.push(PortalPair{left: goal, right: goal})
+    << funnel_from_portals(&portals, start, goal)
+}
+
+fn astar_sift_up(heap $&[]int, heap_pos $&[]int, f_score &[]f64, start_pos int) {
+    $pos := start_pos
+    node := heap[pos]
+    f_val := f_score[node]
+    while pos > 0 {
+        parent := (pos - 1) / 2
+        pnode := heap[parent]
+        if f_score[pnode] <= f_val { <- }
+        heap[pos] = pnode
+        heap_pos[pnode] = pos
+        pos = parent
+    }
+    heap[pos] = node
+    heap_pos[node] = pos
+}
+
+fn astar_sift_down(heap $&[]int, heap_pos $&[]int, f_score &[]f64, start_pos int, heap_len int) {
+    $pos := start_pos
+    node := heap[pos]
+    f_val := f_score[node]
+    while true {
+        left := pos * 2 + 1
+        if left >= heap_len { <- }
+        $best_child := left
+        right := left + 1
+        if right < heap_len && f_score[heap[right]] < f_score[heap[left]] {
+            best_child = right
+        }
+        cnode := heap[best_child]
+        if f_val <= f_score[cnode] { <- }
+        heap[pos] = cnode
+        heap_pos[cnode] = pos
+        pos = best_child
+    }
+    heap[pos] = node
+    heap_pos[node] = pos
+}
+
+fn area_cost_val(area_costs &[]f64, area_id int) f64 {
+    if area_id >= 0 && area_id < area_costs.len && area_costs[area_id] > 0.0 {
+        << area_costs[area_id]
+    }
+    << 1.0
+}
+
+fn min_area_cost_weight(area_costs &[]f64) f64 {
+    $min_c := 1.0
+    for c in area_costs {
+        if c > 0.0 && c < min_c {
+            min_c = c
+        }
+    }
+    << min_c
+}
+
+fn (nav &NavMesh3D) find_path_hint(
     start fm.Vec3,
     goal fm.Vec3,
     include_mask int,
-    area_costs &[]f64
+    area_costs &[]f64,
+    start_hint int
 ) []fm.Vec3 {
     if !start.is_finite() || !goal.is_finite() {
         >> errors.new("nexus nav: invalid start or goal coordinate")
     }
-    s_hit := nav.find_nearest_point(start, include_mask) >>>
+    s_hit := nav.find_nearest_point_hint(start, include_mask, start_hint) >>>
     g_hit := nav.find_nearest_point(goal, include_mask) >>>
     if s_hit.poly_id == g_hit.poly_id {
         << [s_hit.point, g_hit.point]
     }
 
+    min_w := math.min(1.0, min_area_cost_weight(area_costs))
     n := nav.polys.len
     $g_score := []f64{}
     $f_score := []f64{}
     $parent := []int{}
     $state := []int{} // 0=unvisited, 1=open, 2=closed
-    for _ in 0:n {
+    $heap_pos := []int{}
+    $entry_pt := []fm.Vec3{}
+    for pi in 0:n {
         g_score.push(1e30)
         f_score.push(1e30)
         parent.push(-1)
         state.push(0)
+        heap_pos.push(-1)
+        entry_pt.push(nav.polys[pi].center)
     }
 
     g_score[s_hit.poly_id] = 0.0
-    f_score[s_hit.poly_id] = s_hit.point.sub(g_hit.point).length()
+    f_score[s_hit.poly_id] = s_hit.point.sub(g_hit.point).length() * min_w
+    entry_pt[s_hit.poly_id] = s_hit.point
     state[s_hit.poly_id] = 1
-    $open_list := [s_hit.poly_id]
+    $open_heap := [s_hit.poly_id]
+    heap_pos[s_hit.poly_id] = 0
     $open_len := 1
     $found := false
 
     while open_len > 0 {
-        $best_pos := 0
-        $best_f := f_score[open_list[0]]
-        for oi in 1:open_len {
-            cand := open_list[oi]
-            if f_score[cand] < best_f {
-                best_f = f_score[cand]
-                best_pos = oi
-            }
-        }
-        cur := open_list[best_pos]
+        cur := open_heap[0]
         open_len -= 1
-        open_list[best_pos] = open_list[open_len]
+        heap_pos[cur] = -1
+        if open_len > 0 {
+            last := open_heap[open_len]
+            open_heap[0] = last
+            heap_pos[last] = 0
+            astar_sift_down($&open_heap, $&heap_pos, &f_score, 0, open_len)
+        }
         if cur == g_hit.poly_id {
             found = true
             <-
@@ -477,31 +758,41 @@ pub fn (nav &NavMesh3D) find_path(
         state[cur] = 2
 
         cur_poly := &nav.polys[cur]
+        cur_w := area_cost_val(area_costs, cur_poly.area_id)
         for e in 0:3 {
             nbr := poly_neighbor(cur_poly, e)
             if nbr < 0 || state[nbr] == 2 { -> }
             nbr_poly := &nav.polys[nbr]
             if (nbr_poly.flags & include_mask) == 0 { -> }
 
-            $cost_mul := 1.0
-            if area_costs.len > nbr_poly.area_id && area_costs[nbr_poly.area_id] > 0.0 {
-                cost_mul = area_costs[nbr_poly.area_id]
+            ev := poly_edge_verts(nav, cur, e)
+            mid := nav.vertices[ev[0]].add(nav.vertices[ev[1]]).scaled(0.5)
+            $step_cost := entry_pt[cur].sub(mid).length() * cur_w
+            $h := 0.0
+            if nbr == g_hit.poly_id {
+                nbr_w := area_cost_val(area_costs, nbr_poly.area_id)
+                step_cost += mid.sub(g_hit.point).length() * nbr_w
+            } else {
+                h = mid.sub(g_hit.point).length() * min_w
             }
-            step_cost := cur_poly.center.sub(nbr_poly.center).length() * cost_mul
             tentative_g := g_score[cur] + step_cost
             if tentative_g < g_score[nbr] {
                 parent[nbr] = cur
                 g_score[nbr] = tentative_g
-                h := nbr_poly.center.sub(g_hit.point).length()
+                entry_pt[nbr] = mid
                 f_score[nbr] = tentative_g + h
                 if state[nbr] == 0 {
                     state[nbr] = 1
-                    if open_len == open_list.len {
-                        open_list.push(nbr)
+                    if open_len == open_heap.len {
+                        open_heap.push(nbr)
                     } else {
-                        open_list[open_len] = nbr
+                        open_heap[open_len] = nbr
                     }
+                    heap_pos[nbr] = open_len
                     open_len += 1
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, open_len - 1)
+                } else {
+                    astar_sift_up($&open_heap, $&heap_pos, &f_score, heap_pos[nbr])
                 }
             }
         }
@@ -521,4 +812,15 @@ pub fn (nav &NavMesh3D) find_path(
         corridor.push(rev_corridor[rev_corridor.len - 1 - ri])
     }
     << string_pull_funnel(nav, &corridor, s_hit.point, g_hit.point)
+}
+
+// Finds an A* shortest cost path over NavMesh polygons and smooths it with 3D Funnel string pulling.
+// Returns an empty slice if start and goal are on disconnected islands.
+pub fn (nav &NavMesh3D) find_path(
+    start fm.Vec3,
+    goal fm.Vec3,
+    include_mask int,
+    area_costs &[]f64
+) []fm.Vec3 {
+    << nav.find_path_hint(start, goal, include_mask, area_costs, -1) >>>
 }

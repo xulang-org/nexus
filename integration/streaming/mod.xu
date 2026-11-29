@@ -19,6 +19,7 @@ pub const STREAM_STATE_READY_CPU = 1
 pub const STREAM_STATE_RESIDENT = 2
 pub const STREAM_STATE_EVICTED = 3
 pub const STREAM_STATE_FAILED = 4
+const STREAM_QUEUE_CAP = 256
 
 pub struct StreamConfig {
     pub workers int
@@ -99,6 +100,8 @@ pub struct StreamingManager3D {
     stop chan int
     worker_done chan int
     entries []StreamEntry
+    pending_jobs []StreamJob
+    inflight_jobs int
     ready_handles []int
     resident_meshes []ren.Mesh3D
     resident_textures []ren.Texture3D
@@ -163,7 +166,10 @@ fn decode_tex_job(job &StreamJob) DecodedTextureMsg {
             srgb: job.srgb, sampling: job.sampling, imgs: []images.ImageRGBA8{}
         }
     }
-    bytes := loaded.width * loaded.height * 4
+    $bytes := loaded.width * loaded.height * 4
+    if job.sampling.mip_filter != ren.MIP_NONE {
+        bytes = (bytes * 4 + 2) / 3
+    }
     << DecodedTextureMsg{
         handle: job.handle, ok: true, err: "", byte_size: bytes,
         srgb: job.srgb, sampling: job.sampling, imgs: [loaded]
@@ -203,9 +209,9 @@ pub fn new_streaming_manager(device &ren.Device3D, cfg StreamConfig) StreamingMa
         cfg.max_bytes_per_frame < 64 || cfg.max_resident_bytes < cfg.max_bytes_per_frame {
         >> errors.new("nexus streaming: invalid worker count or streaming memory budget")
     }
-    jobs := chan StreamJob{cap: 256}
-    mesh_done := chan DecodedMeshMsg{cap: 256}
-    tex_done := chan DecodedTextureMsg{cap: 256}
+    jobs := chan StreamJob{cap: STREAM_QUEUE_CAP}
+    mesh_done := chan DecodedMeshMsg{cap: STREAM_QUEUE_CAP}
+    tex_done := chan DecodedTextureMsg{cap: STREAM_QUEUE_CAP}
     stop := chan int{cap: 16}
     worker_done := chan int{cap: 16}
 
@@ -222,6 +228,8 @@ pub fn new_streaming_manager(device &ren.Device3D, cfg StreamConfig) StreamingMa
         stop: stop,
         worker_done: worker_done,
         entries: []StreamEntry{},
+        pending_jobs: []StreamJob{},
+        inflight_jobs: 0,
         ready_handles: []int{},
         resident_meshes: []ren.Mesh3D{},
         resident_textures: []ren.Texture3D{},
@@ -229,6 +237,42 @@ pub fn new_streaming_manager(device &ren.Device3D, cfg StreamConfig) StreamingMa
         tex_alive: []bool{},
         resident_bytes: 0,
         closed: false
+    }
+}
+
+fn clone_stream_job(j &StreamJob) StreamJob {
+    << StreamJob{
+        handle: j.handle,
+        kind: j.kind,
+        path: j.path + "",
+        srgb: j.srgb,
+        sampling: j.sampling
+    }
+}
+
+fn drop_pending_job_at(src &[]StreamJob, skip int) []StreamJob {
+    $out := []StreamJob{}
+    for i in 0:src.len {
+        if i != skip { out.push(clone_stream_job(&src[i])) }
+    }
+    << out
+}
+
+fn (mgr $&StreamingManager3D) flush_pending_jobs() {
+    while mgr.pending_jobs.len > 0 && mgr.inflight_jobs < STREAM_QUEUE_CAP {
+        $best_pos := 0
+        $best_prio := mgr.entries[mgr.pending_jobs[0].handle].priority
+        for i in 1:mgr.pending_jobs.len {
+            p := mgr.entries[mgr.pending_jobs[i].handle].priority
+            if p > best_prio {
+                best_prio = p
+                best_pos = i
+            }
+        }
+        job := clone_stream_job(&mgr.pending_jobs[best_pos])
+        mgr.pending_jobs = drop_pending_job_at(&mgr.pending_jobs, best_pos)
+        mgr.inflight_jobs += 1
+        mgr.jobs <- job
     }
 }
 
@@ -248,7 +292,8 @@ pub fn (mgr $&StreamingManager3D) request_mesh(path string, kind int, priority f
         byte_size: 0, last_used_frame: 0, gpu_slot: -1,
         mesh_box: chan DecodedMeshMsg{cap: 1}, tex_box: chan DecodedTextureMsg{cap: 1}
     })
-    mgr.jobs <- StreamJob{handle: h, kind: kind, path: path + "", srgb: false, sampling: default_samp}
+    mgr.pending_jobs.push(StreamJob{handle: h, kind: kind, path: path + "", srgb: false, sampling: default_samp})
+    mgr.flush_pending_jobs()
     << h
 }
 
@@ -267,7 +312,8 @@ pub fn (mgr $&StreamingManager3D) request_texture(
         byte_size: 0, last_used_frame: 0, gpu_slot: -1,
         mesh_box: chan DecodedMeshMsg{cap: 1}, tex_box: chan DecodedTextureMsg{cap: 1}
     })
-    mgr.jobs <- StreamJob{handle: h, kind: STREAM_KIND_TEXTURE, path: path + "", srgb: srgb, sampling: sampling}
+    mgr.pending_jobs.push(StreamJob{handle: h, kind: STREAM_KIND_TEXTURE, path: path + "", srgb: srgb, sampling: sampling})
+    mgr.flush_pending_jobs()
     << h
 }
 
@@ -303,16 +349,19 @@ pub fn (mgr $&StreamingManager3D) restream(handle int, priority f64, frame int) 
     e.priority = priority
     e.state = STREAM_STATE_PENDING
     e.err = ""
-    mgr.jobs <- StreamJob{handle: handle, kind: e.kind, path: e.path + "", srgb: e.srgb, sampling: e.sampling}
+    job := StreamJob{handle: handle, kind: e.kind, path: e.path + "", srgb: e.srgb, sampling: e.sampling}
+    mgr.pending_jobs.push(job)
+    mgr.flush_pending_jobs()
     << 0
 }
 
-fn (mgr $&StreamingManager3D) evict_one_lru(needed_free int) bool {
+fn (mgr $&StreamingManager3D) evict_one_lru(frame int, min_priority f64) bool {
     $best := -1
     $oldest := 2147483647
     for i in 0:mgr.entries.len {
         e := &mgr.entries[i]
-        if e.state == STREAM_STATE_RESIDENT && !e.pinned {
+        if e.state == STREAM_STATE_RESIDENT && !e.pinned &&
+            e.last_used_frame != frame && e.priority <= min_priority {
             if e.last_used_frame < oldest {
                 oldest = e.last_used_frame
                 best = i
@@ -342,14 +391,100 @@ fn (mgr $&StreamingManager3D) evict_one_lru(needed_free int) bool {
     << true
 }
 
-fn (mgr $&StreamingManager3D) ensure_vram_room(incoming_bytes int) int {
+fn (mgr &StreamingManager3D) can_fit_vram(incoming_bytes int, frame int, min_priority f64) bool {
+    if mgr.resident_bytes + incoming_bytes <= mgr.config.max_resident_bytes { << true }
+    $evictable := 0
+    for i in 0:mgr.entries.len {
+        e := &mgr.entries[i]
+        if e.state == STREAM_STATE_RESIDENT && !e.pinned &&
+            e.last_used_frame != frame && e.priority <= min_priority {
+            evictable += e.byte_size
+        }
+    }
+    << mgr.resident_bytes - evictable + incoming_bytes <= mgr.config.max_resident_bytes
+}
+
+fn (mgr $&StreamingManager3D) ensure_vram_room(incoming_bytes int, frame int, min_priority f64) int {
+    if !mgr.can_fit_vram(incoming_bytes, frame, min_priority) { << -1 }
     $evicted := 0
     while mgr.resident_bytes + incoming_bytes > mgr.config.max_resident_bytes {
-        ok := mgr.evict_one_lru(incoming_bytes) >>>
-        if !ok { << evicted }
+        ok := mgr.evict_one_lru(frame, min_priority) >>>
+        if !ok { << -1 }
         evicted += 1
     }
     << evicted
+}
+
+fn (mgr $&StreamingManager3D) alloc_tex_slot(tex ren.Texture3D) int {
+    for i in 0:mgr.tex_alive.len {
+        if !mgr.tex_alive[i] {
+            mgr.resident_textures[i] = tex
+            mgr.tex_alive[i] = true
+            << i
+        }
+    }
+    slot := mgr.resident_textures.len
+    mgr.resident_textures.push(tex)
+    mgr.tex_alive.push(true)
+    << slot
+}
+
+fn (mgr $&StreamingManager3D) alloc_mesh_slot(gm ren.Mesh3D) int {
+    for i in 0:mgr.mesh_alive.len {
+        if !mgr.mesh_alive[i] {
+            mgr.resident_meshes[i] = gm
+            mgr.mesh_alive[i] = true
+            << i
+        }
+    }
+    slot := mgr.resident_meshes.len
+    mgr.resident_meshes.push(gm)
+    mgr.mesh_alive.push(true)
+    << slot
+}
+
+fn safe_close_tex(t $&ren.Texture3D) {
+    t.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (mgr $&StreamingManager3D) upload_ready_entry(device &ren.Device3D, h int, frame int) int {
+    if mgr.entries[h].kind == STREAM_KIND_TEXTURE {
+        item := <-mgr.entries[h].tex_box
+        $tex := device.texture_rgba_sampled(item.imgs[0].width, item.imgs[0].height, &item.imgs[0].pixels, item.srgb, item.sampling) >>> (err) {
+            mgr.entries[h].state = STREAM_STATE_FAILED
+            mgr.entries[h].err = err.msg()
+            << -1
+        }
+        actual_bytes := tex.storage_bytes() >>> (err) {
+            safe_close_tex($&tex)
+            mgr.entries[h].state = STREAM_STATE_FAILED
+            mgr.entries[h].err = err.msg()
+            << -1
+        }
+        slot := mgr.alloc_tex_slot(tex)
+        mgr.entries[h].state = STREAM_STATE_RESIDENT
+        mgr.entries[h].byte_size = actual_bytes
+        mgr.entries[h].gpu_slot = slot
+        mgr.entries[h].last_used_frame = frame
+        mgr.resident_bytes += actual_bytes
+        << actual_bytes
+    }
+    item := <-mgr.entries[h].mesh_box
+    gm := device.upload(&item.data) >>> (err) {
+        mgr.entries[h].state = STREAM_STATE_FAILED
+        mgr.entries[h].err = err.msg()
+        << -1
+    }
+    ibytes := mgr.entries[h].byte_size
+    slot := mgr.alloc_mesh_slot(gm)
+    mgr.entries[h].state = STREAM_STATE_RESIDENT
+    mgr.entries[h].gpu_slot = slot
+    mgr.entries[h].last_used_frame = frame
+    mgr.resident_bytes += ibytes
+    << ibytes
 }
 
 fn drop_ready_handle_at(src &[]int, skip int) []int {
@@ -406,6 +541,7 @@ pub fn (mgr $&StreamingManager3D) pump(device &ren.Device3D, frame int) StreamPu
     while draining_m {
         select {
             msg := <-mgr.mesh_done {
+                if mgr.inflight_jobs > 0 { mgr.inflight_jobs -= 1 }
                 r := mgr.accept_mesh_msg(msg)
                 if r > 0 { decoded_n += 1 }
                 else if r < 0 { failed_n += 1 }
@@ -420,6 +556,7 @@ pub fn (mgr $&StreamingManager3D) pump(device &ren.Device3D, frame int) StreamPu
     while draining_t {
         select {
             msg := <-mgr.tex_done {
+                if mgr.inflight_jobs > 0 { mgr.inflight_jobs -= 1 }
                 r := mgr.accept_tex_msg(msg)
                 if r > 0 { decoded_n += 1 }
                 else if r < 0 { failed_n += 1 }
@@ -430,10 +567,14 @@ pub fn (mgr $&StreamingManager3D) pump(device &ren.Device3D, frame int) StreamPu
         }
     }
 
+    // Feed highest-priority queued decode jobs after draining results.
+    mgr.flush_pending_jobs()
+
     // 2. Priority-ordered, frame-budgeted GPU uploads + LRU cache eviction!
     $uploaded_n := 0
     $bytes_up := 0
     $evicted_n := 0
+    $deferred := []int{}
 
     while uploaded_n < mgr.config.max_uploads_per_frame && mgr.ready_handles.len > 0 {
         $best_pos := -1
@@ -450,51 +591,30 @@ pub fn (mgr $&StreamingManager3D) pump(device &ren.Device3D, frame int) StreamPu
             }
         }
         if best_pos < 0 {
-            << StreamPumpStats{
-                decoded_this_frame: decoded_n,
-                uploaded_this_frame: uploaded_n,
-                bytes_uploaded_this_frame: bytes_up,
-                evicted_this_frame: evicted_n,
-                failed_this_frame: failed_n,
-                resident_bytes: mgr.resident_bytes,
-                pending_decode: mgr.count_state(STREAM_STATE_PENDING),
-                ready_queue: mgr.ready_handles.len
-            }
+            <-
         }
 
         h := mgr.ready_handles[best_pos]
         mgr.ready_handles = drop_ready_handle_at(&mgr.ready_handles, best_pos)
         ibytes := mgr.entries[h].byte_size
-        evicted_n += mgr.ensure_vram_room(ibytes) >>>
-
-        if mgr.entries[h].kind == STREAM_KIND_TEXTURE {
-            item := <-mgr.entries[h].tex_box
-            tex := device.texture_rgba_sampled(item.imgs[0].width, item.imgs[0].height, &item.imgs[0].pixels, item.srgb, item.sampling) >>>
-            actual_bytes := tex.storage_bytes() >>>
-            slot := mgr.resident_textures.len
-            mgr.resident_textures.push(tex)
-            mgr.tex_alive.push(true)
-            mgr.entries[h].state = STREAM_STATE_RESIDENT
-            mgr.entries[h].byte_size = actual_bytes
-            mgr.entries[h].gpu_slot = slot
-            mgr.entries[h].last_used_frame = frame
-            mgr.resident_bytes += actual_bytes
-            uploaded_n += 1
-            bytes_up += ibytes
-        } else {
-            item := <-mgr.entries[h].mesh_box
-            gm := device.upload(&item.data) >>>
-            slot := mgr.resident_meshes.len
-            mgr.resident_meshes.push(gm)
-            mgr.mesh_alive.push(true)
-            mgr.entries[h].state = STREAM_STATE_RESIDENT
-            mgr.entries[h].byte_size = ibytes
-            mgr.entries[h].gpu_slot = slot
-            mgr.entries[h].last_used_frame = frame
-            mgr.resident_bytes += ibytes
-            uploaded_n += 1
-            bytes_up += ibytes
+        ev := mgr.ensure_vram_room(ibytes, frame, mgr.entries[h].priority) >>>
+        if ev < 0 {
+            deferred.push(h)
+            ->
         }
+        evicted_n += ev
+
+        up_bytes := mgr.upload_ready_entry(device, h, frame)
+        if up_bytes < 0 {
+            failed_n += 1
+        } else {
+            uploaded_n += 1
+            bytes_up += up_bytes
+        }
+    }
+
+    for dh in deferred {
+        mgr.ready_handles.push(dh)
     }
 
     << StreamPumpStats{
@@ -555,11 +675,31 @@ pub fn (mgr &StreamingManager3D) resident_bytes_used() int { << mgr.resident_byt
 
 pub fn (mgr $&StreamingManager3D) shutdown() int {
     if mgr.closed { << 0 }
+    mgr.pending_jobs = []StreamJob{}
+    $draining_jobs := true
+    while draining_jobs {
+        select {
+            _ := <-mgr.jobs {
+            }
+            else {
+                draining_jobs = false
+            }
+        }
+    }
     for _ in 0:mgr.config.workers {
         mgr.stop <- 1
     }
-    for _ in 0:mgr.config.workers {
-        _ := <-mgr.worker_done
+    $remaining_workers := mgr.config.workers
+    while remaining_workers > 0 {
+        select {
+            _ := <-mgr.worker_done {
+                remaining_workers -= 1
+            }
+            _ := <-mgr.mesh_done {
+            }
+            _ := <-mgr.tex_done {
+            }
+        }
     }
     for i in 0:mgr.resident_meshes.len {
         if mgr.mesh_alive[i] {

@@ -29,6 +29,7 @@ pub struct Fiber {
     stamps []int
     stamp int
     pending_state []f64
+    dirty_fields []bool
     pending_signals []SignalEvent
     host_args []f64
     result_dst int
@@ -43,7 +44,7 @@ fn empty_fiber() Fiber {
     << Fiber{
         fn_index: -1, fn_kind: 0, pc: 0, epoch: 0,
         regs: []f64{}, stamps: []int{}, stamp: 0,
-        pending_state: []f64{}, pending_signals: []SignalEvent{},
+        pending_state: []f64{}, dirty_fields: []bool{}, pending_signals: []SignalEvent{},
         host_args: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         result_dst: 0, waiting_result: false, sync_state_on_resume: false,
         budget: 0, result_limit: 0.0, finished: true
@@ -68,7 +69,11 @@ fn (instance &Instance) start_fiber_entry(index int, arg_a f64, arg_b f64, budge
         stamps[1] = stamp
     }
     $pstate := []f64{}
-    for v in instance.values { pstate.push(v) }
+    $dfields := []bool{}
+    for v in instance.values {
+        pstate.push(v)
+        dfields.push(false)
+    }
     << Fiber{
         fn_index: index,
         fn_kind: function.kind,
@@ -78,11 +83,12 @@ fn (instance &Instance) start_fiber_entry(index int, arg_a f64, arg_b f64, budge
         stamps: stamps,
         stamp: stamp,
         pending_state: pstate,
+        dirty_fields: dfields,
         pending_signals: []SignalEvent{},
         host_args: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         result_dst: 0,
         waiting_result: false,
-        sync_state_on_resume: false,
+        sync_state_on_resume: function.kind == bc.COROUTINE_FUNCTION,
         budget: budget,
         result_limit: result_limit,
         finished: false
@@ -150,16 +156,32 @@ pub fn (fiber $&Fiber) provide_signal_result(value f64) int {
 
 fn (instance $&Instance) commit_fiber_state(fiber $&Fiber) int {
     state_len := instance.values.len
-    for i in 0:state_len {
-        instance.values[i] = fiber.pending_state[i]
+    if fiber.pending_state.len < state_len || fiber.dirty_fields.len < state_len {
+        >> errors.new("XuScript: fiber state size mismatch")
     }
     if instance.signals.len + fiber.pending_signals.len > MAX_PENDING_SIGNALS {
         >> errors.new("XuScript: signal outbox limit exceeded")
+    }
+    for i in 0:state_len {
+        if fiber.dirty_fields[i] {
+            instance.values[i] = fiber.pending_state[i]
+            fiber.dirty_fields[i] = false
+        }
     }
     for ev in fiber.pending_signals {
         instance.signals.push(ev)
     }
     fiber.pending_signals = []SignalEvent{}
+    << 0
+}
+
+fn (instance $&Instance) commit_yield_state(fiber $&Fiber) int {
+    had_sigs := fiber.pending_signals.len > 0
+    instance.commit_fiber_state(fiber) >>>
+    if had_sigs && instance.calls < 9223372036854775806 {
+        instance.calls = instance.calls + 1
+    }
+    fiber.sync_state_on_resume = true
     << 0
 }
 
@@ -178,7 +200,12 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
     state_len := instance.values.len
     if fiber.fn_kind == bc.COROUTINE_FUNCTION && fiber.sync_state_on_resume {
         while fiber.pending_state.len < state_len { fiber.pending_state.push(0.0) }
-        for i in 0:state_len { fiber.pending_state[i] = instance.values[i] }
+        while fiber.dirty_fields.len < state_len { fiber.dirty_fields.push(false) }
+        for i in 0:state_len {
+            if !fiber.dirty_fields[i] {
+                fiber.pending_state[i] = instance.values[i]
+            }
+        }
     }
     fiber.sync_state_on_resume = false
 
@@ -237,6 +264,7 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
         if op == bc.STORE_FIELD {
             val := read_stamped(&fiber.regs, &fiber.stamps, fiber.stamp, instruction.a, &instance.program, instruction) >>>
             fiber.pending_state[instruction.dst] = val
+            fiber.dirty_fields[instruction.dst] = true
             ->
         }
         if op == bc.HOST_ARG {
@@ -247,7 +275,7 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
         if op == bc.CALL_HOST {
             fiber.result_dst = instruction.dst
             fiber.waiting_result = true
-            fiber.sync_state_on_resume = false
+            fiber.sync_state_on_resume = true
             $args_out := []f64{}
             for k in 0:instruction.b { args_out.push(fiber.host_args[k]) }
             << StepOutcome{
@@ -261,8 +289,7 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
             }
         }
         if op == bc.YIELD_FRAME {
-            instance.commit_fiber_state(fiber) >>>
-            fiber.sync_state_on_resume = true
+            instance.commit_yield_state(fiber) >>>
             << StepOutcome{
                 status: STEP_YIELD_FRAME,
                 value: 0.0,
@@ -278,8 +305,7 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
             if !bc.valid_scalar(dur) || dur < 0.0 {
                 >> errors.new(failure(&instance.program, instruction, "yield_seconds expects non-negative duration"))
             }
-            instance.commit_fiber_state(fiber) >>>
-            fiber.sync_state_on_resume = true
+            instance.commit_yield_state(fiber) >>>
             << StepOutcome{
                 status: STEP_YIELD_SECONDS,
                 value: dur,
@@ -296,10 +322,9 @@ pub fn (instance $&Instance) resume_fiber(fiber $&Fiber) StepOutcome {
                 >> errors.new(failure(&instance.program, instruction, "yield_signal expects positive signal ID"))
             }
             sig_id := int(math.round(sv))
-            instance.commit_fiber_state(fiber) >>>
+            instance.commit_yield_state(fiber) >>>
             fiber.result_dst = instruction.dst
             fiber.waiting_result = true
-            fiber.sync_state_on_resume = true
             << StepOutcome{
                 status: STEP_YIELD_SIGNAL,
                 value: 0.0,

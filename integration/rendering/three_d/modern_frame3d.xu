@@ -16,6 +16,7 @@ pub struct ModernPipeline3D {
     hiz ren.HizPyramid3D
     hdr ren.HdrTarget3D
     pp ren.PostProcessPipeline3D
+    dummy_irr []ren.IrradianceGpu3D
     closed bool
 }
 
@@ -43,8 +44,36 @@ pub fn new_modern_pipeline_3d(
         hiz: hiz,
         hdr: hdr,
         pp: pp,
+        dummy_irr: []ren.IrradianceGpu3D{},
         closed: false
     }
+}
+
+pub fn (mp $&ModernPipeline3D) resize(device &ren.Device3D, w int, h int) int {
+    if mp.closed || !mp.owner.matches(device) {
+        >> errors.new("nexus modern: closed or foreign ModernPipeline3D")
+    }
+    hiz := $&mp.hiz
+    hiz.resize(device, w, h) >>>
+    hdr := $&mp.hdr
+    hdr.resize(device, w, h) >>>
+    pp := $&mp.pp
+    pp.resize(device, w, h) >>>
+    << 0
+}
+
+pub fn (mp &ModernPipeline3D) jitter_projection(proj fm.Mat4, pp_cfg &ren.PostProcessConfig3D) fm.Mat4 {
+    << mp.pp.jitter_projection(proj, pp_cfg)
+}
+
+fn (mp &ModernPipeline3D) effective_projection(
+    view fm.Mat4,
+    proj fm.Mat4,
+    has_shadow bool,
+    shadow &ren.ShadowBinding3D,
+    pp_cfg &ren.PostProcessConfig3D
+) fm.Mat4 {
+    << mp.pp.jitter_projection(proj, pp_cfg)
 }
 
 pub fn (mp &ModernPipeline3D) target_width() int { << mp.hdr.render_width() }
@@ -116,57 +145,20 @@ fn (mp $&ModernPipeline3D) render_unified_core(
     if skinned_refs.len != skinned_worlds.len || skinned_refs.len != skinned_mats.len {
         >> errors.new("nexus modern: skinned mesh/world/material arrays length mismatch")
     }
-    vp := proj.multiply(view)
+    eff_proj := mp.effective_projection(view, proj, has_shadow, shadow, pp_cfg)
+    meshlets.sync_instances(device) >>>
 
-    // 1. Cull meshlets via Frustum + Normal Cone + optional previous-frame Hi-Z.
-    if use_hiz_cull {
-        meshlets.cull_with_hiz(device, &mp.hiz, eye, vp, enable_cone_cull, 0.0001) >>>
-    } else {
-        meshlets.cull(device, eye, vp, enable_cone_cull) >>>
-    }
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    session.cull_meshlets(mp, device, meshlets, eye, use_hiz_cull, enable_cone_cull) >>>
+    session.shade_meshlets(mp, device, meshlets, use_gi, irr, gi_strength, has_shadow, shadow, use_ibl, has_ibl_obj, ibl, sky_linear) >>>
+    visible_skinned := session.draw_skinned_overlay(mp, device, skinned_refs, skinned_worlds, skinned_mats, use_gi, irr, gi_strength) >>>
 
-    // 2. Render Visibility Buffer + decoupled Clustered/GI/Shadow/IBL Compute Shading into shared HdrTarget3D.
-    hdr_ref := $&mp.hdr
-    if has_shadow || (use_ibl && has_ibl_obj) {
-        meshlets.render_and_shade_pbr(
-            device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
-            has_shadow, shadow, use_ibl, ibl, view, vp, sky_linear, false
-        ) >>>
-    } else {
-        meshlets.render_and_shade_into(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp, sky_linear, false) >>>
-    }
-
-    // 3. Draw visible GPU-skinned dynamic meshes using conservative joint bounds into the loaded HDR+Depth target!
-    $visible_skinned := 0
-    if skinned_refs.len > 0 {
-        hdr_ref.begin_overlay(device) >>>
-        for i in 0:skinned_refs.len {
-            mref := skinned_refs[i]
-            w := skinned_worlds[i]
-            mvp := vp.multiply(w)
-            // Conservative skinning bounds culling before HDR overlay submission.
-            if !(mp.owner.mesh_in_view(mref, mvp) >>>) { -> }
-            if use_gi {
-                hdr_ref.draw_clustered_gi(device, &mp.clustered, irr, gi_strength, mref, w, view, vp, &skinned_mats[i]) >>>
-            } else {
-                hdr_ref.draw_clustered(device, &mp.clustered, mref, w, view, vp, &skinned_mats[i]) >>>
-            }
-            visible_skinned += 1
-        }
-        hdr_ref.end() >>>
-    }
-
-    // 4. Optional back-to-front sorted alpha-blended transparent queue into loaded HDR+Depth target.
     $tstats := ren.TransparentSortStats3D{submitted: 0, visible: 0, frustum_culled: 0}
     if has_transparent {
-        tstats = transparent.flush_into_hdr(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp) >>>
+        tstats = session.flush_transparent(mp, device, transparent, use_gi, irr, gi_strength) >>>
     }
 
-    // 5. Hi-Z rebuild + GTAO + Hi-Z SSR + Bloom + TAA + ACES composite onto Device3D target.
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    session.finish_postprocess(mp, device, pp_cfg, use_hiz_cull) >>>
     << ModernFrameStats3D{
         skinned_visible: visible_skinned,
         transparent_visible: tstats.visible,
@@ -206,49 +198,16 @@ fn (mp $&ModernPipeline3D) render_unified_pbr_vfx_core(
     if skinned_refs.len != skinned_worlds.len || skinned_refs.len != skinned_mats.len {
         >> errors.new("nexus modern: skinned mesh/world/material arrays length mismatch")
     }
-    vp := proj.multiply(view)
+    eff_proj := mp.effective_projection(view, proj, has_shadow, shadow, pp_cfg)
+    meshlets.sync_instances(device) >>>
 
-    if use_hiz_cull {
-        meshlets.cull_with_hiz(device, &mp.hiz, eye, vp, enable_cone_cull, 0.0001) >>>
-    } else {
-        meshlets.cull(device, eye, vp, enable_cone_cull) >>>
-    }
-
-    hdr_ref := $&mp.hdr
-    if has_shadow || (use_ibl) {
-        meshlets.render_and_shade_pbr(
-            device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
-            has_shadow, shadow, use_ibl, ibl, view, vp, sky_linear, false
-        ) >>>
-    } else {
-        meshlets.render_and_shade_into(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp, sky_linear, false) >>>
-    }
-
-    $visible_skinned := 0
-    if skinned_refs.len > 0 {
-        hdr_ref.begin_overlay(device) >>>
-        for i in 0:skinned_refs.len {
-            mref := skinned_refs[i]
-            w := skinned_worlds[i]
-            mvp := vp.multiply(w)
-            if !(mp.owner.mesh_in_view(mref, mvp) >>>) { -> }
-            if use_gi {
-                hdr_ref.draw_clustered_gi(device, &mp.clustered, irr, gi_strength, mref, w, view, vp, &skinned_mats[i]) >>>
-            } else {
-                hdr_ref.draw_clustered(device, &mp.clustered, mref, w, view, vp, &skinned_mats[i]) >>>
-            }
-            visible_skinned += 1
-        }
-        hdr_ref.end() >>>
-    }
-
-    tstats := transparent.flush_into_hdr(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp) >>>
-    particles.draw_into_hdr(device, hdr_ref, view, proj) >>>
-
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    session.cull_meshlets(mp, device, meshlets, eye, use_hiz_cull, enable_cone_cull) >>>
+    session.shade_meshlets(mp, device, meshlets, use_gi, irr, gi_strength, has_shadow, shadow, use_ibl, true, ibl, sky_linear) >>>
+    visible_skinned := session.draw_skinned_overlay(mp, device, skinned_refs, skinned_worlds, skinned_mats, use_gi, irr, gi_strength) >>>
+    tstats := session.flush_transparent(mp, device, transparent, use_gi, irr, gi_strength) >>>
+    session.draw_particles(mp, device, particles) >>>
+    session.finish_postprocess(mp, device, pp_cfg, use_hiz_cull) >>>
     << ModernFrameStats3D{
         skinned_visible: visible_skinned,
         transparent_visible: tstats.visible,
@@ -427,28 +386,22 @@ pub fn (mp $&ModernPipeline3D) render_terrain_foliage_frame(
     if mp.closed || !mp.owner.matches(device) {
         >> errors.new("nexus modern: closed or foreign ModernPipeline3D")
     }
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
-    tris := terrain_ren.draw_chunks_into_hdr(
-        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
-        chunk_refs, chunk_worlds, view, vp, terrain_mat, true, clear_rgba
+    eff_proj := mp.pp.jitter_projection(proj, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    tris := session.draw_terrain(
+        mp, device, terrain_ren, chunk_refs, chunk_worlds, terrain_mat,
+        use_gi, irr, gi_strength, true, clear_rgba
     ) >>>
     if has_foliage {
-        foliage.draw_into_hdr(
-            device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
-            eye, view, vp, wind, foliage_mat
-        ) >>>
+        session.draw_foliage(mp, device, foliage, use_gi, irr, gi_strength, eye, wind, foliage_mat) >>>
     }
     if has_transparent {
-        _ := transparent.flush_into_hdr(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp) >>>
+        _ := session.flush_transparent(mp, device, transparent, use_gi, irr, gi_strength) >>>
     }
     if has_particles {
-        particles.draw_into_hdr(device, hdr_ref, view, proj) >>>
+        session.draw_particles(mp, device, particles) >>>
     }
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
     << tris
 }
 
@@ -484,36 +437,25 @@ pub fn (mp $&ModernPipeline3D) render_unified_atmosphere_frame(
     if opaque_refs.len != opaque_worlds.len || opaque_refs.len != opaque_mats.len {
         >> errors.new("nexus modern: opaque mesh/world/material arrays length mismatch")
     }
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
-
-    hdr_ref.begin(device, clear_rgba) >>>
-    for i in 0:opaque_refs.len {
-        if use_gi {
-            hdr_ref.draw_clustered_gi(device, &mp.clustered, irr, gi_strength, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-        } else {
-            hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-        }
-    }
-    hdr_ref.end() >>>
-
+    eff_proj := mp.pp.jitter_projection(proj, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    _ := session.draw_opaque_clustered(
+        mp, device, opaque_refs, opaque_worlds, opaque_mats,
+        use_gi, irr, gi_strength, true, clear_rgba
+    ) >>>
     if has_decals {
-        _ := decals_ren.draw_into_hdr(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, decals_queue, view, vp) >>>
+        _ := session.draw_decals(mp, device, decals_ren, decals_queue, use_gi, irr, gi_strength) >>>
     }
     if has_atmosphere {
-        _ := atm_ren.apply_into_hdr(device, hdr_ref, &mp.clustered, eye, view, proj, atm_cfg) >>>
+        _ := session.apply_atmosphere(mp, device, atm_ren, eye, atm_cfg) >>>
     }
     if has_transparent {
-        _ := transparent.flush_into_hdr(device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, view, vp) >>>
+        _ := session.flush_transparent(mp, device, transparent, use_gi, irr, gi_strength) >>>
     }
     if has_particles {
-        particles.draw_into_hdr(device, hdr_ref, view, proj) >>>
+        session.draw_particles(mp, device, particles) >>>
     }
-
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
     << opaque_refs.len
 }
 
@@ -535,17 +477,17 @@ pub fn (mp $&ModernPipeline3D) render_clustered_hdr_frame(
     if opaque_refs.len != opaque_worlds.len || opaque_refs.len != opaque_mats.len {
         >> errors.new("nexus modern: opaque mesh/world/material arrays length mismatch")
     }
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
-    hdr_ref.begin(device, clear_rgba) >>>
-    for i in 0:opaque_refs.len {
-        hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
+    if mp.dummy_irr.len == 0 {
+        empty_irr := ren.irradiance_grid_3d(fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0), 1, 1, 1) >>>
+        mp.dummy_irr.push(empty_irr.upload(device) >>>)
     }
-    hdr_ref.end() >>>
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    eff_proj := mp.pp.jitter_projection(proj, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    _ := session.draw_opaque_clustered(
+        mp, device, opaque_refs, opaque_worlds, opaque_mats,
+        false, &mp.dummy_irr[0], 0.0, true, clear_rgba
+    ) >>>
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
     << opaque_refs.len
 }
 
@@ -588,40 +530,39 @@ pub fn (mp $&ModernPipeline3D) render_unified_ddgi_frame(
     if opaque_refs.len != opaque_worlds.len || opaque_refs.len != opaque_mats.len {
         >> errors.new("nexus modern: opaque mesh/world/material arrays length mismatch")
     }
+    if (apply_chebyshev_pass || has_transparent) && mp.dummy_irr.len == 0 {
+        empty_irr := ren.irradiance_grid_3d(fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0), 1, 1, 1) >>>
+        mp.dummy_irr.push(empty_irr.upload(device) >>>)
+    }
+
+    eff_proj := mp.pp.jitter_projection(proj, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+
     if update_ddgi {
-        _ := ddgi.update(device, &mp.clustered) >>>
+        _ := session.update_ddgi(mp, device, ddgi) >>>
     }
-
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
-
-    hdr_ref.begin(device, clear_rgba) >>>
-    for i in 0:opaque_refs.len {
-        if apply_chebyshev_pass {
-            hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-        } else {
-            hdr_ref.draw_clustered_ddgi(device, &mp.clustered, ddgi, gi_strength, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-        }
-    }
-    hdr_ref.end() >>>
 
     if apply_chebyshev_pass {
-        ddgi.apply_into_hdr(device, hdr_ref, eye, view, proj, gi_strength, albedo_tint, use_chebyshev) >>>
-    }
-    if has_transparent {
-        empty_irr := ren.irradiance_grid_3d(fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0), 1, 1, 1) >>>
-        $tmp_irr := empty_irr.upload(device) >>>
-        _ := transparent.flush_into_hdr(device, hdr_ref, &mp.clustered, false, &tmp_irr, gi_strength, view, vp) >>>
-        tmp_irr.close() >>>
-    }
-    if has_particles {
-        particles.draw_into_hdr(device, hdr_ref, view, proj) >>>
+        _ := session.draw_opaque_clustered(
+            mp, device, opaque_refs, opaque_worlds, opaque_mats,
+            false, &mp.dummy_irr[0], gi_strength, true, clear_rgba
+        ) >>>
+        session.apply_ddgi_chebyshev(mp, device, ddgi, eye, gi_strength, albedo_tint, use_chebyshev) >>>
+    } else {
+        _ := session.draw_opaque_ddgi(
+            mp, device, opaque_refs, opaque_worlds, opaque_mats,
+            ddgi, gi_strength, true, clear_rgba
+        ) >>>
     }
 
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    if has_transparent {
+        _ := session.flush_transparent(mp, device, transparent, false, &mp.dummy_irr[0], gi_strength) >>>
+    }
+    if has_particles {
+        session.draw_particles(mp, device, particles) >>>
+    }
+
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
     << opaque_refs.len
 }
 
@@ -652,32 +593,21 @@ pub fn (mp $&ModernPipeline3D) render_scene_effects_frame(
     if opaque_refs.len != opaque_worlds.len || opaque_refs.len != opaque_mats.len {
         >> errors.new("nexus modern: opaque mesh/world/material arrays length mismatch")
     }
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
-    hdr_ref.begin(device, clear_rgba) >>>
-    if has_grid {
-        grid_mat := (ren.material_3d(fm.vec3(1.0, 1.0, 1.0), 0.0, 1.0, fm.vec3(0.0, 0.0, 0.0)) >>>).with_shaded(false)
-        hdr_ref.draw_clustered(device, &mp.clustered, grid_mesh.reference(), fm.identity_3d(), view, vp, &grid_mat) >>>
-    }
-    for i in 0:opaque_refs.len {
-        hdr_ref.draw_clustered_shadowed(device, &mp.clustered, shadow, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-    }
-    hdr_ref.end() >>>
-
+    eff_proj := mp.effective_projection(view, proj, true, shadow, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
+    _ := session.draw_opaque_shadowed_grid(
+        mp, device, has_grid, grid_mesh, opaque_refs, opaque_worlds, opaque_mats, shadow, clear_rgba
+    ) >>>
     if has_atmosphere && (atm_cfg.sky_enabled || atm_cfg.fog_enabled) {
-        _ := atm_ren.apply_into_hdr(device, hdr_ref, &mp.clustered, eye, view, proj, atm_cfg) >>>
+        _ := session.apply_atmosphere(mp, device, atm_ren, eye, atm_cfg) >>>
     }
     if transparent.count() > 0 {
-        _ := transparent.flush_into_hdr_shadowed(device, hdr_ref, &mp.clustered, shadow, view, vp) >>>
+        _ := session.flush_transparent_shadowed(mp, device, transparent, shadow) >>>
     }
     for pi in 0:particles.len {
-        particles[pi].draw_into_hdr(device, hdr_ref, view, proj) >>>
+        session.draw_particles(mp, device, &particles[pi]) >>>
     }
-
-    device.begin(clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
     << opaque_refs.len
 }
 
@@ -759,81 +689,69 @@ pub fn (mp $&ModernPipeline3D) render_master_world_frame(
         >> errors.new("nexus modern: opaque mesh/world/material arrays length mismatch")
     }
 
-    if opts.has_ddgi && opts.update_ddgi {
-        _ := ddgi.update(device, &mp.clustered) >>>
-    }
+    eff_proj := mp.pp.jitter_projection(proj, pp_cfg)
+    $session := begin_modern_frame_session(mp, device, opts.clear_rgba, view, proj, eff_proj, z_near, z_far) >>>
 
-    vp := proj.multiply(view)
-    hdr_ref := $&mp.hdr
+    if opts.has_ddgi && opts.update_ddgi {
+        _ := session.update_ddgi(mp, device, ddgi) >>>
+    }
 
     $terrain_tris := 0
     if opts.has_terrain {
-        terrain_tris = terrain_ren.draw_chunks_into_hdr(
-            device, hdr_ref, &mp.clustered, opts.use_static_gi, static_irr, opts.gi_strength,
-            terrain_chunks, terrain_worlds, view, vp, terrain_mat, true, opts.clear_rgba
+        terrain_tris = session.draw_terrain(
+            mp, device, terrain_ren, terrain_chunks, terrain_worlds, terrain_mat,
+            opts.use_static_gi, static_irr, opts.gi_strength, true, opts.clear_rgba
         ) >>>
     }
 
     if !opts.has_terrain || opaque_refs.len > 0 {
-        if opts.has_terrain {
-            hdr_ref.begin_overlay(device) >>>
+        if opts.has_ddgi && !opts.apply_ddgi_chebyshev {
+            _ := session.draw_opaque_ddgi(
+                mp, device, opaque_refs, opaque_worlds, opaque_mats,
+                ddgi, opts.gi_strength, !opts.has_terrain, opts.clear_rgba
+            ) >>>
         } else {
-            hdr_ref.begin(device, opts.clear_rgba) >>>
+            _ := session.draw_opaque_clustered(
+                mp, device, opaque_refs, opaque_worlds, opaque_mats,
+                opts.use_static_gi, static_irr, opts.gi_strength, !opts.has_terrain, opts.clear_rgba
+            ) >>>
         }
-        for i in 0:opaque_refs.len {
-            if opts.has_ddgi && !opts.apply_ddgi_chebyshev {
-                hdr_ref.draw_clustered_ddgi(device, &mp.clustered, ddgi, opts.gi_strength, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-            } else if opts.use_static_gi {
-                hdr_ref.draw_clustered_gi(device, &mp.clustered, static_irr, opts.gi_strength, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-            } else {
-                hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], view, vp, &opaque_mats[i]) >>>
-            }
-        }
-        hdr_ref.end() >>>
     }
 
     if opts.has_foliage {
-        foliage.draw_into_hdr(
-            device, hdr_ref, &mp.clustered, opts.use_static_gi, static_irr, opts.gi_strength,
-            eye, view, vp, wind, foliage_mat
-        ) >>>
+        session.draw_foliage(mp, device, foliage, opts.use_static_gi, static_irr, opts.gi_strength, eye, wind, foliage_mat) >>>
     }
 
     if opts.has_ddgi && opts.apply_ddgi_chebyshev {
-        ddgi.apply_into_hdr(
-            device, hdr_ref, eye, view, proj,
-            opts.gi_strength, opts.ddgi_albedo_tint, opts.ddgi_use_chebyshev
+        session.apply_ddgi_chebyshev(
+            mp, device, ddgi, eye, opts.gi_strength, opts.ddgi_albedo_tint, opts.ddgi_use_chebyshev
         ) >>>
     }
 
     $decals_drawn := 0
     if opts.has_decals {
-        decals_drawn = decals_ren.draw_into_hdr(
-            device, hdr_ref, &mp.clustered, opts.use_static_gi, static_irr, opts.gi_strength,
-            decals_queue, view, vp
+        decals_drawn = session.draw_decals(
+            mp, device, decals_ren, decals_queue, opts.use_static_gi, static_irr, opts.gi_strength
         ) >>>
     }
 
     if opts.has_atmosphere {
-        _ := atm_ren.apply_into_hdr(device, hdr_ref, &mp.clustered, eye, view, proj, atm_cfg) >>>
+        _ := session.apply_atmosphere(mp, device, atm_ren, eye, atm_cfg) >>>
     }
 
     $trans_vis := 0
     if opts.has_transparent {
-        tstats := transparent.flush_into_hdr(
-            device, hdr_ref, &mp.clustered, opts.use_static_gi, static_irr, opts.gi_strength, view, vp
+        tstats := session.flush_transparent(
+            mp, device, transparent, opts.use_static_gi, static_irr, opts.gi_strength
         ) >>>
         trans_vis = tstats.visible
     }
 
     if opts.has_particles {
-        particles.draw_into_hdr(device, hdr_ref, view, proj) >>>
+        session.draw_particles(mp, device, particles) >>>
     }
 
-    device.begin(opts.clear_rgba) >>>
-    pp_ref := $&mp.pp
-    hiz_ref := $&mp.hiz
-    pp_ref.apply(device, hdr_ref, hiz_ref, view, proj, z_near, z_far, pp_cfg) >>>
+    session.finish_postprocess(mp, device, pp_cfg, false) >>>
 
     << MasterFrameStats3D{
         terrain_triangles: terrain_tris,
@@ -854,6 +772,11 @@ pub fn (mp $&ModernPipeline3D) reset_taa() int {
 
 pub fn (mp $&ModernPipeline3D) close() int {
     if mp.closed { << 0 }
+    for i in 0:mp.dummy_irr.len {
+        di := $&mp.dummy_irr[i]
+        di.close() >>>
+    }
+    mp.dummy_irr = []ren.IrradianceGpu3D{}
     pp := $&mp.pp
     pp.close() >>>
     hdr := $&mp.hdr

@@ -23,8 +23,9 @@ float srgb_channel(float value) {
 }
 
 float3 aces_filmic(float3 x) {
-    float3 a = x * (2.51 * x + 0.03);
-    float3 b = x * (2.43 * x + 0.59) + 0.14;
+    float3 t = x * 0.6;
+    float3 a = t * (2.51 * t + 0.03);
+    float3 b = t * (2.43 * t + 0.59) + 0.14;
     return clamp(a / max(b, float3(1e-6, 1e-6, 1e-6)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
 }
 
@@ -34,7 +35,18 @@ float4 main(Input input) : SV_Target0 {
     float4 ssr = ssr_tex.SampleLevel(ssr_sampler, input.uv, 0.0);
     float3 bloom = bloom_tex.SampleLevel(bloom_sampler, input.uv, 0.0).rgb;
 
-    float ao_factor = lerp(1.0, ao, clamp(gains.x, 0.0, 1.0));
+    float hdr_luma = max(dot(hdr, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    float hdr_peak = max(hdr.r, max(hdr.g, hdr.b));
+    float hdr_energy = max(hdr_luma, hdr_peak * 0.65);
+    float ao_scope = 1.0 - smoothstep(1.0, 3.0, hdr_energy);
+    float ao_raw = lerp(1.0, ao, clamp(gains.x, 0.0, 1.0) * ao_scope);
+    float3 safe_hdr = max(hdr, float3(0.0, 0.0, 0.0));
+    float3 approx_albedo = clamp(safe_hdr / (float3(1.0, 1.0, 1.0) + safe_hdr), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float3 mb_a = 2.0404 * approx_albedo - 0.3324;
+    float3 mb_b = -4.7951 * approx_albedo + 0.6417;
+    float3 mb_c = 2.7552 * approx_albedo + 0.6903;
+    float3 ao_mb = ((ao_raw * mb_a + mb_b) * ao_raw + mb_c) * ao_raw;
+    float3 ao_factor = clamp(max(float3(ao_raw, ao_raw, ao_raw), ao_mb), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
     float3 combined = hdr * ao_factor + ssr.rgb * (ssr.a * gains.y) + bloom * gains.z;
     float3 exposed = max(combined * gains.w, float3(0.0, 0.0, 0.0));
     float3 mapped = mode.x > 0.5 ? aces_filmic(exposed) : (exposed / (1.0 + exposed));

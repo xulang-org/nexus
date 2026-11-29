@@ -23,7 +23,7 @@ base=dict(format='xu.scene',version=1,
                    inner_cosine=.9751234567890123,outer_cosine=.7001234567890123),
               dict(node=5,type='point',position=[0,0,0],radiance=[64,0,0],radius=.001)])
 def write(name,data):
-    (OUT/(name+'.xuscene')).write_text(json.dumps(data,ensure_ascii=False,separators=(',',':'))+'\n')
+    (OUT/(name+'.xuscene')).write_text(json.dumps(data,ensure_ascii=False,separators=(',',':'))+'\n', encoding="utf-8", newline="\n")
 write('base',base)
 profile = dict(count=3, resolution=256, distance=42.98765432101234, split_lambda=.71, blend_fraction=.19,
                caster_padding=7.5, stabilization_step=.03125, raster_bias_texels=.0078125)
@@ -122,7 +122,7 @@ bad('shadow-spot-cone', invalid_shadow_cone)
 large=copy.deepcopy(full);large['nodes'].append(node(0,'Overflow'));large['lights'].append(dict(node=257,type='point',position=[0,0,0],radiance=[0,0,0],radius=1));write('reject-count',large);rejects.append('reject-count.xuscene')
 # JSON duplicate fields must fail before a last-write-wins dictionary can hide them.
 raw=json.dumps(base,separators=(',',':'))
-(OUT/'reject-duplicate-field.xuscene').write_text(raw.replace('"inner_cosine":','"node":4,"inner_cosine":'))
+(OUT/'reject-duplicate-field.xuscene').write_text(raw.replace('"inner_cosine":','"node":4,"inner_cosine":'), encoding="utf-8", newline="\n")
 rejects.append('reject-duplicate-field.xuscene')
-(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
+(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
 print('Prepared scene light corpus:',len(rejects),'strict rejects')

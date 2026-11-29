@@ -121,11 +121,34 @@ struct DirtyEntityRecord {
     mask int
 }
 
-pub fn encode_snapshot_delta(
+fn i32_wire_roundtrip(v int) int {
+    raw := v & 4294967295
+    if (raw & 2147483648) != 0 {
+        << raw - 4294967296
+    }
+    << raw
+}
+
+fn dirty_record_bits(mask int) int {
+    $bits := 39 // net_id (32) + mask (7)
+    if (mask & FIELD_META) != 0 { bits += 48 }
+    if (mask & FIELD_POS) != 0 { bits += 54 }
+    if (mask & FIELD_VEL) != 0 { bits += 42 }
+    if (mask & FIELD_YAW) != 0 { bits += 12 }
+    if (mask & FIELD_PITCH) != 0 { bits += 12 }
+    if (mask & FIELD_HEALTH) != 0 { bits += 12 }
+    if (mask & FIELD_FLAGS) != 0 { bits += 16 }
+    << bits
+}
+
+fn encode_snapshot_delta_impl_ex(
     curr &WorldSnapshot,
     baseline &WorldSnapshot,
     has_baseline bool,
-    bounds &SnapshotBounds
+    bounds &SnapshotBounds,
+    max_bytes int,
+    build_effective bool,
+    out_effective $&WorldSnapshot
 ) []u8 {
     $bw := new_bit_writer()
     bw.write_u32(curr.tick) >>>
@@ -135,11 +158,23 @@ pub fn encode_snapshot_delta(
         bw.write_u32(baseline.tick) >>>
     }
 
+    $curr_map := map[int]int{}
+    for i in 0:curr.entities.len {
+        cid := curr.entities[i].net_id
+        if !curr_map.has(cid) {
+            curr_map[cid] = i
+        }
+    }
+
+    $base_map := map[int]int{}
     $removed := []int{}
     if has_baseline {
         for i in 0:baseline.entities.len {
             id := baseline.entities[i].net_id
-            if find_entity_idx(&curr.entities, id) < 0 {
+            if !base_map.has(id) {
+                base_map[id] = i
+            }
+            if !curr_map.has(id) {
                 removed.push(id)
             }
         }
@@ -151,10 +186,10 @@ pub fn encode_snapshot_delta(
         if !has_baseline {
             dirty.push(DirtyEntityRecord{ent: e, mask: FIELD_ALL})
         } else {
-            bidx := find_entity_idx(&baseline.entities, e.net_id)
-            if bidx < 0 {
+            if !base_map.has(e.net_id) {
                 dirty.push(DirtyEntityRecord{ent: e, mask: FIELD_ALL})
             } else {
+                bidx := base_map[e.net_id]
                 prev := &baseline.entities[bidx]
                 m := compute_dirty_mask(&e, prev)
                 if m != 0 {
@@ -164,42 +199,178 @@ pub fn encode_snapshot_delta(
         }
     }
 
-    bw.write_u16(removed.len) >>>
-    for i in 0:removed.len {
+    $rem_count := removed.len
+    if max_bytes > 0 {
+        rem_cap := (max_bytes * 8 - bw.bit_len() - 32) / 32
+        if rem_cap < 0 {
+            rem_count = 0
+        } else if rem_count > rem_cap {
+            rem_count = rem_cap
+        }
+    }
+
+    bw.write_u16(rem_count) >>>
+    for i in 0:rem_count {
         bw.write_u32(removed[i]) >>>
     }
 
-    bw.write_u16(dirty.len) >>>
-    for i in 0:dirty.len {
+    $emit_count := dirty.len
+    if max_bytes > 0 {
+        $used_bits := bw.bit_len() + 16
+        $fit := 0
+        for i in 0:dirty.len {
+            rb := dirty_record_bits(dirty[i].mask)
+            if (used_bits + rb + 7) / 8 > max_bytes {
+                <-
+            }
+            used_bits += rb
+            fit += 1
+        }
+        emit_count = fit
+    }
+
+    $eff_map := map[int]int{}
+    if build_effective {
+        out_effective.tick = curr.tick & 4294967295
+        out_effective.ack_input_seq = curr.ack_input_seq & 4294967295
+        out_effective.entities = []NetEntityState{}
+        if has_baseline {
+            $rem_set := map[int]bool{}
+            for i in 0:rem_count {
+                rem_set[removed[i]] = true
+            }
+            for i in 0:baseline.entities.len {
+                be := baseline.entities[i]
+                if !rem_set.has(be.net_id) {
+                    if !eff_map.has(be.net_id) {
+                        eff_map[be.net_id] = out_effective.entities.len
+                    }
+                    out_effective.entities.push(be)
+                }
+            }
+        }
+    }
+
+    bw.write_u16(emit_count) >>>
+    for i in 0:emit_count {
         rec := &dirty[i]
         e := &rec.ent
         m := rec.mask
         bw.write_u32(e.net_id) >>>
         bw.write_bits(m, 7) >>>
-        if (m & FIELD_META) != 0 {
-            bw.write_u16(e.archetype) >>>
-            bw.write_i32(e.owner_peer) >>>
-        }
-        if (m & FIELD_POS) != 0 {
-            bw.write_vec3_quantized(e.position, bounds.pos_min, bounds.pos_max, 18) >>>
-        }
-        if (m & FIELD_VEL) != 0 {
-            bw.write_vec3_quantized(e.velocity, bounds.vel_min, bounds.vel_max, 14) >>>
-        }
-        if (m & FIELD_YAW) != 0 {
-            bw.write_angle_rad(e.yaw, 12) >>>
-        }
-        if (m & FIELD_PITCH) != 0 {
-            bw.write_angle_rad(e.pitch, 12) >>>
-        }
-        if (m & FIELD_HEALTH) != 0 {
-            bw.write_quantized_f64(e.health, 0.0, 1000.0, 12) >>>
-        }
-        if (m & FIELD_FLAGS) != 0 {
-            bw.write_u16(e.flags) >>>
+        if build_effective {
+            nid := e.net_id & 4294967295
+            $eidx := -1
+            if eff_map.has(nid) { eidx = eff_map[nid] }
+            $eff_e := default_entity_state(nid, 0, 0, fm.vec3(0.0, 0.0, 0.0))
+            if eidx >= 0 { eff_e = out_effective.entities[eidx] }
+            if (m & FIELD_META) != 0 {
+                bw.write_u16(e.archetype) >>>
+                bw.write_i32(e.owner_peer) >>>
+                eff_e.archetype = e.archetype & 65535
+                eff_e.owner_peer = i32_wire_roundtrip(e.owner_peer)
+            }
+            if (m & FIELD_POS) != 0 {
+                eff_e.position = bw.write_vec3_quantized_dequant(e.position, bounds.pos_min, bounds.pos_max, 18) >>>
+            }
+            if (m & FIELD_VEL) != 0 {
+                eff_e.velocity = bw.write_vec3_quantized_dequant(e.velocity, bounds.vel_min, bounds.vel_max, 14) >>>
+            }
+            if (m & FIELD_YAW) != 0 {
+                eff_e.yaw = bw.write_angle_rad_dequant(e.yaw, 12) >>>
+            }
+            if (m & FIELD_PITCH) != 0 {
+                eff_e.pitch = bw.write_angle_rad_dequant(e.pitch, 12) >>>
+            }
+            if (m & FIELD_HEALTH) != 0 {
+                eff_e.health = bw.write_quantized_f64_dequant(e.health, 0.0, 1000.0, 12) >>>
+            }
+            if (m & FIELD_FLAGS) != 0 {
+                bw.write_u16(e.flags) >>>
+                eff_e.flags = e.flags & 65535
+            }
+            if eidx >= 0 {
+                out_effective.entities[eidx] = eff_e
+            } else {
+                eff_map[nid] = out_effective.entities.len
+                out_effective.entities.push(eff_e)
+            }
+        } else {
+            if (m & FIELD_META) != 0 {
+                bw.write_u16(e.archetype) >>>
+                bw.write_i32(e.owner_peer) >>>
+            }
+            if (m & FIELD_POS) != 0 {
+                bw.write_vec3_quantized(e.position, bounds.pos_min, bounds.pos_max, 18) >>>
+            }
+            if (m & FIELD_VEL) != 0 {
+                bw.write_vec3_quantized(e.velocity, bounds.vel_min, bounds.vel_max, 14) >>>
+            }
+            if (m & FIELD_YAW) != 0 {
+                bw.write_angle_rad(e.yaw, 12) >>>
+            }
+            if (m & FIELD_PITCH) != 0 {
+                bw.write_angle_rad(e.pitch, 12) >>>
+            }
+            if (m & FIELD_HEALTH) != 0 {
+                bw.write_quantized_f64(e.health, 0.0, 1000.0, 12) >>>
+            }
+            if (m & FIELD_FLAGS) != 0 {
+                bw.write_u16(e.flags) >>>
+            }
         }
     }
     << bw.finish()
+}
+
+pub fn encode_snapshot_delta(
+    curr &WorldSnapshot,
+    baseline &WorldSnapshot,
+    has_baseline bool,
+    bounds &SnapshotBounds
+) []u8 {
+    $dummy := new_world_snapshot(0, 0)
+    << encode_snapshot_delta_impl_ex(curr, baseline, has_baseline, bounds, 0, false, $&dummy) >>>
+}
+
+pub fn encode_snapshot_delta_bounded(
+    curr &WorldSnapshot,
+    baseline &WorldSnapshot,
+    has_baseline bool,
+    bounds &SnapshotBounds,
+    max_bytes int
+) []u8 {
+    if max_bytes < 16 {
+        >> errors.new("nexus net: snapshot max_bytes must be >= 16")
+    }
+    $dummy := new_world_snapshot(0, 0)
+    << encode_snapshot_delta_impl_ex(curr, baseline, has_baseline, bounds, max_bytes, false, $&dummy) >>>
+}
+
+fn encode_snapshot_delta_bounded_with_effective(
+    curr &WorldSnapshot,
+    baseline &WorldSnapshot,
+    has_baseline bool,
+    bounds &SnapshotBounds,
+    max_bytes int,
+    out_effective $&WorldSnapshot
+) []u8 {
+    if max_bytes < 16 {
+        >> errors.new("nexus net: snapshot max_bytes must be >= 16")
+    }
+    << encode_snapshot_delta_impl_ex(curr, baseline, has_baseline, bounds, max_bytes, true, out_effective) >>>
+}
+
+pub fn peek_snapshot_base_tick(raw &[]u8) int {
+    $br := new_bit_reader(raw)
+    _ := br.read_u32() >>>
+    _ := br.read_u32() >>>
+    has_base := br.read_bool() >>>
+    if !has_base {
+        << -1
+    }
+    base_tick := br.read_u32() >>>
+    << base_tick
 }
 
 pub fn decode_snapshot_delta(
@@ -211,31 +382,31 @@ pub fn decode_snapshot_delta(
     tick := br.read_u32() >>>
     ack_input := br.read_u32() >>>
     has_base := br.read_bool() >>>
-    $base_tick := 0
     if has_base {
-        base_tick = br.read_u32() >>>
-        _ := base_tick
+        base_tick := br.read_u32() >>>
+        if base_tick != baseline.tick {
+            >> errors.new("nexus net: delta base_tick mismatch")
+        }
     }
 
     rem_count := br.read_u16() >>>
-    $removed_ids := []int{}
+    $rem_set := map[int]bool{}
     for _ in 0:rem_count {
         rid := br.read_u32() >>>
-        removed_ids.push(rid)
+        rem_set[rid] = true
     }
 
     $entities := []NetEntityState{}
+    $ent_map := map[int]int{}
     if has_base {
         for i in 0:baseline.entities.len {
             e := baseline.entities[i]
-            $is_rem := false
-            for j in 0:removed_ids.len {
-                if removed_ids[j] == e.net_id {
-                    is_rem = true
-                    <-
+            if !rem_set.has(e.net_id) {
+                if !ent_map.has(e.net_id) {
+                    ent_map[e.net_id] = entities.len
                 }
+                entities.push(e)
             }
-            if !is_rem { entities.push(e) }
         }
     }
 
@@ -243,7 +414,8 @@ pub fn decode_snapshot_delta(
     for _ in 0:dirty_count {
         nid := br.read_u32() >>>
         m := br.read_bits(7) >>>
-        eidx := find_entity_idx(&entities, nid)
+        $eidx := -1
+        if ent_map.has(nid) { eidx = ent_map[nid] }
         $e := default_entity_state(nid, 0, 0, fm.vec3(0.0, 0.0, 0.0))
         if eidx >= 0 { e = entities[eidx] }
 
@@ -273,6 +445,7 @@ pub fn decode_snapshot_delta(
         if eidx >= 0 {
             entities[eidx] = e
         } else {
+            ent_map[nid] = entities.len
             entities.push(e)
         }
     }
@@ -308,6 +481,7 @@ struct EntityPriorityRecord {
 pub struct InterestManager {
     cfg InterestConfig
     records []EntityPriorityRecord
+    rec_map map[int]int
 }
 
 pub fn new_interest_manager(cfg InterestConfig) InterestManager {
@@ -316,15 +490,16 @@ pub fn new_interest_manager(cfg InterestConfig) InterestManager {
         cfg.max_entities_per_snapshot < 1 {
         >> errors.new("nexus net: invalid InterestConfig")
     }
-    << InterestManager{cfg: cfg, records: []EntityPriorityRecord{}}
+    << InterestManager{cfg: cfg, records: []EntityPriorityRecord{}, rec_map: map[int]int{}}
 }
 
 fn (im $&InterestManager) find_or_insert(net_id int) int {
-    for i in 0:im.records.len {
-        if im.records[i].net_id == net_id { << i }
+    if im.rec_map.has(net_id) {
+        << im.rec_map[net_id]
     }
     idx := im.records.len
     im.records.push(EntityPriorityRecord{net_id: net_id, visible: false, accum_priority: 100.0})
+    im.rec_map[net_id] = idx
     << idx
 }
 
@@ -334,13 +509,100 @@ struct ScoredEntity {
     rec_idx int
 }
 
-pub fn (im $&InterestManager) filter_snapshot(
+fn (im $&InterestManager) prune_absent_records(full_entities &[]NetEntityState) {
+    $full_set := map[int]bool{}
+    for i in 0:full_entities.len {
+        full_set[full_entities[i].net_id] = true
+    }
+    $any_absent := false
+    for i in 0:im.records.len {
+        if !full_set.has(im.records[i].net_id) {
+            any_absent = true
+            <-
+        }
+    }
+    if !any_absent { << }
+    $kept := []EntityPriorityRecord{}
+    $next_map := map[int]int{}
+    for i in 0:im.records.len {
+        rec := im.records[i]
+        if full_set.has(rec.net_id) {
+            next_map[rec.net_id] = kept.len
+            kept.push(rec)
+        }
+    }
+    im.records = kept
+    im.rec_map = next_map
+}
+
+pub fn (im &InterestManager) record_count() int { << im.records.len }
+
+fn sort_scored_entities_desc(cands $&[]ScoredEntity) {
+    n := cands.len
+    if n < 2 { << }
+    $tmp := []ScoredEntity{}
+    for i in 0:n { tmp.push(cands[i]) }
+    $width := 1
+    while width < n {
+        $left := 0
+        while left < n {
+            $mid := left + width
+            $right := left + width * 2
+            if mid > n { mid = n }
+            if right > n { right = n }
+            $i := left
+            $j := mid
+            $k := left
+            while i < mid && j < right {
+                if cands[i].score >= cands[j].score {
+                    tmp[k] = cands[i]
+                    i += 1
+                } else {
+                    tmp[k] = cands[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = cands[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = cands[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for p in 0:n {
+            cands[p] = tmp[p]
+        }
+        width *= 2
+    }
+}
+
+fn (im $&InterestManager) filter_snapshot_impl(
     full_entities &[]NetEntityState,
     owner_peer int,
     observer_pos fm.Vec3,
     tick int,
-    ack_input_seq int
+    ack_input_seq int,
+    baseline &WorldSnapshot,
+    preserve_relevant_from_baseline bool
 ) WorldSnapshot {
+    im.prune_absent_records(full_entities)
+
+    $base_map := map[int]int{}
+    if preserve_relevant_from_baseline {
+        for i in 0:baseline.entities.len {
+            bid := baseline.entities[i].net_id
+            if !base_map.has(bid) {
+                base_map[bid] = i
+            }
+        }
+    }
+
     $candidates := []ScoredEntity{}
     enter_r2 := im.cfg.aoi_radius * im.cfg.aoi_radius
     exit_r := im.cfg.aoi_radius + im.cfg.hysteresis_margin
@@ -370,22 +632,17 @@ pub fn (im $&InterestManager) filter_snapshot(
         if vis {
             dist_factor := math.max(1.0, im.cfg.aoi_radius + 1.0 - math.sqrt(d2))
             im.records[ridx].accum_priority += dist_factor
-            candidates.push(ScoredEntity{idx: i, score: im.records[ridx].accum_priority, rec_idx: ridx})
+            $score := im.records[ridx].accum_priority
+            if preserve_relevant_from_baseline && !base_map.has(e.net_id) {
+                score += 10000.0
+            }
+            candidates.push(ScoredEntity{idx: i, score: score, rec_idx: ridx})
         } else {
             im.records[ridx].accum_priority = 0.0
         }
     }
 
-    // Descending insertion sort by accumulated priority.
-    for i in 1:candidates.len {
-        key := candidates[i]
-        $j := i - 1
-        while j >= 0 && candidates[j].score < key.score {
-            candidates[j + 1] = candidates[j]
-            j -= 1
-        }
-        candidates[j + 1] = key
-    }
+    sort_scored_entities_desc($&candidates)
 
     $limit := candidates.len
     if limit > im.cfg.max_entities_per_snapshot {
@@ -397,9 +654,42 @@ pub fn (im $&InterestManager) filter_snapshot(
         out.push(full_entities[c.idx])
         im.records[c.rec_idx].accum_priority = 0.0
     }
+    if preserve_relevant_from_baseline {
+        // Retain remaining relevant entities at their baseline state so they stay in AOI without churn.
+        for k in limit:candidates.len {
+            c := candidates[k]
+            nid := full_entities[c.idx].net_id
+            if base_map.has(nid) {
+                out.push(baseline.entities[base_map[nid]])
+            }
+        }
+    }
     << WorldSnapshot{
         tick: tick,
         ack_input_seq: ack_input_seq,
         entities: out
     }
+}
+
+pub fn (im $&InterestManager) filter_snapshot_with_relevance(
+    full_entities &[]NetEntityState,
+    owner_peer int,
+    observer_pos fm.Vec3,
+    tick int,
+    ack_input_seq int,
+    baseline &WorldSnapshot,
+    has_baseline bool
+) WorldSnapshot {
+    << im.filter_snapshot_impl(full_entities, owner_peer, observer_pos, tick, ack_input_seq, baseline, has_baseline)
+}
+
+pub fn (im $&InterestManager) filter_snapshot(
+    full_entities &[]NetEntityState,
+    owner_peer int,
+    observer_pos fm.Vec3,
+    tick int,
+    ack_input_seq int
+) WorldSnapshot {
+    empty_base := new_world_snapshot(0, 0)
+    << im.filter_snapshot_impl(full_entities, owner_peer, observer_pos, tick, ack_input_seq, &empty_base, false)
 }

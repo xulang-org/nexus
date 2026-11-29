@@ -36,6 +36,37 @@ fn equip_fails(eq $&gp.EquipmentLoadout, inv $&gp.Inventory, reg &gp.ItemRegistr
     << false
 }
 
+fn apply_status_fails(sm $&gp.StatusManager, spec &gp.StatusSpec, stats $&gp.StatSheet) bool {
+    _ := sm.apply(spec, stats) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn register_ability_fails(ab $&gp.AbilitySet, def gp.AbilityDef) bool {
+    _ := ab.register(def) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn apply_damage_fails(
+    hp $&gp.HealthComponent,
+    team int,
+    st &gp.StatSheet,
+    sm &gp.StatusManager,
+    spec &gp.DamageSpec,
+    rng $&gp.GameplayRng
+) bool {
+    _ := gp.apply_damage(hp, team, st, sm, spec, rng) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
 fn test_stats_and_statuses() int {
     $s := gp.new_stat_sheet()
     s.define("attack", 100.0, 0.0, 500.0) >>>
@@ -121,6 +152,39 @@ fn test_stats_and_statuses() int {
     _ := sm.step(1.0, $&s) >>>
     check(!sm.has_effect("fury") && !sm.has_effect("poison") && !sm.has_tag(gp.TAG_SILENCED), "all statuses should expire cleanly after 2.1s") >>>
     check(near(s.get("attack") >>>, 216.0, 1e-6), "expired fury status must clean its attack modifiers from StatSheet") >>>
+
+    // P0 #19: StatusManager rejects sub-1e-4 / non-finite tick_interval and caps ticks per step at 1024.
+    tiny_dot := gp.StatusSpec{
+        id: "tiny_dot", category: gp.STATUS_CAT_DEBUFF, stack_policy: gp.STACK_REFRESH,
+        max_stacks: 1, duration: 5.0, max_duration: 5.0,
+        tick_interval: 1e-6, tick_damage: 1.0, tick_heal: 0.0,
+        damage_element: gp.DMG_POISON, tags: []string{}, modifiers: []gp.StatModifier{}
+    }
+    check(apply_status_fails($&sm, &tiny_dot, $&s), "tick_interval < 1e-4 must be rejected") >>>
+
+    fast_dot := gp.StatusSpec{
+        id: "fast_dot", category: gp.STATUS_CAT_DEBUFF, stack_policy: gp.STACK_REFRESH,
+        max_stacks: 1, duration: 10.0, max_duration: 10.0,
+        tick_interval: 1e-4, tick_damage: 1.0, tick_heal: 0.0,
+        damage_element: gp.DMG_POISON, tags: []string{}, modifiers: []gp.StatModifier{}
+    }
+    _ := sm.apply(&fast_dot, $&s) >>>
+    capped_ticks := sm.step(1.0, $&s) >>>
+    check(capped_ticks.len == 1024, "StatusManager.step must cap per-step ticks at 1024") >>>
+
+    // StatSheet O(1) dirty-cache consistency across pre-define modifier, overwrite, set_base, remove, and clone.
+    $sc := gp.new_stat_sheet()
+    sc.add_modifier(gp.StatModifier{id: "pre_mod", source: "buff", stat: "crit", op: gp.MOD_FLAT, value: 0.15, priority: 0}) >>>
+    sc.define("crit", 0.05, 0.0, 1.0) >>>
+    check(near(sc.get("crit") >>>, 0.20, 1e-6) && near(sc.get_or("crit", -1.0), 0.20, 1e-6), "StatSheet cache must apply pre-existing modifier on define") >>>
+    check(near(sc.get_or("missing_stat", -42.0), -42.0, 1e-6), "get_or fallback mismatch") >>>
+    sc.set_base("crit", 0.10) >>>
+    check(near(sc.get("crit") >>>, 0.25, 1e-6), "set_base must update cached value") >>>
+    sc.add_modifier(gp.StatModifier{id: "pre_mod", source: "buff", stat: "crit", op: gp.MOD_FLAT, value: 0.30, priority: 0}) >>>
+    check(near(sc.get("crit") >>>, 0.40, 1e-6), "modifier overwrite must update cached value") >>>
+    sc_clone := sc.clone()
+    check(sc.remove_modifier("pre_mod") && near(sc.get("crit") >>>, 0.10, 1e-6), "remove_modifier must update cached value") >>>
+    check(near(sc_clone.get("crit") >>>, 0.40, 1e-6), "cloned StatSheet cache must remain independent") >>>
     << 0
 }
 
@@ -214,6 +278,23 @@ fn test_combat_and_abilities() int {
     check(ab.charges("slash") == 2, "both slash charges must recharge sequentially") >>>
     c_reset := ab.try_cast("slash", 50.0, false)
     check(c_reset.started && c_reset.combo_step == 1, "expired combo window must reset combo_step back to 1") >>>
+
+    // P0 #19: Zero-cooldown ability must NOT permanently exhaust charges; NaN floats rejected.
+    ab.step(0.5)
+    ab.register(gp.AbilityDef{id: "jab", cooldown: 0.0, max_charges: 1, cost: 0.0, cast_time: 0.0, gcd: 0.0, combo_steps: 1, combo_window: 0.0}) >>>
+    jab1 := ab.try_cast("jab", 0.0, false)
+    jab2 := ab.try_cast("jab", 0.0, false)
+    check(jab1.started && jab2.started && ab.charges("jab") == 1, "zero-cooldown ability must keep charges available") >>>
+
+    nan_val := 0.0 / 0.0
+    check(register_ability_fails($&ab, gp.AbilityDef{id: "bad_ab", cooldown: nan_val, max_charges: 1, cost: 0.0, cast_time: 0.0, gcd: 0.0, combo_steps: 1, combo_window: 0.0}),
+        "AbilitySet.register must reject NaN cooldown") >>>
+
+    $bad_dmg := gp.default_damage_spec(2, gp.TEAM_PLAYER, 10.0)
+    bad_dmg.attack_id = 999
+    bad_dmg.crit_rate = nan_val
+    check(apply_damage_fails($&hp, gp.TEAM_ENEMY, &st, &sm, &bad_dmg, $&rng),
+        "apply_damage must reject NaN crit_rate") >>>
     << 0
 }
 
@@ -276,6 +357,20 @@ fn test_inventory_equipment_and_pity_loot() int {
         }
     }
     check(rare_hits >= 1 && lt.misses_since_rare == 0, "pity_threshold=4 must guarantee rare drop by roll 4") >>>
+
+    // LootTable regressions: rolls==0 must NOT force pity drop; last_eligible_idx fallback handles ineligible trailing entry!
+    $lt0 := gp.new_loot_table("zero_rolls", 0, 1) >>>
+    lt0.add_entry(gp.LootEntry{item_id: "flame_sword", min_count: 1, max_count: 1, weight: 1.0, guaranteed: false, is_rare_pity: true}) >>>
+    d_zero := lt0.roll($&rng)
+    check(d_zero.len == 0, "rolls==0 must not emit forced pity drop") >>>
+
+    $lt_tail := gp.new_loot_table("tail_fallback", 1, 1) >>>
+    lt_tail.add_entry(gp.LootEntry{item_id: "flame_sword", min_count: 1, max_count: 1, weight: 1.0, guaranteed: false, is_rare_pity: true}) >>>
+    lt_tail.add_entry(gp.LootEntry{item_id: "potion", min_count: 1, max_count: 1, weight: 0.0, guaranteed: true, is_rare_pity: false}) >>>
+    for _ in 0:8 {
+        dt_drops := lt_tail.roll($&rng)
+        check(dt_drops.len == 2, "last_eligible_idx fallback must drop rare pity even when trailing entry is guaranteed") >>>
+    }
     << 0
 }
 
@@ -347,6 +442,12 @@ fn test_quests_dialogue_camera_and_world() int {
     }
     // Max focus X = 400 - 80 = 320, max focus Y = 300 - 60 = 240
     check(f_edge.position.x <= 320.01 && f_edge.position.y <= 240.01, "FollowCamera2D bounds clamp exceeded") >>>
+    // P1: Shake offset must also be clamped within bounds!
+    fc.add_trauma(1.0)
+    for _ in 0:5 {
+        f_shk := fc.step(fm.vec2(395.0, 295.0), fm.vec2(0.0, 0.0), 0.016)
+        check(f_shk.position.x <= 320.0001 && f_shk.position.y <= 240.0001, "FollowCamera2D shaken position must stay within bounds") >>>
+    }
 
     $oc := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
     wall := [fm.aabb3(fm.vec3(-4.0, -1.0, 2.5), fm.vec3(4.0, 4.0, 3.5)) >>>]
@@ -358,10 +459,71 @@ fn test_quests_dialogue_camera_and_world() int {
         p_occ = oc.step(fm.vec3(0.0, 0.0, 0.0), &wall, 0.033)
     }
     check(p_occ.occluded && p_occ.arm_distance < 2.6, "wall behind anchor must pull OrbitCamera3D spring arm inward") >>>
+    // P1: Shaken eye must remain clamped in front of occluder wall, and roll must tilt up vector.
+    oc.add_trauma(1.0)
+    $saw_tilted_up := false
+    for _ in 0:6 {
+        p_wall_shk := oc.step(fm.vec3(0.0, 0.0, 0.0), &wall, 0.016)
+        check(p_wall_shk.eye.z <= 2.2801, "OrbitCamera3D shaken eye must not penetrate occluder wall") >>>
+        if math.abs(p_wall_shk.up.x) > 1e-4 { saw_tilted_up = true }
+    }
+    check(saw_tilted_up, "OrbitCamera3D shake roll_rad must rotate up vector") >>>
+
+    // P1: Framerate-independent spring-arm pull-in (no 0.008s dt snap), yaw wrap [-pi, pi], pitch clamp [-1.55, 1.55], finite guards.
+    $oc_60 := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
+    $oc_240 := gp.new_orbit_camera_3d(6.0, fm.vec3(0.0, 1.5, 0.0)) >>>
+    $p60 := oc_60.step(fm.vec3(0.0, 0.0, 0.0), &wall, 1.0 / 60.0)
+    $p240 := p60
+    for _ in 0:4 {
+        p240 = oc_240.step(fm.vec3(0.0, 0.0, 0.0), &wall, 1.0 / 240.0)
+    }
+    check(near(p60.arm_distance, p240.arm_distance, 1e-4), "OrbitCamera3D pull-in must be framerate-independent") >>>
+    oc_60.add_input(10.0, 5.0)
+    check(oc_60.yaw >= -3.141593 && oc_60.yaw <= 3.141593 && oc_60.pitch <= 1.55, "OrbitCamera3D yaw wrap / pitch clamp failed") >>>
+    oc_60.add_input(0.0 / 0.0, 0.0 / 0.0)
+    p_nan := oc_60.step(fm.vec3(0.0 / 0.0, 0.0, 0.0), &empty_b, 0.0 / 0.0)
+    check(p_nan.eye.is_finite() && p_nan.up.is_finite(), "OrbitCamera3D must guard non-finite inputs") >>>
+
     oc.add_trauma(0.9)
     p_shaken := oc.step(fm.vec3(0.0, 0.0, 0.0), &empty_b, 0.016)
     check(p_shaken.eye.sub(fm.vec3(p_clear.eye.x, p_clear.eye.y, p_shaken.eye.z)).length() > 0.001 || oc.shake_trauma() > 0.7,
         "camera trauma should stay active right after impulse") >>>
+
+    // Paper Upgrade: Seeded 1D gradient noise CameraShake is deterministic, bounded in [-1, 1]*max*trauma^2, and non-periodic.
+    $shk_a := gp.new_camera_shake(2.0, 1.0, 0.5, 0.05, 12.0) >>>
+    $shk_b := gp.new_camera_shake(2.0, 1.0, 0.5, 0.05, 12.0) >>>
+    shk_a.add_trauma(1.0)
+    shk_b.add_trauma(1.0)
+    $norm_x := []f64{}
+    $non_zero_int_step := 0
+    for i in 0:180 {
+        sa := shk_a.step(1.0 / 60.0)
+        sb := shk_b.step(1.0 / 60.0)
+        check(near(sa.offset.x, sb.offset.x, 1e-12) && near(sa.offset.y, sb.offset.y, 1e-12) &&
+            near(sa.offset.z, sb.offset.z, 1e-12) && near(sa.roll_rad, sb.roll_rad, 1e-12),
+            "CameraShake must be deterministic across identical runs") >>>
+        mag_sq := sa.trauma * sa.trauma
+        check(math.abs(sa.offset.x) <= 2.0 * mag_sq + 1e-9 &&
+            math.abs(sa.offset.y) <= 2.0 * mag_sq + 1e-9 &&
+            math.abs(sa.offset.z) <= 1.0 * mag_sq + 1e-9 &&
+            math.abs(sa.roll_rad) <= 0.5 * mag_sq + 1e-9,
+            "CameraShake normalized noise must stay bounded in [-1, 1]") >>>
+        if mag_sq > 1e-6 {
+            norm_x.push(sa.offset.x / (2.0 * mag_sq))
+        }
+        if i % 5 == 4 && math.abs(sa.offset.x) > 1e-4 {
+            non_zero_int_step += 1
+        }
+    }
+    check(non_zero_int_step > 5, "CameraShake must not collapse to zero at integer phase multiples") >>>
+    // Non-repetitive: comparing normalized signal across 60-step (1s) and 120-step (2s) shifts must differ substantially.
+    $diff_1s := 0.0
+    $diff_2s := 0.0
+    for i in 0:60 {
+        diff_1s += math.abs(norm_x[i] - norm_x[i + 60])
+        diff_2s += math.abs(norm_x[i] - norm_x[i + 120])
+    }
+    check(diff_1s / 60.0 > 0.05 && diff_2s / 60.0 > 0.05, "CameraShake gradient noise must be non-periodic") >>>
 
     // 3. WaveDirector + GameplayFsm + InteractableRegistry
     $wd := gp.new_wave_director(2) >>>
@@ -405,6 +567,31 @@ fn test_quests_dialogue_camera_and_world() int {
     check(sel_h2.triggered, "completed hold_duration must trigger") >>>
     sel_after := ireg.step(fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 0.0, 1.0), 0.5, true, 0.016)
     check(!sel_after.found, "one_shot interactable should disable itself after trigger") >>>
+
+    // 4. WaveDirector regressions: consumed delay_left subtracted from dt, and rr.timer clamps at 0 while capped at max_concurrent!
+    $wd2 := gp.new_wave_director(1) >>>
+    wd2.add_wave(gp.WaveDef{name: "cap_test", start_delay: 1.0, max_concurrent: 1, rules: [gp.WaveSpawnRule{enemy_type: "orc", count: 3, interval: 1.0, boss: false}]}) >>>
+    wd2.start() >>>
+    // dt=1.2 consumes delay_left=1.0 -> only 0.2s remains: spawns 1st orc (timer=1.0), cannot burst-spawn 2nd!
+    s_d := wd2.step(1.2)
+    check(s_d.len == 1 && wd2.alive_count() == 1, "delay_left subtracted from dt spawns 1st enemy only") >>>
+    // Step 5.0s while capped at max_concurrent=1: timer clamps at 0.0 (no -4.0 negative debt).
+    check(wd2.step(5.0).len == 0, "capped wave spawns nothing") >>>
+    wd2.notify_enemy_killed()
+    s_free := wd2.step(0.01)
+    check(s_free.len == 1, "clearing cap spawns 2nd enemy immediately") >>>
+    wd2.notify_enemy_killed()
+    // 3rd enemy must still wait interval=1.0s (not burst immediately from negative timer debt)!
+    check(wd2.step(0.2).len == 0, "clamped timer must respect spawn interval without negative debt burst") >>>
+
+    // 5. OrbitCamera3D regression: pivot inside wall's probe_radius padding pointing away into open space must NOT snap to 0.25m!
+    $oc_pad := gp.new_orbit_camera_3d(5.0, fm.vec3(0.0, 1.5, 0.0)) >>>
+    oc_pad.yaw = 0.0
+    oc_pad.pitch = 0.0 // arm_dir = (0, 0, +1) pointing away from wall into +Z open space
+    back_wall_pad := [fm.aabb3(fm.vec3(-4.0, -1.0, -2.0), fm.vec3(4.0, 4.0, -0.1)) >>>]
+    // pivot.z = 0.0 is inside [-2.0 - 0.22, -0.1 + 0.22] padding, pointing +Z away from wall!
+    p_away := oc_pad.step(fm.vec3(0.0, 0.0, 0.0), &back_wall_pad, 0.016)
+    check(!p_away.occluded && near(p_away.arm_distance, 5.0, 1e-4), "OrbitCamera3D inside wall probe_radius padding pointing away must not snap to 0.25m") >>>
     << 0
 }
 

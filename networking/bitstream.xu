@@ -4,6 +4,7 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 #encoding/binary
 #errors
 #math
+#strings
 
 pub struct BitWriter {
     bytes []u8
@@ -41,8 +42,8 @@ pub fn (w $&BitWriter) write_bits(value int, bit_count int) int {
     $rem := bit_count
     $v := value
     while rem > 0 {
-        byte_idx := w.bit_pos / 8
-        bit_off := w.bit_pos % 8
+        byte_idx := w.bit_pos >> 3
+        bit_off := w.bit_pos & 7
         if byte_idx >= w.bytes.len {
             w.bytes.push(u8(0))
         }
@@ -66,10 +67,48 @@ pub fn (w $&BitWriter) write_bool(v bool) int {
     << w.write_bits(b, 1) >>>
 }
 
-pub fn (w $&BitWriter) write_u8(v int) int { << w.write_bits(v & 255, 8) >>> }
-pub fn (w $&BitWriter) write_u16(v int) int { << w.write_bits(v & 65535, 16) >>> }
+pub fn (w $&BitWriter) write_u8(v int) int {
+    if (w.bit_pos & 7) == 0 {
+        byte_idx := w.bit_pos >> 3
+        b := u8(v & 255)
+        if byte_idx < w.bytes.len {
+            w.bytes[byte_idx] = b
+        } else {
+            w.bytes.push(b)
+        }
+        w.bit_pos += 8
+        << 0
+    }
+    << w.write_bits(v & 255, 8) >>>
+}
+
+pub fn (w $&BitWriter) write_u16(v int) int {
+    if (w.bit_pos & 7) == 0 {
+        byte_idx := w.bit_pos >> 3
+        b0 := u8(v & 255)
+        b1 := u8((v >> 8) & 255)
+        if byte_idx + 1 < w.bytes.len {
+            w.bytes[byte_idx] = b0
+            w.bytes[byte_idx + 1] = b1
+        } else {
+            if byte_idx < w.bytes.len {
+                w.bytes[byte_idx] = b0
+            } else {
+                w.bytes.push(b0)
+            }
+            w.bytes.push(b1)
+        }
+        w.bit_pos += 16
+        << 0
+    }
+    << w.write_bits(v & 65535, 16) >>>
+}
 
 pub fn (w $&BitWriter) write_u32(v int) int {
+    if (w.bit_pos & 7) == 0 {
+        w.write_u16(v) >>>
+        << w.write_u16(v >> 16) >>>
+    }
     w.write_bits(v & 65535, 16) >>>
     << w.write_bits((v >> 16) & 65535, 16) >>>
 }
@@ -89,40 +128,57 @@ pub fn (w $&BitWriter) write_bytes(data &[]u8) int {
         >> errors.new("nexus net: byte payload exceeds u16 limit")
     }
     w.write_u16(data.len) >>>
+    if (w.bit_pos & 7) == 0 {
+        for i in 0:data.len {
+            byte_idx := w.bit_pos >> 3
+            if byte_idx < w.bytes.len {
+                w.bytes[byte_idx] = data[i]
+            } else {
+                w.bytes.push(data[i])
+            }
+            w.bit_pos += 8
+        }
+        << 0
+    }
     for i in 0:data.len {
         w.write_u8(int(data[i])) >>>
     }
     << 0
 }
 
-pub fn (w $&BitWriter) write_quantized_f64(val f64, lo f64, hi f64, bits int) int {
+fn quant_max_code(lo f64, hi f64, bits int) int {
+    // Symmetric zero-centered ranges use an even max code so 0.0 maps cleanly to max_q / 2.
+    if lo < 0.0 && hi > 0.0 && math.abs(lo + hi) <= 1e-12 {
+        << (1 << bits) - 2
+    }
+    << (1 << bits) - 1
+}
+
+fn quantize_code_f64(val f64, lo f64, hi f64, bits int) int {
     if bits < 2 || bits > 24 || !fm.finite(val) || !fm.finite(lo) || !fm.finite(hi) || hi <= lo {
         >> errors.new("nexus net: invalid quantization parameters")
     }
-    max_q := (1 << bits) - 1
+    max_q := quant_max_code(lo, hi, bits)
     $norm := (val - lo) / (hi - lo)
     if norm < 0.0 { norm = 0.0 }
     if norm > 1.0 { norm = 1.0 }
-    q := int(math.round(norm * f64(max_q)))
-    << w.write_bits(q, bits) >>>
+    << int(math.round(norm * f64(max_q)))
 }
 
-pub fn (w $&BitWriter) write_vec3_quantized(v fm.Vec3, lo fm.Vec3, hi fm.Vec3, bits int) int {
-    w.write_quantized_f64(v.x, lo.x, hi.x, bits) >>>
-    w.write_quantized_f64(v.y, lo.y, hi.y, bits) >>>
-    << w.write_quantized_f64(v.z, lo.z, hi.z, bits) >>>
+fn dequantize_code_f64(q_in int, lo f64, hi f64, bits int) f64 {
+    max_q := quant_max_code(lo, hi, bits)
+    $q := q_in
+    if q > max_q { q = max_q }
+    t := f64(q) / f64(max_q)
+    << lo + t * (hi - lo)
 }
 
-pub fn wrap_angle_rad(rad f64) f64 {
-    if !fm.finite(rad) { << 0.0 }
-    tp := two_pi_f()
-    p := pi_f()
-    $a := math.mod(rad + p, tp)
-    if a < 0.0 { a += tp }
-    << a - p
+fn quantize_dequant_f64(val f64, lo f64, hi f64, bits int) f64 {
+    q := quantize_code_f64(val, lo, hi, bits) >>>
+    << dequantize_code_f64(q, lo, hi, bits)
 }
 
-pub fn (w $&BitWriter) write_angle_rad(rad f64, bits int) int {
+fn quantize_code_angle_rad(rad f64, bits int) int {
     if bits < 2 || bits > 24 { >> errors.new("nexus net: angle bit count must be in 2..24") }
     a := wrap_angle_rad(rad)
     max_q := 1 << bits
@@ -136,11 +192,65 @@ pub fn (w $&BitWriter) write_angle_rad(rad f64, bits int) int {
         }
         if q < 0 { q += max_q }
     }
+    << q
+}
+
+fn quantize_dequant_angle_rad(rad f64, bits int) f64 {
+    q := quantize_code_angle_rad(rad, bits) >>>
+    max_q := 1 << bits
+    << wrap_angle_rad((f64(q) / f64(max_q)) * two_pi_f() - pi_f())
+}
+
+pub fn (w $&BitWriter) write_quantized_f64(val f64, lo f64, hi f64, bits int) int {
+    q := quantize_code_f64(val, lo, hi, bits) >>>
     << w.write_bits(q, bits) >>>
+}
+
+fn (w $&BitWriter) write_quantized_f64_dequant(val f64, lo f64, hi f64, bits int) f64 {
+    q := quantize_code_f64(val, lo, hi, bits) >>>
+    w.write_bits(q, bits) >>>
+    << dequantize_code_f64(q, lo, hi, bits)
+}
+
+pub fn (w $&BitWriter) write_vec3_quantized(v fm.Vec3, lo fm.Vec3, hi fm.Vec3, bits int) int {
+    w.write_quantized_f64(v.x, lo.x, hi.x, bits) >>>
+    w.write_quantized_f64(v.y, lo.y, hi.y, bits) >>>
+    << w.write_quantized_f64(v.z, lo.z, hi.z, bits) >>>
+}
+
+fn (w $&BitWriter) write_vec3_quantized_dequant(v fm.Vec3, lo fm.Vec3, hi fm.Vec3, bits int) fm.Vec3 {
+    x := w.write_quantized_f64_dequant(v.x, lo.x, hi.x, bits) >>>
+    y := w.write_quantized_f64_dequant(v.y, lo.y, hi.y, bits) >>>
+    z := w.write_quantized_f64_dequant(v.z, lo.z, hi.z, bits) >>>
+    << fm.vec3(x, y, z)
+}
+
+pub fn wrap_angle_rad(rad f64) f64 {
+    if !fm.finite(rad) { << 0.0 }
+    tp := two_pi_f()
+    p := pi_f()
+    $a := math.mod(rad + p, tp)
+    if a < 0.0 { a += tp }
+    << a - p
+}
+
+pub fn (w $&BitWriter) write_angle_rad(rad f64, bits int) int {
+    q := quantize_code_angle_rad(rad, bits) >>>
+    << w.write_bits(q, bits) >>>
+}
+
+fn (w $&BitWriter) write_angle_rad_dequant(rad f64, bits int) f64 {
+    q := quantize_code_angle_rad(rad, bits) >>>
+    w.write_bits(q, bits) >>>
+    max_q := 1 << bits
+    << wrap_angle_rad((f64(q) / f64(max_q)) * two_pi_f() - pi_f())
 }
 
 pub fn (w &BitWriter) finish() []u8 {
     n := w.byte_len()
+    if n == w.bytes.len {
+        << clone_bytes(&w.bytes)
+    }
     $out := []u8{}
     for i in 0:n {
         if i < w.bytes.len { out.push(w.bytes[i]) } else { out.push(u8(0)) }
@@ -161,8 +271,8 @@ pub fn (r $&BitReader) read_bits(bit_count int) int {
     $shift := 0
     $rem := bit_count
     while rem > 0 {
-        byte_idx := r.bit_pos / 8
-        bit_off := r.bit_pos % 8
+        byte_idx := r.bit_pos >> 3
+        bit_off := r.bit_pos & 7
         avail := 8 - bit_off
         $take := rem
         if take > avail { take = avail }
@@ -181,10 +291,35 @@ pub fn (r $&BitReader) read_bool() bool {
     << b != 0
 }
 
-pub fn (r $&BitReader) read_u8() int { << r.read_bits(8) >>> }
-pub fn (r $&BitReader) read_u16() int { << r.read_bits(16) >>> }
+pub fn (r $&BitReader) read_u8() int {
+    if (r.bit_pos & 7) == 0 {
+        if r.bit_pos + 8 > r.total_bits { >> errors.new("nexus net: bitstream underflow") }
+        v := int(r.bytes[r.bit_pos >> 3])
+        r.bit_pos += 8
+        << v
+    }
+    << r.read_bits(8) >>>
+}
+
+pub fn (r $&BitReader) read_u16() int {
+    if (r.bit_pos & 7) == 0 {
+        if r.bit_pos + 16 > r.total_bits { >> errors.new("nexus net: bitstream underflow") }
+        b := r.bit_pos >> 3
+        v := int(r.bytes[b]) | (int(r.bytes[b + 1]) << 8)
+        r.bit_pos += 16
+        << v
+    }
+    << r.read_bits(16) >>>
+}
 
 pub fn (r $&BitReader) read_u32() int {
+    if (r.bit_pos & 7) == 0 {
+        if r.bit_pos + 32 > r.total_bits { >> errors.new("nexus net: bitstream underflow") }
+        b := r.bit_pos >> 3
+        v := int(r.bytes[b]) | (int(r.bytes[b + 1]) << 8) | (int(r.bytes[b + 2]) << 16) | (int(r.bytes[b + 3]) << 24)
+        r.bit_pos += 32
+        << v
+    }
     lo := r.read_bits(16) >>>
     hi := r.read_bits(16) >>>
     << lo | (hi << 16)
@@ -210,6 +345,18 @@ pub fn (r $&BitReader) read_bytes(max_len int) []u8 {
     if n < 0 || n > max_len {
         >> errors.new("nexus net: byte payload exceeds max_len")
     }
+    if (r.bit_pos & 7) == 0 {
+        if r.bit_pos + n * 8 > r.total_bits {
+            >> errors.new("nexus net: bitstream underflow")
+        }
+        $out := []u8{}
+        b := r.bit_pos >> 3
+        for k in 0:n {
+            out.push(r.bytes[b + k])
+        }
+        r.bit_pos += n * 8
+        << out
+    }
     $out := []u8{}
     for _ in 0:n {
         bval := r.read_u8() >>>
@@ -222,8 +369,9 @@ pub fn (r $&BitReader) read_quantized_f64(lo f64, hi f64, bits int) f64 {
     if bits < 2 || bits > 24 || hi <= lo {
         >> errors.new("nexus net: invalid dequantization parameters")
     }
-    q := r.read_bits(bits) >>>
-    max_q := (1 << bits) - 1
+    $q := r.read_bits(bits) >>>
+    max_q := quant_max_code(lo, hi, bits)
+    if q > max_q { q = max_q }
     t := f64(q) / f64(max_q)
     << lo + t * (hi - lo)
 }
@@ -243,11 +391,11 @@ pub fn (r $&BitReader) read_angle_rad(bits int) f64 {
 }
 
 pub fn bytes_to_wire(data &[]u8) string {
-    $out := ""
+    $bb := strings.new_byte_builder(data.len)
     for i in 0:data.len {
-        out.push_byte(int(data[i]) & 255)
+        bb.write_byte(int(data[i]) & 255)
     }
-    << out
+    << bb.to_string()
 }
 
 pub fn wire_to_bytes(raw &string) []u8 {

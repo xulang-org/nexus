@@ -8,6 +8,8 @@ present #"github.com/xulang-org/nexus/platform/present"
 #errors
 #math
 
+pub const RENDER_TARGET_VRAM_BUDGET = 268435456
+
 pub struct ShaderProgram3D {
     pub format int
     pub entrypoint string
@@ -16,6 +18,18 @@ pub struct ShaderProgram3D {
     pub present_vertex []u8
     pub present_fragment []u8
 }
+struct RtBudgetTracker {
+    bytes int
+    count int
+}
+struct SamplerCacheEntry3D {
+    key int
+    sampler gpu.Sampler
+}
+struct SamplerCache3D {
+    entries []SamplerCacheEntry3D
+}
+
 // Scene and material policies stay in Xu. All owning GPU objects and window
 // lifecycle are standard resources; weak draw references never own allocations.
 pub struct Device3D {
@@ -25,6 +39,9 @@ pub struct Device3D {
     white_samplers []gpu.Sampler
     pipelines []gpu.GraphicsPipeline
     linear_samplers []gpu.Sampler
+    present_vb []gpu.Buffer
+    rt_budget chan RtBudgetTracker
+    sampler_cache chan SamplerCache3D
     render_scale int
     max_render_pixels int
     encoders []gpu.CommandEncoder
@@ -36,6 +53,10 @@ pub struct Device3D {
     lit_draws int
     light_candidates int
     selected_lights int
+    last_pipe_idx int
+    frame_graph_active bool
+    graph_pass_count int
+    gpu_submits int
     device_id int
     active bool
     sealed bool
@@ -50,6 +71,107 @@ pub struct Device3D {
     vp_w int
     vp_h int
 }
+
+fn rt_budget_read(ch chan RtBudgetTracker) RtBudgetTracker {
+    cur := <- ch
+    ch <- cur
+    << cur
+}
+
+fn rt_budget_add(ch chan RtBudgetTracker, delta_bytes int, delta_count int) {
+    cur := <- ch
+    $nb := cur.bytes + delta_bytes
+    $nc := cur.count + delta_count
+    if nb < 0 { nb = 0 }
+    if nc < 0 { nc = 0 }
+    ch <- RtBudgetTracker{bytes: nb, count: nc}
+}
+
+fn device_rt_texture_bytes(device &Device3D) int {
+    cur := rt_budget_read(device.rt_budget)
+    << cur.bytes
+}
+
+fn device_rt_texture_count(device &Device3D) int {
+    cur := rt_budget_read(device.rt_budget)
+    << cur.count
+}
+
+fn check_rt_vram_budget(device &Device3D, delta_textures int, delta_bytes int, err_msg string) int {
+    dev := device.gpu_device() >>>
+    stats := dev.stats() >>>
+    rt_bytes := device_rt_texture_bytes(device)
+    if stats.texture_count + delta_textures > 513 + device.targets.len || rt_bytes + delta_bytes > RENDER_TARGET_VRAM_BUDGET {
+        >> errors.new(err_msg)
+    }
+    << 0
+}
+
+fn sampler_cache_key(sampling TextureSampling3D, levels int) int {
+    $k := 0
+    if sampling.min_linear { k = k | 1 }
+    if sampling.mag_linear { k = k | 2 }
+    if sampling.repeat_u { k = k | 4 }
+    if sampling.repeat_v { k = k | 8 }
+    k = k | ((sampling.mip_filter & 3) << 4)
+    $lod_levels := 1
+    if levels > 1 { lod_levels = levels }
+    k = k | (lod_levels << 6)
+    << k
+}
+
+fn device_cached_sampler(device &Device3D, sampling TextureSampling3D, levels int) gpu.SamplerRef {
+    key := sampler_cache_key(sampling, levels)
+    $cache := <- device.sampler_cache
+    for i in 0:cache.entries.len {
+        if cache.entries[i].key == key {
+            ref := cache.entries[i].sampler.reference()
+            device.sampler_cache <- cache
+            << ref
+        }
+    }
+    dev := device.gpu_device() >>> (err) {
+        device.sampler_cache <- cache
+        >> err
+    }
+    $desc := gpu.sampler_defaults()
+    desc.min_filter = gpu.NEAREST
+    desc.mag_filter = gpu.NEAREST
+    desc.mip_filter = gpu.NEAREST
+    // A zero LOD clamp makes Metal choose mag_filter during minification.
+    // The texture's allocated mip range already bounds one-level images.
+    if levels > 1 { desc.max_lod = f64(levels - 1) }
+    if sampling.min_linear { desc.min_filter = gpu.LINEAR }
+    if sampling.mag_linear { desc.mag_filter = gpu.LINEAR }
+    if sampling.mip_filter == MIP_LINEAR { desc.mip_filter = gpu.LINEAR }
+    if sampling.repeat_u { desc.address_u = gpu.REPEAT }
+    if sampling.repeat_v { desc.address_v = gpu.REPEAT }
+    sampler := dev.sampler(desc) >>> (err) {
+        device.sampler_cache <- cache
+        >> err
+    }
+    ref := sampler.reference()
+    cache.entries.push(SamplerCacheEntry3D{key: key, sampler: sampler})
+    device.sampler_cache <- cache
+    << ref
+}
+
+pub fn (device &Device3D) cached_sampler_count() int {
+    device.alive() >>>
+    cache := <- device.sampler_cache
+    count := cache.entries.len
+    device.sampler_cache <- cache
+    << count
+}
+
+fn sum_texture_bytes(texs &[]gpu.Texture) int {
+    $total := 0
+    for i in 0:texs.len {
+        total += texs[i].size_bytes()
+    }
+    << total
+}
+
 fn target_size(width int, height int) int {
     if width<1 || height<1 || width>4096 || height>4096 || width*height>4194304 {
         >> errors.new("nexus 3D: output exceeds 4096 per side / 4M pixels")
@@ -138,13 +260,17 @@ fn open_3d_with_policy(options window.Options, backend int, program &ShaderProgr
 
 fn init_3d_session(session present.Session, program &ShaderProgram3D, width int, height int) Device3D {
     $sess := session
+    rt_ch := chan RtBudgetTracker{cap: 1}
+    rt_ch <- RtBudgetTracker{bytes: 0, count: 0}
+    sc_ch := chan SamplerCache3D{cap: 1}
+    sc_ch <- SamplerCache3D{entries: []SamplerCacheEntry3D{}}
     if !sess.is_gpu() {
         target_size(width,height) >>>
         dev_id := gpu.soft_owner_new() >>>
         $out := Device3D{session: sess,targets: []gpu.Texture{},whites: []gpu.Texture{},white_samplers: []gpu.Sampler{},
-            pipelines: []gpu.GraphicsPipeline{},linear_samplers: []gpu.Sampler{},render_scale: 1,max_render_pixels: 4194304,
+            pipelines: []gpu.GraphicsPipeline{},linear_samplers: []gpu.Sampler{},present_vb: []gpu.Buffer{},rt_budget: rt_ch,sampler_cache: sc_ch,render_scale: 1,max_render_pixels: 4194304,
             encoders: []gpu.CommandEncoder{},passes: []gpu.RenderPass{},target_width: width,target_height: height,
-            surface_format: 0,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,device_id: dev_id,
+            surface_format: 0,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: dev_id,
             active: false,sealed: false,closed: false,cached: false,soft_pixels: []u8{},soft_depth: []f64{},pixels: []u8{},
             viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
         soft_resize_and_clear($&out,255) >>>
@@ -190,12 +316,16 @@ fn init_3d_session(session present.Session, program &ShaderProgram3D, width int,
     if format == 0 { format = layout.RGBA8_UNORM }
     $copying := presentation_pipeline(dev,program,format) >>>
     $resolving := presentation_pipeline(dev,program,layout.RGBA8_UNORM) >>>
+    pvb_bytes := presentation_vertices() >>>
+    $pvb := dev.buffer(pvb_bytes.len, gpu.BUFFER_VERTEX) >>>
+    $pvb_up := dev.upload(&pvb, 0, &pvb_bytes) >>>
+    pvb_up.close() >>>
     sw := size[0]
     sh := size[1]
     << Device3D{session: sess,targets: targets,whites: [white],white_samplers: [white_sampler],
-        pipelines: [pipeline,ccw,cw,copying,resolving,blend_none,blend_ccw,blend_cw],linear_samplers: [linear_sampler],render_scale: 1,max_render_pixels: 4194304,
+        pipelines: [pipeline,ccw,cw,copying,resolving,blend_none,blend_ccw,blend_cw],linear_samplers: [linear_sampler],present_vb: [pvb],rt_budget: rt_ch,sampler_cache: sc_ch,render_scale: 1,max_render_pixels: 4194304,
         encoders: []gpu.CommandEncoder{},passes: []gpu.RenderPass{},target_width: sw,target_height: sh,
-        surface_format: format,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,device_id: 0,
+        surface_format: format,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: 0,
         active: false,sealed: false,closed: false,cached: false,soft_pixels: []u8{},soft_depth: []f64{},pixels: []u8{},
         viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
 }
@@ -333,7 +463,7 @@ fn sync_software_3d_frame(device $&Device3D, background int) int {
     device.target_height = sh
     << soft_resize_and_clear(device, background) >>>
 }
-pub fn (device $&Device3D) begin(background int) int {
+fn (device $&Device3D) begin_postprocess_or_frame(background int, open_pass bool) int {
     device.alive() >>>
     if device.active { >> errors.new("nexus 3D: frame already active") }
     clear := rgba_color(background) >>>
@@ -356,11 +486,16 @@ pub fn (device $&Device3D) begin(background int) int {
         }
         dev := device.gpu_device() >>>
         $encoder := dev.command_encoder() >>>
-        attachment := gpu.ColorAttachment{view: device.targets[0].view(0) >>>,load: gpu.CLEAR,store: gpu.STORE,clear: clear}
-        depth := gpu.depth_attachment(&device.targets[1],gpu.CLEAR,gpu.STORE,0.0)
-        pass := encoder.begin_render(attachment,depth) >>>
         device.encoders = [encoder]
-        device.passes = [pass]
+        if open_pass {
+            attachment := gpu.ColorAttachment{view: device.targets[0].view(0) >>>,load: gpu.CLEAR,store: gpu.STORE,clear: clear}
+            depth := gpu.depth_attachment(&device.targets[1],gpu.CLEAR,gpu.STORE,0.0)
+            enc := $&device.encoders[0]
+            pass := enc.begin_render(attachment,depth) >>>
+            device.passes = [pass]
+        } else {
+            device.passes = []gpu.RenderPass{}
+        }
     } else {
         sync_software_3d_frame(device, background) >>>
     }
@@ -372,8 +507,18 @@ pub fn (device $&Device3D) begin(background int) int {
     device.lit_draws = 0
     device.light_candidates = 0
     device.selected_lights = 0
+    device.last_pipe_idx = -1
+    device.frame_graph_active = false
+    device.graph_pass_count = 0
+    device.gpu_submits = 0
     device.viewport_active = false
     << 0
+}
+pub fn (device $&Device3D) begin(background int) int {
+    << device.begin_postprocess_or_frame(background, true) >>>
+}
+pub fn (device $&Device3D) begin_postprocess(background int) int {
+    << device.begin_postprocess_or_frame(background, false) >>>
 }
 pub fn (device $&Device3D) set_viewport(x int, y int, width int, height int) int {
     device.recording() >>>
@@ -412,6 +557,7 @@ fn (device $&Device3D) pause_render_pass() int {
             >> err }
         device.passes = []gpu.RenderPass{}
     }
+    device.last_pipe_idx = -1
     << 0
 }
 fn (device $&Device3D) resume_render_pass() int {
@@ -424,6 +570,25 @@ fn (device $&Device3D) resume_render_pass() int {
     pass := encoder.begin_render(attachment,depth) >>>(err){ device.abandon_frame()
         >> err }
     device.passes = [pass]
+    device.last_pipe_idx = -1
+    if device.viewport_active {
+        rp := &device.passes[0]
+        rp.viewport(device.vp_x, device.vp_y, device.vp_w, device.vp_h) >>>
+        rp.scissor(device.vp_x, device.vp_y, device.vp_w, device.vp_h) >>>
+    }
+    << 0
+}
+fn (device $&Device3D) begin_discard_render_pass() int {
+    device.recording() >>>
+    if !device.is_gpu() || device.sealed { << 0 }
+    if device.passes.len > 0 { << 0 }
+    encoder := $&device.encoders[0]
+    attachment := gpu.ColorAttachment{view: device.targets[0].view(0) >>>,load: gpu.DISCARD,store: gpu.STORE,clear: gpu.Color{r: 0.0,g: 0.0,b: 0.0,a: 1.0}}
+    depth := gpu.depth_attachment(&device.targets[1],gpu.CLEAR,gpu.STORE,0.0)
+    pass := encoder.begin_render(attachment,depth) >>>(err){ device.abandon_frame()
+        >> err }
+    device.passes = [pass]
+    device.last_pipe_idx = -1
     if device.viewport_active {
         rp := &device.passes[0]
         rp.viewport(device.vp_x, device.vp_y, device.vp_w, device.vp_h) >>>
@@ -447,6 +612,8 @@ fn (device $&Device3D) seal() int {
     $fence := encoder.submit() >>>(err){ device.abandon_frame()
         >> err }
     fence.close() >>>
+    device.gpu_submits += 1
+    device.frame_graph_active = false
     device.sealed = true
     << 0
 }
@@ -456,6 +623,8 @@ fn (device $&Device3D) abandon_frame() {
     close_encoder($&device.encoders)
     device.passes = []gpu.RenderPass{}
     device.encoders = []gpu.CommandEncoder{}
+    device.last_pipe_idx = -1
+    device.frame_graph_active = false
     device.active = false
     device.sealed = false
     device.cached = false
@@ -467,21 +636,69 @@ fn close_encoder(encoders $&[]gpu.CommandEncoder) string {
     << "" }
 fn close_session_3d(sess $&present.Session) string { sess.close() >>>(err){ << err.msg() }
     << "" }
+fn close_present_vb(bufs $&[]gpu.Buffer) {
+    for i in 0:bufs.len {
+        b := $&bufs[i]
+        b.close() >>> (err) {
+            _ := err
+            ->
+        }
+    }
+}
+fn close_samplers(samplers $&[]gpu.Sampler) {
+    for i in 0:samplers.len {
+        s := $&samplers[i]
+        s.close() >>> (err) {
+            _ := err
+            ->
+        }
+    }
+}
+fn close_pipelines(pipes $&[]gpu.GraphicsPipeline) {
+    for i in 0:pipes.len {
+        p := $&pipes[i]
+        p.close() >>> (err) {
+            _ := err
+            ->
+        }
+    }
+}
+fn close_sampler_cache_entries(entries $&[]SamplerCacheEntry3D) {
+    for i in 0:entries.len {
+        s := $&entries[i].sampler
+        s.close() >>> (err) {
+            _ := err
+            ->
+        }
+    }
+}
 pub fn (device $&Device3D) close() int {
     if device.closed { << 0 }
     device.closed = true
     device.active = false
+    device.frame_graph_active = false
+    device.last_pipe_idx = -1
     device.pixels = []u8{}
     device.soft_pixels = []u8{}
     device.soft_depth = []f64{}
     first := close_encoder($&device.encoders)
     device.passes = []gpu.RenderPass{}
     device.encoders = []gpu.CommandEncoder{}
+    close_textures($&device.targets)
     device.targets = []gpu.Texture{}
+    close_textures($&device.whites)
     device.whites = []gpu.Texture{}
+    close_samplers($&device.white_samplers)
     device.white_samplers = []gpu.Sampler{}
+    close_pipelines($&device.pipelines)
     device.pipelines = []gpu.GraphicsPipeline{}
+    close_samplers($&device.linear_samplers)
     device.linear_samplers = []gpu.Sampler{}
+    $sc := <- device.sampler_cache
+    close_sampler_cache_entries($&sc.entries)
+    device.sampler_cache <- SamplerCache3D{entries: []SamplerCacheEntry3D{}}
+    close_present_vb($&device.present_vb)
+    device.present_vb = []gpu.Buffer{}
     second := close_session_3d($&device.session)
     third := close_soft_owner(device.device_id)
     if first.len>0 { >> errors.new(first) }

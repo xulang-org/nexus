@@ -67,7 +67,7 @@ pub fn default_ddgi_config_3d(origin fm.Vec3, spacing fm.Vec3, nx int, ny int, n
         rays_per_probe: 64,
         hysteresis: 0.85,
         max_ray_distance: 32.0,
-        max_probe_distance: 6.0,
+        max_probe_distance: math.max(6.0, spacing.length() * 1.5),
         bounce_scale: 0.75,
         direct_scale: 1.0,
         emissive_scale: 1.0,
@@ -201,6 +201,7 @@ pub fn (scene $&DdgiScene3D) add_mesh(mesh &meshes.MeshData3D, world fm.Mat4, ma
     mesh.validate() >>>
     mat.validate() >>>
     if !world.is_affine() { >> errors.new("nexus DDGI: world matrix must be affine") }
+    det_sign := world.determinant_sign() >>>
 
     tri_num := mesh.indices.len / 3
     if scene.tris.len + tri_num > MAX_DDGI_TRIANGLES {
@@ -234,7 +235,8 @@ pub fn (scene $&DdgiScene3D) add_mesh(mesh &meshes.MeshData3D, world fm.Mat4, ma
         p2 := wverts[ic]
         e1 := p1.sub(p0)
         e2 := p2.sub(p0)
-        cross_n := e1.cross(e2)
+        $cross_n := e1.cross(e2)
+        if det_sign < 0 { cross_n = cross_n.scaled(-1.0) }
         if cross_n.dot(cross_n) <= 1e-14 { -> }
         n := ddgi_safe_norm(cross_n, fm.vec3(0.0, 1.0, 0.0))
         bmin := ddgi_min3(p0, ddgi_min3(p1, p2))
@@ -260,6 +262,12 @@ fn axis_coord(v fm.Vec3, axis int) f64 {
     if axis == 0 { << v.x }
     if axis == 1 { << v.y }
     << v.z
+}
+
+fn aabb_half_area(bmin fm.Vec3, bmax fm.Vec3) f64 {
+    d := bmax.sub(bmin)
+    if d.x < 0.0 || d.y < 0.0 || d.z < 0.0 { << 0.0 }
+    << d.x * d.y + d.y * d.z + d.z * d.x
 }
 
 struct PackedDdgiBvh {
@@ -317,6 +325,23 @@ fn build_packed_bvh(scene &DdgiScene3D) PackedDdgiBvh {
     $w_count := [n_tris]
     $cursor := 0
 
+    // Wald (2007) 12-bin SAH scratch buffers reused across all BVH nodes.
+    sah_bins := 12
+    $bin_count := []int{}
+    $bin_bmin := []fm.Vec3{}
+    $bin_bmax := []fm.Vec3{}
+    for _ in 0:sah_bins {
+        bin_count.push(0)
+        bin_bmin.push(fm.vec3(0.0, 0.0, 0.0))
+        bin_bmax.push(fm.vec3(0.0, 0.0, 0.0))
+    }
+    $left_count := []int{}
+    $left_area := []f64{}
+    for _ in 0:(sah_bins - 1) {
+        left_count.push(0)
+        left_area.push(0.0)
+    }
+
     while cursor < w_node.len {
         ni := w_node[cursor]
         start := w_start[cursor]
@@ -365,18 +390,118 @@ fn build_packed_bvh(scene &DdgiScene3D) PackedDdgiBvh {
             ->
         }
 
-        mid_val := 0.5 * (axis_coord(cmin, axis) + axis_coord(cmax, axis))
+        parent_area := aabb_half_area(bmin, bmax)
+        $best_cost := 1e30
+        $best_axis := -1
+        $best_bin := -1
+        $best_c0 := 0.0
+        $best_scale := 0.0
+
+        if parent_area > 1e-12 {
+            for ax in 0:3 {
+                c0 := axis_coord(cmin, ax)
+                c1 := axis_coord(cmax, ax)
+                span := c1 - c0
+                if span <= 1e-5 { -> }
+                for b in 0:sah_bins {
+                    bin_count[b] = 0
+                    bin_bmin[b] = fm.vec3(1e30, 1e30, 1e30)
+                    bin_bmax[b] = fm.vec3(-1e30, -1e30, -1e30)
+                }
+                scale := f64(sah_bins) / span
+                for k in 0:cnt {
+                    tid := order[start + k]
+                    tref := &scene.tris[tid]
+                    $b := int((axis_coord(tref.centroid, ax) - c0) * scale)
+                    if b < 0 { b = 0 }
+                    if b >= sah_bins { b = sah_bins - 1 }
+                    bin_count[b] += 1
+                    bin_bmin[b] = ddgi_min3(bin_bmin[b], tref.bmin)
+                    bin_bmax[b] = ddgi_max3(bin_bmax[b], tref.bmax)
+                }
+                $l_cnt := 0
+                $l_min := fm.vec3(1e30, 1e30, 1e30)
+                $l_max := fm.vec3(-1e30, -1e30, -1e30)
+                for b in 0:(sah_bins - 1) {
+                    l_cnt += bin_count[b]
+                    if bin_count[b] > 0 {
+                        l_min = ddgi_min3(l_min, bin_bmin[b])
+                        l_max = ddgi_max3(l_max, bin_bmax[b])
+                    }
+                    left_count[b] = l_cnt
+                    if l_cnt > 0 {
+                        left_area[b] = aabb_half_area(l_min, l_max)
+                    } else {
+                        left_area[b] = 0.0
+                    }
+                }
+                $r_cnt := 0
+                $r_min := fm.vec3(1e30, 1e30, 1e30)
+                $r_max := fm.vec3(-1e30, -1e30, -1e30)
+                for step in 0:(sah_bins - 1) {
+                    b := (sah_bins - 2) - step
+                    rb := b + 1
+                    r_cnt += bin_count[rb]
+                    if bin_count[rb] > 0 {
+                        r_min = ddgi_min3(r_min, bin_bmin[rb])
+                        r_max = ddgi_max3(r_max, bin_bmax[rb])
+                    }
+                    lc := left_count[b]
+                    if lc > 0 && r_cnt > 0 {
+                        r_area := aabb_half_area(r_min, r_max)
+                        cost := 0.125 + (f64(lc) * left_area[b] + f64(r_cnt) * r_area) / parent_area
+                        if cost < best_cost {
+                            best_cost = cost
+                            best_axis = ax
+                            best_bin = b
+                            best_c0 = c0
+                            best_scale = scale
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_axis >= 0 && cnt <= 8 && best_cost >= f64(cnt) {
+            nodes[ni] = DdgiNodeCpu{
+                bmin: pbmin,
+                bmax: pbmax,
+                left_or_first: start,
+                right_or_count: cnt,
+                is_leaf: true
+            }
+            ->
+        }
+
         $i := start
         $j := start + cnt - 1
-        while i <= j {
-            ti := order[i]
-            if axis_coord(scene.tris[ti].centroid, axis) < mid_val {
-                i += 1
-            } else {
-                tj := order[j]
-                order[i] = tj
-                order[j] = ti
-                j -= 1
+        if best_axis >= 0 {
+            while i <= j {
+                ti := order[i]
+                $b := int((axis_coord(scene.tris[ti].centroid, best_axis) - best_c0) * best_scale)
+                if b < 0 { b = 0 }
+                if b >= sah_bins { b = sah_bins - 1 }
+                if b <= best_bin {
+                    i += 1
+                } else {
+                    tj := order[j]
+                    order[i] = tj
+                    order[j] = ti
+                    j -= 1
+                }
+            }
+        } else {
+            mid_val := 0.5 * (axis_coord(cmin, axis) + axis_coord(cmax, axis))
+            while i <= j {
+                ti := order[i]
+                if axis_coord(scene.tris[ti].centroid, axis) < mid_val {
+                    i += 1
+                } else {
+                    tj := order[j]
+                    order[i] = tj
+                    order[j] = ti
+                    j -= 1
+                }
             }
         }
         $split := i
@@ -772,13 +897,14 @@ fn build_trace_uniform_bytes(vol &DdgiVolume3D, light_count int, rot &[]fm.Vec3)
 fn build_update_uniform_bytes(vol &DdgiVolume3D, rot &[]fm.Vec3) []u8 {
     cfg := &vol.config
     pcount := cfg.nx * cfg.ny * cfg.nz
+    eff_max_probe_dist := math.max(cfg.max_probe_distance, cfg.spacing.length() * 1.5)
     $is_first := 0.0
     if vol.frame_index == 0 { is_first = 1.0 }
     r0 := rot[0]
     r1 := rot[1]
     r2 := rot[2]
     $w := []int{}
-    for v in [f64(pcount), f64(cfg.rays_per_probe), cfg.hysteresis, cfg.max_probe_distance,
+    for v in [f64(pcount), f64(cfg.rays_per_probe), cfg.hysteresis, eff_max_probe_dist,
         cfg.depth_sharpness, cfg.backface_threshold, f64(DDGI_VIS_RES), is_first,
         r0.x, r0.y, r0.z, 0.0,
         r1.x, r1.y, r1.z, 0.0,
@@ -817,9 +943,7 @@ fn build_apply_ddgi_uniform_bytes(
     << word_bytes(&w) >>>
 }
 
-pub fn (vol $&DdgiVolume3D) update(device &Device3D, clustered &ClusteredRenderer3D) int {
-    device.alive() >>>
-    if device.active { >> errors.new("nexus DDGI: update outside a frame") }
+fn (vol $&DdgiVolume3D) record_update_passes(device &Device3D, enc $&gpu.CommandEncoder, clustered &ClusteredRenderer3D) int {
     if vol.closed || !vol.owner.matches(device) {
         >> errors.new("nexus DDGI: closed or foreign DdgiVolume3D")
     }
@@ -838,8 +962,6 @@ pub fn (vol $&DdgiVolume3D) update(device &Device3D, clustered &ClusteredRendere
     prev_vis := 2 + prev_sh
     next_vis := 2 + next_sh
 
-    dev := device.gpu_device() >>>
-    $enc := dev.command_encoder() >>>
     tw_empty := []gpu.StorageTextureWrite{}
 
     bw_trace := [gpu.write_buffer(&vol.buffers[4], false)]
@@ -861,20 +983,38 @@ pub fn (vol $&DdgiVolume3D) update(device &Device3D, clustered &ClusteredRendere
     pu.read_buffer(1, &vol.buffers[prev_sh]) >>>
     pu.read_buffer(2, &vol.buffers[prev_vis]) >>>
     pu.uniform(0, &update_u) >>>
-    pu.dispatch((pcount + 63) / 64, 1, 1) >>>
+    pu.dispatch(pcount, 1, 1) >>>
     pu.end() >>>
-
-    $fence := enc.submit() >>>
-    fence.wait() >>>
-    fence.close() >>>
 
     vol.active_slot = next_sh
     vol.frame_index += 1
     << vol.frame_index
 }
 
-pub fn (vol &DdgiVolume3D) apply_into_hdr(
+pub fn (vol $&DdgiVolume3D) update(device &Device3D, clustered &ClusteredRenderer3D) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus DDGI: update outside a frame") }
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    next_idx := vol.record_update_passes(device, $&enc, clustered) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    << next_idx
+}
+
+pub fn (vol $&DdgiVolume3D) update_graph(device $&Device3D, clustered &ClusteredRenderer3D) int {
+    enc := acquire_graph_encoder(device) >>>
+    next_idx := vol.record_update_passes(device, enc, clustered) >>>
+    device.graph_pass_count += 2
+    << next_idx
+}
+
+fn (vol &DdgiVolume3D) record_apply_pass(
     device &Device3D,
+    enc $&gpu.CommandEncoder,
     hdr $&HdrTarget3D,
     eye fm.Vec3,
     view fm.Mat4,
@@ -883,8 +1023,6 @@ pub fn (vol &DdgiVolume3D) apply_into_hdr(
     albedo_tint fm.Vec3,
     use_chebyshev bool
 ) int {
-    device.alive() >>>
-    if device.active { >> errors.new("nexus DDGI: end Device3D frame before apply_into_hdr") }
     if vol.closed || !vol.owner.matches(device) {
         >> errors.new("nexus DDGI: closed or foreign DdgiVolume3D")
     }
@@ -904,8 +1042,6 @@ pub fn (vol &DdgiVolume3D) apply_into_hdr(
     sh_idx := vol.active_slot
     vis_idx := 2 + vol.active_slot
 
-    dev := device.gpu_device() >>>
-    $enc := dev.command_encoder() >>>
     c0 := gpu.ColorAttachment{
         view: hdr.textures[0].view(0) >>>,
         load: gpu.LOAD,
@@ -921,11 +1057,46 @@ pub fn (vol &DdgiVolume3D) apply_into_hdr(
     rpass.storage_buffer(gpu.FRAGMENT, 1, &vol.buffers[vis_idx]) >>>
     rpass.draw(3, 0, 1, 0) >>>
     rpass.end() >>>
-
-    $fence := enc.submit() >>>
-    fence.wait() >>>
-    fence.close() >>>
     hdr.ready = true
+    << 0
+}
+
+pub fn (vol &DdgiVolume3D) apply_into_hdr(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    gi_strength f64,
+    albedo_tint fm.Vec3,
+    use_chebyshev bool
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus DDGI: end Device3D frame before apply_into_hdr") }
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    vol.record_apply_pass(device, $&enc, hdr, eye, view, proj, gi_strength, albedo_tint, use_chebyshev) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    << 0
+}
+
+pub fn (vol &DdgiVolume3D) apply_into_hdr_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    gi_strength f64,
+    albedo_tint fm.Vec3,
+    use_chebyshev bool
+) int {
+    enc := acquire_graph_encoder(device) >>>
+    vol.record_apply_pass(device, enc, hdr, eye, view, proj, gi_strength, albedo_tint, use_chebyshev) >>>
+    device.graph_pass_count += 1
     << 0
 }
 

@@ -30,7 +30,7 @@ Texture2D<float4> normal_texture : register(t3,space2);
 SamplerState normal_sampler : register(s3,space2);
 Texture2D<float4> occlusion_texture : register(t4,space2);
 SamplerState occlusion_sampler : register(s4,space2);
-float4 main(float4 color : TEXCOORD0,float3 world : TEXCOORD1,float3 normal : TEXCOORD2,float2 uv : TEXCOORD3,float3 tangent : TEXCOORD4,float3 bitangent : TEXCOORD5,bool front : SV_IsFrontFace) : SV_Target0 {
+float4 main(float4 position : SV_Position,float4 color : TEXCOORD0,float3 world : TEXCOORD1,float3 normal : TEXCOORD2,float2 uv : TEXCOORD3,float3 tangent : TEXCOORD4,float3 bitangent : TEXCOORD5,bool front : SV_IsFrontFace) : SV_Target0 {
     if (p.surface.z < 0.5) return color;
     int mask = int(p.maps_normal.x);
     float2 sample_uv = p.uv_rect.xy + uv * p.uv_rect.zw;
@@ -42,12 +42,14 @@ float4 main(float4 color : TEXCOORD0,float3 world : TEXCOORD1,float3 normal : TE
         alpha *= base_texel.a;
     }
     float out_alpha = 1.0;
+    bool cutout_discard = false;
     if (p.surface.w < -0.5) {
         out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
-    } else if (p.surface.w > 0.0) {
-        clip(alpha - p.surface.w);
+    } else if (p.surface.w > 0.0 && alpha < p.surface.w) {
+        cutout_discard = true;
     }
     if (p.surface.z > 1.5) {
+        if (cutout_discard) discard;
         float3 clamped = saturate(base);
         return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
     }
@@ -74,11 +76,12 @@ float4 main(float4 color : TEXCOORD0,float3 world : TEXCOORD1,float3 normal : TE
         int offset = i * 4;
         float visibility = 1.0;
         if (s.shadow_filter.w > 0.5 && i == int(s.shadow_filter.z)) {
-            if (s.shadow_filter.w > 3.5) visibility = cascade_shadow_visibility(world,normal,XU_MUL(s.mvp[0],XU_VEC4(world,1.0)),XU_MUL(s.mvp[1],XU_VEC4(world,1.0)),XU_MUL(s.mvp[2],XU_VEC4(world,1.0)),XU_MUL(s.mvp[3],XU_VEC4(world,1.0)),s.camera_depth,s.ranges[0],s.ranges[1],s.ranges[2],s.ranges[3],s.limits,s.direction_bias,s.shadow_filter,s.depth,s.gradient_scales,shadow_texture,shadow_sampler);
-            else visibility = shadow_visibility(world,normal,s.mvp[0],s.direction_bias,s.shadow_filter,s.depth,s.gradient_scales.x,shadow_texture,shadow_sampler);
+            if (s.shadow_filter.w > 3.5) visibility = cascade_shadow_visibility(world,normal,XU_MUL(s.mvp[0],XU_VEC4(world,1.0)),XU_MUL(s.mvp[1],XU_VEC4(world,1.0)),XU_MUL(s.mvp[2],XU_VEC4(world,1.0)),XU_MUL(s.mvp[3],XU_VEC4(world,1.0)),s.camera_depth,s.ranges[0],s.ranges[1],s.ranges[2],s.ranges[3],s.limits,s.direction_bias,s.shadow_filter,s.depth,s.gradient_scales,position.xy,shadow_texture,shadow_sampler);
+            else visibility = shadow_visibility(world,normal,s.mvp[0],s.direction_bias,s.shadow_filter,s.depth,s.gradient_scales.x,position.xy,shadow_texture,shadow_sampler);
         }
         linear_color += source_direct(base, metallic, roughness, shading_normal, world, l.eye_exposure.xyz,
             l.sources[offset], l.sources[offset+1], l.sources[offset+2], l.sources[offset+3]) * visibility;
     }
+    if (cutout_discard) discard;
     return float4(finish_lighting(linear_color,l.eye_exposure.w),out_alpha);
 }

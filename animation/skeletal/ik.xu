@@ -13,23 +13,38 @@ fn safe_dir_or(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
     << v.normalized() >>> (err) { << fallback }
 }
 
-fn eval_worlds(asset &gltf.GlbGeometry, pose &[]gltf.NodeTrs) []fm.Mat4 {
-    locals := asset.local_matrices_from_trs(pose) >>>
-    << asset.world_pose(&locals) >>>
+fn eval_node_world(asset &gltf.GlbGeometry, pose &[]gltf.NodeTrs, node int) fm.Mat4 {
+    $chain := []int{}
+    $cur := node
+    $hops := 0
+    while cur >= 0 {
+        chain.push(cur)
+        cur = asset.node_parent(cur) >>>
+        hops += 1
+        if hops > 64 { >> errors.new("nexus ik: node hierarchy exceeds max depth") }
+    }
+    $acc := fm.identity_3d()
+    $k := chain.len - 1
+    while k >= 0 {
+        nid := chain[k]
+        lm := asset.local_matrix_from_trs_node(nid, &pose[nid]) >>>
+        acc = acc.multiply(lm)
+        k -= 1
+    }
+    << acc
 }
 
-fn apply_world_delta_rotation(
-    asset &gltf.GlbGeometry,
-    worlds &[]fm.Mat4,
+fn apply_world_delta_with_parent_world(
+    parent_world fm.Mat4,
+    has_parent bool,
     pose $&[]gltf.NodeTrs,
     node int,
     dq_world fm.Vec4,
     weight f64
 ) int {
-    parent := asset.node_parent(node) >>>
     $q_parent := quat_identity()
-    if parent >= 0 {
-        q_parent = mat4_rotation_quat(worlds[parent])
+    if has_parent {
+        q_parent = mat4_rotation_quat(parent_world)
     }
     dq_local := quat_mul(quat_mul(quat_conj(q_parent), dq_world), q_parent)
     $q_target := quat_norm(quat_mul(dq_local, pose[node].rotation)) >>>
@@ -81,10 +96,19 @@ pub fn solve_two_bone_ik_soft(
     orig_root := pose[root_node].rotation
     orig_mid := pose[mid_node].rotation
 
-    w0 := eval_worlds(asset, pose) >>>
-    p_root := world_pos(&w0, root_node)
-    p_mid := world_pos(&w0, mid_node)
-    p_end := world_pos(&w0, end_node)
+    root_parent := asset.node_parent(root_node) >>>
+    has_root_parent := root_parent >= 0
+    $w_rp := fm.identity_3d()
+    if has_root_parent {
+        w_rp = eval_node_world(asset, pose, root_parent) >>>
+    }
+
+    w_root0 := w_rp.multiply(asset.local_matrix_from_trs_node(root_node, &pose[root_node]) >>>)
+    w_mid0 := w_root0.multiply(asset.local_matrix_from_trs_node(mid_node, &pose[mid_node]) >>>)
+    w_end0 := w_mid0.multiply(asset.local_matrix_from_trs_node(end_node, &pose[end_node]) >>>)
+    p_root := w_root0.c3.xyz()
+    p_mid := w_mid0.c3.xyz()
+    p_end := w_end0.c3.xyz()
 
     l1 := p_mid.sub(p_root).length()
     l2 := p_end.sub(p_mid).length()
@@ -96,8 +120,9 @@ pub fn solve_two_bone_ik_soft(
     raw_dist := to_t.length()
     if raw_dist <= 1e-6 { << 0 }
     dir_t := to_t.scaled(1.0 / raw_dist)
-    min_d := math.abs(l1 - l2) + 1e-4
-    max_d := l1 + l2 - 1e-4
+    eps := (l1 + l2) * 1e-5
+    min_d := math.abs(l1 - l2) + eps
+    max_d := math.max(min_d, l1 + l2 - eps)
     $d_len := clamp_f(raw_dist, min_d, max_d)
     if soft_ratio > 0.0 {
         soft_d := math.max(min_d, (l1 + l2) * soft_ratio)
@@ -130,29 +155,41 @@ pub fn solve_two_bone_ik_soft(
     v_upper_cur := p_mid.sub(p_root).normalized() >>>
     v_upper_goal := p_mid_goal.sub(p_root).normalized() >>>
     dq_root := quat_from_to(v_upper_cur, v_upper_goal) >>>
-    apply_world_delta_rotation(asset, &w0, pose, root_node, dq_root, 1.0) >>>
+    apply_world_delta_with_parent_world(w_rp, has_root_parent, pose, root_node, dq_root, 1.0) >>>
 
-    w_rot := eval_worlds(asset, pose) >>>
-    p_root_r := world_pos(&w_rot, root_node)
-    p_mid_r := world_pos(&w_rot, mid_node)
-    p_end_r := world_pos(&w_rot, end_node)
+    w_root_r := w_rp.multiply(asset.local_matrix_from_trs_node(root_node, &pose[root_node]) >>>)
+    w_mid_r := w_root_r.multiply(asset.local_matrix_from_trs_node(mid_node, &pose[mid_node]) >>>)
+    w_end_r := w_mid_r.multiply(asset.local_matrix_from_trs_node(end_node, &pose[end_node]) >>>)
+    p_root_r := w_root_r.c3.xyz()
+    p_mid_r := w_mid_r.c3.xyz()
+    p_end_r := w_end_r.c3.xyz()
     axis_u := p_mid_r.sub(p_root_r).normalized() >>>
     cur_bend := p_end_r.sub(p_mid_r).sub(axis_u.scaled(p_end_r.sub(p_mid_r).dot(axis_u)))
     goal_bend := p_end_goal.sub(p_mid_goal).sub(axis_u.scaled(p_end_goal.sub(p_mid_goal).dot(axis_u)))
+    $w_root1 := w_root_r
+    $w_mid1 := w_mid_r
+    $w_end1 := w_end_r
     if cur_bend.dot(cur_bend) > 1e-10 && goal_bend.dot(goal_bend) > 1e-10 {
-        dq_twist := quat_from_to(cur_bend.normalized() >>>, goal_bend.normalized() >>>) >>>
-        apply_world_delta_rotation(asset, &w_rot, pose, root_node, dq_twist, 1.0) >>>
+        c_n := cur_bend.normalized() >>>
+        g_n := goal_bend.normalized() >>>
+        cos_t := clamp_f(c_n.dot(g_n), -1.0, 1.0)
+        sin_t := axis_u.dot(c_n.cross(g_n))
+        twist_ang := math.atan2(sin_t, cos_t)
+        dq_twist := quat_from_axis_angle(axis_u, twist_ang) >>>
+        apply_world_delta_with_parent_world(w_rp, has_root_parent, pose, root_node, dq_twist, 1.0) >>>
+        w_root1 = w_rp.multiply(asset.local_matrix_from_trs_node(root_node, &pose[root_node]) >>>)
+        w_mid1 = w_root1.multiply(asset.local_matrix_from_trs_node(mid_node, &pose[mid_node]) >>>)
+        w_end1 = w_mid1.multiply(asset.local_matrix_from_trs_node(end_node, &pose[end_node]) >>>)
     }
 
-    w1 := eval_worlds(asset, pose) >>>
-    p_mid1 := world_pos(&w1, mid_node)
-    p_end1 := world_pos(&w1, end_node)
+    p_mid1 := w_mid1.c3.xyz()
+    p_end1 := w_end1.c3.xyz()
 
     // Step 2: orient mid->end toward p_end_goal.
     v_lower_cur := p_end1.sub(p_mid1).normalized() >>>
     v_lower_goal := p_end_goal.sub(p_mid1).normalized() >>>
     dq_mid := quat_from_to(v_lower_cur, v_lower_goal) >>>
-    apply_world_delta_rotation(asset, &w1, pose, mid_node, dq_mid, 1.0) >>>
+    apply_world_delta_with_parent_world(w_root1, true, pose, mid_node, dq_mid, 1.0) >>>
 
     if weight < 1.0 {
         pose[root_node].rotation = quat_slerp(orig_root, pose[root_node].rotation, weight) >>>
@@ -179,12 +216,18 @@ pub fn solve_look_at_ik(
     }
     if weight <= 0.0 { << 0 }
     fwd_local := local_forward.normalized() >>>
-    w0 := eval_worlds(asset, pose) >>>
-    p_node := world_pos(&w0, node)
+    parent := asset.node_parent(node) >>>
+    has_parent := parent >= 0
+    $w_parent := fm.identity_3d()
+    if has_parent {
+        w_parent = eval_node_world(asset, pose, parent) >>>
+    }
+    w_node := w_parent.multiply(asset.local_matrix_from_trs_node(node, &pose[node]) >>>)
+    p_node := w_node.c3.xyz()
     to_t := target_world.sub(p_node)
     if to_t.dot(to_t) <= 1e-12 { << 0 }
     dir_t := to_t.normalized() >>>
-    q_world := mat4_rotation_quat(w0[node])
+    q_world := mat4_rotation_quat(w_node)
     fwd_world := quat_rotate_vec3(q_world, fwd_local)
     dot := clamp_f(fwd_world.dot(dir_t), -1.0, 1.0)
     ang := math.acos(dot)
@@ -198,7 +241,7 @@ pub fn solve_look_at_ik(
         }
     }
     dq_world := quat_from_axis_angle(axis, eff_ang) >>>
-    << apply_world_delta_rotation(asset, &w0, pose, node, dq_world, weight) >>>
+    << apply_world_delta_with_parent_world(w_parent, has_parent, pose, node, dq_world, weight) >>>
 }
 
 // Iterative FABRIK solver over an arbitrary joint chain [root, ..., end_effector] (>= 3 joints).
@@ -237,12 +280,20 @@ pub fn solve_fabrik_ik(
         orig_rots.push(pose[idx].rotation)
     }
 
-    w0 := eval_worlds(asset, pose) >>>
+    root_parent := asset.node_parent(chain[0]) >>>
+    $has_rp := root_parent >= 0
+    $w_rp := fm.identity_3d()
+    if has_rp {
+        w_rp = eval_node_world(asset, pose, root_parent) >>>
+    }
     $pts := []fm.Vec3{}
     $lens := []f64{}
     $total_len := 0.0
+    $w_scan := w_rp
     for i in 0:cn {
-        pts.push(world_pos(&w0, chain[i]))
+        cid := chain[i]
+        w_scan = w_scan.multiply(asset.local_matrix_from_trs_node(cid, &pose[cid]) >>>)
+        pts.push(w_scan.c3.xyz())
     }
     for i in 0:(cn - 1) {
         ni := i + 1
@@ -263,6 +314,7 @@ pub fn solve_fabrik_ik(
     } else {
         for _ in 0:max_iterations {
             if pts[last].sub(target_world).length() <= tolerance { <- }
+            prev_end := pts[last]
             // Backward pass: anchor end effector at target.
             pts[last] = target_world
             $bi := cn - 2
@@ -279,21 +331,27 @@ pub fn solve_fabrik_ik(
                 dir := safe_dir_or(pts[ni].sub(pts[i]), fm.vec3(0.0, -1.0, 0.0))
                 pts[ni] = pts[i].add(dir.scaled(lens[i]))
             }
+            if pts[last].sub(prev_end).length() < 1e-6 { <- }
         }
     }
 
     // Commit solved world bone directions down the chain sequentially.
+    $w_parent := w_rp
+    $has_parent := has_rp
     for i in 0:(cn - 1) {
         ni := i + 1
         node_i := chain[i]
         node_next := chain[ni]
-        w_cur := eval_worlds(asset, pose) >>>
-        p_cur := world_pos(&w_cur, node_i)
-        p_nxt := world_pos(&w_cur, node_next)
+        w_cur := w_parent.multiply(asset.local_matrix_from_trs_node(node_i, &pose[node_i]) >>>)
+        w_nxt := w_cur.multiply(asset.local_matrix_from_trs_node(node_next, &pose[node_next]) >>>)
+        p_cur := w_cur.c3.xyz()
+        p_nxt := w_nxt.c3.xyz()
         d_cur := p_nxt.sub(p_cur).normalized() >>>
         d_goal := pts[ni].sub(pts[i]).normalized() >>>
         dq := quat_from_to(d_cur, d_goal) >>>
-        apply_world_delta_rotation(asset, &w_cur, pose, node_i, dq, 1.0) >>>
+        apply_world_delta_with_parent_world(w_parent, has_parent, pose, node_i, dq, 1.0) >>>
+        w_parent = w_parent.multiply(asset.local_matrix_from_trs_node(node_i, &pose[node_i]) >>>)
+        has_parent = true
     }
 
     if weight < 1.0 {

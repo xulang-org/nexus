@@ -1,7 +1,59 @@
 @main
 
 assets #"github.com/xulang-org/nexus/assets/audio"
+wav #"github.com/xulang-org/nexus/formats/wav"
+#math
 #os
+#strings
+
+fn write_u16_le(sb $&strings.ByteBuilder, v int) {
+    sb.write_byte(v & 255)
+    sb.write_byte((v >> 8) & 255)
+}
+
+fn write_u32_le(sb $&strings.ByteBuilder, v int) {
+    sb.write_byte(v & 255)
+    sb.write_byte((v >> 8) & 255)
+    sb.write_byte((v >> 16) & 255)
+    sb.write_byte((v >> 24) & 255)
+}
+
+fn make_extensible_wav(sub_tag int, bits int, channels int, rate int, data_bytes &[]u8, bad_guid bool) string {
+    align := channels * (bits / 8)
+    byte_rate := rate * align
+    total_size := 12 + 8 + 40 + 8 + data_bytes.len
+    $sb := strings.new_byte_builder(total_size)
+    sb.write_str("RIFF")
+    write_u32_le($&sb, total_size - 8)
+    sb.write_str("WAVE")
+    sb.write_str("fmt ")
+    write_u32_le($&sb, 40)
+    write_u16_le($&sb, wav.ENCODING_EXTENSIBLE)
+    write_u16_le($&sb, channels)
+    write_u32_le($&sb, rate)
+    write_u32_le($&sb, byte_rate)
+    write_u16_le($&sb, align)
+    write_u16_le($&sb, bits)
+    write_u16_le($&sb, 22) // cbSize
+    write_u16_le($&sb, bits) // wValidBitsPerSample
+    write_u32_le($&sb, 3) // dwChannelMask
+    write_u32_le($&sb, sub_tag) // SubFormat Data1
+    guid_tail := [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+    for i in 0:12 {
+        $b := guid_tail[i]
+        if bad_guid && i == 11 { b = 0 }
+        sb.write_byte(b)
+    }
+    sb.write_str("data")
+    write_u32_le($&sb, data_bytes.len)
+    for b in data_bytes { sb.write_byte(int(b)) }
+    << sb.to_string()
+}
+
+fn decode_rejected(raw &string) bool {
+    _ := wav.decode(raw) >>> (err) { << true }
+    << false
+}
 
 fn rejected(name string) bool { assets.load_wav("build/audio-fixtures/" + name) >>> (err) { << true }
     << false }
@@ -54,10 +106,78 @@ fn run() int {
     assert(rejected("bits.wav"))
     assert(rejected("chunk-overflow.wav"))
     assert(rejected("nan.wav"))
-    assert(rejected("float-over.wav"))
+    float_over := assets.load_wav("build/audio-fixtures/float-over.wav") >>>
+    assert(float_over.sample_count() == 1 && (float_over.sample(0, 0) >>>) == 32767)
     assert(rejected("empty.wav"))
     assert(rejected("duplicate-fmt.wav"))
     assert(rejected("duplicate-data.wav"))
+
+    // Regression: 40-byte WAVE_FORMAT_EXTENSIBLE (PCM16 + IEEE float with minor overshoot) + invalid GUID rejection.
+    $pcm_ext_data := [u8(0xe8), u8(0x03), u8(0x18), u8(0xfc)] // +1000, -1000 (little-endian i16)
+    ext_pcm_wav := make_extensible_wav(wav.ENCODING_PCM, 16, 1, 24000, &pcm_ext_data, false)
+    ext_pcm := wav.decode(&ext_pcm_wav) >>>
+    assert(ext_pcm.sample_count() == 2 && (ext_pcm.sample(0, 0) >>>) == 1000 && (ext_pcm.sample(1, 0) >>>) == -1000)
+
+    $flt_sb := strings.new_byte_builder(12)
+    write_u32_le($&flt_sb, math.float32_bits(1.02))
+    write_u32_le($&flt_sb, math.float32_bits(-1.02))
+    write_u32_le($&flt_sb, math.float32_bits(0.5))
+    flt_str := flt_sb.to_string()
+    $flt_bytes := []u8{}
+    for i in 0:flt_str.len { flt_bytes.push(u8(flt_str[i] & 255)) }
+    ext_flt_wav := make_extensible_wav(wav.ENCODING_FLOAT, 32, 1, 48000, &flt_bytes, false)
+    ext_flt := wav.decode(&ext_flt_wav) >>>
+    assert(ext_flt.sample_count() == 3 && (ext_flt.sample(0, 0) >>>) == 32767 &&
+        (ext_flt.sample(1, 0) >>>) == -32768 && (ext_flt.sample(2, 0) >>>) == 16384)
+
+    bad_guid_wav := make_extensible_wav(wav.ENCODING_PCM, 16, 1, 24000, &pcm_ext_data, true)
+    assert(decode_rejected(&bad_guid_wav))
+
+    // Regression: 24-bit and 32-bit PCM rounding (+128 >> 8, +32768 >> 16, clamped to [-32768, 32767]).
+    pcm24_round_bytes := [
+        u8(0xff), u8(0x00), u8(0x00), // +255 -> 1
+        u8(0xff), u8(0xff), u8(0xff), // -1 -> 0
+        u8(0xff), u8(0xff), u8(0x7f), // max i24 -> 32767 (clamped)
+        u8(0x00), u8(0x00), u8(0x80)  // min i24 -> -32768
+    ]
+    pcm24_round_wav := make_extensible_wav(wav.ENCODING_PCM, 24, 1, 24000, &pcm24_round_bytes, false)
+    pcm24_round := wav.decode(&pcm24_round_wav) >>>
+    assert((pcm24_round.sample(0, 0) >>>) == 1 && (pcm24_round.sample(1, 0) >>>) == 0 &&
+        (pcm24_round.sample(2, 0) >>>) == 32767 && (pcm24_round.sample(3, 0) >>>) == -32768)
+
+    pcm32_round_bytes := [
+        u8(0xff), u8(0xff), u8(0x00), u8(0x00), // +65535 -> 1
+        u8(0xff), u8(0xff), u8(0xff), u8(0xff), // -1 -> 0
+        u8(0xff), u8(0xff), u8(0xff), u8(0x7f), // max i32 -> 32767 (clamped)
+        u8(0x00), u8(0x00), u8(0x00), u8(0x80)  // min i32 -> -32768
+    ]
+    pcm32_round_wav := make_extensible_wav(wav.ENCODING_PCM, 32, 1, 24000, &pcm32_round_bytes, false)
+    pcm32_round := wav.decode(&pcm32_round_wav) >>>
+    assert((pcm32_round.sample(0, 0) >>>) == 1 && (pcm32_round.sample(1, 0) >>>) == 0 &&
+        (pcm32_round.sample(2, 0) >>>) == 32767 && (pcm32_round.sample(3, 0) >>>) == -32768)
+
+    // Regression: finite IEEE float WAV peaks outside [-1.0, 1.0] clamp cleanly, while +Inf/-Inf/NaN still reject.
+    $clamp_sb := strings.new_byte_builder(12)
+    write_u32_le($&clamp_sb, math.float32_bits(-2.5))
+    write_u32_le($&clamp_sb, math.float32_bits(3.25))
+    write_u32_le($&clamp_sb, math.float32_bits(0.5))
+    clamp_str := clamp_sb.to_string()
+    $clamp_bytes := []u8{}
+    for i in 0:clamp_str.len { clamp_bytes.push(u8(clamp_str[i] & 255)) }
+    clamp_wav := make_extensible_wav(wav.ENCODING_FLOAT, 32, 1, 48000, &clamp_bytes, false)
+    clamp_clip := wav.decode(&clamp_wav) >>>
+    assert(clamp_clip.sample_count() == 3 && (clamp_clip.sample(0, 0) >>>) == -32768 &&
+        (clamp_clip.sample(1, 0) >>>) == 32767 && (clamp_clip.sample(2, 0) >>>) == 16384)
+    for bad_bits in [0x7f800000, 0xff800000, 0x7fc00000] {
+        $bad_sb := strings.new_byte_builder(4)
+        write_u32_le($&bad_sb, bad_bits)
+        bad_str := bad_sb.to_string()
+        $bad_bytes := []u8{}
+        for i in 0:bad_str.len { bad_bytes.push(u8(bad_str[i] & 255)) }
+        bad_flt_wav := make_extensible_wav(wav.ENCODING_FLOAT, 32, 1, 48000, &bad_bytes, false)
+        assert(decode_rejected(&bad_flt_wav))
+    }
+
     println("PASS: PCM8/16/24/32, float WAV, stereo, odd/unknown chunks and order; 16 malformed/unsupported WAV cases")
     << 0
 }

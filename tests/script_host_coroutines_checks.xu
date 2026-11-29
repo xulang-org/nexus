@@ -115,8 +115,204 @@ fn agent_source_v2() string {
        "}\n"
 }
 
+fn eval_tick_pure_must_succeed(sched $&host.CoroutineScheduler, scripts $&host.SceneScripts, tree &nexus.SceneTree, dt f64) int {
+    << sched.tick_pure(scripts, tree, dt) >>>
+}
+
+fn test_fiber_dirty_fields_and_monotonic_signals() int {
+    src := "@fiber_sync\n" +
+        "struct FiberSync {\n    f1 f64\n    f2 f64\n}\n" +
+        "pub fn (self \$&FiberSync) physics_process(delta f64, axis f64) f64 {\n" +
+        "    << self.f1 + self.f2 + delta * 0.0 + axis * 0.0\n" +
+        "}\n" +
+        "pub fn (self \$&FiberSync) run_sync(v f64) f64 {\n" +
+        "    self.f1 = v\n" +
+        "    emit_signal(\"sig\", self.f2)\n" +
+        "    yield_frame()\n" +
+        "    self.f1 = self.f1 + 5.0\n" +
+        "    h := host_call(701, 1.0)\n" +
+        "    emit_signal(\"sig\", self.f2 + h)\n" +
+        "    yield_frame()\n" +
+        "    emit_signal(\"sig\", self.f2)\n" +
+        "    << self.f1 + self.f2\n" +
+        "}\n"
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"fiber_sync\",\"class\":\"FiberSync\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"f1\",\"type\":\"f64\",\"default\":1.0},{\"id\":2,\"name\":\"f2\",\"type\":\"f64\",\"default\":2.0}]," +
+        "\"signals\":[{\"id\":10,\"name\":\"sig\"}]," +
+        "\"coroutines\":[{\"id\":100,\"name\":\"run_sync\"}]}"
+    mod := sc.compile(src, schema, "fiber_sync.xus") >>>
+    $m := vm.instantiate(mod) >>>
+
+    // Spawn fiber, then mutate untouched field f2 BEFORE first resume.
+    $fb := m.start_coroutine_fiber(100, 10.0, vm.DEFAULT_BUDGET, 1024.0) >>>
+    m.set_state(2, 100.0) >>>
+
+    s1 := m.resume_fiber($&fb) >>>
+    if s1.status != vm.STEP_YIELD_FRAME || !near(m.state(1) >>>, 10.0) || !near(m.state(2) >>>, 100.0) {
+        >> errors.new("fiber first yield failed dirty/initial sync check")
+    }
+
+    // Mutate untouched f2 externally while yielded; dirty field f1 is already reset clean after commit.
+    m.set_state(2, 200.0) >>>
+    s2 := m.resume_fiber($&fb) >>>
+    if s2.status != vm.STEP_HOST_CALL {
+        >> errors.new("fiber expected STEP_HOST_CALL after yield_frame")
+    }
+    // Transactional CALL_HOST: self.f1=15.0 is buffered in fiber, instance still holds 10.0.
+    if !near(m.state(1) >>>, 10.0) {
+        >> errors.new("CALL_HOST prematurely committed dirty field")
+    }
+    // Mutate f2 externally during host call; f1 is dirty (15.0) and must NOT be clobbered!
+    m.set_state(2, 300.0) >>>
+    fb.provide_host_result(7.0) >>>
+    s3 := m.resume_fiber($&fb) >>>
+    if s3.status != vm.STEP_YIELD_FRAME || !near(m.state(1) >>>, 15.0) || !near(m.state(2) >>>, 300.0) {
+        >> errors.new("fiber CALL_HOST resume clobbered dirty field or missed external update")
+    }
+
+    m.set_state(2, 400.0) >>>
+    s4 := m.resume_fiber($&fb) >>>
+    if s4.status != vm.STEP_COMPLETED || !near(s4.value, 415.0) {
+        >> errors.new("fiber completion value mismatch after external field updates")
+    }
+    sigs := m.drain_signals() >>>
+    if sigs.len != 3 || !near(sigs[0].value, 100.0) || !near(sigs[1].value, 307.0) || !near(sigs[2].value, 400.0) {
+        >> errors.new("fiber signal values across yields mismatch")
+    }
+    if !(sigs[0].call < sigs[1].call && sigs[1].call < sigs[2].call) {
+        >> errors.new("fiber signals across separate yields did not get monotonic call tags")
+    }
+    << 0
+}
+
+fn test_scoped_signals_and_fault_isolation() int {
+    src := "@coro_iso\n" +
+        "struct CoroIso {\n    val f64\n}\n" +
+        "pub fn (self \$&CoroIso) physics_process(delta f64, axis f64) f64 {\n" +
+        "    << self.val + delta * 0.0 + axis * 0.0\n" +
+        "}\n" +
+        "pub fn (self \$&CoroIso) wait_sig(x f64) f64 {\n" +
+        "    p := yield_signal(77.0)\n" +
+        "    << x + p\n" +
+        "}\n" +
+        "pub fn (self \$&CoroIso) pure_ok(x f64) f64 {\n" +
+        "    yield_frame()\n" +
+        "    << x + 80.0\n" +
+        "}\n" +
+        "pub fn (self \$&CoroIso) do_host(x f64) f64 {\n" +
+        "    << host_call(701, x)\n" +
+        "}\n" +
+        "pub fn (self \$&CoroIso) bad_host(x f64) f64 {\n" +
+        "    << phys_apply_impulse(9999.0, x, 1.0, 0.0)\n" +
+        "}\n" +
+        "pub fn (self \$&CoroIso) free_parent_and_yield(x f64) f64 {\n" +
+        "    node_queue_free()\n" +
+        "    yield_frame()\n" +
+        "    << x\n" +
+        "}\n"
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"coro_iso\",\"class\":\"CoroIso\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"val\",\"type\":\"f64\",\"default\":0.0}]," +
+        "\"coroutines\":[{\"id\":1,\"name\":\"wait_sig\"},{\"id\":2,\"name\":\"pure_ok\"},{\"id\":3,\"name\":\"do_host\"},{\"id\":4,\"name\":\"bad_host\"},{\"id\":5,\"name\":\"free_parent_and_yield\"}]}"
+    mod := sc.compile(src, schema, "coro_iso.xus") >>>
+    raw := mod.encode() >>>
+
+    $tree := nexus.new_scene_tree_3d("CoroIso", 16) >>>
+    node_a := tree.add_child_3d(tree.root(), "A") >>>
+    node_b := tree.add_child_3d(tree.root(), "B") >>>
+    parent_n := tree.add_child_3d(tree.root(), "Parent") >>>
+    child_n := tree.add_child_3d(parent_n, "Child") >>>
+
+    $scripts := host.new_scene_scripts(8) >>>
+    sid_a := scripts.attach(&tree, node_a, bc.decode(&raw) >>>) >>>
+    sid_b := scripts.attach(&tree, node_b, bc.decode(&raw) >>>) >>>
+    sid_parent := scripts.attach(&tree, parent_n, bc.decode(&raw) >>>) >>>
+    sid_child := scripts.attach(&tree, child_n, bc.decode(&raw) >>>) >>>
+
+    $imap := inp.new_input_map()
+    $phys_world := phys.new_rigid_world(fm.vec3(0.0, -9.8, 0.0), []phys.StaticBox3D{}, []phys.StaticRamp3D{}, []phys.StaticTriangle3D{}) >>>
+    $aud := mixer.new_mixer(48000, 4) >>>
+    verts := [fm.vec3(-1.0, 0.0, -1.0), fm.vec3(1.0, 0.0, -1.0), fm.vec3(1.0, 0.0, 1.0), fm.vec3(-1.0, 0.0, 1.0)]
+    inds := [0, 2, 1, 0, 3, 2]
+    areas := [0, 0]
+    flags := [1, 1]
+    nav_mesh := nav.build_navmesh(&verts, &inds, 0.78, &areas, &flags) >>>
+    $e2 := vfx.default_emitter_2d(fm.vec2(0.0, 0.0))
+    $vfx2 := vfx.new_particle_system_2d(16, 1, e2) >>>
+    $ctx := rt.new_script_host_context()
+    $sched := host.new_coroutine_scheduler()
+
+    // 1. notify_signal_for wakes only matching script_id.
+    ha := sched.spawn($&scripts, &tree, sid_a, "wait_sig", 10.0) >>>
+    hb := sched.spawn($&scripts, &tree, sid_b, "wait_sig", 20.0) >>>
+    eval_tick_pure_must_succeed($&sched, $&scripts, &tree, 0.016) >>>
+    if sched.status(ha) != host.CORO_WAIT_SIGNAL || sched.status(hb) != host.CORO_WAIT_SIGNAL {
+        >> errors.new("both coroutines should wait for signal 77")
+    }
+    if (sched.notify_signal_for(sid_a, 77, 123.0) >>>) != 1 {
+        >> errors.new("notify_signal_for should wake exactly 1 task")
+    }
+    if sched.status(ha) != host.CORO_READY || sched.status(hb) != host.CORO_WAIT_SIGNAL {
+        >> errors.new("notify_signal_for woke wrong script task")
+    }
+    eval_tick_pure_must_succeed($&sched, $&scripts, &tree, 0.016) >>>
+    if sched.status(ha) != host.CORO_COMPLETED || !near(sched.result(ha) >>>, 133.0) || sched.status(hb) != host.CORO_WAIT_SIGNAL {
+        >> errors.new("scoped signal completion mismatch")
+    }
+    if (sched.notify_signal_for(sid_b, 77, 456.0) >>>) != 1 {
+        >> errors.new("notify_signal_for failed for second script")
+    }
+    eval_tick_pure_must_succeed($&sched, $&scripts, &tree, 0.016) >>>
+    if sched.status(hb) != host.CORO_COMPLETED || !near(sched.result(hb) >>>, 476.0) {
+        >> errors.new("second scoped signal completion mismatch")
+    }
+
+    // 2. tick_pure marks host_call coroutine CORO_FAILED and continues ticking remaining pure tasks.
+    h_bad_pure := sched.spawn($&scripts, &tree, sid_a, "do_host", 1.0) >>>
+    h_ok_pure := sched.spawn($&scripts, &tree, sid_b, "pure_ok", 8.0) >>>
+    eval_tick_pure_must_succeed($&sched, $&scripts, &tree, 0.016) >>>
+    if sched.status(h_bad_pure) != host.CORO_FAILED || sched.error_msg(h_bad_pure).len == 0 {
+        >> errors.new("tick_pure did not mark host_call task CORO_FAILED")
+    }
+    if sched.status(h_ok_pure) != host.CORO_WAIT_FRAME {
+        >> errors.new("tick_pure aborted sibling pure coroutine")
+    }
+    eval_tick_pure_must_succeed($&sched, $&scripts, &tree, 0.016) >>>
+    if sched.status(h_ok_pure) != host.CORO_COMPLETED || !near(sched.result(h_ok_pure) >>>, 88.0) {
+        >> errors.new("sibling pure coroutine failed to complete")
+    }
+
+    // 3. tick_coroutines marks eval_host_call error CORO_FAILED and continues ticking siblings.
+    h_bad_host := sched.spawn($&scripts, &tree, sid_a, "bad_host", 1.0) >>>
+    h_ok_host := sched.spawn($&scripts, &tree, sid_b, "pure_ok", 5.0) >>>
+    ctx.tick_coroutines($&sched, $&scripts, $&tree, 0.016, &imap, true, $&phys_world, true, $&aud, true, &nav_mesh, true, $&vfx2) >>>
+    if sched.status(h_bad_host) != host.CORO_FAILED || sched.error_msg(h_bad_host).len == 0 {
+        >> errors.new("tick_coroutines did not mark failing host_call task CORO_FAILED")
+    }
+    if sched.status(h_ok_host) != host.CORO_WAIT_FRAME {
+        >> errors.new("tick_coroutines aborted sibling coroutine on host error")
+    }
+    ctx.tick_coroutines($&sched, $&scripts, $&tree, 0.016, &imap, true, $&phys_world, true, $&aud, true, &nav_mesh, true, $&vfx2) >>>
+    if sched.status(h_ok_host) != host.CORO_COMPLETED || !near(sched.result(h_ok_host) >>>, 85.0) {
+        >> errors.new("sibling coroutine failed to complete after host error")
+    }
+
+    // 4. Mid-tick HOST_NODE_QUEUE_FREE on Parent cancels both Parent and Child before Child steps.
+    h_parent := sched.spawn($&scripts, &tree, sid_parent, "free_parent_and_yield", 1.0) >>>
+    h_child := sched.spawn($&scripts, &tree, sid_child, "pure_ok", 2.0) >>>
+    ctx.tick_coroutines($&sched, $&scripts, $&tree, 0.016, &imap, true, $&phys_world, true, $&aud, true, &nav_mesh, true, $&vfx2) >>>
+    if sched.status(h_parent) != host.CORO_CANCELLED || sched.status(h_child) != host.CORO_CANCELLED {
+        >> errors.new("mid-tick queue_free on parent did not cancel parent and child coroutines before step")
+    }
+    if sched.active_count() != 0 {
+        >> errors.new("active_count non-zero after fault isolation and cancellation tests")
+    }
+    << 0
+}
+
 fn run() int {
     test_math_and_rollback() >>>
+    test_fiber_dirty_fields_and_monotonic_signals() >>>
+    test_scoped_signals_and_fault_isolation() >>>
 
     // Compile + bytecode round-trip.
     mod_v1 := sc.compile(agent_source_v1(), agent_schema_v1(), "agent_v1.xus") >>>
@@ -268,8 +464,36 @@ fn run() int {
     if sched.status(cid_free) != host.CORO_CANCELLED || sched.active_count() != 0 {
         >> errors.new("queue_free failed to cancel active coroutine")
     }
+    coro_res := sched.result(cid) >>>
+    v2_res := sched.result(cid_v2) >>>
 
-    println("PASS: Unified Script Host Bindings (Scene/Input/Physics3D/Audio/Nav/VFX/BB) + Cooperative Coroutines + Hot-Reload Safety (host_calls=" + str(ctx.host_call_count()) + ", coro_res=" + str(int(math.round(sched.result(cid) >>>))) + ", v2_res=" + str(int(math.round(sched.result(cid_v2) >>>))) + ")")
+    // 4. Regression test: spawn and complete MAX_ACTIVE_COROUTINES + 32 sequential coroutines
+    // verifying slot reuse prevents exhausting MAX_ACTIVE_COROUTINES and handles remain unique.
+    player2 := tree.add_child_3d(tree.root(), "Runner2") >>>
+    mod_v2b := sc.compile(agent_source_v2(), agent_schema_v1(), "agent_v2.xus") >>>
+    sid2 := scripts.attach(&tree, player2, mod_v2b) >>>
+    $prev_handle := cid_free
+    for k in 0:(host.MAX_ACTIVE_COROUTINES + 32) {
+        arg := f64(k) * 0.5
+        ch := sched.spawn($&scripts, &tree, sid2, "patrol", arg) >>>
+        if ch <= prev_handle {
+            >> errors.new("coroutine handle did not increase monotonically")
+        }
+        prev_handle = ch
+        ctx.tick_coroutines($&sched, $&scripts, $&tree, 0.016, &imap, true, $&phys_world, true, $&aud, true, &nav_mesh, true, $&vfx2) >>>
+        if sched.status(ch) != host.CORO_WAIT_FRAME {
+            >> errors.new("sequential coroutine failed to suspend on frame 1")
+        }
+        ctx.tick_coroutines($&sched, $&scripts, $&tree, 0.016, &imap, true, $&phys_world, true, $&aud, true, &nav_mesh, true, $&vfx2) >>>
+        if sched.status(ch) != host.CORO_COMPLETED || !near(sched.result(ch) >>>, arg + 50.0) {
+            >> errors.new("sequential coroutine failed to complete with expected result")
+        }
+    }
+    if sched.active_count() != 0 {
+        >> errors.new("active_count non-zero after all sequential coroutines completed")
+    }
+
+    println("PASS: Unified Script Host Bindings (Scene/Input/Physics3D/Audio/Nav/VFX/BB) + Cooperative Coroutines + Hot-Reload Safety (host_calls=" + str(ctx.host_call_count()) + ", coro_res=" + str(int(math.round(coro_res))) + ", v2_res=" + str(int(math.round(v2_res))) + ")")
     << 0
 }
 

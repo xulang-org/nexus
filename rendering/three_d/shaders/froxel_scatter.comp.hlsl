@@ -13,9 +13,13 @@ cbuffer FroxelScatterParams : register(b0, space2) {
     float4 sun_rad_boost;
     float4 wind_vel_pad;
     float4 pad0;
+    column_major float4x4 sun_shadow_vp;
+    float4 sun_shadow_info;
 };
 
-StructuredBuffer<LightGpu> lights : register(t0, space0);
+Texture2D<float> shadow_tex : register(t0, space0);
+SamplerState shadow_samp : register(s0, space0);
+StructuredBuffer<LightGpu> lights : register(t1, space0);
 RWStructuredBuffer<float4> froxel_scatter : register(u0, space1);
 
 float hg_phase(float cos_theta, float g) {
@@ -78,9 +82,33 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float g = fog_phase_ext.x;
     float3 albedo = fog_albedo_scat.rgb, sun_dir = normalize(sun_dir_en.xyz);
     float sun_phase = hg_phase(dot(ray_dir, sun_dir), g);
-    float3 in_scatter = fog_ambient_lboost.rgb * albedo + sun_rad_boost.rgb * albedo * sun_phase * sun_rad_boost.w;
+    float sun_vis = 1.0;
+    if (sun_shadow_info.x > 0.5) {
+        float4 sc = mul(sun_shadow_vp, float4(world_pos, 1.0));
+        if (sc.w > 1e-6) {
+            float3 ndc = sc.xyz / sc.w;
+            float2 suv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0) {
+                float bias = sun_shadow_info.y;
+                uint sw = 1u, sh = 1u;
+                shadow_tex.GetDimensions(sw, sh);
+                float2 texel = 1.0 / max(float2(float(sw), float(sh)), float2(1.0, 1.0));
+                float vis_sum = 0.0;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float2 off = (float2(float(sx), float(sy)) - float2(0.5, 0.5)) * texel;
+                        float2 at = clamp(suv + off, float2(0.0, 0.0), float2(1.0, 1.0));
+                        float depth_sample = shadow_tex.SampleLevel(shadow_samp, at, 0.0).r;
+                        vis_sum += (depth_sample - bias > ndc.z) ? 0.0 : 1.0;
+                    }
+                }
+                sun_vis = vis_sum * 0.25;
+            }
+        }
+    }
+    float3 in_scatter = fog_ambient_lboost.rgb * albedo + sun_rad_boost.rgb * albedo * sun_phase * sun_rad_boost.w * sun_vis;
 
-    uint lcount = min(uint(cam_fwd_count.w), 64u);
+    uint lcount = min(uint(cam_fwd_count.w), 1024u);
     float lboost = fog_ambient_lboost.w;
     if (lboost > 0.0) {
         for (uint li = 0u; li < lcount; ++li) {

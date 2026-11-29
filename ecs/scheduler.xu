@@ -20,6 +20,8 @@ pub struct SystemSpec {
 
 pub struct ScheduleStage {
     pub system_indices []int
+    pub kinds []int
+    pub req_masks []int
     pub shared_read_mask int
 }
 
@@ -117,6 +119,8 @@ pub fn compile_schedule(systems &[]SystemSpec) EcsSchedule {
     $remaining := copied.len
     while remaining > 0 {
         $stage_sys := []int{}
+        $stage_kinds := []int{}
+        $stage_req_masks := []int{}
         $blocked_read := 0
         $blocked_write := 0
         $shared_r := 0
@@ -135,6 +139,8 @@ pub fn compile_schedule(systems &[]SystemSpec) EcsSchedule {
                 }
                 if ok_with_stage {
                     stage_sys.push(i)
+                    stage_kinds.push(sys.kind)
+                    stage_req_masks.push(sys.required_mask)
                     assigned[i] = true
                     remaining -= 1
                     overlap := seen_r & sys.read_mask
@@ -147,13 +153,13 @@ pub fn compile_schedule(systems &[]SystemSpec) EcsSchedule {
                 blocked_write = blocked_write | sys.write_mask
             }
         }
-        stages.push(ScheduleStage{system_indices: stage_sys, shared_read_mask: shared_r})
+        stages.push(ScheduleStage{system_indices: stage_sys, kinds: stage_kinds, req_masks: stage_req_masks, shared_read_mask: shared_r})
     }
     << EcsSchedule{systems: copied, stages: stages}
 }
 
-fn kernel_integrate_velocity(positions $&[]fm.Vec3, scales &[]fm.Vec3, world_mats $&[]fm.Mat4, lin &[]fm.Vec3, dt f64) {
-    for r in 0:positions.len {
+fn kernel_integrate_velocity(positions $&[]fm.Vec3, scales &[]fm.Vec3, world_mats $&[]fm.Mat4, lin &[]fm.Vec3, count int, dt f64) {
+    for r in 0:count {
         np := positions[r].add(lin[r].scaled(dt))
         positions[r] = np
         sc := scales[r]
@@ -166,8 +172,8 @@ fn kernel_integrate_velocity(positions $&[]fm.Vec3, scales &[]fm.Vec3, world_mat
     }
 }
 
-fn kernel_update_bounds(positions &[]fm.Vec3, scales &[]fm.Vec3, local &[]fm.Aabb3, world $&[]fm.Aabb3) {
-    for r in 0:local.len {
+fn kernel_update_bounds(positions &[]fm.Vec3, scales &[]fm.Vec3, local &[]fm.Aabb3, world $&[]fm.Aabb3, count int) {
+    for r in 0:count {
         p := positions[r]
         sc := scales[r]
         lb := local[r]
@@ -184,8 +190,8 @@ fn kernel_update_bounds(positions &[]fm.Vec3, scales &[]fm.Vec3, local &[]fm.Aab
     }
 }
 
-fn kernel_step_particles(pc $&ParticleCol, dt f64) {
-    for r in 0:pc.age.len {
+fn kernel_step_particles(pc $&ParticleCol, count int, dt f64) {
+    for r in 0:count {
         if !pc.alive[r] { -> }
         na := pc.age[r] + dt
         pc.age[r] = na
@@ -195,29 +201,36 @@ fn kernel_step_particles(pc $&ParticleCol, dt f64) {
     }
 }
 
-fn kernel_audio_attenuation(positions &[]fm.Vec3, ac $&AudioCol, listener fm.Vec3) {
-    for r in 0:ac.gain.len {
-        dist := positions[r].sub(listener).length()
+fn kernel_audio_attenuation(positions &[]fm.Vec3, ac $&AudioCol, count int, listener fm.Vec3) {
+    lx := listener.x
+    ly := listener.y
+    lz := listener.z
+    for r in 0:count {
         md := ac.max_dist[r]
-        if dist >= md {
+        p := positions[r]
+        dx := p.x - lx
+        dy := p.y - ly
+        dz := p.z - lz
+        d2 := dx * dx + dy * dy + dz * dz
+        if d2 >= md * md {
             ac.attenuated[r] = 0.0
         } else {
+            dist := math.sqrt(d2)
             f := 1.0 - dist / md
             ac.attenuated[r] = ac.gain[r] * f * f
         }
     }
 }
 
-fn kernel_health_regen(hc $&HealthCol, dt f64) {
-    for r in 0:hc.hp.len {
+fn kernel_health_regen(hc $&HealthCol, count int, dt f64) {
+    for r in 0:count {
         if !hc.alive[r] { -> }
         nh := math.min(hc.max_hp[r], hc.hp[r] + hc.regen[r] * dt)
         hc.hp[r] = nh
     }
 }
 
-// Executes an ordered slice of systems for a single chunk with zero Vec3 cloning.
-// Fetches each touched component channel at most once across all systems in the batch.
+// Executes a single stage's ordered system list for one chunk; returns chunk entity count if any system ran, else 0.
 fn run_chunk_stage_systems(
     chunk_mask int,
     kinds &[]int,
@@ -226,56 +239,73 @@ fn run_chunk_stage_systems(
     dt f64,
     listener fm.Vec3
 ) int {
-    $run_vel := false
-    $run_bounds := false
-    $run_particles := false
-    $run_audio := false
-    $run_health := false
+    meta := <-chk.meta
+    count := meta.count
+    chk.meta <- meta
+    if count <= 0 { << 0 }
+
+    $bounds_idx := -1
+    $audio_idx := -1
     for i in 0:kinds.len {
         if (chunk_mask & req_masks[i]) != req_masks[i] { -> }
         k := kinds[i]
-        if k == SYS_INTEGRATE_VELOCITY { run_vel = true
-        } else if k == SYS_UPDATE_MATRICES_BOUNDS { run_bounds = true
-        } else if k == SYS_STEP_PARTICLES { run_particles = true
-        } else if k == SYS_AUDIO_ATTENUATION { run_audio = true
-        } else if k == SYS_HEALTH_REGEN { run_health = true }
+        if k == SYS_UPDATE_MATRICES_BOUNDS && bounds_idx < 0 { bounds_idx = i }
+        if k == SYS_AUDIO_ATTENUATION && audio_idx < 0 { audio_idx = i }
     }
+    fuse_tr := bounds_idx >= 0 && audio_idx >= 0
+
     $did_any := false
-    if run_vel || run_bounds || run_audio {
-        $tc := <-chk.transforms
-        if run_vel {
+    for i in 0:kinds.len {
+        if (chunk_mask & req_masks[i]) != req_masks[i] { -> }
+        k := kinds[i]
+        if fuse_tr && (i == bounds_idx || i == audio_idx) {
+            if i == bounds_idx {
+                tc := <-chk.transforms
+                $bc := <-chk.bounds
+                kernel_update_bounds(&tc.positions, &tc.scales, &bc.local, $&bc.world, count)
+                chk.bounds <- bc
+                $ac := <-chk.audios
+                kernel_audio_attenuation(&tc.positions, $&ac, count, listener)
+                chk.audios <- ac
+                chk.transforms <- tc
+                did_any = true
+            }
+            ->
+        }
+        if k == SYS_INTEGRATE_VELOCITY {
+            $tc := <-chk.transforms
             vc := <-chk.velocities
-            kernel_integrate_velocity($&tc.positions, &tc.scales, $&tc.world_mats, &vc.lin, dt)
+            kernel_integrate_velocity($&tc.positions, &tc.scales, $&tc.world_mats, &vc.lin, count, dt)
             chk.velocities <- vc
+            chk.transforms <- tc
             did_any = true
-        }
-        if run_bounds {
+        } else if k == SYS_UPDATE_MATRICES_BOUNDS {
+            tc := <-chk.transforms
             $bc := <-chk.bounds
-            kernel_update_bounds(&tc.positions, &tc.scales, &bc.local, $&bc.world)
+            kernel_update_bounds(&tc.positions, &tc.scales, &bc.local, $&bc.world, count)
             chk.bounds <- bc
+            chk.transforms <- tc
             did_any = true
-        }
-        if run_audio {
+        } else if k == SYS_STEP_PARTICLES {
+            $pc := <-chk.particles
+            kernel_step_particles($&pc, count, dt)
+            chk.particles <- pc
+            did_any = true
+        } else if k == SYS_AUDIO_ATTENUATION {
+            tc := <-chk.transforms
             $ac := <-chk.audios
-            kernel_audio_attenuation(&tc.positions, $&ac, listener)
+            kernel_audio_attenuation(&tc.positions, $&ac, count, listener)
             chk.audios <- ac
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_HEALTH_REGEN {
+            $hc := <-chk.healths
+            kernel_health_regen($&hc, count, dt)
+            chk.healths <- hc
             did_any = true
         }
-        chk.transforms <- tc
     }
-    if run_particles {
-        $pc := <-chk.particles
-        kernel_step_particles($&pc, dt)
-        chk.particles <- pc
-        did_any = true
-    }
-    if run_health {
-        $hc := <-chk.healths
-        kernel_health_regen($&hc, dt)
-        chk.healths <- hc
-        did_any = true
-    }
-    if did_any { << 1 }
+    if did_any { << count }
     << 0
 }
 
@@ -311,10 +341,7 @@ fn persistent_worker_loop(jobs chan WorkerJob, done chan int) {
         $n := 0
         for i in 0:job.chunks.len {
             chk := &job.chunks[i]
-            _ := run_chunk_stage_systems(job.chunk_masks[i], &job.kinds, &job.req_masks, chk, job.dt, job.listener)
-            meta := <-chk.meta
-            n += meta.count
-            chk.meta <- meta
+            n += run_chunk_stage_systems(job.chunk_masks[i], &job.kinds, &job.req_masks, chk, job.dt, job.listener)
         }
         done <- n
     }
@@ -371,33 +398,102 @@ pub fn execute_sequential(world &EcsWorld, schedule &EcsSchedule, ctx FrameConte
     if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() {
         >> errors.new("nexus ecs: invalid FrameContext")
     }
-    $processed := 0
+    $chunk_ran := [][]bool{}
+    for ai in 0:world.archetypes.len {
+        $flags := []bool{}
+        for _ in 0:world.archetypes[ai].chunks.len { flags.push(false) }
+        chunk_ran.push(flags)
+    }
     for st_i in 0:schedule.stages.len {
         st := &schedule.stages[st_i]
-        $kinds := []int{}
-        $req_masks := []int{}
-        for s_i in st.system_indices {
-            sys := &schedule.systems[s_i]
-            kinds.push(sys.kind)
-            req_masks.push(sys.required_mask)
-        }
         for ai in 0:world.archetypes.len {
             arch := &world.archetypes[ai]
-            for ci in 0:arch.chunks.len {
-                chk := &arch.chunks[ci]
-                ran := run_chunk_stage_systems(arch.mask, &kinds, &req_masks, chk, ctx.dt, ctx.listener)
-                if ran > 0 {
-                    meta := <-chk.meta
-                    processed += meta.count
-                    chk.meta <- meta
+            $matches := false
+            for rm in st.req_masks {
+                if (arch.mask & rm) == rm {
+                    matches = true
+                    <-
                 }
+            }
+            if !matches { -> }
+            for ci in 0:arch.chunks.len {
+                if arch.chunk_counts[ci] <= 0 { -> }
+                chk := &arch.chunks[ci]
+                ran := run_chunk_stage_systems(arch.mask, &st.kinds, &st.req_masks, chk, ctx.dt, ctx.listener)
+                if ran > 0 {
+                    chunk_ran[ai][ci] = true
+                }
+            }
+        }
+    }
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        for ci in 0:arch.chunks.len {
+            if chunk_ran[ai][ci] {
+                processed += arch.chunk_counts[ci]
             }
         }
     }
     << processed
 }
 
-// Persistent-pool chunk-fused parallel execution across disjoint-ownership Xu coroutines.
+struct ChunkBatch {
+    chunks []EcsChunk
+    masks []int
+    counts []int
+}
+
+fn collect_world_chunks(world &EcsWorld) ChunkBatch {
+    $chunks := []EcsChunk{}
+    $masks := []int{}
+    $counts := []int{}
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        for ci in 0:arch.chunks.len {
+            chunks.push(arch.chunks[ci])
+            masks.push(arch.mask)
+            counts.push(arch.chunk_counts[ci])
+        }
+    }
+    << ChunkBatch{chunks: chunks, masks: masks, counts: counts}
+}
+
+fn filter_stage_chunks(all &ChunkBatch, req_masks &[]int, chunk_ran $&[]bool) ChunkBatch {
+    $chunks := []EcsChunk{}
+    $masks := []int{}
+    $counts := []int{}
+    for idx in 0:all.chunks.len {
+        if all.counts[idx] <= 0 { -> }
+        cmask := all.masks[idx]
+        $matches := false
+        for k_i in 0:req_masks.len {
+            if (cmask & req_masks[k_i]) == req_masks[k_i] {
+                matches = true
+                <-
+            }
+        }
+        if matches {
+            chunks.push(all.chunks[idx])
+            masks.push(cmask)
+            counts.push(all.counts[idx])
+            chunk_ran[idx] = true
+        }
+    }
+    << ChunkBatch{chunks: chunks, masks: masks, counts: counts}
+}
+
+fn sum_ran_chunks(all &ChunkBatch, chunk_ran &[]bool) int {
+    $processed := 0
+    for idx in 0:all.chunks.len {
+        if chunk_ran[idx] {
+            processed += all.counts[idx]
+        }
+    }
+    << processed
+}
+
+// Persistent-pool stage-barrier parallel execution across disjoint-ownership Xu coroutines.
 pub fn execute_with_pool(
     pool &EcsWorkerPool,
     world &EcsWorld,
@@ -408,131 +504,105 @@ pub fn execute_with_pool(
     if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() {
         >> errors.new("nexus ecs: invalid FrameContext")
     }
-    $processed := 0
-    $all_chunks := []EcsChunk{}
-    $all_masks := []int{}
-    for ai in 0:world.archetypes.len {
-        arch := &world.archetypes[ai]
-        for ci in 0:arch.chunks.len {
-            all_chunks.push(arch.chunks[ci])
-            all_masks.push(arch.mask)
-        }
-    }
-    if all_chunks.len == 0 { << 0 }
+    all := collect_world_chunks(world)
+    if all.chunks.len == 0 { << 0 }
 
-    // Single flattened ordered pipeline across stages: per-chunk execution guarantees
-    // strict stage-0 -> stage-1 order inside every independent chunk while keeping
-    // transformed columns hot in L1/L2 cache with zero intermediate barriers or Vec3 copies!
-    $all_kinds := []int{}
-    $all_req := []int{}
+    $chunk_ran := []bool{}
+    for _ in 0:all.chunks.len { chunk_ran.push(false) }
+
     for st_i in 0:schedule.stages.len {
         st := &schedule.stages[st_i]
-        for s_i in st.system_indices {
-            sys := &schedule.systems[s_i]
-            all_kinds.push(sys.kind)
-            all_req.push(sys.required_mask)
-        }
-    }
-    if all_kinds.len == 0 { << 0 }
+        if st.kinds.len == 0 { -> }
 
-    $n_shards := pool.workers
-    if all_chunks.len < n_shards { n_shards = all_chunks.len }
-    if n_shards <= 0 { << 0 }
-    for sh in 0:n_shards {
-        start := (all_chunks.len * sh) / n_shards
-        end := (all_chunks.len * (sh + 1)) / n_shards
-        $sub_chunks := []EcsChunk{}
-        $sub_masks := []int{}
-        for idx in start:end {
-            sub_chunks.push(all_chunks[idx])
-            sub_masks.push(all_masks[idx])
+        stage_batch := filter_stage_chunks(&all, &st.req_masks, $&chunk_ran)
+        if stage_batch.chunks.len == 0 { -> }
+
+        $n_shards := pool.workers
+        if stage_batch.chunks.len < n_shards { n_shards = stage_batch.chunks.len }
+        if n_shards <= 0 { -> }
+        for sh in 0:n_shards {
+            start := (stage_batch.chunks.len * sh) / n_shards
+            end := (stage_batch.chunks.len * (sh + 1)) / n_shards
+            $sub_chunks := []EcsChunk{}
+            $sub_masks := []int{}
+            for idx in start:end {
+                sub_chunks.push(stage_batch.chunks[idx])
+                sub_masks.push(stage_batch.masks[idx])
+            }
+            sl := &pool.slots[sh]
+            sl.jobs <- WorkerJob{
+                quit: false,
+                kinds: clone_ints(&st.kinds),
+                req_masks: clone_ints(&st.req_masks),
+                chunk_masks: sub_masks,
+                chunks: sub_chunks,
+                dt: ctx.dt,
+                listener: ctx.listener
+            }
         }
-        sl := &pool.slots[sh]
-        sl.jobs <- WorkerJob{
-            quit: false,
-            kinds: clone_ints(&all_kinds),
-            req_masks: clone_ints(&all_req),
-            chunk_masks: sub_masks,
-            chunks: sub_chunks,
-            dt: ctx.dt,
-            listener: ctx.listener
+        // Synchronization barrier before launching next stage.
+        for sh in 0:n_shards {
+            sl := &pool.slots[sh]
+            _ := <-sl.done
         }
     }
-    for sh in 0:n_shards {
-        sl := &pool.slots[sh]
-        processed += <-sl.done
-    }
-    << processed
+    << sum_ran_chunks(&all, &chunk_ran)
 }
 
 fn ad_hoc_worker(job WorkerJob, done chan int) {
     $n := 0
     for i in 0:job.chunks.len {
         chk := &job.chunks[i]
-        ran := run_chunk_stage_systems(job.chunk_masks[i], &job.kinds, &job.req_masks, chk, job.dt, job.listener)
-        if ran > 0 {
-            meta := <-chk.meta
-            n += meta.count
-            chk.meta <- meta
-        }
+        n += run_chunk_stage_systems(job.chunk_masks[i], &job.kinds, &job.req_masks, chk, job.dt, job.listener)
     }
     done <- n
 }
 
-// One-shot parallel execution across up to ctx.workers concurrent Xu coroutines.
+// One-shot stage-barrier parallel execution across up to ctx.workers concurrent Xu coroutines.
 pub fn execute_parallel(world &EcsWorld, schedule &EcsSchedule, ctx FrameContext) int {
     if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() || ctx.workers < 1 || ctx.workers > 16 {
         >> errors.new("nexus ecs: invalid FrameContext or workers count (1..16)")
     }
-    $all_chunks := []EcsChunk{}
-    $all_masks := []int{}
-    for ai in 0:world.archetypes.len {
-        arch := &world.archetypes[ai]
-        for ci in 0:arch.chunks.len {
-            all_chunks.push(arch.chunks[ci])
-            all_masks.push(arch.mask)
-        }
-    }
-    if all_chunks.len == 0 { << 0 }
+    all := collect_world_chunks(world)
+    if all.chunks.len == 0 { << 0 }
 
-    $all_kinds := []int{}
-    $all_req := []int{}
-    for st_i in 0:schedule.stages.len {
-        st := &schedule.stages[st_i]
-        for s_i in st.system_indices {
-            sys := &schedule.systems[s_i]
-            all_kinds.push(sys.kind)
-            all_req.push(sys.required_mask)
-        }
-    }
-    if all_kinds.len == 0 { << 0 }
+    $chunk_ran := []bool{}
+    for _ in 0:all.chunks.len { chunk_ran.push(false) }
 
     $done := chan int{cap: 16}
-    $n_shards := ctx.workers
-    if all_chunks.len < n_shards { n_shards = all_chunks.len }
-    if n_shards <= 0 { << 0 }
-    for sh in 0:n_shards {
-        start := (all_chunks.len * sh) / n_shards
-        end := (all_chunks.len * (sh + 1)) / n_shards
-        $sub_chunks := []EcsChunk{}
-        $sub_masks := []int{}
-        for idx in start:end {
-            sub_chunks.push(all_chunks[idx])
-            sub_masks.push(all_masks[idx])
+    for st_i in 0:schedule.stages.len {
+        st := &schedule.stages[st_i]
+        if st.kinds.len == 0 { -> }
+
+        stage_batch := filter_stage_chunks(&all, &st.req_masks, $&chunk_ran)
+        if stage_batch.chunks.len == 0 { -> }
+
+        $n_shards := ctx.workers
+        if stage_batch.chunks.len < n_shards { n_shards = stage_batch.chunks.len }
+        if n_shards <= 0 { -> }
+        for sh in 0:n_shards {
+            start := (stage_batch.chunks.len * sh) / n_shards
+            end := (stage_batch.chunks.len * (sh + 1)) / n_shards
+            $sub_chunks := []EcsChunk{}
+            $sub_masks := []int{}
+            for idx in start:end {
+                sub_chunks.push(stage_batch.chunks[idx])
+                sub_masks.push(stage_batch.masks[idx])
+            }
+            xu ad_hoc_worker(WorkerJob{
+                quit: false,
+                kinds: clone_ints(&st.kinds),
+                req_masks: clone_ints(&st.req_masks),
+                chunk_masks: sub_masks,
+                chunks: sub_chunks,
+                dt: ctx.dt,
+                listener: ctx.listener
+            }, done)
         }
-        xu ad_hoc_worker(WorkerJob{
-            quit: false,
-            kinds: clone_ints(&all_kinds),
-            req_masks: clone_ints(&all_req),
-            chunk_masks: sub_masks,
-            chunks: sub_chunks,
-            dt: ctx.dt,
-            listener: ctx.listener
-        }, done)
+        // Synchronization barrier before launching next stage.
+        for _ in 0:n_shards {
+            _ := <-done
+        }
     }
-    $processed := 0
-    for _ in 0:n_shards {
-        processed += <-done
-    }
-    << processed
+    << sum_ran_chunks(&all, &chunk_ran)
 }

@@ -88,17 +88,71 @@ static int platform_family(int platform_id) {
     return 0;
 }
 
-static void unload_driver(void) {
-    if (driver_lib) {
+static void close_lib(console_lib_t lib) {
+    if (!lib) return;
 #ifdef _WIN32
-        FreeLibrary(driver_lib);
+    FreeLibrary(lib);
 #else
-        dlclose(driver_lib);
+    dlclose(lib);
 #endif
+}
+
+static void *find_lib_sym(console_lib_t lib, const char *name) {
+    if (!lib || !name) return NULL;
+#ifdef _WIN32
+    return (void *)GetProcAddress(lib, name);
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+static console_lib_t open_family_lib(int fam) {
+    const char *env_key = fam == 1 ? "XU_NEXUS_XBOX_DRIVER"
+        : (fam == 2 ? "XU_NEXUS_PS_DRIVER" : "XU_NEXUS_SWITCH_DRIVER");
+    const char *override = getenv(env_key);
+    console_lib_t lib = NULL;
+#ifdef _WIN32
+    const char *cands_xb[] = {"nexus_xbox_gdk.dll"};
+    const char *cands_ps[] = {"nexus_ps_sdk.dll"};
+    const char *cands_sw[] = {"nexus_switch_sdk.dll"};
+    const char **cands = fam == 1 ? cands_xb : (fam == 2 ? cands_ps : cands_sw);
+    if (override && *override) {
+        lib = LoadLibraryA(override);
+    } else {
+        lib = LoadLibraryA(cands[0]);
+    }
+#else
+    if (override && *override) {
+        lib = dlopen(override, RTLD_NOW | RTLD_LOCAL);
+    } else {
+#ifdef __APPLE__
+        const char *cands_xb[] = {"./libnexus_xbox_gdk.dylib", "libnexus_xbox_gdk.dylib"};
+        const char *cands_ps[] = {"./libnexus_ps_sdk.dylib", "libnexus_ps_sdk.dylib"};
+        const char *cands_sw[] = {"./libnexus_switch_sdk.dylib", "libnexus_switch_sdk.dylib"};
+#else
+        const char *cands_xb[] = {"./libnexus_xbox_gdk.so", "libnexus_xbox_gdk.so"};
+        const char *cands_ps[] = {"./libnexus_ps_sdk.so", "libnexus_ps_sdk.so"};
+        const char *cands_sw[] = {"./libnexus_switch_sdk.so", "libnexus_switch_sdk.so"};
+#endif
+        const char **cands = fam == 1 ? cands_xb : (fam == 2 ? cands_ps : cands_sw);
+        for (size_t i = 0; !lib && i < 2; ++i) {
+            lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        }
+    }
+#endif
+    return lib;
+}
+
+static void unload_driver(void) {
+    if (initialized && p_shutdown) {
+        p_shutdown();
+    }
+    initialized = false;
+    if (driver_lib) {
+        close_lib(driver_lib);
         driver_lib = NULL;
     }
     loaded_family = 0;
-    initialized = false;
     active_platform = 0;
     p_init = NULL; p_shutdown = NULL; p_poll_events = NULL;
     p_lifecycle_state = NULL; p_confirm_button = NULL; p_safe_area = NULL;
@@ -112,12 +166,7 @@ static void unload_driver(void) {
 }
 
 static void *find_sym(const char *name) {
-    if (!driver_lib || !name) return NULL;
-#ifdef _WIN32
-    return (void *)GetProcAddress(driver_lib, name);
-#else
-    return dlsym(driver_lib, name);
-#endif
+    return find_lib_sym(driver_lib, name);
 }
 
 static bool load_driver(int platform_id) {
@@ -129,38 +178,7 @@ static bool load_driver(int platform_id) {
     if (driver_lib && loaded_family == fam) return true;
     unload_driver();
 
-    const char *env_key = fam == 1 ? "XU_NEXUS_XBOX_DRIVER"
-        : (fam == 2 ? "XU_NEXUS_PS_DRIVER" : "XU_NEXUS_SWITCH_DRIVER");
-    const char *override = getenv(env_key);
-#ifdef _WIN32
-    const char *cands_xb[] = {"nexus_xbox_gdk.dll"};
-    const char *cands_ps[] = {"nexus_ps_sdk.dll"};
-    const char *cands_sw[] = {"nexus_switch_sdk.dll"};
-    const char **cands = fam == 1 ? cands_xb : (fam == 2 ? cands_ps : cands_sw);
-    if (override && *override) {
-        driver_lib = LoadLibraryA(override);
-    } else {
-        driver_lib = LoadLibraryA(cands[0]);
-    }
-#else
-    if (override && *override) {
-        driver_lib = dlopen(override, RTLD_NOW | RTLD_LOCAL);
-    } else {
-#ifdef __APPLE__
-        const char *cands_xb[] = {"./libnexus_xbox_gdk.dylib", "libnexus_xbox_gdk.dylib"};
-        const char *cands_ps[] = {"./libnexus_ps_sdk.dylib", "libnexus_ps_sdk.dylib"};
-        const char *cands_sw[] = {"./libnexus_switch_sdk.dylib", "libnexus_switch_sdk.dylib"};
-#else
-        const char *cands_xb[] = {"./libnexus_xbox_gdk.so", "libnexus_xbox_gdk.so"};
-        const char *cands_ps[] = {"./libnexus_ps_sdk.so", "libnexus_ps_sdk.so"};
-        const char *cands_sw[] = {"./libnexus_switch_sdk.so", "libnexus_switch_sdk.so"};
-#endif
-        const char **cands = fam == 1 ? cands_xb : (fam == 2 ? cands_ps : cands_sw);
-        for (size_t i = 0; !driver_lib && i < 2; ++i) {
-            driver_lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
-        }
-    }
-#endif
+    driver_lib = open_family_lib(fam);
     if (!driver_lib) {
         fail(fam == 1
             ? "Xbox GDK runtime driver not found; set XU_NEXUS_XBOX_DRIVER or ship nexus_xbox_gdk"
@@ -235,7 +253,15 @@ xu_int API(error_byte)(xu_int index) {
 }
 
 xu_int API(is_available)(xu_int platform_id) {
-    return load_driver((int)platform_id) ? 1 : 0;
+    int fam = platform_family((int)platform_id);
+    if (!fam) return 0;
+    if (driver_lib && loaded_family == fam) return 1;
+    console_lib_t tmp = open_family_lib(fam);
+    if (!tmp) return 0;
+    void *s_init = find_lib_sym(tmp, "nexus_console_v1_init");
+    void *s_shut = find_lib_sym(tmp, "nexus_console_v1_shutdown");
+    close_lib(tmp);
+    return (s_init && s_shut) ? 1 : 0;
 }
 
 xu_int API(init)(xu_int platform_id) {
@@ -248,7 +274,6 @@ xu_int API(init)(xu_int platform_id) {
 }
 
 xu_int API(shutdown)(void) {
-    if (initialized && p_shutdown) p_shutdown();
     unload_driver();
     return 0;
 }
@@ -256,7 +281,10 @@ xu_int API(shutdown)(void) {
 xu_int API(poll_events)(const xu_i64_span_mut *out) {
     if (!require_init()) return -1;
     if (!p_poll_events || !out || !out->data || out->len <= 0) return 0;
-    return (xu_int)p_poll_events((int64_t *)(void *)out->data, (int)out->len);
+    int cap = out->len > 16 * 1024 * 1024 ? 16 * 1024 * 1024 : (int)out->len;
+    int n = p_poll_events((int64_t *)(void *)out->data, cap);
+    if (n < 0 || n > cap) return fail("poll_events returned invalid count");
+    return (xu_int)n;
 }
 
 xu_int API(lifecycle_state)(void) {
@@ -280,11 +308,13 @@ static xu_int read_driver_str(fn_c_str_out fn, const xu_u8_span_mut *out) {
     if (!out || !out->data || out->len <= 0) return fail("invalid output span");
     if (!fn) return 0;
     char buf[512] = {0};
-    int n = fn(buf, sizeof(buf));
+    int n = fn(buf, (int)sizeof(buf));
     if (n <= 0) return 0;
-    if ((xu_int)n > out->len) n = (int)out->len;
-    memcpy(out->data, buf, (size_t)n);
-    return (xu_int)n;
+    size_t slen = strnlen(buf, sizeof(buf));
+    size_t avail = (size_t)n < slen ? (size_t)n : slen;
+    size_t copy = avail < (size_t)out->len ? avail : (size_t)out->len;
+    if (copy > 0) memcpy(out->data, buf, copy);
+    return (xu_int)copy;
 }
 
 xu_int API(user_id)(const xu_u8_span_mut *out) { return read_driver_str(p_user_id, out); }
@@ -348,10 +378,11 @@ xu_int API(save_read)(const xu_u8_span *container, const xu_u8_span *blob, const
     if (!require_init()) return -1;
     char cbuf[128], bbuf[128];
     if (!copy_cstr(container, cbuf, sizeof(cbuf)) || !copy_cstr(blob, bbuf, sizeof(bbuf))) return -1;
-    if (!out || !out->data || out->len <= 0) return fail("invalid save read span");
+    if (!out || !out->data || out->len <= 0 || out->len > 16 * 1024 * 1024) return fail("invalid save read span");
     if (!p_save_read) return fail("driver missing save_read");
-    int n = p_save_read(cbuf, bbuf, out->data, (int)out->len);
-    if (n < 0) return fail("save_read failed");
+    int cap = (int)out->len;
+    int n = p_save_read(cbuf, bbuf, out->data, cap);
+    if (n < 0 || n > cap) return fail("save_read failed");
     return (xu_int)n;
 }
 
@@ -379,7 +410,7 @@ xu_int API(has_entitlement)(const xu_u8_span *id) {
 
 xu_int API(set_haptics)(xu_int pad_idx, double low_f, double high_f, double lt, double rt, const xu_i64_span *params) {
     if (!require_init()) return -1;
-    if (!params || !params->data || params->len < 11) return fail("haptics requires 11-int parameter span");
+    if (!params || !params->data || params->len < 11 || params->len > 16 * 1024 * 1024) return fail("haptics requires 11-int parameter span");
     if (!p_set_haptics) return 0;
     return p_set_haptics((int)pad_idx, low_f, high_f, lt, rt, (const int64_t *)(const void *)params->data, (int)params->len) == 0
         ? 0 : fail("set_haptics failed");

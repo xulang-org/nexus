@@ -4,11 +4,14 @@ anim #"github.com/xulang-org/nexus/animation/timeline"
 mix #"github.com/xulang-org/nexus/audio/mixer"
 ecs #"github.com/xulang-org/nexus/ecs"
 fm #"github.com/xulang-org/nexus/foundation/math"
+sp #"github.com/xulang-org/nexus/foundation/spatial"
 netw #"github.com/xulang-org/nexus/networking"
 pcm #"github.com/xulang-org/nexus/resources/audio"
+persist #"github.com/xulang-org/nexus/resources/persistence"
 scene #"github.com/xulang-org/nexus/scene"
 #errors
 #math
+#strings
 
 fn near_f(a f64, b f64, eps f64) bool {
     << math.abs(a - b) <= eps
@@ -347,6 +350,127 @@ fn test_scene_constraints_and_node_pool() int {
 
     b2 := pool.acquire($&tree) >>>
     assert(b2 == b0 && (tree.is_visible(b2) >>>) && (tree.can_process(b2) >>>))
+
+    // P1: ConstraintSolver3D mirrored/sheared TRS decomposition, parent transform_point, equal-priority topo sort, and queued_free NodePool guard.
+    t_parent := tree.add_child_3d(root, "ScaledParent") >>>
+    t_child := tree.add_child_3d(root, "ParentChild") >>>
+    t_mirror := tree.add_child_3d(root, "Mirrored") >>>
+    t_lead := tree.add_child_3d(root, "Lead") >>>
+    t_mid := tree.add_child_3d(root, "Mid") >>>
+    t_eye := tree.add_child_3d(root, "Eye") >>>
+
+    rot_y := fm.quat_from_axis_angle(fm.vec3(0.0, 1.0, 0.0), 1.5707963267948966) >>>
+    tree.set_transform_3d(t_parent, fm.from_trs(fm.vec3(10.0, 0.0, 0.0), rot_y, fm.vec3(2.0, 3.0, 4.0)) >>>) >>>
+    tree.set_transform_3d(t_mirror, fm.from_trs(fm.vec3(0.0, 0.0, 0.0), rot_y, fm.vec3(-2.0, 1.0, 1.0)) >>>) >>>
+    tree.set_position_3d(t_lead, fm.vec3(5.0, 0.0, 5.0)) >>>
+    tree.set_position_3d(t_mid, fm.vec3(0.0, 0.0, 0.0)) >>>
+    tree.set_position_3d(t_eye, fm.vec3(0.0, 0.0, 0.0)) >>>
+
+    $solver2 := scene.new_constraint_solver_3d()
+    _ := solver2.add_parent_3d(t_child, t_parent, fm.vec3(1.0, 0.0, 0.0), 1.0, 1) >>>
+    _ := solver2.add_follow_3d(t_mirror, t_lead, fm.vec3(0.0, 0.0, 0.0), 1.0, 1) >>>
+    // Add eye -> mid BEFORE mid -> lead at EQUAL priority 10; topo sort must run mid -> lead first!
+    _ := solver2.add_aim_3d(t_eye, t_mid, scene.AXIS_NEG_Z, fm.vec3(0.0, 1.0, 0.0), 1.0, 10) >>>
+    _ := solver2.add_follow_3d(t_mid, t_lead, fm.vec3(0.0, 0.0, 5.0), 1.0, 10) >>>
+    _ := solver2.solve($&tree) >>>
+
+    child_pos := (tree.global_transform_3d(t_child) >>>).translation()
+    // local_offset (1,0,0) scaled by 2 and rotated +90deg around Y -> (0, 0, -2) + (10, 0, 0) = (10, 0, -2).
+    assert(near_v3(child_pos, fm.vec3(10.0, 0.0, -2.0), 1e-4))
+    // Mirrored node keeps negative X determinant / reflection without rotation inversion.
+    mirror_w := tree.global_transform_3d(t_mirror) >>>
+    assert(near_v3(mirror_w.translation(), fm.vec3(5.0, 0.0, 5.0), 1e-5))
+    mirror_det := mirror_w.basis_x().dot(mirror_w.basis_y().cross(mirror_w.basis_z()))
+    assert(mirror_det < -1.5)
+    // Eye aims at updated Mid at (5, 0, 10), NOT old Mid at (0, 0, 0)!
+    eye_fwd := (tree.global_transform_3d(t_eye) >>>).basis_z().neg().normalized() >>>
+    exp_eye := fm.vec3(5.0, 0.0, 10.0).normalized() >>>
+    assert(eye_fwd.dot(exp_eye) > 0.999)
+
+    // NodePool ignores queued_free nodes on release and acquire.
+    tree.queue_free(b2) >>>
+    pool.release($&tree, b2) >>>
+    assert(pool.active_count() == 1)
+    b3 := pool.acquire($&tree) >>>
+    assert(b3 != b2 && pool.active_count() == 2)
+    << 0
+}
+
+fn test_spatial_and_persistence_regressions() int {
+    // 1. SpatialHash2D: remove deletes id_to_slot, contains verifies alive && id == id, bucket cleanup deletes cell_heads
+    $sh2 := sp.new_spatial_hash_2d(4.0) >>>
+    sh2.insert(101, fm.rect2(0.0, 0.0, 2.0, 2.0)) >>>
+    assert(sh2.contains(101))
+    assert(sh2.remove(101))
+    assert(!sh2.contains(101))
+    // Re-insert a new ID that reuses slot 0; old ID must still report !contains(101)
+    sh2.insert(202, fm.rect2(0.0, 0.0, 2.0, 2.0)) >>>
+    assert(!sh2.contains(101) && sh2.contains(202))
+    assert(sh2.remove(202))
+    assert(!sh2.contains(202) && sh2.count() == 0)
+    // Re-insert into emptied cell after nxt < 0 cleanup
+    sh2.insert(303, fm.rect2(1.0, 1.0, 1.0, 1.0)) >>>
+    q2 := sh2.query_rect(fm.rect2(0.5, 0.5, 2.0, 2.0)) >>>
+    assert(q2.len == 1 && q2[0] == 303)
+
+    // 2. SpatialHash3D: remove/slot reuse + cell_range closed boundary matching Aabb3.overlaps
+    $sh3 := sp.new_spatial_hash_3d(2.0) >>>
+    sh3.insert(11, fm.aabb3(fm.vec3(0.0, 0.0, 0.0), fm.vec3(2.0, 2.0, 2.0)) >>>) >>>
+    assert(sh3.remove(11))
+    sh3.insert(22, fm.aabb3(fm.vec3(0.0, 0.0, 0.0), fm.vec3(2.0, 2.0, 2.0)) >>>) >>>
+    assert(!sh3.contains(11) && sh3.contains(22))
+    // Query box [2, 0, 0]..[4, 2, 2] touches box 22 at exact cell boundary x == 2.0
+    touch_hits := sh3.query_aabb(fm.aabb3(fm.vec3(2.0, 0.0, 0.0), fm.vec3(4.0, 2.0, 2.0)) >>>) >>>
+    assert(touch_hits.len == 1 && touch_hits[0] == 22)
+
+    // 3. Quadtree2D: out-of-root items stay in root & are visited by all queries + O(1) stack/freelist
+    $qt := sp.new_quadtree_2d(-100.0, -100.0, 100.0, 100.0, 5, 2) >>>
+    // Split root with interior items
+    qt.insert(1, -50.0, -50.0, -40.0, -40.0) >>>
+    qt.insert(2, 40.0, 40.0, 50.0, 50.0) >>>
+    qt.insert(3, -50.0, 40.0, -40.0, 50.0) >>>
+    qt.insert(4, 40.0, -50.0, 50.0, -40.0) >>>
+    // Insert items completely outside root bounds and straddling root border
+    qt.insert(5, -220.0, -220.0, -180.0, -180.0) >>>
+    qt.insert(6, 130.0, -10.0, 160.0, 10.0) >>>
+    qt.insert(7, 90.0, 90.0, 130.0, 130.0) >>>
+    assert(qt.count() == 7)
+
+    out_r1 := qt.query_rect(-230.0, -230.0, -170.0, -170.0) >>>
+    assert(out_r1.len == 1 && out_r1[0] == 5)
+    out_r2 := qt.query_rect(120.0, 120.0, 140.0, 140.0) >>>
+    assert(out_r2.len == 1 && out_r2[0] == 7)
+    out_c := qt.query_circle(145.0, 0.0, 20.0) >>>
+    assert(out_c.len == 1 && out_c[0] == 6)
+    out_ray := qt.raycast_2d(-250.0, -200.0, 1.0, 0.0, 100.0) >>>
+    assert(out_ray.len == 1 && out_ray[0].id == 5 && near_f(out_ray[0].t, 30.0, 1e-6))
+
+    // Freelist reuse cycle without O(N^2) copy
+    for k in 100:200 {
+        qt.insert(k, -10.0, -10.0, -5.0, -5.0) >>>
+    }
+    for k in 100:180 {
+        assert(qt.remove(k))
+    }
+    for k in 200:240 {
+        qt.insert(k, 10.0, 10.0, 15.0, 15.0) >>>
+    }
+    assert(qt.count() == 7 + 20 + 40)
+
+    // 4. SaveSlotCatalog: monotonic max_generation on write & decode_catalog_json
+    $cat := persist.new_save_catalog(4, 2) >>>
+    s1 := cat.save_manual_slot("s1", "S1", "scene", 1, 100, 10, "{}") >>>
+    s2 := cat.save_manual_slot("s2", "S2", "scene", 1, 200, 20, "{}") >>>
+    a0 := cat.save_autosave("A0", "scene", 1, 300, 30, "{}") >>>
+    a1 := cat.save_autosave("A1", "scene", 1, 400, 40, "{}") >>>
+    a2 := cat.save_autosave("A2", "scene", 1, 500, 50, "{}") >>>
+    assert(s1.meta.generation == 1 && s2.meta.generation == 2 && a0.meta.generation == 3 && a1.meta.generation == 4 && a2.meta.generation == 5)
+
+    raw_json := cat.encode_catalog_json()
+    legacy_json := strings.replace(&raw_json, ",\"max_generation\":5", "", 1)
+    $cat_dec := persist.decode_catalog_json(&legacy_json) >>>
+    s3 := cat_dec.save_manual_slot("s3", "S3", "scene", 1, 600, 60, "{}") >>>
+    assert(s3.meta.generation == 6)
     << 0
 }
 
@@ -356,6 +480,7 @@ fn run() int {
     test_springs_and_motion_sequence() >>>
     test_networking_rpc_rate_and_heartbeat() >>>
     test_scene_constraints_and_node_pool() >>>
+    test_spatial_and_persistence_regressions() >>>
     println("PASS: developer_systems_r4_checks (EcsCommandBuffer/Template, AudioCueBank, Spring/MotionSequence, RpcRegistry/RateLimiter/Heartbeat, ConstraintSolver3D/NodePool)")
     << 0
 }

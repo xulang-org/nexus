@@ -9,6 +9,25 @@ canvas #"github.com/xulang-org/nexus/resources/canvas"
 present #"github.com/xulang-org/nexus/platform/present"
 
 pub const MAX_TARGET_PIXELS_2D = 16777216
+const DRAW2D_SOLID = 0
+const DRAW2D_TEXTURE = 1
+const DRAW2D_SDF = 2
+const DRAW2D_TEXT = 3
+
+struct PendingDraw2D {
+    kind int
+    slot int
+    offset int
+    vertex_count int
+    clip_x int
+    clip_y int
+    clip_w int
+    clip_h int
+    linear bool
+    has_tex bool
+    tex_ref gpu.TextureRef
+}
+
 pub struct ShaderProgram2D {
     pub format int
     pub entrypoint string
@@ -33,6 +52,10 @@ pub struct Renderer2D {
     bloom_temps []gpu.Texture
     batch_pool GpuVertexPool
     sdf_pool GpuVertexPool
+    pending_draws []PendingDraw2D
+    needs_clear bool
+    clear_color gpu.Color
+    gpu_submits int
     sdf_enabled bool
     text_enabled bool
     lighting_enabled bool
@@ -104,6 +127,8 @@ fn open_2d_session(session present.Session, program &ShaderProgram2D, enable_sdf
             lighting_pipelines: []gpu.GraphicsPipeline{}, flat_normals: []gpu.Texture{},
             bloom_pipelines: []gpu.GraphicsPipeline{}, bloom_temps: []gpu.Texture{},
             batch_pool: new_vertex_pool(), sdf_pool: new_vertex_pool(),
+            pending_draws: []PendingDraw2D{}, needs_clear: false,
+            clear_color: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 1.0}, gpu_submits: 0,
             sdf_enabled: false, text_enabled: false, lighting_enabled: false, bloom_enabled: false, active_target: 0,
             owner: owner, surface_format: format,
             target_width: state.pixel_width, target_height: state.pixel_height,
@@ -126,6 +151,8 @@ fn open_2d_session(session present.Session, program &ShaderProgram2D, enable_sdf
         lighting_pipelines: []gpu.GraphicsPipeline{}, flat_normals: []gpu.Texture{},
         bloom_pipelines: []gpu.GraphicsPipeline{}, bloom_temps: []gpu.Texture{},
         batch_pool: new_vertex_pool(), sdf_pool: new_vertex_pool(),
+        pending_draws: []PendingDraw2D{}, needs_clear: false,
+        clear_color: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 1.0}, gpu_submits: 0,
         sdf_enabled: enable_sdf_default, text_enabled: enable_sdf_default,
         lighting_enabled: false, bloom_enabled: false, active_target: 0,
         owner: owner, surface_format: 0,
@@ -258,8 +285,11 @@ pub fn (renderer $&Renderer2D) begin(background int) int {
                         old_bt := $&renderer.bloom_temps[bi]
                         old_bt.close() >>>
                     }
-                    bt := target_texture(dev, state.pixel_width, state.pixel_height) >>>
-                    renderer.bloom_temps = [bt]
+                    bw := bloom_half_dim(state.pixel_width)
+                    bh := bloom_half_dim(state.pixel_height)
+                    bt0 := target_texture(dev, bw, bh) >>>
+                    bt1 := target_texture(dev, bw, bh) >>>
+                    renderer.bloom_temps = [bt0, bt1]
                 }
                 renderer.target_width = state.pixel_width
                 renderer.target_height = state.pixel_height
@@ -268,13 +298,10 @@ pub fn (renderer $&Renderer2D) begin(background int) int {
         renderer.active_target = 0
         pool_next_frame($&renderer.batch_pool) >>>
         pool_next_frame($&renderer.sdf_pool) >>>
-        dev := renderer.session.gpu_device() >>>
-        $encoder := dev.command_encoder() >>>
-        attachment := gpu.ColorAttachment{view: renderer.targets[0].view(0) >>>,load: gpu.CLEAR,store: gpu.STORE,clear: clear}
-        $pass := encoder.begin_render(attachment,gpu.no_depth()) >>>
-        pass.end() >>>
-        $fence := encoder.submit() >>>
-        fence.close() >>>
+        renderer.pending_draws = []PendingDraw2D{}
+        renderer.needs_clear = true
+        renderer.clear_color = clear
+        renderer.gpu_submits = 0
         renderer.cached = false
         renderer.pixels = []u8{}
     } else {
@@ -290,6 +317,10 @@ pub fn (renderer $&Renderer2D) begin(background int) int {
     renderer.clip_width = renderer.target_width
     renderer.clip_height = renderer.target_height
     << 0
+}
+pub fn (renderer &Renderer2D) gpu_submit_count() int {
+    renderer.alive() >>>
+    << renderer.gpu_submits
 }
 fn alloc_device_vertex_buffer(session &present.Session, size_bytes int) gpu.Buffer {
     dev := session.gpu_device() >>>
@@ -309,6 +340,14 @@ fn upload_renderer_pool(renderer $&Renderer2D, is_sdf bool, bytes &[]u8, vertex_
     $plan := []int{}
     if is_sdf { plan = pool_plan(&renderer.sdf_pool, bytes.len, false) }
     else { plan = pool_plan(&renderer.batch_pool, bytes.len, false) }
+    $has_buf := false
+    if is_sdf { has_buf = renderer.sdf_pool.slots[plan[0]].buffer.len > 0 }
+    else { has_buf = renderer.batch_pool.slots[plan[0]].buffer.len > 0 }
+    if plan[2] != 0 && has_buf {
+        renderer.flush_gpu_draws() >>>
+        if is_sdf { plan = pool_plan(&renderer.sdf_pool, bytes.len, false) }
+        else { plan = pool_plan(&renderer.batch_pool, bytes.len, false) }
+    }
     slot_idx := plan[0]
     start := plan[1]
     if plan[2] != 0 {
@@ -328,16 +367,104 @@ fn upload_renderer_pool(renderer $&Renderer2D, is_sdf bool, bytes &[]u8, vertex_
     << PooledSlice{slot: slot_idx, offset: start, vertex_count: vertex_count}
 }
 
+fn (renderer $&Renderer2D) record_pending_draws(encoder $&gpu.CommandEncoder) int {
+    if !renderer.needs_clear && renderer.pending_draws.len == 0 { << 0 }
+    $load_op := gpu.LOAD
+    if renderer.needs_clear { load_op = gpu.CLEAR }
+    tidx := renderer.active_target
+    attachment := gpu.ColorAttachment{
+        view: renderer.targets[tidx].view(0) >>>,
+        load: load_op,
+        store: gpu.STORE,
+        clear: renderer.clear_color
+    }
+    $pass := encoder.begin_render(attachment, gpu.no_depth()) >>>
+    uniform := viewport_uniform(renderer.target_width, renderer.target_height) >>>
+    pass.viewport(0, 0, renderer.target_width, renderer.target_height) >>>
+    $last_pipe_group := -1
+    $last_cx := -1
+    $last_cy := -1
+    $last_cw := -1
+    $last_ch := -1
+    for i in 0:renderer.pending_draws.len {
+        d := renderer.pending_draws[i]
+        $pipe_group := 0
+        if d.kind == DRAW2D_SDF { pipe_group = 1 }
+        else if d.kind == DRAW2D_TEXT { pipe_group = 2 }
+        if pipe_group != last_pipe_group {
+            if pipe_group == 0 {
+                pass.pipeline(&renderer.drawings[0]) >>>
+            } else if pipe_group == 1 {
+                pass.pipeline(&renderer.sdf_pipelines[0]) >>>
+            } else {
+                pass.pipeline(&renderer.text_pipelines[0]) >>>
+            }
+            pass.uniform(gpu.VERTEX, 0, &uniform) >>>
+            last_pipe_group = pipe_group
+        }
+        if d.clip_x != last_cx || d.clip_y != last_cy || d.clip_w != last_cw || d.clip_h != last_ch {
+            pass.scissor(d.clip_x, d.clip_y, d.clip_w, d.clip_h) >>>
+            last_cx = d.clip_x
+            last_cy = d.clip_y
+            last_cw = d.clip_w
+            last_ch = d.clip_h
+        }
+        sidx := d.slot
+        if d.kind == DRAW2D_SDF {
+            pass.vertex_buffer(0, &renderer.sdf_pool.slots[sidx].buffer[0], d.offset) >>>
+        } else {
+            pass.vertex_buffer(0, &renderer.batch_pool.slots[sidx].buffer[0], d.offset) >>>
+        }
+        if d.kind == DRAW2D_SOLID {
+            pass.sampler(gpu.FRAGMENT, 0, &renderer.whites[0], &renderer.nearests[0]) >>>
+        } else if d.has_tex {
+            $sref := renderer.nearests[0].reference()
+            if d.linear { sref = renderer.linears[0].reference() }
+            pass.sampler_ref(gpu.FRAGMENT, 0, d.tex_ref, sref) >>>
+        }
+        pass.draw(d.vertex_count, 0, 1, 0) >>>
+    }
+    pass.end() >>>
+    renderer.pending_draws = []PendingDraw2D{}
+    renderer.needs_clear = false
+    << 0
+}
+
+fn (renderer $&Renderer2D) flush_gpu_draws() int {
+    if !renderer.session.is_gpu() { << 0 }
+    if !renderer.needs_clear && renderer.pending_draws.len == 0 { << 0 }
+    dev := renderer.session.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    renderer.record_pending_draws($&enc) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    renderer.gpu_submits += 1
+    << 0
+}
+
+fn push_pending_draw(renderer $&Renderer2D, kind int, uploaded PooledSlice, linear bool, has_tex bool, tex_ref gpu.TextureRef) int {
+    renderer.pending_draws.push(PendingDraw2D{
+        kind: kind,
+        slot: uploaded.slot,
+        offset: uploaded.offset,
+        vertex_count: uploaded.vertex_count,
+        clip_x: renderer.clip_x,
+        clip_y: renderer.clip_y,
+        clip_w: renderer.clip_width,
+        clip_h: renderer.clip_height,
+        linear: linear,
+        has_tex: has_tex,
+        tex_ref: tex_ref
+    })
+    << 0
+}
+
 fn draw_renderer_solid_gpu(renderer $&Renderer2D, batch &canvas.Batch2D) int {
     count := batch.vertex_count()
     if count <= 0 { << 0 }
     bytes := vertex_bytes(batch) >>>
     uploaded := upload_renderer_pool(renderer, false, &bytes, count) >>>
-    dev := renderer.session.gpu_device() >>>
-    tidx := renderer.active_target
-    << draw_target_slice(dev, &renderer.batch_pool, uploaded, &renderer.targets[tidx], &renderer.drawings[0],
-        true, &renderer.nearests[0], &renderer.whites[0], renderer.target_width, renderer.target_height,
-        renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
+    << push_pending_draw(renderer, DRAW2D_SOLID, uploaded, false, false, gpu.TextureRef{}) >>>
 }
 
 fn draw_renderer_textured_gpu(renderer $&Renderer2D, tex &gpu.Texture,
@@ -346,16 +473,7 @@ fn draw_renderer_textured_gpu(renderer $&Renderer2D, tex &gpu.Texture,
     if count <= 0 { << 0 }
     bytes := vertex_bytes(batch) >>>
     uploaded := upload_renderer_pool(renderer, false, &bytes, count) >>>
-    dev := renderer.session.gpu_device() >>>
-    tidx := renderer.active_target
-    if linear {
-        << draw_target_slice(dev, &renderer.batch_pool, uploaded, &renderer.targets[tidx], &renderer.drawings[0],
-            true, &renderer.linears[0], tex, renderer.target_width, renderer.target_height,
-            renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
-    }
-    << draw_target_slice(dev, &renderer.batch_pool, uploaded, &renderer.targets[tidx], &renderer.drawings[0],
-        true, &renderer.nearests[0], tex, renderer.target_width, renderer.target_height,
-        renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
+    << push_pending_draw(renderer, DRAW2D_TEXTURE, uploaded, linear, true, tex.reference()) >>>
 }
 
 fn draw_renderer_sdf_gpu(renderer $&Renderer2D, batch &canvas.SdfBatch) int {
@@ -363,11 +481,7 @@ fn draw_renderer_sdf_gpu(renderer $&Renderer2D, batch &canvas.SdfBatch) int {
     vertex_count := bytes.len / 40
     if vertex_count <= 0 { << 0 }
     uploaded := upload_renderer_pool(renderer, true, &bytes, vertex_count) >>>
-    dev := renderer.session.gpu_device() >>>
-    tidx := renderer.active_target
-    << draw_target_slice(dev, &renderer.sdf_pool, uploaded, &renderer.targets[tidx], &renderer.sdf_pipelines[0],
-        false, &renderer.nearests[0], &renderer.whites[0], renderer.target_width, renderer.target_height,
-        renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
+    << push_pending_draw(renderer, DRAW2D_SDF, uploaded, false, false, gpu.TextureRef{}) >>>
 }
 
 fn draw_renderer_text_gpu(renderer $&Renderer2D, tex &gpu.Texture,
@@ -376,16 +490,7 @@ fn draw_renderer_text_gpu(renderer $&Renderer2D, tex &gpu.Texture,
     if count <= 0 { << 0 }
     bytes := vertex_bytes(batch) >>>
     uploaded := upload_renderer_pool(renderer, false, &bytes, count) >>>
-    dev := renderer.session.gpu_device() >>>
-    tidx := renderer.active_target
-    if linear {
-        << draw_target_slice(dev, &renderer.batch_pool, uploaded, &renderer.targets[tidx], &renderer.text_pipelines[0],
-            true, &renderer.linears[0], tex, renderer.target_width, renderer.target_height,
-            renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
-    }
-    << draw_target_slice(dev, &renderer.batch_pool, uploaded, &renderer.targets[tidx], &renderer.text_pipelines[0],
-        true, &renderer.nearests[0], tex, renderer.target_width, renderer.target_height,
-        renderer.clip_x, renderer.clip_y, renderer.clip_width, renderer.clip_height) >>>
+    << push_pending_draw(renderer, DRAW2D_TEXT, uploaded, linear, true, tex.reference()) >>>
 }
 
 fn soft_draw_session_batch(sess $&present.Session, clip_x int, clip_y int, clip_w int, clip_h int,
@@ -546,6 +651,8 @@ pub fn (renderer $&Renderer2D) close() int {
     if renderer.closed { << 0 }
     renderer.closed = true
     renderer.active = false
+    renderer.pending_draws = []PendingDraw2D{}
+    renderer.needs_clear = false
     renderer.pixels = []u8{}
     $err_msg := ""
     err_msg = first_err(err_msg, close_pool_err($&renderer.batch_pool))

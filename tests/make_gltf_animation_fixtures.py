@@ -63,5 +63,5 @@ external=copy.deepcopy(doc);external['images']=[{'uri':'Textures/map.png'}];writ
 def chunk(kind,body):return struct.pack('>I',len(body))+kind+body+struct.pack('>I',zlib.crc32(kind+body))
 png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(b'\0\xff\0\0\xff'))+chunk(b'IEND',b'')
 (OUT/'Textures').mkdir(exist_ok=True);(OUT/'Textures/map.png').write_bytes(png)
-(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
+(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
 print('Prepared analytic skin and LINEAR/STEP/cubic/shortest-quaternion animation fixtures;',len(rejects),'rejects')

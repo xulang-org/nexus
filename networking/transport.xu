@@ -9,6 +9,11 @@
 pub const NET_MAGIC = 20056 // 0x4E58 ("NX")
 pub const MAX_PACKET_BYTES = 1400
 pub const HEADER_BYTES = 14
+pub const MAX_ORDERED_WINDOW = 256
+pub const MAX_PENDING_RELIABLE = 256
+pub const MAX_RELIABLE_ATTEMPTS = 16
+const UNORD_DUP_WINDOW = 64
+const HDR_FLAG_HAS_ACK = 128
 
 pub const CHANNEL_UNRELIABLE = 0
 pub const CHANNEL_RELIABLE_ORDERED = 1
@@ -59,7 +64,7 @@ pub struct ChannelStats {
 pub fn seq_greater(s1 int, s2 int) bool {
     a := s1 & 65535
     b := s2 & 65535
-    << ((a > b) && (a - b <= 32768)) || ((a < b) && (b - a > 32768))
+    << ((a > b) && (a - b < 32768)) || ((a < b) && (b - a > 32768))
 }
 
 pub fn seq_diff(newer int, older int) int {
@@ -70,7 +75,12 @@ pub fn seq_diff(newer int, older int) int {
     << d
 }
 
-pub fn encode_packet(hdr PacketHeader, payload &[]u8) []u8 {
+struct DecodedPacketInternal {
+    pkt DecodedPacket
+    has_ack bool
+}
+
+fn encode_packet_flagged(hdr PacketHeader, has_ack bool, payload &[]u8) []u8 {
     if hdr.channel < 0 || hdr.channel > 2 || hdr.kind < 1 || hdr.kind > 5 {
         >> errors.new("nexus net: invalid packet channel or kind")
     }
@@ -80,7 +90,9 @@ pub fn encode_packet(hdr PacketHeader, payload &[]u8) []u8 {
     order := binary.little_endian()
     $out := zero_bytes_net(HEADER_BYTES + payload.len)
     order.put_u16_bytes($&out, 0, NET_MAGIC) >>>
-    out[2] = u8(hdr.channel & 255)
+    $ch_byte := hdr.channel & 15
+    if has_ack { ch_byte = ch_byte | HDR_FLAG_HAS_ACK }
+    out[2] = u8(ch_byte)
     out[3] = u8(hdr.kind & 255)
     order.put_u16_bytes($&out, 4, hdr.sequence & 65535) >>>
     order.put_u16_bytes($&out, 6, hdr.ack & 65535) >>>
@@ -92,7 +104,11 @@ pub fn encode_packet(hdr PacketHeader, payload &[]u8) []u8 {
     << out
 }
 
-pub fn decode_packet(raw &[]u8) DecodedPacket {
+pub fn encode_packet(hdr PacketHeader, payload &[]u8) []u8 {
+    << encode_packet_flagged(hdr, hdr.ack != 0 || hdr.ack_bits != 0, payload) >>>
+}
+
+fn decode_packet_flagged(raw &[]u8) DecodedPacketInternal {
     if raw.len < HEADER_BYTES || raw.len > MAX_PACKET_BYTES {
         >> errors.new("nexus net: invalid packet length")
     }
@@ -101,11 +117,14 @@ pub fn decode_packet(raw &[]u8) DecodedPacket {
     if magic != NET_MAGIC {
         >> errors.new("nexus net: bad packet magic")
     }
-    ch := int(raw[2])
+    raw_ch := int(raw[2])
+    ch := raw_ch & 15
+    flags := raw_ch & 240
     kind := int(raw[3])
-    if ch < 0 || ch > 2 || kind < 1 || kind > 5 {
+    if (flags & 112) != 0 || ch < 0 || ch > 2 || kind < 1 || kind > 5 {
         >> errors.new("nexus net: invalid header channel or kind")
     }
+    has_ack := (flags & HDR_FLAG_HAS_ACK) != 0
     seq := order.get_u16_bytes(raw, 4) >>>
     ack := order.get_u16_bytes(raw, 6) >>>
     ack_bits := order.get_u32_bytes(raw, 8) >>>
@@ -114,21 +133,30 @@ pub fn decode_packet(raw &[]u8) DecodedPacket {
     for i in HEADER_BYTES:raw.len {
         payload.push(raw[i])
     }
-    << DecodedPacket{
-        header: PacketHeader{
-            channel: ch,
-            kind: kind,
-            sequence: seq,
-            ack: ack,
-            ack_bits: ack_bits,
-            reliable_seq: rseq
+    << DecodedPacketInternal{
+        pkt: DecodedPacket{
+            header: PacketHeader{
+                channel: ch,
+                kind: kind,
+                sequence: seq,
+                ack: ack,
+                ack_bits: ack_bits,
+                reliable_seq: rseq
+            },
+            payload: payload
         },
-        payload: payload
+        has_ack: has_ack || ack != 0 || ack_bits != 0
     }
+}
+
+pub fn decode_packet(raw &[]u8) DecodedPacket {
+    d := decode_packet_flagged(raw) >>>
+    << DecodedPacket{header: d.pkt.header, payload: clone_bytes(&d.pkt.payload)}
 }
 
 struct PendingReliable {
     seq int
+    sent_seqs []int
     reliable_seq int
     channel int
     kind int
@@ -139,7 +167,29 @@ struct PendingReliable {
     attempts int
 }
 
+fn clone_int_slice(src &[]int) []int {
+    $out := []int{}
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn clone_pending_reliable(p &PendingReliable) PendingReliable {
+    << PendingReliable{
+        seq: p.seq,
+        sent_seqs: clone_int_slice(&p.sent_seqs),
+        reliable_seq: p.reliable_seq,
+        channel: p.channel,
+        kind: p.kind,
+        payload: clone_bytes(&p.payload),
+        first_sent_ms: p.first_sent_ms,
+        last_sent_ms: p.last_sent_ms,
+        rto_ms: p.rto_ms,
+        attempts: p.attempts
+    }
+}
+
 struct BufferedOrdered {
+    occupied bool
     reliable_seq int
     kind int
     sequence int
@@ -149,10 +199,15 @@ struct BufferedOrdered {
 pub struct ReliableChannel {
     next_send_seq int
     next_send_reliable_seq int
+    next_send_unord_rseq int
     has_remote_seq bool
     remote_seq int
     remote_ack_bits int
     next_recv_reliable_seq int
+    has_unord_rseq bool
+    unord_latest_rseq int
+    unord_bits_lo int
+    unord_bits_hi int
     pending []PendingReliable
     ordered_buf []BufferedOrdered
     srtt_ms f64
@@ -163,18 +218,34 @@ pub struct ReliableChannel {
     packets_acked int
     retransmits int
     duplicates_dropped int
+    expired_ordered_count int
 }
 
 pub fn new_reliable_channel() ReliableChannel {
+    $ordered := []BufferedOrdered{}
+    for _ in 0:MAX_ORDERED_WINDOW {
+        ordered.push(BufferedOrdered{
+            occupied: false,
+            reliable_seq: 0,
+            kind: 0,
+            sequence: 0,
+            payload: []u8{}
+        })
+    }
     << ReliableChannel{
         next_send_seq: 1,
         next_send_reliable_seq: 0,
+        next_send_unord_rseq: 0,
         has_remote_seq: false,
         remote_seq: 0,
         remote_ack_bits: 0,
         next_recv_reliable_seq: 0,
+        has_unord_rseq: false,
+        unord_latest_rseq: 0,
+        unord_bits_lo: 0,
+        unord_bits_hi: 0,
         pending: []PendingReliable{},
-        ordered_buf: []BufferedOrdered{},
+        ordered_buf: ordered,
         srtt_ms: 80.0,
         rtt_var_ms: 20.0,
         has_rtt: false,
@@ -182,25 +253,35 @@ pub fn new_reliable_channel() ReliableChannel {
         packets_received: 0,
         packets_acked: 0,
         retransmits: 0,
-        duplicates_dropped: 0
+        duplicates_dropped: 0,
+        expired_ordered_count: 0
     }
 }
 
-fn (ch &ReliableChannel) current_ack_state() []int {
+struct AckPair {
+    ack int
+    ack_bits int
+}
+
+fn (ch &ReliableChannel) current_ack_state() AckPair {
     if !ch.has_remote_seq {
-        << [0, 0]
+        << AckPair{ack: 0, ack_bits: 0}
     }
-    << [ch.remote_seq, ch.remote_ack_bits]
+    << AckPair{ack: ch.remote_seq, ack_bits: ch.remote_ack_bits}
 }
 
-fn (ch $&ReliableChannel) initial_rto_ms() f64 {
+fn (ch &ReliableChannel) initial_rto_ms() f64 {
     rto := ch.srtt_ms + math.max(20.0, 4.0 * ch.rtt_var_ms)
     if rto < 45.0 { << 45.0 }
-    if rto > 400.0 { << 400.0 }
+    if rto > 3000.0 { << 3000.0 }
     << rto
 }
 
 pub fn (ch $&ReliableChannel) send(channel int, kind int, payload &[]u8, now_ms f64) []u8 {
+    if (channel == CHANNEL_RELIABLE_ORDERED || channel == CHANNEL_RELIABLE_UNORDERED) &&
+        ch.pending.len >= MAX_PENDING_RELIABLE {
+        >> errors.new("nexus net: reliable pending queue full")
+    }
     seq := ch.next_send_seq
     ch.next_send_seq = (ch.next_send_seq + 1) % 65536
     $rseq := 0
@@ -208,7 +289,8 @@ pub fn (ch $&ReliableChannel) send(channel int, kind int, payload &[]u8, now_ms 
         rseq = ch.next_send_reliable_seq
         ch.next_send_reliable_seq = (ch.next_send_reliable_seq + 1) % 65536
     } else if channel == CHANNEL_RELIABLE_UNORDERED {
-        rseq = seq
+        rseq = ch.next_send_unord_rseq
+        ch.next_send_unord_rseq = (ch.next_send_unord_rseq + 1) % 65536
     }
 
     ack_st := ch.current_ack_state()
@@ -216,15 +298,16 @@ pub fn (ch $&ReliableChannel) send(channel int, kind int, payload &[]u8, now_ms 
         channel: channel,
         kind: kind,
         sequence: seq,
-        ack: ack_st[0],
-        ack_bits: ack_st[1],
+        ack: ack_st.ack,
+        ack_bits: ack_st.ack_bits,
         reliable_seq: rseq
     }
-    wire := encode_packet(hdr, payload) >>>
+    wire := encode_packet_flagged(hdr, ch.has_remote_seq, payload) >>>
     if channel == CHANNEL_RELIABLE_ORDERED || channel == CHANNEL_RELIABLE_UNORDERED {
         rto := ch.initial_rto_ms()
         ch.pending.push(PendingReliable{
             seq: seq,
+            sent_seqs: [seq],
             reliable_seq: rseq,
             channel: channel,
             kind: kind,
@@ -254,19 +337,40 @@ fn (ch $&ReliableChannel) update_rtt(sample_ms f64) {
     ch.srtt_ms = 0.875 * ch.srtt_ms + 0.125 * s
 }
 
-fn (ch $&ReliableChannel) process_acks(ack int, ack_bits int, now_ms f64) {
-    if ack == 0 && ack_bits == 0 { << }
+fn seq_is_acked_by(s int, ack int, ack_bits int) bool {
+    diff := seq_diff(ack, s)
+    if diff == 0 { << true }
+    if diff > 0 && diff <= 32 {
+        bit := diff - 1
+        if ((ack_bits >> bit) & 1) != 0 {
+            << true
+        }
+    }
+    << false
+}
+
+fn (ch $&ReliableChannel) process_acks(ack int, ack_bits int, has_ack bool, now_ms f64) {
+    if !has_ack || ch.pending.len == 0 { << }
+    $any_acked := false
+    for i in 0:ch.pending.len {
+        p := &ch.pending[i]
+        for si in 0:p.sent_seqs.len {
+            if seq_is_acked_by(p.sent_seqs[si], ack, ack_bits) {
+                any_acked = true
+                <-
+            }
+        }
+        if any_acked { <- }
+    }
+    if !any_acked { << }
     $kept := []PendingReliable{}
     for i in 0:ch.pending.len {
         p := &ch.pending[i]
-        diff := seq_diff(ack, p.seq)
         $is_acked := false
-        if diff == 0 {
-            is_acked = true
-        } else if diff > 0 && diff <= 32 {
-            bit := diff - 1
-            if ((ack_bits >> bit) & 1) != 0 {
+        for si in 0:p.sent_seqs.len {
+            if seq_is_acked_by(p.sent_seqs[si], ack, ack_bits) {
                 is_acked = true
+                <-
             }
         }
         if is_acked {
@@ -275,17 +379,7 @@ fn (ch $&ReliableChannel) process_acks(ack int, ack_bits int, now_ms f64) {
             }
             ch.packets_acked += 1
         } else {
-            kept.push(PendingReliable{
-                seq: p.seq,
-                reliable_seq: p.reliable_seq,
-                channel: p.channel,
-                kind: p.kind,
-                payload: clone_bytes(&p.payload),
-                first_sent_ms: p.first_sent_ms,
-                last_sent_ms: p.last_sent_ms,
-                rto_ms: p.rto_ms,
-                attempts: p.attempts
-            })
+            kept.push(clone_pending_reliable(p))
         }
     }
     ch.pending = kept
@@ -303,11 +397,13 @@ fn (ch $&ReliableChannel) record_remote_seq(seq int) bool {
         << false // Duplicate latest sequence
     }
     if diff > 0 {
-        if diff >= 32 {
+        if diff > 32 {
             ch.remote_ack_bits = 0
+        } else if diff == 32 {
+            ch.remote_ack_bits = 1 << 31
         } else {
             // Shift old window and set bit (diff - 1) for previous remote_seq.
-            ch.remote_ack_bits = (ch.remote_ack_bits << diff) | (1 << (diff - 1))
+            ch.remote_ack_bits = ((ch.remote_ack_bits << diff) | (1 << (diff - 1))) & 0xffffffff
         }
         ch.remote_seq = seq
         << true
@@ -325,69 +421,104 @@ fn (ch $&ReliableChannel) record_remote_seq(seq int) bool {
     << true
 }
 
+fn (ch $&ReliableChannel) record_unord_rseq(rseq int) bool {
+    if !ch.has_unord_rseq {
+        ch.has_unord_rseq = true
+        ch.unord_latest_rseq = rseq
+        ch.unord_bits_lo = 0
+        ch.unord_bits_hi = 0
+        << true
+    }
+    diff := seq_diff(rseq, ch.unord_latest_rseq)
+    if diff == 0 { << false }
+    if diff > 0 {
+        if diff > UNORD_DUP_WINDOW {
+            ch.unord_bits_lo = 0
+            ch.unord_bits_hi = 0
+        } else if diff == UNORD_DUP_WINDOW {
+            ch.unord_bits_lo = 0
+            ch.unord_bits_hi = 1 << 31
+        } else if diff == 32 {
+            ch.unord_bits_hi = ch.unord_bits_lo & 0xffffffff
+            ch.unord_bits_lo = 1 << 31
+        } else if diff > 32 {
+            ch.unord_bits_hi = ((ch.unord_bits_lo << (diff - 32)) | (1 << (diff - 33))) & 0xffffffff
+            ch.unord_bits_lo = 0
+        } else {
+            ch.unord_bits_hi = ((ch.unord_bits_hi << diff) | ((ch.unord_bits_lo & 0xffffffff) >> (32 - diff))) & 0xffffffff
+            ch.unord_bits_lo = ((ch.unord_bits_lo << diff) | (1 << (diff - 1))) & 0xffffffff
+        }
+        ch.unord_latest_rseq = rseq
+        << true
+    }
+    age := -diff
+    if age > UNORD_DUP_WINDOW { << false }
+    if age <= 32 {
+        bit := age - 1
+        if ((ch.unord_bits_lo >> bit) & 1) != 0 { << false }
+        ch.unord_bits_lo = ch.unord_bits_lo | (1 << bit)
+        << true
+    }
+    bit := age - 33
+    if ((ch.unord_bits_hi >> bit) & 1) != 0 { << false }
+    ch.unord_bits_hi = ch.unord_bits_hi | (1 << bit)
+    << true
+}
+
 fn (ch $&ReliableChannel) push_ordered_message(rseq int, kind int, seq int, payload &[]u8) {
-    // Drop if already delivered or already buffered.
-    if seq_diff(rseq, ch.next_recv_reliable_seq) < 0 {
+    // Drop if already delivered, out of receive window, or already buffered.
+    diff := seq_diff(rseq, ch.next_recv_reliable_seq)
+    if diff < 0 {
         ch.duplicates_dropped += 1
         <<
     }
-    for i in 0:ch.ordered_buf.len {
-        if ch.ordered_buf[i].reliable_seq == rseq {
-            ch.duplicates_dropped += 1
-            <<
-        }
+    if diff >= MAX_ORDERED_WINDOW {
+        <<
     }
-    ch.ordered_buf.push(BufferedOrdered{
+    slot := rseq % MAX_ORDERED_WINDOW
+    if ch.ordered_buf[slot].occupied && ch.ordered_buf[slot].reliable_seq == rseq {
+        ch.duplicates_dropped += 1
+        <<
+    }
+    ch.ordered_buf[slot] = BufferedOrdered{
+        occupied: true,
         reliable_seq: rseq,
         kind: kind,
         sequence: seq,
         payload: clone_bytes(payload)
-    })
+    }
 }
 
 fn (ch $&ReliableChannel) flush_ordered(out $&[]DeliveredMessage) {
-    $progressed := true
-    while progressed {
-        progressed = false
-        $found_idx := -1
-        for i in 0:ch.ordered_buf.len {
-            if ch.ordered_buf[i].reliable_seq == ch.next_recv_reliable_seq {
-                found_idx = i
-                <-
-            }
+    while true {
+        slot := ch.next_recv_reliable_seq % MAX_ORDERED_WINDOW
+        b := &ch.ordered_buf[slot]
+        if !b.occupied || b.reliable_seq != ch.next_recv_reliable_seq {
+            <-
         }
-        if found_idx >= 0 {
-            b := &ch.ordered_buf[found_idx]
-            out.push(DeliveredMessage{
-                channel: CHANNEL_RELIABLE_ORDERED,
-                kind: b.kind,
-                sequence: b.sequence,
-                reliable_seq: b.reliable_seq,
-                payload: clone_bytes(&b.payload)
-            })
-            $next_buf := []BufferedOrdered{}
-            for i in 0:ch.ordered_buf.len {
-                if i != found_idx {
-                    e := &ch.ordered_buf[i]
-                    next_buf.push(BufferedOrdered{
-                        reliable_seq: e.reliable_seq,
-                        kind: e.kind,
-                        sequence: e.sequence,
-                        payload: clone_bytes(&e.payload)
-                    })
-                }
-            }
-            ch.ordered_buf = next_buf
-            ch.next_recv_reliable_seq = (ch.next_recv_reliable_seq + 1) % 65536
-            progressed = true
-        }
+        out.push(DeliveredMessage{
+            channel: CHANNEL_RELIABLE_ORDERED,
+            kind: b.kind,
+            sequence: b.sequence,
+            reliable_seq: b.reliable_seq,
+            payload: clone_bytes(&b.payload)
+        })
+        ch.ordered_buf[slot].occupied = false
+        ch.ordered_buf[slot].payload = []u8{}
+        ch.next_recv_reliable_seq = (ch.next_recv_reliable_seq + 1) % 65536
     }
 }
 
 pub fn (ch $&ReliableChannel) on_receive(raw &[]u8, now_ms f64) []DeliveredMessage {
-    pkt := decode_packet(raw) >>>
+    dec := decode_packet_flagged(raw) >>>
+    pkt := &dec.pkt
     ch.packets_received += 1
-    ch.process_acks(pkt.header.ack, pkt.header.ack_bits, now_ms)
+    ch.process_acks(pkt.header.ack, pkt.header.ack_bits, dec.has_ack, now_ms)
+
+    if pkt.header.channel == CHANNEL_RELIABLE_ORDERED &&
+        seq_diff(pkt.header.reliable_seq, ch.next_recv_reliable_seq) >= MAX_ORDERED_WINDOW {
+        << []DeliveredMessage{}
+    }
 
     fresh := ch.record_remote_seq(pkt.header.sequence)
     if !fresh {
@@ -400,6 +531,12 @@ pub fn (ch $&ReliableChannel) on_receive(raw &[]u8, now_ms f64) []DeliveredMessa
         ch.push_ordered_message(pkt.header.reliable_seq, pkt.header.kind, pkt.header.sequence, &pkt.payload)
         ch.flush_ordered($&out)
         << out
+    }
+    if pkt.header.channel == CHANNEL_RELIABLE_UNORDERED {
+        if !ch.record_unord_rseq(pkt.header.reliable_seq) {
+            ch.duplicates_dropped += 1
+            << out
+        }
     }
     if pkt.header.kind == PKT_DATA || pkt.header.kind == PKT_CONNECT ||
         pkt.header.kind == PKT_ACCEPT || pkt.header.kind == PKT_DISCONNECT {
@@ -414,7 +551,7 @@ pub fn (ch $&ReliableChannel) on_receive(raw &[]u8, now_ms f64) []DeliveredMessa
     << out
 }
 
-fn retransmit_wire_if_due(p &PendingReliable, new_seq int, ack_st &[]int, now_ms f64) []u8 {
+fn retransmit_wire_if_due(p &PendingReliable, new_seq int, ack_st AckPair, has_ack bool, now_ms f64) []u8 {
     if now_ms - p.last_sent_ms < p.rto_ms {
         << []u8{}
     }
@@ -422,34 +559,61 @@ fn retransmit_wire_if_due(p &PendingReliable, new_seq int, ack_st &[]int, now_ms
         channel: p.channel,
         kind: p.kind,
         sequence: new_seq,
-        ack: ack_st[0],
-        ack_bits: ack_st[1],
+        ack: ack_st.ack,
+        ack_bits: ack_st.ack_bits,
         reliable_seq: p.reliable_seq
     }
-    << encode_packet(hdr, &p.payload) >>>
+    << encode_packet_flagged(hdr, has_ack, &p.payload) >>>
 }
 
 pub fn (ch $&ReliableChannel) poll_retransmits(now_ms f64) []NetPacket {
+    if ch.pending.len == 0 { << []NetPacket{} }
     $out := []NetPacket{}
     ack_st := ch.current_ack_state()
+    $has_expired := false
+    max_rto := math.max(1200.0, ch.initial_rto_ms() * 2.0)
     for i in 0:ch.pending.len {
+        if now_ms - ch.pending[i].last_sent_ms < ch.pending[i].rto_ms {
+            ->
+        }
+        if ch.pending[i].attempts >= MAX_RELIABLE_ATTEMPTS {
+            if ch.pending[i].channel == CHANNEL_RELIABLE_ORDERED {
+                ch.expired_ordered_count += 1
+            }
+            ch.pending[i].attempts = -1
+            has_expired = true
+            ->
+        }
         new_seq := ch.next_send_seq
-        wire := retransmit_wire_if_due(&ch.pending[i], new_seq, &ack_st, now_ms) >>>
+        wire := retransmit_wire_if_due(&ch.pending[i], new_seq, ack_st, ch.has_remote_seq, now_ms) >>>
         if wire.len > 0 {
             ch.next_send_seq = (ch.next_send_seq + 1) % 65536
             ch.pending[i].seq = new_seq
+            ch.pending[i].sent_seqs.push(new_seq)
             ch.pending[i].last_sent_ms = now_ms
             ch.pending[i].attempts += 1
-            ch.pending[i].rto_ms = math.min(ch.pending[i].rto_ms * 1.75, 1000.0)
+            ch.pending[i].rto_ms = math.min(ch.pending[i].rto_ms * 1.75, max_rto)
             ch.retransmits += 1
             ch.packets_sent += 1
             out.push(NetPacket{data: clone_bytes(&wire)})
         }
     }
+    if has_expired {
+        $kept := []PendingReliable{}
+        for i in 0:ch.pending.len {
+            p := &ch.pending[i]
+            if p.attempts >= 0 {
+                kept.push(clone_pending_reliable(p))
+            }
+        }
+        ch.pending = kept
+    }
     << out
 }
 
 pub fn (ch &ReliableChannel) unacked_count() int { << ch.pending.len }
+pub fn (ch &ReliableChannel) has_ordered_expired() bool { << ch.expired_ordered_count > 0 }
+pub fn (ch &ReliableChannel) expired_ordered_count() int { << ch.expired_ordered_count }
 
 pub fn (ch &ReliableChannel) stats() ChannelStats {
     << ChannelStats{

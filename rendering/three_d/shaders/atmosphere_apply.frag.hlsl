@@ -35,7 +35,7 @@ float3 compute_physical_sky(float3 rd) {
         horizon_ground_mix = smoothstep(0.02, -0.18, ray_dir.y);
         ray_dir = normalize(float3(ray_dir.x, max(ray_dir.y, 0.02), ray_dir.z));
     }
-    float3 ro = float3(0.0, Re + 120.0, 0.0);
+    float3 ro = float3(0.0, Re + clamp(eye_flags.y, 1.0, 50000.0), 0.0);
     float t_max = ray_sphere_exit(ro, ray_dir, Ra);
     if (t_max <= 0.0) return float3(0.0, 0.0, 0.0);
 
@@ -43,27 +43,34 @@ float3 compute_physical_sky(float3 rd) {
     float seg_v = t_max / float(STEPS_V);
     float3 beta_r = sky_rayleigh.rgb;
     float h_r = max(sky_rayleigh.w, 100.0), beta_m = sky_mie.x, g = clamp(sky_mie.y, -0.95, 0.95), h_m = max(sky_mie.z, 50.0);
-    float opt_r = 0.0, opt_m = 0.0;
+    float3 beta_ozone = float3(0.650e-6, 1.881e-6, 0.085e-6);
+    float opt_r = 0.0, opt_m = 0.0, opt_o = 0.0;
     float3 sum_r = float3(0.0, 0.0, 0.0), sum_m = float3(0.0, 0.0, 0.0);
 
     for (int i = 0; i < STEPS_V; ++i) {
         float3 pos = ro + ray_dir * ((float(i) + 0.5) * seg_v);
         float alt = max(length(pos) - Re, 0.0), hr = exp(-alt / h_r) * seg_v, hm = exp(-alt / h_m) * seg_v;
-        opt_r += hr; opt_m += hm;
+        float ho = max(0.0, 1.0 - abs(alt - 25000.0) / 15000.0) * seg_v;
+        opt_r += 0.5 * hr; opt_m += 0.5 * hm; opt_o += 0.5 * ho;
         float t_light = ray_sphere_exit(pos, sun_dir, Ra);
-        if (t_light <= 0.0) continue;
-        float seg_l = t_light / float(STEPS_L), opt_lr = 0.0, opt_lm = 0.0;
-        bool blocked = false;
-        for (int j = 0; j < STEPS_L; ++j) {
-            float3 lpos = pos + sun_dir * ((float(j) + 0.5) * seg_l);
-            float lalt = length(lpos) - Re;
-            if (lalt < 0.0) { blocked = true; break; }
-            opt_lr += exp(-lalt / h_r) * seg_l; opt_lm += exp(-lalt / h_m) * seg_l;
+        if (t_light > 0.0) {
+            float seg_l = t_light / float(STEPS_L), opt_lr = 0.0, opt_lm = 0.0, opt_lo = 0.0;
+            bool blocked = false;
+            for (int j = 0; j < STEPS_L; ++j) {
+                float3 lpos = pos + sun_dir * ((float(j) + 0.5) * seg_l);
+                float lalt = length(lpos) - Re;
+                if (lalt < 0.0) { blocked = true; break; }
+                opt_lr += exp(-lalt / h_r) * seg_l; opt_lm += exp(-lalt / h_m) * seg_l;
+                opt_lo += max(0.0, 1.0 - abs(lalt - 25000.0) / 15000.0) * seg_l;
+            }
+            if (!blocked) {
+                float bm11 = beta_m * 1.1;
+                float3 tau = beta_r * (opt_r + opt_lr) + float3(bm11, bm11, bm11) * (opt_m + opt_lm) + beta_ozone * (opt_o + opt_lo);
+                float3 atten = exp(-tau);
+                sum_r += atten * hr; sum_m += atten * hm;
+            }
         }
-        if (blocked) continue;
-        float bm11 = beta_m * 1.1;
-        float3 tau = beta_r * (opt_r + opt_lr) + float3(bm11, bm11, bm11) * (opt_m + opt_lm), atten = exp(-tau);
-        sum_r += atten * hr; sum_m += atten * hm;
+        opt_r += 0.5 * hr; opt_m += 0.5 * hm; opt_o += 0.5 * ho;
     }
 
     float phase_r = 3.0 / (16.0 * 3.14159265359) * (1.0 + mu * mu), g2 = g * g;
@@ -74,7 +81,7 @@ float3 compute_physical_sky(float3 rd) {
     if (rd.y >= -0.02 && sun_rad_disc.w > 0.0) {
         float cos_r = sky_mie.w, disc = smoothstep(cos_r - 0.0005, cos_r + 0.0004, mu);
         float bm11 = beta_m * 1.1;
-        float3 limb_tau = beta_r * opt_r + float3(bm11, bm11, bm11) * opt_m;
+        float3 limb_tau = beta_r * opt_r + float3(bm11, bm11, bm11) * opt_m + beta_ozone * opt_o;
         sky += sun_rad_disc.rgb * sun_rad_disc.w * exp(-limb_tau * 0.45) * disc;
     }
     if (horizon_ground_mix > 0.0) {
@@ -104,11 +111,22 @@ float4 main(Input input) : SV_Target0 {
     float scene_d = scene_depth_tex.SampleLevel(depth_samp, input.uv, 0.0).r;
     float ndc_x = input.uv.x * 2.0 - 1.0, ndc_y = 1.0 - input.uv.y * 2.0;
     if (scene_d <= 1e-6) {
+        float3 sky_rgb = float3(0.0, 0.0, 0.0);
+        if (eye_flags.w >= 0.5) {
+            float4 far4 = mul(inv_vp, float4(ndc_x, ndc_y, 0.001, 1.0));
+            float3 far_p = far4.xyz / max(far4.w, 1e-6);
+            float3 rd = normalize(far_p - eye_flags.xyz);
+            sky_rgb = compute_physical_sky(rd);
+        }
+        if (sun_dir_fog.w > 0.5) {
+            float4 fog = sample_froxel_trilinear(input.uv, 1.0, uint(grid_far.x), uint(grid_far.y), uint(grid_far.z));
+            float trans = clamp(fog.a, 0.0, 1.0);
+            float3 out_rgb = max(sky_rgb * trans + fog.rgb, float3(0.0, 0.0, 0.0));
+            float out_a = (eye_flags.w >= 0.5) ? 1.0 : clamp(1.0 - trans, 0.0, 1.0);
+            return float4(out_rgb, out_a);
+        }
         if (eye_flags.w < 0.5) return float4(0.0, 0.0, 0.0, 0.0);
-        float4 far4 = mul(inv_vp, float4(ndc_x, ndc_y, 0.001, 1.0));
-        float3 far_p = far4.xyz / max(far4.w, 1e-6);
-        float3 rd = normalize(far_p - eye_flags.xyz);
-        return float4(compute_physical_sky(rd), 1.0);
+        return float4(sky_rgb, 1.0);
     }
     if (sun_dir_fog.w < 0.5) return float4(0.0, 0.0, 0.0, 0.0);
     float4 wp4 = mul(inv_vp, float4(ndc_x, ndc_y, scene_d, 1.0));

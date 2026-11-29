@@ -114,18 +114,29 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         return;
     }
 
-    if (hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && any_near_straddle == 0u) {
-        float3 axis_w = normalize(mul(inst.normals, float4(m.cone.xyz, 0.0)).xyz);
-        if (isfinite(axis_w.x) && isfinite(axis_w.y) && isfinite(axis_w.z)) {
-            float3 view_vec = center_w - eye_info.xyz;
-            float dist = length(view_vec);
-            if (dist > radius_w + 1e-4) {
-                float3 vdir = view_vec / dist;
-                if (dot(vdir, axis_w) >= m.cone.w + radius_w / dist) {
-                    commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
-                    commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
-                    results[gid] = 3u;
-                    return;
+    if (hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
+        float cutoff = m.cone.w;
+        float kappa = inst.scale_info.z;
+        bool allow_cone = true;
+        if (kappa > 1.001) {
+            float s2 = cutoff * cutoff;
+            float ks = kappa * cutoff;
+            cutoff = ks / sqrt(max(1.0 - s2, 0.0) + ks * ks);
+            if (cutoff >= 0.999) allow_cone = false;
+        }
+        if (allow_cone) {
+            float3 axis_w = normalize(mul(inst.normals, float4(m.cone.xyz, 0.0)).xyz);
+            if (isfinite(axis_w.x) && isfinite(axis_w.y) && isfinite(axis_w.z)) {
+                float3 view_vec = center_w - eye_info.xyz;
+                float dist = length(view_vec);
+                if (dist > radius_w + 1e-4) {
+                    float3 vdir = view_vec / dist;
+                    if (dot(vdir, axis_w) >= cutoff + radius_w / dist) {
+                        commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
+                        commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
+                        results[gid] = 3u;
+                        return;
+                    }
                 }
             }
         }
@@ -149,21 +160,22 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         int ty0 = clamp(int(floor(v0 * mh)), 0, int(mh) - 1);
         int ty1 = clamp(int(floor(max(v1 * mh - 1e-5, v0 * mh))), ty0, int(mh) - 1);
 
-        float hiz_min = 1.0;
-        float2 inv_m = float2(1.0 / mw, 1.0 / mh);
-        int max_x = min(tx1, tx0 + 15), max_y = min(ty1, ty0 + 15);
-        for (int y = ty0; y <= max_y; ++y) {
-            for (int x = tx0; x <= max_x; ++x) {
-                float2 uv = (float2(float(x), float(y)) + 0.5) * inv_m;
-                hiz_min = min(hiz_min, sample_hiz_level(chosen, uv));
+        if ((tx1 - tx0) <= 15 && (ty1 - ty0) <= 15) {
+            float hiz_min = 1.0;
+            float2 inv_m = float2(1.0 / mw, 1.0 / mh);
+            for (int y = ty0; y <= ty1; ++y) {
+                for (int x = tx0; x <= tx1; ++x) {
+                    float2 uv = (float2(float(x), float(y)) + 0.5) * inv_m;
+                    hiz_min = min(hiz_min, sample_hiz_level(chosen, uv));
+                }
             }
-        }
-        float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
-        if (obj_nearest_z + hiz_info.z < hiz_min) {
-            commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
-            commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
-            results[gid] = 4u;
-            return;
+            float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
+            if (obj_nearest_z + hiz_info.z < hiz_min) {
+                commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
+                commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
+                results[gid] = 4u;
+                return;
+            }
         }
     }
 

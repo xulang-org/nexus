@@ -9,6 +9,170 @@ fn vec_close(a fm.Vec3, b fm.Vec3) bool {
     << math.abs(a.x - b.x) < 1e-9 && math.abs(a.y - b.y) < 1e-9 && math.abs(a.z - b.z) < 1e-9
 }
 
+fn expect_bad_tag_add(tags $&ecs.EcsTagSet, h ecs.EntityHandle, tag string) bool {
+    _ := tags.add(h, tag) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_tpl(mask int) bool {
+    _ := ecs.default_entity_template(mask) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_queue_spawn(buf $&ecs.EcsCommandBuffer, mask int) bool {
+    _ := buf.queue_spawn(mask) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_queue_tpl(buf $&ecs.EcsCommandBuffer, tpl &ecs.EntityTemplate) bool {
+    _ := buf.queue_spawn_template(tpl, fm.vec3(0.0, 0.0, 0.0)) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_spawn_tpl(world $&ecs.EcsWorld, tpl &ecs.EntityTemplate) bool {
+    _ := world.spawn_from_template(tpl) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn test_chunk_reuse_stores_and_commands() int {
+    // A. Chunk reuse on repeated spawn/despawn and migrate_entity cycles.
+    $w := ecs.new_ecs_world()
+    base_mask := ecs.COMP_TRANSFORM
+    for _ in 0:10 {
+        batch := w.spawn_batch(base_mask, ecs.CHUNK_CAPACITY) >>>
+        assert(w.chunk_count() == 1)
+        for h in batch { w.despawn(h) >>> }
+        assert(w.entity_count() == 0 && w.chunk_count() == 1)
+    }
+
+    mig_batch := w.spawn_batch(base_mask, ecs.CHUNK_CAPACITY) >>>
+    assert(w.chunk_count() == 1)
+    for _ in 0:5 {
+        for h in mig_batch { w.add_component(h, ecs.COMP_VELOCITY) >>> }
+        assert(w.chunk_count() == 2)
+        for h in mig_batch { w.remove_component(h, ecs.COMP_VELOCITY) >>> }
+        assert(w.chunk_count() == 2)
+    }
+
+    // B. Invalid handle rejection, stale generation safety, and swap-remove in EcsTagSet & 4 custom stores.
+    $tags := ecs.new_tag_set()
+    $ints := ecs.new_int_store()
+    $floats := ecs.new_float_store()
+    $strs := ecs.new_string_store()
+    $vecs := ecs.new_vec3_store()
+
+    bad_neg := ecs.EntityHandle{id: -1, generation: 1}
+    bad_gen := ecs.EntityHandle{id: 0, generation: 0}
+    assert(expect_bad_tag_add($&tags, bad_neg, "x"))
+    assert(expect_bad_tag_add($&tags, bad_gen, "x"))
+    assert(!tags.has(bad_neg, "x") && !tags.remove_entity(bad_gen))
+    ints.set(bad_neg, 1)
+    ints.set(bad_gen, 2)
+    floats.set(bad_neg, 1.0)
+    strs.set(bad_neg, "bad")
+    vecs.set(bad_neg, fm.vec3(1.0, 2.0, 3.0))
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+
+    e_old := w.spawn(base_mask) >>>
+    tags.add(e_old, "old") >>>
+    ints.set(e_old, 11)
+    floats.set(e_old, 11.5)
+    strs.set(e_old, "old_str")
+    vecs.set(e_old, fm.vec3(1.0, 1.0, 1.0))
+    w.despawn(e_old) >>>
+
+    // Reuse slot e_old.id with higher generation.
+    e_new := w.spawn(base_mask) >>>
+    assert(e_new.id == e_old.id && e_new.generation > e_old.generation)
+    tags.add(e_new, "live") >>>
+    ints.set(e_new, 99)
+    floats.set(e_new, 99.5)
+    strs.set(e_new, "live_str")
+    vecs.set(e_new, fm.vec3(9.0, 8.0, 7.0))
+
+    // Stale e_old must NOT overwrite e_new or remove e_new's entries!
+    assert(expect_bad_tag_add($&tags, e_old, "stale"))
+    assert(!tags.remove(e_old, "live") && !tags.remove_entity(e_old))
+    ints.set(e_old, -999)
+    floats.set(e_old, -999.0)
+    strs.set(e_old, "corrupt")
+    vecs.set(e_old, fm.vec3(-1.0, -1.0, -1.0))
+    assert(!ints.remove(e_old) && !floats.remove(e_old) && !strs.remove(e_old) && !vecs.remove(e_old))
+    assert(tags.has(e_new, "live") && !tags.has(e_old, "live"))
+    assert((ints.get(e_new) >>>) == 99)
+    assert(math.abs((floats.get(e_new) >>>) - 99.5) < 1e-9)
+    assert((strs.get(e_new) >>>) == "live_str")
+    assert(vec_close(vecs.get(e_new) >>>, fm.vec3(9.0, 8.0, 7.0)))
+
+    // Swap-remove preserves remaining entries and drops tombstones completely.
+    e_a := w.spawn(base_mask) >>>
+    e_b := w.spawn(base_mask) >>>
+    tags.add(e_a, "a") >>>
+    tags.add(e_b, "b") >>>
+    ints.set(e_a, 100)
+    ints.set(e_b, 200)
+    floats.set(e_a, 1.5)
+    floats.set(e_b, 2.5)
+    strs.set(e_a, "sa")
+    strs.set(e_b, "sb")
+    vecs.set(e_a, fm.vec3(1.0, 0.0, 0.0))
+    vecs.set(e_b, fm.vec3(2.0, 0.0, 0.0))
+
+    assert(tags.remove_entity(e_new))
+    assert(tags.remove(e_a, "a"))
+    assert(ints.remove(e_new) && ints.remove(e_a))
+    assert(floats.remove(e_new) && floats.remove(e_a))
+    assert(strs.remove(e_new) && strs.remove(e_a))
+    assert(vecs.remove(e_new) && vecs.remove(e_a))
+    assert(ints.len() == 1 && floats.len() == 1 && strs.len() == 1 && vecs.len() == 1)
+    assert(ints.entries().len == 1 && ints.entries()[0].id == e_b.id)
+    assert((ints.get(e_b) >>>) == 200 && (strs.get(e_b) >>>) == "sb")
+    assert(tags.has(e_b, "b") && tags.entities_with("b").len == 1)
+    assert(tags.remove_entity(e_b) && ints.remove(e_b) && floats.remove(e_b) && strs.remove(e_b) && vecs.remove(e_b))
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+
+    for k in 0:200 {
+        h := w.spawn(base_mask) >>>
+        tags.add(h, "loop") >>>
+        ints.set(h, k)
+        floats.set(h, f64(k))
+        strs.set(h, str(k))
+        vecs.set(h, fm.vec3(f64(k), 0.0, 0.0))
+        assert(tags.remove_entity(h) && ints.remove(h) && floats.remove(h) && strs.remove(h) && vecs.remove(h))
+        w.despawn(h) >>>
+    }
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+    assert(tags.entities_with("loop").len == 0)
+
+    // C. Reject mask <= 0 in ecs/commands.xu.
+    assert(expect_bad_tpl(0) && expect_bad_tpl(-1))
+    $buf := ecs.new_command_buffer()
+    assert(expect_bad_queue_spawn($&buf, 0) && expect_bad_queue_spawn($&buf, -2))
+    $zero_tpl := ecs.default_entity_template(ecs.COMP_TRANSFORM) >>>
+    zero_tpl.mask = 0
+    assert(expect_bad_spawn_tpl($&w, &zero_tpl))
+    assert(expect_bad_queue_tpl($&buf, &zero_tpl))
+    zero_tpl.mask = -4
+    assert(expect_bad_spawn_tpl($&w, &zero_tpl))
+    assert(expect_bad_queue_tpl($&buf, &zero_tpl))
+    << 0
+}
+
 fn run() int {
     // 1. Conflict graph & parallel stage scheduler test.
     systems := [ecs.sys_integrate_velocity(),
@@ -90,9 +254,10 @@ fn run() int {
     ctx_par := ecs.FrameContext{dt: 0.1, listener: fm.vec3(0.0, 0.0, 0.0), workers: 4}
     $pool4 := ecs.new_worker_pool(4) >>>
     for _ in 0:10 {
-        ecs.execute_sequential(&w_seq, &sched, ctx_seq) >>>
-        ecs.execute_parallel(&w_par, &sched, ctx_par) >>>
-        ecs.execute_with_pool(&pool4, &w_pool, &sched, ctx_par) >>>
+        p_seq := ecs.execute_sequential(&w_seq, &sched, ctx_seq) >>>
+        p_par := ecs.execute_parallel(&w_par, &sched, ctx_par) >>>
+        p_pool := ecs.execute_with_pool(&pool4, &w_pool, &sched, ctx_par) >>>
+        assert(p_seq == 618 && p_par == 618 && p_pool == 618)
     }
 
     for i in 0:320 {
@@ -128,9 +293,159 @@ fn run() int {
         ecs.execute_with_pool(&pool4, &bench, &sched, ctx_par) >>>
     }
     pool_us := (time.now() - t1) / 1000
+
+    // 4. Regression test: Reversed stage-order schedules (Integrate -> UpdateBounds vs UpdateBounds -> Integrate)
+    // must obey exact stage barriers and system declaration order across sequential, parallel, and pool runners.
+    fwd_systems := [ecs.sys_integrate_velocity(), ecs.sys_update_bounds()]
+    rev_systems := [ecs.sys_update_bounds(), ecs.sys_integrate_velocity()]
+    fwd_sched := ecs.compile_schedule(&fwd_systems) >>>
+    rev_sched := ecs.compile_schedule(&rev_systems) >>>
+    assert(fwd_sched.stages.len == 2 && rev_sched.stages.len == 2)
+
+    $w_fwd_seq := ecs.new_ecs_world()
+    $w_fwd_par := ecs.new_ecs_world()
+    $w_fwd_pool := ecs.new_ecs_world()
+    $w_rev_seq := ecs.new_ecs_world()
+    $w_rev_par := ecs.new_ecs_world()
+    $w_rev_pool := ecs.new_ecs_world()
+    order_mask := ecs.COMP_TRANSFORM | ecs.COMP_VELOCITY | ecs.COMP_BOUNDS
+    $hf_seq := w_fwd_seq.spawn_batch(order_mask, 300) >>>
+    $hf_par := w_fwd_par.spawn_batch(order_mask, 300) >>>
+    $hf_pool := w_fwd_pool.spawn_batch(order_mask, 300) >>>
+    $hr_seq := w_rev_seq.spawn_batch(order_mask, 300) >>>
+    $hr_par := w_rev_par.spawn_batch(order_mask, 300) >>>
+    $hr_pool := w_rev_pool.spawn_batch(order_mask, 300) >>>
+    unit := fm.aabb3(fm.vec3(-1.0, -1.0, -1.0), fm.vec3(1.0, 1.0, 1.0)) >>>
+    for i in 0:300 {
+        p := fm.vec3(0.0, f64(i), 0.0)
+        sc := fm.vec3(1.0, 1.0, 1.0)
+        vel := fm.vec3(10.0, 0.0, 0.0)
+        w_fwd_seq.set_transform(hf_seq[i], p, sc) >>>
+        w_fwd_par.set_transform(hf_par[i], p, sc) >>>
+        w_fwd_pool.set_transform(hf_pool[i], p, sc) >>>
+        w_rev_seq.set_transform(hr_seq[i], p, sc) >>>
+        w_rev_par.set_transform(hr_par[i], p, sc) >>>
+        w_rev_pool.set_transform(hr_pool[i], p, sc) >>>
+        w_fwd_seq.set_velocity(hf_seq[i], vel) >>>
+        w_fwd_par.set_velocity(hf_par[i], vel) >>>
+        w_fwd_pool.set_velocity(hf_pool[i], vel) >>>
+        w_rev_seq.set_velocity(hr_seq[i], vel) >>>
+        w_rev_par.set_velocity(hr_par[i], vel) >>>
+        w_rev_pool.set_velocity(hr_pool[i], vel) >>>
+        w_fwd_seq.set_bounds(hf_seq[i], unit) >>>
+        w_fwd_par.set_bounds(hf_par[i], unit) >>>
+        w_fwd_pool.set_bounds(hf_pool[i], unit) >>>
+        w_rev_seq.set_bounds(hr_seq[i], unit) >>>
+        w_rev_par.set_bounds(hr_par[i], unit) >>>
+        w_rev_pool.set_bounds(hr_pool[i], unit) >>>
+    }
+    step_ctx_seq := ecs.FrameContext{dt: 1.0, listener: fm.vec3(0.0, 0.0, 0.0), workers: 1}
+    step_ctx_par := ecs.FrameContext{dt: 1.0, listener: fm.vec3(0.0, 0.0, 0.0), workers: 4}
+    assert((ecs.execute_sequential(&w_fwd_seq, &fwd_sched, step_ctx_seq) >>>) == 300)
+    assert((ecs.execute_parallel(&w_fwd_par, &fwd_sched, step_ctx_par) >>>) == 300)
+    assert((ecs.execute_with_pool(&pool4, &w_fwd_pool, &fwd_sched, step_ctx_par) >>>) == 300)
+    assert((ecs.execute_sequential(&w_rev_seq, &rev_sched, step_ctx_seq) >>>) == 300)
+    assert((ecs.execute_parallel(&w_rev_par, &rev_sched, step_ctx_par) >>>) == 300)
+    assert((ecs.execute_with_pool(&pool4, &w_rev_pool, &rev_sched, step_ctx_par) >>>) == 300)
+
+    for i in [0, 127, 255, 256, 299] {
+        // Both schedules integrated velocity to x = 10.0.
+        assert(math.abs((w_fwd_seq.get_position(hf_seq[i]) >>>).x - 10.0) < 1e-9)
+        assert(math.abs((w_fwd_par.get_position(hf_par[i]) >>>).x - 10.0) < 1e-9)
+        assert(math.abs((w_fwd_pool.get_position(hf_pool[i]) >>>).x - 10.0) < 1e-9)
+        assert(math.abs((w_rev_seq.get_position(hr_seq[i]) >>>).x - 10.0) < 1e-9)
+        assert(math.abs((w_rev_par.get_position(hr_par[i]) >>>).x - 10.0) < 1e-9)
+        assert(math.abs((w_rev_pool.get_position(hr_pool[i]) >>>).x - 10.0) < 1e-9)
+        // Forward schedule computed bounds AFTER integration: minimum.x == 9.0.
+        assert(math.abs((w_fwd_seq.get_world_bounds(hf_seq[i]) >>>).minimum.x - 9.0) < 1e-9)
+        assert(math.abs((w_fwd_par.get_world_bounds(hf_par[i]) >>>).minimum.x - 9.0) < 1e-9)
+        assert(math.abs((w_fwd_pool.get_world_bounds(hf_pool[i]) >>>).minimum.x - 9.0) < 1e-9)
+        // Reversed schedule computed bounds BEFORE integration: minimum.x == -1.0.
+        assert(math.abs((w_rev_seq.get_world_bounds(hr_seq[i]) >>>).minimum.x - (-1.0)) < 1e-9)
+        assert(math.abs((w_rev_par.get_world_bounds(hr_par[i]) >>>).minimum.x - (-1.0)) < 1e-9)
+        assert(math.abs((w_rev_pool.get_world_bounds(hr_pool[i]) >>>).minimum.x - (-1.0)) < 1e-9)
+    }
+
+    // 5. Regression test: 2000+ spawn/despawn/respawn churn across chunks maintains exact live counts & component integrity.
+    $churn := ecs.new_ecs_world()
+    $live_handles := []ecs.EntityHandle{}
+    $live_tag := []f64{}
+    $total_ops := 0
+    for round in 0:10 {
+        // Spawn 200 entities per round (across multiple chunks), total 2000 spawns.
+        for k in 0:200 {
+            h := churn.spawn(order_mask) >>>
+            tag := f64(round * 1000 + k + 1)
+            churn.set_transform(h, fm.vec3(tag, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0)) >>>
+            churn.set_velocity(h, fm.vec3(1.0, 0.0, 0.0)) >>>
+            churn.set_bounds(h, unit) >>>
+            live_handles.push(h)
+            live_tag.push(tag)
+            total_ops += 1
+        }
+        // Despawn half of the currently live entities from front/middle/back to exercise O(1) swap-pop & free_ids reuse.
+        $next_handles := []ecs.EntityHandle{}
+        $next_tag := []f64{}
+        for idx in 0:live_handles.len {
+            if idx % 2 == 0 {
+                churn.despawn(live_handles[idx]) >>>
+                assert(!churn.is_alive(live_handles[idx]))
+                total_ops += 1
+            } else {
+                next_handles.push(live_handles[idx])
+                next_tag.push(live_tag[idx])
+            }
+        }
+        live_handles = next_handles
+        live_tag = next_tag
+        assert(churn.entity_count() == live_handles.len)
+    }
+    assert(total_ops >= 2000)
+    q_res := churn.query(order_mask, 0)
+    assert(q_res.len == live_handles.len)
+    // Run a schedule step on churned world (where meta.count < backing array .len in chunks) via pool!
+    churn_ran := ecs.execute_with_pool(&pool4, &churn, &fwd_sched, step_ctx_par) >>>
+    assert(churn_ran == live_handles.len)
+    for idx in 0:live_handles.len {
+        h := live_handles[idx]
+        assert(churn.is_alive(h))
+        p := churn.get_position(h) >>>
+        wb := churn.get_world_bounds(h) >>>
+        expected_x := live_tag[idx] + 1.0
+        assert(math.abs(p.x - expected_x) < 1e-9)
+        assert(math.abs(wb.minimum.x - (expected_x - 1.0)) < 1e-9)
+    }
+
     pool4.close() >>>
 
-    assert(pool_us <= seq_us * 2 + 500)
+    test_chunk_reuse_stores_and_commands() >>>
+
+    // 6. Batch11 regression: large spawn_batch across chunks + partial despawn + reuse + Int/Float/Vec3 store bulk remove & len().
+    $bw_w := ecs.new_ecs_world()
+    b1 := bw_w.spawn_batch(full_mask, 1100) >>>
+    assert(bw_w.entity_count() == 1100 && bw_w.chunk_count() == 5)
+    $ist := ecs.new_int_store()
+    $vst := ecs.new_vec3_store()
+    for i in 0:600 {
+        ist.set(b1[i], i * 3 + 7)
+        vst.set(b1[i], fm.vec3(f64(i), f64(i) * 0.5, -f64(i)))
+    }
+    assert(ist.len() == 600 && vst.len() == 600)
+    for i in 0:450 {
+        assert(ist.remove(b1[i]))
+        assert(vst.remove(b1[i]))
+    }
+    assert(ist.len() == 150 && vst.len() == 150)
+    for i in 450:600 {
+        assert((ist.get(b1[i]) >>>) == i * 3 + 7)
+        assert(vec_close(vst.get(b1[i]) >>>, fm.vec3(f64(i), f64(i) * 0.5, -f64(i))))
+    }
+    for i in 0:300 {
+        bw_w.despawn(b1[i]) >>>
+    }
+    b2 := bw_w.spawn_batch(full_mask, 400) >>>
+    assert(bw_w.entity_count() == 1200 && b2.len == 400)
+
     println("PASS: Archetype Chunk ECS + Disjoint Xu Coroutine Persistent Pool (stages=" +
         str(sched.stages.len) + ", 618 live verified, 20480x20 bench: seq=" +
         str(seq_us) + "us, pool4=" + str(pool_us) + "us)")

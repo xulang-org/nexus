@@ -10,7 +10,7 @@ pub struct CameraShakeSample {
     pub trauma f64
 }
 
-// Trauma-based (trauma^2) deterministic harmonic shake + directional recoil punch.
+// Trauma-based (trauma^2) seeded 1D gradient noise shake + directional recoil punch.
 pub struct CameraShake {
     pub trauma f64
     pub decay_rate f64
@@ -30,7 +30,9 @@ pub fn new_camera_shake(
     decay_rate f64,
     frequency f64
 ) CameraShake {
-    if max_offset_xy < 0.0 || max_offset_z < 0.0 || max_roll_rad < 0.0 ||
+    if !fm.finite(max_offset_xy) || !fm.finite(max_offset_z) || !fm.finite(max_roll_rad) ||
+        !fm.finite(decay_rate) || !fm.finite(frequency) ||
+        max_offset_xy < 0.0 || max_offset_z < 0.0 || max_roll_rad < 0.0 ||
         decay_rate <= 0.0 || frequency <= 0.0 {
         >> errors.new("nexus gameplay: invalid CameraShake parameters")
     }
@@ -60,24 +62,45 @@ fn safe_unit_3(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
 }
 
 pub fn (s $&CameraShake) punch(dir fm.Vec3, strength f64) {
-    if strength <= 0.0 || math.is_nan(strength) || math.is_inf(strength) { << }
+    if !dir.is_finite() || strength <= 0.0 || math.is_nan(strength) || math.is_inf(strength) { << }
     if dir.dot(dir) <= 1e-12 { << }
     unit := safe_unit_3(dir, fm.vec3(0.0, 0.0, 0.0))
     s.punch_offset = s.punch_offset.add(unit.scaled(strength))
 }
 
+fn hash1d_grad(ix int, seed int) f64 {
+    $h := (((ix & 0x7fffffff) * 374761393) ^ ((seed & 0x7fffffff) * 668265263)) & 0x7fffffff
+    h = ((h ^ (h >> 13)) * 1274126177) & 0x7fffffff
+    h = (h ^ (h >> 16)) & 0x7fffffff
+    $sign := 1.0
+    if (h & 1) != 0 { sign = -1.0 }
+    frac := f64(h >> 1) / 1073741823.0
+    << sign * (0.25 + 0.75 * frac)
+}
+
+fn grad_noise_1d(x f64, seed int) f64 {
+    ix := int(math.floor(x))
+    t := x - f64(ix)
+    u := t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    g0 := hash1d_grad(ix, seed)
+    g1 := hash1d_grad(ix + 1, seed)
+    d0 := g0 * t
+    d1 := g1 * (t - 1.0)
+    << gp_clamp(2.0 * (d0 + u * (d1 - d0)), -1.0, 1.0)
+}
+
 pub fn (s $&CameraShake) step(dt f64) CameraShakeSample {
     if dt > 0.0 && !math.is_nan(dt) && !math.is_inf(dt) {
-        s.phase += dt * s.frequency * 6.283185307179586
+        s.phase += dt * s.frequency
         s.trauma = math.max(0.0, s.trauma - s.decay_rate * dt)
         p_atten := math.exp(-s.punch_decay * dt)
         s.punch_offset = s.punch_offset.scaled(p_atten)
     }
     mag := s.trauma * s.trauma
-    ox := math.sin(s.phase * 1.13 + 0.4) * s.max_offset_xy * mag
-    oy := math.cos(s.phase * 1.47 + 1.1) * s.max_offset_xy * mag
-    oz := math.sin(s.phase * 0.89 + 2.3) * s.max_offset_z * mag
-    roll := math.sin(s.phase * 1.71 + 0.7) * s.max_roll_rad * mag
+    ox := grad_noise_1d(s.phase + 0.137, 101) * s.max_offset_xy * mag
+    oy := grad_noise_1d(s.phase + 17.419, 202) * s.max_offset_xy * mag
+    oz := grad_noise_1d(s.phase + 53.731, 303) * s.max_offset_z * mag
+    roll := grad_noise_1d(s.phase + 97.293, 404) * s.max_roll_rad * mag
     << CameraShakeSample{
         offset: fm.vec3(ox, oy, oz).add(s.punch_offset),
         roll_rad: roll,
@@ -112,7 +135,8 @@ pub fn new_follow_camera_2d(
     look_ahead f64,
     smooth_speed f64
 ) FollowCamera2D {
-    if deadzone.x < 0.0 || deadzone.y < 0.0 || look_ahead < 0.0 || smooth_speed <= 0.0 {
+    if !initial.is_finite() || !deadzone.is_finite() || !fm.finite(look_ahead) || !fm.finite(smooth_speed) ||
+        deadzone.x < 0.0 || deadzone.y < 0.0 || look_ahead < 0.0 || smooth_speed <= 0.0 {
         >> errors.new("nexus gameplay: invalid FollowCamera2D parameters")
     }
     << FollowCamera2D{
@@ -129,7 +153,8 @@ pub fn new_follow_camera_2d(
 }
 
 pub fn (c $&FollowCamera2D) set_bounds(bounds fm.Rect2, viewport_size fm.Vec2) int {
-    if bounds.size.x <= 0.0 || bounds.size.y <= 0.0 || viewport_size.x <= 0.0 || viewport_size.y <= 0.0 {
+    if !bounds.position.is_finite() || !bounds.size.is_finite() || !viewport_size.is_finite() ||
+        bounds.size.x <= 0.0 || bounds.size.y <= 0.0 || viewport_size.x <= 0.0 || viewport_size.y <= 0.0 {
         >> errors.new("nexus gameplay: FollowCamera2D bounds and viewport must be positive")
     }
     c.has_bounds = true
@@ -145,15 +170,42 @@ pub fn (c $&FollowCamera2D) add_trauma(amount f64) {
 
 pub fn (c &FollowCamera2D) shake_trauma() f64 { << c.shake.trauma }
 
+fn clamp_2d_to_bounds(pos fm.Vec2, bounds fm.Rect2, viewport_size fm.Vec2) fm.Vec2 {
+    half_vw := viewport_size.x * 0.5
+    half_vh := viewport_size.y * 0.5
+    min_x := bounds.position.x + half_vw
+    max_x := bounds.position.x + bounds.size.x - half_vw
+    min_y := bounds.position.y + half_vh
+    max_y := bounds.position.y + bounds.size.y - half_vh
+    $rx := bounds.position.x + bounds.size.x * 0.5
+    if min_x <= max_x {
+        rx = gp_clamp(pos.x, min_x, max_x)
+    }
+    $ry := bounds.position.y + bounds.size.y * 0.5
+    if min_y <= max_y {
+        ry = gp_clamp(pos.y, min_y, max_y)
+    }
+    << fm.vec2(rx, ry)
+}
+
 pub fn (c $&FollowCamera2D) step(target_pos fm.Vec2, target_vel fm.Vec2, dt f64) FollowCamera2DState {
-    alpha := 1.0 - math.exp(-c.smooth_speed * math.max(0.0, dt))
-    desired_look := target_vel.scaled(c.look_ahead)
+    if !c.focus.is_finite() { c.focus = fm.vec2(0.0, 0.0) }
+    if !c.look_offset.is_finite() { c.look_offset = fm.vec2(0.0, 0.0) }
+    $safe_dt := 0.0
+    if fm.finite(dt) && dt > 0.0 { safe_dt = dt }
+    $safe_target := c.focus
+    if target_pos.is_finite() { safe_target = target_pos }
+    $safe_vel := fm.vec2(0.0, 0.0)
+    if target_vel.is_finite() { safe_vel = target_vel }
+
+    alpha := 1.0 - math.exp(-c.smooth_speed * safe_dt)
+    desired_look := safe_vel.scaled(c.look_ahead)
     c.look_offset = fm.vec2(
         c.look_offset.x + (desired_look.x - c.look_offset.x) * alpha,
         c.look_offset.y + (desired_look.y - c.look_offset.y) * alpha
     )
 
-    desired := target_pos.add(c.look_offset)
+    desired := safe_target.add(c.look_offset)
     $dx := desired.x - c.focus.x
     $dy := desired.y - c.focus.y
     $goal_x := c.focus.x
@@ -175,28 +227,17 @@ pub fn (c $&FollowCamera2D) step(target_pos fm.Vec2, target_vel fm.Vec2, dt f64)
     )
 
     if c.has_bounds {
-        half_vw := c.viewport_size.x * 0.5
-        half_vh := c.viewport_size.y * 0.5
-        min_x := c.bounds.position.x + half_vw
-        max_x := c.bounds.position.x + c.bounds.size.x - half_vw
-        min_y := c.bounds.position.y + half_vh
-        max_y := c.bounds.position.y + c.bounds.size.y - half_vh
-        if min_x <= max_x {
-            c.focus.x = gp_clamp(c.focus.x, min_x, max_x)
-        } else {
-            c.focus.x = c.bounds.position.x + c.bounds.size.x * 0.5
-        }
-        if min_y <= max_y {
-            c.focus.y = gp_clamp(c.focus.y, min_y, max_y)
-        } else {
-            c.focus.y = c.bounds.position.y + c.bounds.size.y * 0.5
-        }
+        c.focus = clamp_2d_to_bounds(c.focus, c.bounds, c.viewport_size)
     }
 
     sh := $&c.shake
-    s := sh.step(dt)
+    s := sh.step(safe_dt)
+    $out_pos := fm.vec2(c.focus.x + s.offset.x, c.focus.y + s.offset.y)
+    if c.has_bounds {
+        out_pos = clamp_2d_to_bounds(out_pos, c.bounds, c.viewport_size)
+    }
     << FollowCamera2DState{
-        position: fm.vec2(c.focus.x + s.offset.x, c.focus.y + s.offset.y),
+        position: out_pos,
         roll_rad: s.roll_rad
     }
 }
@@ -230,7 +271,7 @@ pub struct OrbitCamera3D {
 }
 
 pub fn new_orbit_camera_3d(distance f64, pivot_offset fm.Vec3) OrbitCamera3D {
-    if distance <= 0.2 || math.is_nan(distance) || math.is_inf(distance) {
+    if !fm.finite(distance) || distance <= 0.2 || !pivot_offset.is_finite() {
         >> errors.new("nexus gameplay: OrbitCamera3D distance must exceed 0.2")
     }
     << OrbitCamera3D{
@@ -250,12 +291,43 @@ pub fn new_orbit_camera_3d(distance f64, pivot_offset fm.Vec3) OrbitCamera3D {
     }
 }
 
+fn (c $&OrbitCamera3D) sanitize_angles() {
+    if !fm.finite(c.yaw) {
+        c.yaw = 0.0
+    } else {
+        c.yaw = fm.normalize_angle(c.yaw)
+    }
+    $min_p := -1.55
+    if fm.finite(c.min_pitch) { min_p = gp_clamp(c.min_pitch, -1.55, 1.55) }
+    $max_p := 1.55
+    if fm.finite(c.max_pitch) { max_p = gp_clamp(c.max_pitch, -1.55, 1.55) }
+    if min_p > max_p {
+        min_p = -1.55
+        max_p = 1.55
+    }
+    if !fm.finite(c.pitch) {
+        c.pitch = gp_clamp(0.0, min_p, max_p)
+    } else {
+        c.pitch = gp_clamp(c.pitch, min_p, max_p)
+    }
+}
+
 pub fn (c $&OrbitCamera3D) add_input(delta_yaw f64, delta_pitch f64) {
-    c.yaw += delta_yaw
-    c.pitch = gp_clamp(c.pitch + delta_pitch, c.min_pitch, c.max_pitch)
+    c.sanitize_angles()
+    if fm.finite(delta_yaw) {
+        c.yaw = fm.normalize_angle(c.yaw + delta_yaw)
+    }
+    if fm.finite(delta_pitch) {
+        c.pitch = c.pitch + delta_pitch
+    }
+    c.sanitize_angles()
 }
 
 pub fn (c $&OrbitCamera3D) set_lock_on(active bool, target fm.Vec3) {
+    if !target.is_finite() {
+        if !active { c.lock_on_active = false }
+        <<
+    }
     c.lock_on_active = active
     c.lock_on_target = target
 }
@@ -272,8 +344,30 @@ pub fn (c $&OrbitCamera3D) punch(dir fm.Vec3, strength f64) {
 
 pub fn (c &OrbitCamera3D) shake_trauma() f64 { << c.shake.trauma }
 
+fn safe_quat_axis_angle(axis fm.Vec3, rad f64) fm.Quaternion {
+    << fm.quat_from_axis_angle(axis, rad) >>> (err) {
+        _ := err.msg()
+        << fm.quat_identity()
+    }
+}
+
+fn safe_rotate_up(axis fm.Vec3, rad f64, up fm.Vec3) fm.Vec3 {
+    roll_q := safe_quat_axis_angle(axis, rad)
+    rotated := roll_q.rotate_vec3(up) >>> (err) {
+        _ := err.msg()
+        << up
+    }
+    << safe_unit_3(rotated, up)
+}
+
+fn point_in_box(p fm.Vec3, box_min fm.Vec3, box_max fm.Vec3) bool {
+    << p.x >= box_min.x && p.x <= box_max.x &&
+       p.y >= box_min.y && p.y <= box_max.y &&
+       p.z >= box_min.z && p.z <= box_max.z
+}
+
 fn ray_slab_hit_t(origin fm.Vec3, dir fm.Vec3, box_min fm.Vec3, box_max fm.Vec3) f64 {
-    $tmin := 0.0
+    $tmin := -1e18
     $tmax := 1e18
 
     // X axis
@@ -327,7 +421,30 @@ fn ray_slab_hit_t(origin fm.Vec3, dir fm.Vec3, box_min fm.Vec3, box_max fm.Vec3)
         if tmin > tmax { << -1.0 }
     }
 
+    if tmax < 0.0 || tmin < 0.0 { << -1.0 }
     << tmin
+}
+
+fn ray_padded_blocker_hit_t(origin fm.Vec3, dir fm.Vec3, b &fm.Aabb3, pad fm.Vec3, safe_probe f64) f64 {
+    bmin := b.minimum.sub(pad)
+    bmax := b.maximum.add(pad)
+    t_pad := ray_slab_hit_t(origin, dir, bmin, bmax)
+    if t_pad >= 0.0 {
+        << t_pad
+    }
+    if !point_in_box(origin, bmin, bmax) {
+        << -1.0
+    }
+    // Origin is inside the probe_radius padding: only occlude if inside the solid
+    // box itself or if the ray actually enters the unpadded box ahead.
+    if point_in_box(origin, b.minimum, b.maximum) {
+        << 0.0
+    }
+    t_solid := ray_slab_hit_t(origin, dir, b.minimum, b.maximum)
+    if t_solid >= 0.0 {
+        << math.max(0.0, t_solid - safe_probe)
+    }
+    << -1.0
 }
 
 pub fn (c $&OrbitCamera3D) step(
@@ -335,14 +452,22 @@ pub fn (c $&OrbitCamera3D) step(
     blockers &[]fm.Aabb3,
     dt f64
 ) OrbitCamera3DPose {
-    pivot := anchor.add(c.pivot_offset)
+    $safe_anchor := fm.vec3(0.0, 0.0, 0.0)
+    if anchor.is_finite() { safe_anchor = anchor }
+    $safe_pivot_offset := fm.vec3(0.0, 0.0, 0.0)
+    if c.pivot_offset.is_finite() { safe_pivot_offset = c.pivot_offset }
+    if !fm.finite(c.target_distance) || c.target_distance <= 0.25 { c.target_distance = 0.25 }
+    if !fm.finite(c.current_distance) || c.current_distance <= 0.25 { c.current_distance = c.target_distance }
+    c.sanitize_angles()
+
+    pivot := safe_anchor.add(safe_pivot_offset)
     $look_target := pivot
-    if c.lock_on_active {
+    if c.lock_on_active && c.lock_on_target.is_finite() {
         to_lock := c.lock_on_target.sub(pivot)
         horiz := math.sqrt(to_lock.x * to_lock.x + to_lock.z * to_lock.z)
         if horiz > 1e-5 {
             // Camera sits behind player looking toward lock-on target -> arm dir is opposite horizontal vector.
-            c.yaw = math.atan2(-to_lock.x, -to_lock.z)
+            c.yaw = fm.normalize_angle(math.atan2(-to_lock.x, -to_lock.z))
         }
         look_target = pivot.add(to_lock.scaled(0.35))
     }
@@ -356,41 +481,68 @@ pub fn (c $&OrbitCamera3D) step(
 
     $desired_dist := c.target_distance
     $occluded := false
-    pad := fm.vec3(c.probe_radius, c.probe_radius, c.probe_radius)
+    $safe_probe := 0.0
+    if fm.finite(c.probe_radius) && c.probe_radius > 0.0 { safe_probe = c.probe_radius }
+    pad := fm.vec3(safe_probe, safe_probe, safe_probe)
     for i in 0:blockers.len {
         b := &blockers[i]
-        bmin := b.minimum.sub(pad)
-        bmax := b.maximum.add(pad)
-        t := ray_slab_hit_t(pivot, arm_dir, bmin, bmax)
+        if !b.minimum.is_finite() || !b.maximum.is_finite() { -> }
+        t := ray_padded_blocker_hit_t(pivot, arm_dir, b, pad, safe_probe)
         if t >= 0.0 && t < desired_dist {
             desired_dist = math.max(0.25, t - 0.05)
             occluded = true
         }
     }
 
-    step_dt := math.max(0.0, dt)
+    $step_dt := 0.0
+    if fm.finite(dt) && dt > 0.0 { step_dt = dt }
     if desired_dist < c.current_distance {
-        if c.pull_in_speed <= 0.0 {
+        if c.pull_in_speed <= 0.0 || !fm.finite(c.pull_in_speed) {
             c.current_distance = desired_dist
         } else {
             in_alpha := 1.0 - math.exp(-c.pull_in_speed * step_dt)
             c.current_distance += (desired_dist - c.current_distance) * in_alpha
-            if c.current_distance > desired_dist && occluded && step_dt > 0.008 {
-                c.current_distance = desired_dist
-            }
         }
     } else {
-        out_alpha := 1.0 - math.exp(-c.pull_out_speed * step_dt)
+        $out_speed := 6.0
+        if fm.finite(c.pull_out_speed) && c.pull_out_speed >= 0.0 { out_speed = c.pull_out_speed }
+        out_alpha := 1.0 - math.exp(-out_speed * step_dt)
         c.current_distance += (desired_dist - c.current_distance) * out_alpha
     }
 
     sh := $&c.shake
-    smp := sh.step(dt)
-    eye := pivot.add(arm_dir.scaled(c.current_distance)).add(smp.offset)
+    smp := sh.step(step_dt)
+    $eye := pivot.add(arm_dir.scaled(c.current_distance)).add(smp.offset)
+    eye_delta := eye.sub(pivot)
+    $eye_dist := eye_delta.length()
+    if eye_dist > 1e-6 {
+        eye_dir := eye_delta.scaled(1.0 / eye_dist)
+        $clamped_dist := eye_dist
+        for i in 0:blockers.len {
+            b := &blockers[i]
+            if !b.minimum.is_finite() || !b.maximum.is_finite() { -> }
+            t := ray_padded_blocker_hit_t(pivot, eye_dir, b, pad, safe_probe)
+            if t >= 0.0 && t < clamped_dist {
+                clamped_dist = math.min(clamped_dist, math.max(0.25, t - 0.05))
+            }
+        }
+        if clamped_dist < 0.25 { clamped_dist = 0.25 }
+        eye = pivot.add(eye_dir.scaled(clamped_dist))
+    } else {
+        eye = pivot.add(arm_dir.scaled(0.25))
+    }
+
+    final_target := look_target.add(smp.offset.scaled(0.35))
+    view_fwd := safe_unit_3(final_target.sub(eye), arm_dir.neg())
+    $up_vec := fm.vec3(0.0, 1.0, 0.0)
+    if fm.finite(smp.roll_rad) && math.abs(smp.roll_rad) > 1e-12 {
+        up_vec = safe_rotate_up(view_fwd, smp.roll_rad, up_vec)
+    }
+
     << OrbitCamera3DPose{
         eye: eye,
-        target: look_target.add(smp.offset.scaled(0.35)),
-        up: fm.vec3(0.0, 1.0, 0.0),
+        target: final_target,
+        up: up_vec,
         arm_distance: c.current_distance,
         occluded: occluded
     }

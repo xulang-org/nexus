@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='xu-nexus-mesh-') as directory:
     target = Path(directory)
     shutil.copyfile(ROOT/'xu.xun', target/'xu.xun')
-    for package in ('foundation/math', 'resources/mesh'):
+    for package in ('foundation/math', 'resources/mesh', 'resources/terrain'):
         shutil.copytree(ROOT/package, target/package)
     (target/'checks').mkdir()
     sdk = next(line for line in (ROOT/'xu.xun').read_text().splitlines() if line.startswith('xu:'))

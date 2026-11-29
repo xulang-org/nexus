@@ -41,34 +41,17 @@ struct Output {
     float4 normal_roughness : SV_Target1;
 };
 
-float3 unit_safe(float3 value) {
-    float largest = max(abs(value.x), max(abs(value.y), abs(value.z)));
-    if (!isfinite(largest) || largest == 0.0) return float3(0.0, 1.0, 0.0);
-    float3 scaled = value / largest;
-    return scaled / sqrt(dot(scaled, scaled));
-}
-
-float3 eval_probe(uint idx, float3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0, 0.0, 0.0));
-}
-
-float3 sample_irradiance(float3 wpos, float3 n) {
-    int nx = int(origin_nx.w), ny = int(spacing_ny.w), nz = int(dims_mode.x);
-    if (nx <= 0 || ny <= 0 || nz <= 0) return float3(0.0, 0.0, 0.0);
-    float3 rel = (wpos - origin_nx.xyz) / max(spacing_ny.xyz, float3(1e-4, 1e-4, 1e-4));
-    float fx = clamp(rel.x, 0.0, float(max(nx - 1, 0))), fy = clamp(rel.y, 0.0, float(max(ny - 1, 0))), fz = clamp(rel.z, 0.0, float(max(nz - 1, 0)));
-    int x0 = min(int(floor(fx)), max(nx - 1, 0)), y0 = min(int(floor(fy)), max(ny - 1, 0)), z0 = min(int(floor(fz)), max(nz - 1, 0));
-    int x1 = min(x0 + 1, max(nx - 1, 0)), y1 = min(y0 + 1, max(ny - 1, 0)), z1 = min(z0 + 1, max(nz - 1, 0));
-    float tx = fx - float(x0), ty = fy - float(y0), tz = fz - float(z0);
-    uint nxy = uint(nx * ny), ux = uint(nx);
-    float3 c000 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x0), n), c100 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c010 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x0), n), c110 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c001 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x0), n), c101 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c011 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x0), n), c111 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c00 = lerp(c000, c100, tx), c10 = lerp(c010, c110, tx), c01 = lerp(c001, c101, tx), c11 = lerp(c011, c111, tx);
-    return lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz);
-}
+#define XU_INLINE
+#define XU_VEC2 float2
+#define XU_VEC3 float3
+#define XU_VEC4 float4
+#define XU_MIX lerp
+#define XU_FINITE isfinite
+#define XU_PROBE_PARAMS , StructuredBuffer<ProbeShGpu> probes
+#define XU_PROBE_AT(idx) probes[idx]
+#include "pbr_common.inc"
+#include "cluster_common.inc"
+#include "irradiance_common.inc"
 
 float3 foliage_light(float3 base, float roughness, float translucency, float h_frac,
     float3 normal, float3 position, float3 eye, LightGpu src) {
@@ -87,14 +70,8 @@ float3 foliage_light(float3 base, float roughness, float translucency, float h_f
             atten *= t * t * (3.0 - 2.0 * t);
         }
     }
-    float3 n = unit_safe(normal), v = unit_safe(eye - position), l = unit_safe(ldir), h = unit_safe(v + l);
-    float nv = max(dot(n, v), 0.0001), nl = max(dot(n, l), 0.0), nh = max(dot(n, h), 0.0), vh = clamp(dot(v, h), 0.0, 1.0);
-    float alpha = roughness * roughness, a2 = alpha * alpha, denom = (nh * a2 - nh) * nh + 1.0;
-    float d = a2 / (3.14159265359 * max(denom * denom, 1e-12));
-    float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
-    float3 f = float3(0.04, 0.04, 0.04) + float3(0.96, 0.96, 0.96) * pow(1.0 - vh, 5.0);
-    float3 diff = (float3(1.0, 1.0, 1.0) - f) * base / 3.14159265359;
-    float3 direct = (diff + d * vis * f) * src.radiance_inner.xyz * atten * nl;
+    float3 direct = pbr_direct(base, 0.0, roughness, normal, position, eye, ldir, src.radiance_inner.xyz * atten);
+    float3 v = unit_safe(eye - position), l = unit_safe(ldir);
     float back_dot = clamp(dot(v, -l), 0.0, 1.0);
     float sss = pow(back_dot, 2.2) * translucency * (0.35 + 0.65 * h_frac);
     float3 translucent = base * src.radiance_inner.xyz * atten * sss * 0.45;
@@ -112,20 +89,15 @@ float bayer4x4(uint2 pt) {
     return tbl[idx];
 }
 
-float3 aces_srgb(float3 hdr_rgb, float exposure) {
-    float3 c = max(hdr_rgb * exposure, float3(0.0, 0.0, 0.0));
-    float3 mapped = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
-    float inv_g = 1.0 / 2.2;
-    return pow(mapped, float3(inv_g, inv_g, inv_g));
-}
-
 Output main(Input input, bool is_front : SV_IsFrontFace) {
+    float2 duv_dx = ddx(input.texture_uv);
+    float2 duv_dy = ddy(input.texture_uv);
     if (input.fade <= 0.001) discard;
     if (params.z > 0.5 && input.fade < 0.999) {
         if (input.fade < bayer4x4(uint2(input.position.xy))) discard;
     }
 
-    float4 texel = albedo_tex.Sample(albedo_samp, input.texture_uv);
+    float4 texel = albedo_tex.SampleGrad(albedo_samp, input.texture_uv, duv_dx, duv_dy);
     float alpha = texel.a * input.vertex_color.a;
     if (params.x > 0.0) clip(alpha - params.x);
 
@@ -139,7 +111,7 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
     if (!is_front) n = -n;
 
     float3 indirect_ambient = ambient_count.xyz;
-    if (dims_mode.y > 0.5) indirect_ambient += sample_irradiance(input.world, n) * dims_mode.z;
+    if (dims_mode.y > 0.5) indirect_ambient += xu_sample_irradiance(input.world, n, origin_nx, spacing_ny, dims_mode, probes) * dims_mode.z;
     float3 linear_color = indirect_ambient * base;
 
     uint total_clusters = uint(grid_mode.x) * uint(grid_mode.y) * uint(grid_mode.z);
@@ -149,12 +121,7 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
         linear_color += foliage_light(base, roughness, translucency, input.height_frac, n, input.world, eye_exposure.xyz, lights[li]);
     }
     if (ambient_count.w > 0.5) {
-        uint cx = uint(grid_mode.x), cy = uint(grid_mode.y), cz = uint(grid_mode.z);
-        uint tx = min(uint(max(0.0, floor(input.position.x / screen_depth.x * float(cx)))), cx - 1u);
-        uint ty = min(uint(max(0.0, floor(input.position.y / screen_depth.y * float(cy)))), cy - 1u);
-        float z_near = screen_depth.z, z_far = screen_depth.w, vd = clamp(input.view_depth, z_near, z_far);
-        float norm_z = grid_mode.w < 0.5 ? (log(vd / z_near) / log_info.x) : ((vd - z_near) / max(z_far - z_near, 1e-6));
-        uint tz = min(uint(max(0.0, floor(norm_z * float(cz)))), cz - 1u), cid = (tz * cy + ty) * cx + tx;
+        uint cid = xu_cluster_index(input.position.xy, input.view_depth, screen_depth, grid_mode, log_info);
         uint local_count = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER), base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];

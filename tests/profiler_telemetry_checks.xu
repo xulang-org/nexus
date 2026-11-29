@@ -3,6 +3,7 @@
 timing #"github.com/xulang-org/nexus/timing"
 diag #"github.com/xulang-org/nexus/integration/diagnostics"
 ui_bridge #"github.com/xulang-org/nexus/integration/ui"
+#encoding/json
 #errors
 #gpu
 #math
@@ -13,6 +14,14 @@ widgets #ui/widgets
 fn assert(ok bool, msg string) int {
     if !ok { >> errors.new("profiler_telemetry_checks: " + msg) }
     << 0
+}
+
+fn gate_rejected(profiler &timing.FrameProfiler, budget &timing.PerfBudget) bool {
+    _ := timing.evaluate_perf_gate(profiler, budget) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
 }
 
 fn run() int {
@@ -89,6 +98,58 @@ fn run() int {
     frame.begin() >>>
     tel.render_telemetry_hud($&frame, &layout.Rect{x: 10.0, y: 10.0, width: 320.0, height: 140.0}) >>>
     assert(frame.chunk_count() > 0, "telemetry HUD draws chunks") >>>
+
+    // P2 #5.4: +Inf / -Inf scope budgets must be rejected by validate_budget.
+    inf_pos := 1.0 / 0.0
+    inf_neg := -1.0 / 0.0
+    $b_ok := timing.budget_desktop_60fps()
+    b_ok.scope_budgets = [timing.ScopeBudget{name: "physics", max_avg_ms: 4.0, max_peak_ms: 8.0}]
+    rep_ok := timing.evaluate_perf_gate(&tel.profiler, &b_ok) >>>
+    assert(rep_ok.passed, "valid scope budget should pass") >>>
+
+    $b_inf_avg := timing.budget_desktop_60fps()
+    b_inf_avg.scope_budgets = [timing.ScopeBudget{name: "physics", max_avg_ms: inf_pos, max_peak_ms: 8.0}]
+    assert(gate_rejected(&tel.profiler, &b_inf_avg), "+Inf scope max_avg_ms must be rejected") >>>
+
+    $b_inf_peak := timing.budget_desktop_60fps()
+    b_inf_peak.scope_budgets = [timing.ScopeBudget{name: "physics", max_avg_ms: 4.0, max_peak_ms: inf_pos}]
+    assert(gate_rejected(&tel.profiler, &b_inf_peak), "+Inf scope max_peak_ms must be rejected") >>>
+
+    $b_ninf := timing.budget_desktop_60fps()
+    b_ninf.scope_budgets = [timing.ScopeBudget{name: "physics", max_avg_ms: 4.0, max_peak_ms: inf_neg}]
+    assert(gate_rejected(&tel.profiler, &b_ninf), "-Inf scope max_peak_ms must be rejected") >>>
+
+    // JSON escaping in FrameProfiler.to_json() for scope and counter names with quotes/backslashes/newlines.
+    $esc_prof := timing.new_frame_profiler()
+    for _ in 0:10 { esc_prof.record_frame_ms(8.0) }
+    esc_prof.record_scope_ms("render\"pass\\0\n1", 2.5)
+    esc_prof.set_counter("draw\"calls\\total", 7)
+    esc_js := esc_prof.to_json()
+    esc_doc := json.parse(&esc_js)
+    assert(esc_doc.ok(), "FrameProfiler.to_json() must produce valid JSON with special characters") >>>
+
+    // evaluate_perf_regression rejects non-finite baseline metrics.
+    nan_val := 0.0 / 0.0
+    nan_base := timing.ProfilerSummary{
+        frame_count: 10, fps: 120.0, avg_ms: nan_val, min_ms: 8.0, max_ms: 8.0,
+        p50_ms: 8.0, p95_ms: 8.0, p99_ms: 8.0
+    }
+    nan_rep := timing.evaluate_perf_regression(&esc_prof, &nan_base, &b_ok) >>>
+    assert(!nan_rep.passed && nan_rep.violations.len > 0, "non-finite baseline must fail perf regression gate") >>>
+
+    // Non-finite frame/scope samples are rejected cleanly without poisoning summary() or avg_ms.
+    esc_prof.record_scope_ms("physics", 1.0)
+    esc_prof.record_frame_ms(nan_val)
+    esc_prof.record_frame_ms(inf_pos)
+    esc_prof.record_scope_ms("physics", nan_val)
+    esc_prof.record_scope_ms("bad_inf_scope", inf_pos)
+    esc_sum := esc_prof.summary()
+    assert(esc_sum.frame_count == 10 && esc_sum.avg_ms > 7.9 && esc_sum.avg_ms < 8.1, "non-finite frames must not enter profiler") >>>
+    phys_sc := esc_prof.scope_stats("physics")
+    bad_sc := esc_prof.scope_stats("bad_inf_scope")
+    assert(phys_sc.samples == 1 && phys_sc.avg_ms == 1.0 && bad_sc.samples == 0, "non-finite scope samples must not be recorded") >>>
+    gate_after_nan := timing.evaluate_perf_gate(&esc_prof, &b_ok) >>>
+    assert(gate_after_nan.passed, "ignored non-finite samples must not poison valid perf gate") >>>
 
     println("PASS: profiler_telemetry_checks")
     << 0

@@ -24,6 +24,8 @@ pub const BT_SET_F64 = 11
 pub const BT_SET_BOOL = 12
 pub const BT_WAIT = 13
 pub const BT_ACTION = 14
+pub const BT_REACTIVE_SEQUENCE = 15
+pub const BT_REACTIVE_SELECTOR = 16
 
 pub const BT_REQUIRE_ALL = 0
 pub const BT_REQUIRE_ONE = 1
@@ -68,6 +70,7 @@ pub struct BtRunner {
     cooldown_left []f64
     repeat_done []int
     running_child []int
+    parallel_status [][]int
     action_ids []int
     action_results []int
     emitted []BtActionCall
@@ -201,6 +204,14 @@ pub fn (t $&BehaviorTree) add_selector(name string) int {
     << push_bt_node(t, BT_SELECTOR, name, "", 0.0, false, 0, 0.0, BT_REQUIRE_ALL)
 }
 
+pub fn (tree $&BehaviorTree) add_reactive_sequence(name string) int {
+    << push_bt_node(tree, BT_REACTIVE_SEQUENCE, name, "", 0.0, false, 0, 0.0, BT_REQUIRE_ALL)
+}
+
+pub fn (tree $&BehaviorTree) add_reactive_selector(name string) int {
+    << push_bt_node(tree, BT_REACTIVE_SELECTOR, name, "", 0.0, false, 0, 0.0, BT_REQUIRE_ALL)
+}
+
 pub fn (t $&BehaviorTree) add_parallel(name string, policy int) int {
     << push_bt_node(t, BT_PARALLEL, name, "", 0.0, false, 0, 0.0, policy)
 }
@@ -253,9 +264,31 @@ pub fn (t $&BehaviorTree) add_action(name string, payload f64) int {
     << push_bt_node(t, BT_ACTION, name, "", payload, false, 0, 0.0, BT_REQUIRE_ALL)
 }
 
+fn bt_reachable(t &BehaviorTree, from_id int, target_id int, depth int) bool {
+    if from_id == target_id { << true }
+    if depth >= MAX_BT_DEPTH || from_id < 1 || from_id > t.nodes.len { << false }
+    fidx := from_id - 1
+    ch := &t.nodes[fidx].children
+    for i in 0:ch.len {
+        if bt_reachable(t, ch[i], target_id, depth + 1) { << true }
+    }
+    << false
+}
+
 pub fn (t $&BehaviorTree) add_child(parent int, child int) int {
     if parent < 1 || parent > t.nodes.len || child < 1 || child > t.nodes.len || parent == child {
         >> errors.new("nexus bt: invalid parent or child id")
+    }
+    for i in 0:t.nodes.len {
+        ch_list := &t.nodes[i].children
+        for j in 0:ch_list.len {
+            if ch_list[j] == child {
+                >> errors.new("nexus bt: child node already has a parent")
+            }
+        }
+    }
+    if bt_reachable(t, child, parent, 0) {
+        >> errors.new("nexus bt: add_child would create a cycle")
     }
     idx := parent - 1
     ch := $&t.nodes[idx].children
@@ -268,17 +301,20 @@ pub fn new_runner(tree &BehaviorTree) BtRunner {
     $cd := []f64{}
     $rep := []int{}
     $rchild := []int{}
+    $pstat := [][]int{}
     for _ in 0:tree.nodes.len {
         elapsed.push(0.0)
         cd.push(0.0)
         rep.push(0)
         rchild.push(0)
+        pstat.push([]int{})
     }
     << BtRunner{
         elapsed: elapsed,
         cooldown_left: cd,
         repeat_done: rep,
         running_child: rchild,
+        parallel_status: pstat,
         action_ids: []int{},
         action_results: []int{},
         emitted: []BtActionCall{},
@@ -292,6 +328,9 @@ pub fn (r $&BtRunner) reset() {
         r.cooldown_left[i] = 0.0
         r.repeat_done[i] = 0
         r.running_child[i] = 0
+        if i < r.parallel_status.len {
+            r.parallel_status[i] = []int{}
+        }
     }
     r.action_ids = []int{}
     r.action_results = []int{}
@@ -300,6 +339,9 @@ pub fn (r $&BtRunner) reset() {
 }
 
 pub fn (r $&BtRunner) set_action_status(node_id int, status int) {
+    if status != BT_SUCCESS && status != BT_FAILURE && status != BT_RUNNING {
+        <<
+    }
     for i in 0:r.action_ids.len {
         if r.action_ids[i] == node_id {
             r.action_results[i] = status
@@ -343,6 +385,28 @@ pub fn (r &BtRunner) last_trace() []string {
     $out := []string{}
     for s in r.trace { out.push(s + "") }
     << out
+}
+
+fn halt_subtree_impl(tree &BehaviorTree, r $&BtRunner, idx int, depth int) {
+    if depth >= MAX_BT_DEPTH { << }
+    if idx < 0 || idx >= tree.nodes.len || idx >= r.elapsed.len { << }
+    r.elapsed[idx] = 0.0
+    r.repeat_done[idx] = 0
+    r.running_child[idx] = 0
+    if idx < r.parallel_status.len {
+        for ci in 0:r.parallel_status[idx].len {
+            r.parallel_status[idx][ci] = -1
+        }
+    }
+    children := &tree.nodes[idx].children
+    for ci in 0:children.len {
+        cid := children[ci]
+        halt_subtree_impl(tree, r, cid - 1, depth + 1)
+    }
+}
+
+pub fn halt_subtree(tree &BehaviorTree, r $&BtRunner, idx int) {
+    halt_subtree_impl(tree, r, idx, 0)
 }
 
 fn eval_node(tree &BehaviorTree, r $&BtRunner, bb $&Blackboard, id int, dt f64, depth int) int {
@@ -418,6 +482,7 @@ fn eval_node(tree &BehaviorTree, r $&BtRunner, bb $&Blackboard, id int, dt f64, 
             }
             if st == BT_FAILURE {
                 r.running_child[idx] = 0
+                halt_subtree(tree, r, n.children[ci] - 1)
                 << BT_FAILURE
             }
         }
@@ -441,22 +506,94 @@ fn eval_node(tree &BehaviorTree, r $&BtRunner, bb $&Blackboard, id int, dt f64, 
         r.running_child[idx] = 0
         << BT_FAILURE
     }
+    if k == BT_REACTIVE_SEQUENCE {
+        prev_idx := r.running_child[idx] - 1
+        for ci in 0:n.children.len {
+            st := eval_node(tree, r, bb, n.children[ci], dt, depth + 1) >>>
+            if st == BT_RUNNING {
+                if prev_idx >= 0 && prev_idx < n.children.len && prev_idx != ci {
+                    halt_subtree(tree, r, n.children[prev_idx] - 1)
+                }
+                r.running_child[idx] = ci + 1
+                << BT_RUNNING
+            }
+            if st == BT_FAILURE {
+                if prev_idx >= 0 && prev_idx < n.children.len && prev_idx > ci {
+                    halt_subtree(tree, r, n.children[prev_idx] - 1)
+                }
+                halt_subtree(tree, r, n.children[ci] - 1)
+                r.running_child[idx] = 0
+                << BT_FAILURE
+            }
+        }
+        r.running_child[idx] = 0
+        << BT_SUCCESS
+    }
+    if k == BT_REACTIVE_SELECTOR {
+        prev_idx := r.running_child[idx] - 1
+        for ci in 0:n.children.len {
+            st := eval_node(tree, r, bb, n.children[ci], dt, depth + 1) >>>
+            if st == BT_RUNNING {
+                if prev_idx >= 0 && prev_idx < n.children.len && prev_idx != ci {
+                    halt_subtree(tree, r, n.children[prev_idx] - 1)
+                }
+                r.running_child[idx] = ci + 1
+                << BT_RUNNING
+            }
+            if st == BT_SUCCESS {
+                if prev_idx >= 0 && prev_idx < n.children.len && prev_idx != ci {
+                    halt_subtree(tree, r, n.children[prev_idx] - 1)
+                }
+                r.running_child[idx] = 0
+                << BT_SUCCESS
+            }
+        }
+        if prev_idx >= 0 && prev_idx < n.children.len {
+            halt_subtree(tree, r, n.children[prev_idx] - 1)
+        }
+        r.running_child[idx] = 0
+        << BT_FAILURE
+    }
     if k == BT_PARALLEL {
+        if r.parallel_status[idx].len != n.children.len {
+            $init_st := []int{}
+            for _ in 0:n.children.len { init_st.push(-1) }
+            r.parallel_status[idx] = init_st
+        }
         $succ := 0
         $fail := 0
         for ci in 0:n.children.len {
-            st := eval_node(tree, r, bb, n.children[ci], dt, depth + 1) >>>
-            if st == BT_SUCCESS { succ = succ + 1 }
-            else if st == BT_FAILURE { fail = fail + 1 }
+            prev := r.parallel_status[idx][ci]
+            if prev == BT_SUCCESS {
+                succ = succ + 1
+            } else if prev == BT_FAILURE {
+                fail = fail + 1
+            } else {
+                st := eval_node(tree, r, bb, n.children[ci], dt, depth + 1) >>>
+                if st == BT_SUCCESS {
+                    r.parallel_status[idx][ci] = BT_SUCCESS
+                    succ = succ + 1
+                } else if st == BT_FAILURE {
+                    r.parallel_status[idx][ci] = BT_FAILURE
+                    fail = fail + 1
+                }
+            }
         }
+        $result := BT_RUNNING
         if n.policy == BT_REQUIRE_ONE {
-            if succ > 0 { << BT_SUCCESS }
-            if fail == n.children.len { << BT_FAILURE }
-            << BT_RUNNING
+            if succ > 0 { result = BT_SUCCESS }
+            else if fail == n.children.len { result = BT_FAILURE }
+        } else {
+            if fail > 0 { result = BT_FAILURE }
+            else if succ == n.children.len { result = BT_SUCCESS }
         }
-        if fail > 0 { << BT_FAILURE }
-        if succ == n.children.len { << BT_SUCCESS }
-        << BT_RUNNING
+        if result != BT_RUNNING {
+            for ci in 0:n.children.len {
+                r.parallel_status[idx][ci] = -1
+                halt_subtree(tree, r, n.children[ci] - 1)
+            }
+        }
+        << result
     }
     if k == BT_INVERTER {
         if n.children.len != 1 { >> errors.new("nexus bt: inverter requires 1 child") }
@@ -474,15 +611,21 @@ fn eval_node(tree &BehaviorTree, r $&BtRunner, bb $&Blackboard, id int, dt f64, 
     if k == BT_REPEATER {
         if n.children.len != 1 { >> errors.new("nexus bt: repeater requires 1 child") }
         target := n.repeat_count
+        if target == 0 {
+            r.repeat_done[idx] = 0
+            << BT_SUCCESS
+        }
         st := eval_node(tree, r, bb, n.children[0], dt, depth + 1) >>>
         if st == BT_RUNNING { << BT_RUNNING }
         if st == BT_FAILURE {
             r.repeat_done[idx] = 0
+            halt_subtree(tree, r, n.children[0] - 1)
             << BT_FAILURE
         }
         r.repeat_done[idx] = r.repeat_done[idx] + 1
         if target > 0 && r.repeat_done[idx] >= target {
             r.repeat_done[idx] = 0
+            halt_subtree(tree, r, n.children[0] - 1)
             << BT_SUCCESS
         }
         << BT_RUNNING
@@ -511,6 +654,7 @@ pub fn (r $&BtRunner) tick(tree &BehaviorTree, bb $&Blackboard, dt f64) int {
             r.cooldown_left.push(0.0)
             r.repeat_done.push(0)
             r.running_child.push(0)
+            r.parallel_status.push([]int{})
         }
     }
     for i in 0:r.cooldown_left.len {

@@ -388,6 +388,313 @@ fn run() int {
     assert(lit_luma > shadow_luma + 300)
     assert(tex_red_hits > 10 && tex_green_hits > 10)
 
+    // 4. Regression checks:
+    //    (a) P0 #3: Non-uniform anisotropic scale & mirrored transform normal cone culling + winding
+    //    (b) P0 #2: Near-plane straddling triangle homogeneous clip-space barycentrics
+    $mvis_reg := device.meshlet_vis_renderer(&mprog) >>>
+    reg_sphere := mvis_reg.add_mesh(&sphere_data) >>>
+    reg_quad := mvis_reg.add_mesh(&tex_quad_data) >>>
+    mat_red_reg := ren.material_3d(fm.vec3(0.95, 0.12, 0.12), 0.0, 0.65, fm.vec3(0.15, 0.0, 0.0)) >>>
+    mat_cyan_reg := ren.material_3d(fm.vec3(0.10, 0.90, 0.95), 0.0, 0.65, fm.vec3(0.0, 0.12, 0.12)) >>>
+    // Left: strongly anisotropic sphere (kappa = 16.0); Right: mirrored sphere (det < 0)
+    _ := mvis_reg.add_instance(reg_sphere, fm.translation_3d(fm.vec3(-1.4, 0.0, 0.0)).multiply(fm.scale_3d(fm.vec3(2.0, 0.125, 1.0))), &mat_red_reg) >>>
+    _ := mvis_reg.add_instance(reg_sphere, fm.translation_3d(fm.vec3(1.4, 0.0, 0.0)).multiply(fm.scale_3d(fm.vec3(-0.9, 0.9, 0.9))), &mat_cyan_reg) >>>
+    // Near-plane straddling textured quad extending well behind camera eye (z_near=0.5, eye at z=3.5, quad spans z in [-2, +6]!)
+    straddle_w := fm.translation_3d(fm.vec3(0.0, -1.1, 2.0)).multiply(fm.rotation_x(-1.57079632679)).multiply(fm.scale_3d(fm.vec3(2.0, 4.5, 1.0)))
+    _ := mvis_reg.add_instance(reg_quad, straddle_w, &mat_tex) >>>
+    mvis_reg.commit(&device) >>>
+
+    eye_r := fm.vec3(0.0, 0.6, 3.5)
+    view_r := nexus.look_at_3d(eye_r, fm.vec3(0.0, -0.2, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj_r := nexus.perspective_3d(0.95, 1.0, 0.5, 40.0) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.25, 0.25, 0.28), eye_r, 1.1, &[sun_l], view_r, proj_r, 0.5, 40.0) >>>
+
+    pipe.render_unified_frame(
+        $&device, $&mvis_reg, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_r, view_r, proj_r, 0.5, 40.0, fm.vec3(0.02, 0.02, 0.04), 255, false, true, &pp_clean
+    ) >>>
+    $aniso_red_hits := 0
+    $mirror_cyan_hits := 0
+    $straddle_tex_hits := 0
+    for py in 30:110 {
+        for px in 8:75 {
+            p_r := device.read_pixel(px, py) >>>
+            if ch_r(p_r) > ch_b(p_r) + 35 && ch_r(p_r) > 70 { aniso_red_hits += 1 }
+        }
+        for px in 85:152 {
+            p_c := device.read_pixel(px, py) >>>
+            if ch_b(p_c) > ch_r(p_c) + 35 && ch_g(p_c) > ch_r(p_c) + 30 { mirror_cyan_hits += 1 }
+        }
+    }
+    for py in 120:155 {
+        for px in 45:115 {
+            p_s := device.read_pixel(px, py) >>>
+            if ch_r(p_s) > 40 || ch_g(p_s) > 40 || ch_b(p_s) > 40 { straddle_tex_hits += 1 }
+        }
+    }
+    device.present() >>>
+    reg_stats := mvis_reg.readback_cull_stats(&device) >>>
+    assert(aniso_red_hits > 20 && mirror_cyan_hits > 40 && straddle_tex_hits > 50)
+    assert(reg_stats.visible > 0)
+
+    // (c) P0 #4: CSM + TAA jitter active simultaneously through ModernPipeline3D without camera mismatch!
+    csm_cam := shadow_pol.cascade_camera(view3, proj3) >>>
+    csm_cfg := shadow_pol.default_cascades()
+    csm_desc := shadow_pol.cascaded(sun_l, csm_cam, csm_cfg) >>>
+    $csm_map := device.shadow_map(csm_desc, &sprog_sh) >>>
+    csm_casters := [ren.shadow_caster(canopy_mesh_up.reference(), canopy_world)]
+    csm_map.render(&device, &csm_casters, csm_desc) >>>
+    csm_bind := csm_map.binding(&env3, 0) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.04, 0.04, 0.05), eye3, 1.1, &[sun_l], view3, proj3, 0.5, 40.0) >>>
+    $pp_csm_taa := ren.post_process_defaults_3d()
+    pp_csm_taa.ao_enabled = false
+    pp_csm_taa.ssr_enabled = false
+    pp_csm_taa.bloom_enabled = false
+    pp_csm_taa.taa_enabled = true
+    for _ in 0:2 {
+        pipe.render_unified_pbr_frame(
+            $&device, $&mvis2, false, &irr_gpu, 0.0,
+            true, &csm_bind, true, &ibl,
+            &empty_refs, &empty_mats_4, &empty_mats_m,
+            eye3, view3, proj3, 0.5, 40.0, fm.vec3(0.02, 0.02, 0.04), 255, false, false, &pp_csm_taa
+        ) >>>
+        device.present() >>>
+    }
+    csm_map.close() >>>
+
+    // (d) P1 #4: VisBuffer Point Shadow (mode == 3), non-IBL (1 - metallic), and double-sided normal flip!
+    pt_sh_l := lights.point(fm.vec3(0.75, 3.0, 0.525), fm.vec3(26.0, 26.0, 26.0), 12.0) >>>
+    pt_sdesc := shadow_pol.point(pt_sh_l, 0.25, 256) >>>
+    $pt_smap := device.shadow_map(pt_sdesc, &sprog_sh) >>>
+    pt_smap.render(&device, &casters, pt_sdesc) >>>
+    pt_env := lights.environment(fm.vec3(0.02, 0.02, 0.03), eye3, 1.0, [pt_sh_l]) >>>
+    pt_bind := pt_smap.binding(&pt_env, 0) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.02, 0.02, 0.03), eye3, 1.0, &[pt_sh_l], view3, proj3, 0.5, 40.0) >>>
+
+    pipe.render_unified_pbr_frame(
+        $&device, $&mvis2, false, &irr_gpu, 0.0,
+        false, &pt_bind, false, &ibl,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye3, view3, proj3, 0.5, 40.0, fm.vec3(0.02, 0.02, 0.04), 255, false, false, &pp_clean
+    ) >>>
+    $pt_unsh_luma := 0
+    for px in 84:96 {
+        p_u := device.read_pixel(px, 92) >>>
+        pt_unsh_luma += ch_r(p_u) + ch_g(p_u) + ch_b(p_u)
+    }
+    device.present() >>>
+
+    pipe.render_unified_pbr_frame(
+        $&device, $&mvis2, false, &irr_gpu, 0.0,
+        true, &pt_bind, false, &ibl,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye3, view3, proj3, 0.5, 40.0, fm.vec3(0.02, 0.02, 0.04), 255, false, false, &pp_clean
+    ) >>>
+    $pt_sh_luma := 0
+    for px in 84:96 {
+        p_sh := device.read_pixel(px, 92) >>>
+        pt_sh_luma += ch_r(p_sh) + ch_g(p_sh) + ch_b(p_sh)
+    }
+    device.present() >>>
+    assert(pt_unsh_luma > pt_sh_luma + 300)
+    pt_smap.close() >>>
+
+    $mvis_p1 := device.meshlet_vis_renderer(&mprog) >>>
+    p1_quad := mvis_p1.add_mesh(&tex_quad_data) >>>
+    mat_matte_p1 := ren.material_3d(fm.vec3(0.85, 0.85, 0.85), 0.0, 0.8, fm.vec3(0.0, 0.0, 0.0)) >>>
+    mat_semi_p1 := ren.material_3d(fm.vec3(0.85, 0.85, 0.85), 0.5, 0.8, fm.vec3(0.0, 0.0, 0.0)) >>>
+    mat_single_back := ren.material_3d(fm.vec3(0.95, 0.95, 0.95), 0.0, 0.8, fm.vec3(0.0, 0.0, 0.0)) >>>
+    mat_double_back := (ren.material_3d(fm.vec3(0.95, 0.95, 0.95), 0.0, 0.8, fm.vec3(0.0, 0.0, 0.0)) >>>).with_double_sided(true)
+    _ := mvis_p1.add_instance(p1_quad, fm.translation_3d(fm.vec3(-1.4, 1.0, 0.0)), &mat_matte_p1) >>>
+    _ := mvis_p1.add_instance(p1_quad, fm.translation_3d(fm.vec3(1.4, 1.0, 0.0)), &mat_semi_p1) >>>
+    _ := mvis_p1.add_instance(p1_quad, fm.translation_3d(fm.vec3(-1.4, -1.0, 0.0)).multiply(fm.scale_3d(fm.vec3(1.0, 1.0, -1.0))), &mat_single_back) >>>
+    _ := mvis_p1.add_instance(p1_quad, fm.translation_3d(fm.vec3(1.4, -1.0, 0.0)).multiply(fm.scale_3d(fm.vec3(1.0, 1.0, -1.0))), &mat_double_back) >>>
+    mvis_p1.commit(&device) >>>
+
+    eye_p1 := fm.vec3(0.0, 0.0, 5.2)
+    view_p1 := nexus.look_at_3d(eye_p1, fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj_p1 := nexus.perspective_3d(0.95, 1.0, 0.5, 40.0) >>>
+    no_ls_p1 := []lights.Light3D{}
+    pipe.prepare_lights(&device, fm.vec3(0.35, 0.35, 0.35), eye_p1, 1.0, &no_ls_p1, view_p1, proj_p1, 0.5, 40.0) >>>
+    pipe.render_unified_frame(
+        $&device, $&mvis_p1, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_p1, view_p1, proj_p1, 0.5, 40.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_clean
+    ) >>>
+    px_matte := device.read_pixel(38, 52) >>>
+    px_semi := device.read_pixel(122, 52) >>>
+    device.present() >>>
+    matte_l := ch_r(px_matte) + ch_g(px_matte) + ch_b(px_matte)
+    semi_l := ch_r(px_semi) + ch_g(px_semi) + ch_b(px_semi)
+    assert(semi_l > 0 && semi_l * 100 < matte_l * 85)
+
+    front_sun := lights.directional(fm.vec3(0.0, 0.0, 1.0), fm.vec3(2.0, 2.0, 2.0)) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.02, 0.02, 0.02), eye_p1, 1.0, &[front_sun], view_p1, proj_p1, 0.5, 40.0) >>>
+    pipe.render_unified_frame(
+        $&device, $&mvis_p1, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_p1, view_p1, proj_p1, 0.5, 40.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_clean
+    ) >>>
+    px_sb := device.read_pixel(38, 108) >>>
+    px_db := device.read_pixel(122, 108) >>>
+    device.present() >>>
+    sb_l := ch_r(px_sb) + ch_g(px_sb) + ch_b(px_sb)
+    db_l := ch_r(px_db) + ch_g(px_db) + ch_b(px_db)
+    assert(db_l > sb_l + 80)
+    mvis_p1.close() >>>
+
+    // (e) Paper Upgrade: VisBuffer Fdez-Aguera / Turquin Multi-Scattering Specular Conservation (Direct GGX + Split-Sum IBL)!
+    $mvis_ms := device.meshlet_vis_renderer(&mprog) >>>
+    ms_quad := mvis_ms.add_mesh(&tex_quad_data) >>>
+    mat_rough_gold := ren.material_3d(fm.vec3(1.0, 0.78, 0.28), 1.0, 0.95, fm.vec3(0.0, 0.0, 0.0)) >>>
+    mat_smooth_white_metal := ren.material_3d(fm.vec3(0.95, 0.95, 0.95), 1.0, 0.08, fm.vec3(0.0, 0.0, 0.0)) >>>
+    mat_rough_white_metal := ren.material_3d(fm.vec3(0.95, 0.95, 0.95), 1.0, 0.95, fm.vec3(0.0, 0.0, 0.0)) >>>
+    _ := mvis_ms.add_instance(ms_quad, fm.translation_3d(fm.vec3(0.0, 1.1, 0.0)), &mat_rough_gold) >>>
+    _ := mvis_ms.add_instance(ms_quad, fm.translation_3d(fm.vec3(-1.4, -1.0, 0.0)), &mat_smooth_white_metal) >>>
+    _ := mvis_ms.add_instance(ms_quad, fm.translation_3d(fm.vec3(1.4, -1.0, 0.0)), &mat_rough_white_metal) >>>
+    mvis_ms.commit(&device) >>>
+
+    $pp_ms := ren.post_process_defaults_3d()
+    pp_ms.ao_enabled = false
+    pp_ms.ssr_enabled = false
+    pp_ms.bloom_enabled = false
+    pp_ms.taa_enabled = false
+    pp_ms.dither_strength = 0.0
+
+    // Direct GGX check on rough gold (nv=nl=nh=1, rad=2.2 -> single-scatter u8 ~ 117 with ACES 0.6x, multi-scatter ~ 170 > 145).
+    ms_sun := lights.directional(fm.vec3(0.0, 0.0, 1.0), fm.vec3(2.2, 2.2, 2.2)) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.0, 0.0, 0.0), eye_p1, 1.0, &[ms_sun], view_p1, proj_p1, 0.5, 40.0) >>>
+    pipe.render_unified_frame(
+        $&device, $&mvis_ms, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_p1, view_p1, proj_p1, 0.5, 40.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_ms
+    ) >>>
+    px_rgold := device.read_pixel(80, 48) >>>
+    device.present() >>>
+    assert(ch_r(px_rgold) > 145)
+    assert(ch_r(px_rgold) > ch_g(px_rgold) && ch_g(px_rgold) > ch_b(px_rgold))
+
+    // Split-Sum IBL white-furnace energy conservation: rough white metal retains >= 88% of smooth white metal luminance.
+    $ibl_furnace := device.environment_ibl(&iprog_ibl) >>>
+    ibl_furnace.bake(
+        &device,
+        fm.vec3(1.0, 1.0, 1.0),
+        fm.vec3(1.0, 1.0, 1.0),
+        fm.vec3(1.0, 1.0, 1.0),
+        fm.vec3(0.0, 1.0, 0.0),
+        fm.vec3(0.0, 0.0, 0.0),
+        1.0
+    ) >>>
+    no_ls_ms := []lights.Light3D{}
+    pipe.prepare_lights(&device, fm.vec3(0.0, 0.0, 0.0), eye_p1, 1.0, &no_ls_ms, view_p1, proj_p1, 0.5, 40.0) >>>
+    pipe.render_unified_pbr_frame(
+        $&device, $&mvis_ms, false, &irr_gpu, 0.0,
+        false, &sbind, true, &ibl_furnace,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_p1, view_p1, proj_p1, 0.5, 40.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_ms
+    ) >>>
+    px_smooth_w := device.read_pixel(38, 108) >>>
+    px_rough_w := device.read_pixel(122, 108) >>>
+    device.present() >>>
+    smooth_w_l := ch_r(px_smooth_w) + ch_g(px_smooth_w) + ch_b(px_smooth_w)
+    rough_w_l := ch_r(px_rough_w) + ch_g(px_rough_w) + ch_b(px_rough_w)
+    assert(smooth_w_l > 300 && rough_w_l * 100 >= smooth_w_l * 88)
+    ibl_furnace.close() >>>
+    mvis_ms.close() >>>
+
+    // (f) VisBuffer grazing/horizon triangles (Burns & Hunt analytical derivatives) & un-mirrored double-sided backfaces!
+    $mvis_gr := device.meshlet_vis_renderer(&mprog) >>>
+    gr_plane_data := build_floor_plane(12.0, 24.0, 4294967295) >>>
+    gr_plane := mvis_gr.add_mesh(&gr_plane_data) >>>
+    _ := mvis_gr.add_instance(gr_plane, fm.translation_3d(fm.vec3(0.0, 0.0, -18.0)), &mat_tex) >>>
+    mvis_gr.commit(&device) >>>
+    eye_gr := fm.vec3(0.0, 0.14, 3.0)
+    view_gr := nexus.look_at_3d(eye_gr, fm.vec3(0.0, 0.0, -25.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj_gr := nexus.perspective_3d(0.95, 1.0, 0.5, 60.0) >>>
+    sun_gr := lights.directional(fm.vec3(0.0, 1.0, 0.0), fm.vec3(2.0, 2.0, 2.0)) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.25, 0.25, 0.25), eye_gr, 1.0, &[sun_gr], view_gr, proj_gr, 0.5, 60.0) >>>
+    pipe.render_unified_frame(
+        $&device, $&mvis_gr, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_gr, view_gr, proj_gr, 0.5, 60.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_ms
+    ) >>>
+    $gr_valid_hits := 0
+    for py in 86:146 {
+        for px in 32:128 {
+            p_gr := device.read_pixel(px, py) >>>
+            if ch_r(p_gr) + ch_g(p_gr) + ch_b(p_gr) > 15 { gr_valid_hits += 1 }
+        }
+    }
+    device.present() >>>
+    assert(gr_valid_hits > 1000)
+    mvis_gr.close() >>>
+
+    $mvis_ds := device.meshlet_vis_renderer(&mprog) >>>
+    ds_quad_data := build_quad(0.45, 0.7, 4294967295) >>>
+    ds_quad := mvis_ds.add_mesh(&ds_quad_data) >>>
+    rot_pi := fm.rotation_y(3.141592653589793)
+    // x=-1.45: single-sided backface (rotated pi -> must cull)
+    _ := mvis_ds.add_instance(ds_quad, fm.translation_3d(fm.vec3(-1.45, 0.0, 0.0)).multiply(rot_pi), &mat_single_back) >>>
+    // x=-0.50: mirrored single-sided frontface (scale(-1,1,1) -> det<0, normal stays +Z facing camera -> must render)
+    _ := mvis_ds.add_instance(ds_quad, fm.translation_3d(fm.vec3(-0.50, 0.0, 0.0)).multiply(fm.scale_3d(fm.vec3(-1.0, 1.0, 1.0))), &mat_single_back) >>>
+    // x=+0.50: double-sided backface (rotated pi, surface_mode=1 -> must render)
+    _ := mvis_ds.add_instance(ds_quad, fm.translation_3d(fm.vec3(0.50, 0.0, 0.0)).multiply(rot_pi), &mat_double_back) >>>
+    // x=+1.45: mirrored single-sided backface (scale(1,1,-1) det<0, faces away -> must cull!)
+    _ := mvis_ds.add_instance(ds_quad, fm.translation_3d(fm.vec3(1.45, 0.0, 0.0)).multiply(fm.scale_3d(fm.vec3(1.0, 1.0, -1.0))), &mat_single_back) >>>
+    mvis_ds.commit(&device) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.02, 0.02, 0.02), eye_p1, 1.0, &[front_sun], view_p1, proj_p1, 0.5, 40.0) >>>
+    pipe.render_unified_frame(
+        $&device, $&mvis_ds, false, &irr_gpu, 0.0,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye_p1, view_p1, proj_p1, 0.5, 40.0, fm.vec3(0.0, 0.0, 0.0), 255, false, false, &pp_ms
+    ) >>>
+    px_ds_single_back := device.read_pixel(37, 80) >>>
+    px_ds_mir_front := device.read_pixel(65, 80) >>>
+    px_ds_double_back := device.read_pixel(95, 80) >>>
+    px_ds_mir_back := device.read_pixel(123, 80) >>>
+    device.present() >>>
+    ds_sb_l := ch_r(px_ds_single_back) + ch_g(px_ds_single_back) + ch_b(px_ds_single_back)
+    ds_mf_l := ch_r(px_ds_mir_front) + ch_g(px_ds_mir_front) + ch_b(px_ds_mir_front)
+    ds_db_l := ch_r(px_ds_double_back) + ch_g(px_ds_double_back) + ch_b(px_ds_double_back)
+    ds_mb_l := ch_r(px_ds_mir_back) + ch_g(px_ds_mir_back) + ch_b(px_ds_mir_back)
+    assert(ds_sb_l < 80 && ds_mf_l > 180 && ds_db_l > 180 && ds_mb_l < 80)
+
+    // Verify MeshletVisRenderer3D.resize() works cleanly alongside ModernPipeline3D.resize().
+    mvis_ds.resize(&device, 200, 200) >>>
+    pipe.resize(&device, 200, 200) >>>
+    mvis_ds.resize(&device, 160, 160) >>>
+    pipe.resize(&device, 160, 160) >>>
+    mvis_ds.close() >>>
+
+    // (g) VisBuffer PCSS contact-hardened shadow (gradient_scales.x < 0) on directional shadow!
+    pcss_desc := s_desc.with_pcss_light_radius(4.0) >>>
+    $pcss_smap := device.shadow_map(pcss_desc, &sprog_sh) >>>
+    pcss_smap.render(&device, &casters, pcss_desc) >>>
+    pcss_bind := pcss_smap.binding(&env3, 0) >>>
+    pipe.prepare_lights(&device, fm.vec3(0.04, 0.04, 0.05), eye3, 1.1, &[sun_l], view3, proj3, 0.5, 40.0) >>>
+    pipe.render_unified_pbr_frame(
+        $&device, $&mvis2, false, &irr_gpu, 0.0,
+        true, &pcss_bind, true, &ibl,
+        &empty_refs, &empty_mats_4, &empty_mats_m,
+        eye3, view3, proj3, 0.5, 40.0, fm.vec3(0.02, 0.02, 0.04), 255, false, false, &pp_clean
+    ) >>>
+    $pcss_sh_luma := 0
+    $pcss_lit_luma := 0
+    for px in 74:86 {
+        sp := device.read_pixel(px, 92) >>>
+        pcss_sh_luma += ch_r(sp) + ch_g(sp) + ch_b(sp)
+    }
+    for px in 122:134 {
+        lp := device.read_pixel(px, 92) >>>
+        pcss_lit_luma += ch_r(lp) + ch_g(lp) + ch_b(lp)
+    }
+    device.present() >>>
+    assert(pcss_lit_luma > pcss_sh_luma + 250)
+    pcss_smap.close() >>>
+
+    mvis_reg.close() >>>
+
     canopy_mesh_up.close() >>>
     smap.close() >>>
     albedo_tex.close() >>>

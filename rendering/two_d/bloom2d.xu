@@ -89,6 +89,12 @@ fn bloom_uniform_bytes_2d(mode f64, cfg &BloomConfig2D, width int, height int) [
     << bytes
 }
 
+fn bloom_half_dim(dim int) int {
+    h := dim / 2
+    if h < 1 { << 1 }
+    << h
+}
+
 pub fn (renderer $&Renderer2D) enable_bloom_2d(program &BloomProgram2D) int {
     renderer.alive() >>>
     if renderer.active { >> errors.new("nexus canvas: cannot configure 2D bloom during an active frame") }
@@ -102,9 +108,18 @@ pub fn (renderer $&Renderer2D) enable_bloom_2d(program &BloomProgram2D) int {
             extra := target_texture(dev, renderer.target_width, renderer.target_height) >>>
             renderer.targets.push(extra)
         }
-        if renderer.bloom_temps.len == 0 {
-            btex := target_texture(dev, renderer.target_width, renderer.target_height) >>>
-            renderer.bloom_temps.push(btex)
+        if renderer.bloom_temps.len < 2 {
+            for bi in 0:renderer.bloom_temps.len {
+                old_bt := $&renderer.bloom_temps[bi]
+                old_bt.close() >>>
+            }
+            renderer.bloom_temps = []gpu.Texture{}
+            bw := bloom_half_dim(renderer.target_width)
+            bh := bloom_half_dim(renderer.target_height)
+            bt0 := target_texture(dev, bw, bh) >>>
+            bt1 := target_texture(dev, bw, bh) >>>
+            renderer.bloom_temps.push(bt0)
+            renderer.bloom_temps.push(bt1)
         }
         renderer.bloom_pipelines.push(pipe)
     }
@@ -129,7 +144,7 @@ pub fn (renderer $&Renderer2D) apply_bloom_2d(cfg &BloomConfig2D) int {
         renderer.cached = true
         << 0
     }
-    if renderer.targets.len < 2 || renderer.bloom_pipelines.len == 0 || renderer.bloom_temps.len == 0 {
+    if renderer.targets.len < 2 || renderer.bloom_pipelines.len == 0 || renderer.bloom_temps.len < 2 {
         >> errors.new("nexus canvas: GPU 2D bloom resources missing")
     }
 
@@ -139,16 +154,20 @@ pub fn (renderer $&Renderer2D) apply_bloom_2d(cfg &BloomConfig2D) int {
     vbytes := vertex_bytes(&quad) >>>
     uploaded := upload_renderer_pool(renderer, false, &vbytes, 6) >>>
     vuni := viewport_uniform(renderer.target_width, renderer.target_height) >>>
+    bw := bloom_half_dim(renderer.target_width)
+    bh := bloom_half_dim(renderer.target_height)
     u0 := bloom_uniform_bytes_2d(0.0, cfg, renderer.target_width, renderer.target_height) >>>
-    u1 := bloom_uniform_bytes_2d(1.0, cfg, renderer.target_width, renderer.target_height) >>>
+    u1 := bloom_uniform_bytes_2d(1.0, cfg, bw, bh) >>>
+    u2 := bloom_uniform_bytes_2d(2.0, cfg, bw, bh) >>>
 
     src_idx := renderer.active_target
     dst_idx := 1 - src_idx
     sidx := uploaded.slot
     dev := renderer.session.gpu_device() >>>
     $encoder := dev.command_encoder() >>>
+    renderer.record_pending_draws($&encoder) >>>
 
-    // Pass 1: Bright-pass + Horizontal Gaussian blur into bloom_temps[0].
+    // Pass 0: Linear-space 4-tap downsample + bright-pass into half-res bloom_temps[0].
     att0 := gpu.ColorAttachment{
         view: renderer.bloom_temps[0].view(0) >>>,
         load: gpu.CLEAR,
@@ -157,8 +176,8 @@ pub fn (renderer $&Renderer2D) apply_bloom_2d(cfg &BloomConfig2D) int {
     }
     $pass0 := encoder.begin_render(att0, gpu.no_depth()) >>>
     pass0.pipeline(&renderer.bloom_pipelines[0]) >>>
-    pass0.viewport(0, 0, renderer.target_width, renderer.target_height) >>>
-    pass0.scissor(0, 0, renderer.target_width, renderer.target_height) >>>
+    pass0.viewport(0, 0, bw, bh) >>>
+    pass0.scissor(0, 0, bw, bh) >>>
     pass0.vertex_buffer(0, &renderer.batch_pool.slots[sidx].buffer[0], uploaded.offset) >>>
     pass0.sampler(gpu.FRAGMENT, 0, &renderer.targets[src_idx], &renderer.linears[0]) >>>
     pass0.sampler(gpu.FRAGMENT, 1, &renderer.whites[0], &renderer.linears[0]) >>>
@@ -167,27 +186,47 @@ pub fn (renderer $&Renderer2D) apply_bloom_2d(cfg &BloomConfig2D) int {
     pass0.draw(6, 0, 1, 0) >>>
     pass0.end() >>>
 
-    // Pass 2: Vertical Gaussian blur + additive composite into targets[dst_idx].
+    // Pass 1: Horizontal Gaussian blur in linear space into half-res bloom_temps[1].
     att1 := gpu.ColorAttachment{
-        view: renderer.targets[dst_idx].view(0) >>>,
+        view: renderer.bloom_temps[1].view(0) >>>,
         load: gpu.CLEAR,
         store: gpu.STORE,
         clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 1.0}
     }
     $pass1 := encoder.begin_render(att1, gpu.no_depth()) >>>
     pass1.pipeline(&renderer.bloom_pipelines[0]) >>>
-    pass1.viewport(0, 0, renderer.target_width, renderer.target_height) >>>
-    pass1.scissor(0, 0, renderer.target_width, renderer.target_height) >>>
+    pass1.viewport(0, 0, bw, bh) >>>
+    pass1.scissor(0, 0, bw, bh) >>>
     pass1.vertex_buffer(0, &renderer.batch_pool.slots[sidx].buffer[0], uploaded.offset) >>>
-    pass1.sampler(gpu.FRAGMENT, 0, &renderer.targets[src_idx], &renderer.nearests[0]) >>>
+    pass1.sampler(gpu.FRAGMENT, 0, &renderer.whites[0], &renderer.linears[0]) >>>
     pass1.sampler(gpu.FRAGMENT, 1, &renderer.bloom_temps[0], &renderer.linears[0]) >>>
     pass1.uniform(gpu.VERTEX, 0, &vuni) >>>
     pass1.uniform(gpu.FRAGMENT, 0, &u1) >>>
     pass1.draw(6, 0, 1, 0) >>>
     pass1.end() >>>
 
+    // Pass 2: Vertical Gaussian blur + linear-space additive composite into full-res targets[dst_idx].
+    att2 := gpu.ColorAttachment{
+        view: renderer.targets[dst_idx].view(0) >>>,
+        load: gpu.CLEAR,
+        store: gpu.STORE,
+        clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 1.0}
+    }
+    $pass2 := encoder.begin_render(att2, gpu.no_depth()) >>>
+    pass2.pipeline(&renderer.bloom_pipelines[0]) >>>
+    pass2.viewport(0, 0, renderer.target_width, renderer.target_height) >>>
+    pass2.scissor(0, 0, renderer.target_width, renderer.target_height) >>>
+    pass2.vertex_buffer(0, &renderer.batch_pool.slots[sidx].buffer[0], uploaded.offset) >>>
+    pass2.sampler(gpu.FRAGMENT, 0, &renderer.targets[src_idx], &renderer.nearests[0]) >>>
+    pass2.sampler(gpu.FRAGMENT, 1, &renderer.bloom_temps[1], &renderer.linears[0]) >>>
+    pass2.uniform(gpu.VERTEX, 0, &vuni) >>>
+    pass2.uniform(gpu.FRAGMENT, 0, &u2) >>>
+    pass2.draw(6, 0, 1, 0) >>>
+    pass2.end() >>>
+
     $fence := encoder.submit() >>>
     fence.close() >>>
+    renderer.gpu_submits += 1
 
     renderer.active_target = dst_idx
     renderer.frame_vertices += 6

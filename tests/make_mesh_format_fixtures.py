@@ -41,16 +41,16 @@ models={
  'tetrahedron':([[.25,1.125,-.125],[-1,-.75,.75],[1,-.75,.75],[0,-.75,-1]],[[0,1,2],[0,2,3],[0,3,1],[1,3,2]])}
 for name,(vertices,faces) in models.items():
  (OUT/(name+'.obj')).write_bytes(obj(vertices,faces).encode())
- (OUT/(name+'.ascii.stl')).write_text(stla(vertices,faces))
+ (OUT/(name+'.ascii.stl')).write_text(stla(vertices,faces), encoding="utf-8", newline="\n")
  (OUT/(name+'.binary.stl')).write_bytes(stlb(vertices,faces))
  (OUT/(name+'.solid-header.stl')).write_bytes(stlb(vertices,faces,True))
  (OUT/(name+'.glb')).write_bytes(glb(vertices,faces))
 base='v -1 -1 0\nv 1 -1 0\nv 0 1 0\n'
-(OUT/'negative.obj').write_text(base+'vt 0\nvt 1 0 0\nvt .5 1\nvn 0 0 2\ns 1\nf -3/-3/-1 -2/-2/-1 -1/-1/-1\n')
-(OUT/'normal-only.obj').write_text(base+'vn 0 0 3\nf 1//1 2//1 3//1\n')
-(OUT/'uv-only.obj').write_text(base+'vt 0 0\nvt 1 0\nvt .5 1\nf 1/1 2/2 3/3\n')
-(OUT/'seam.obj').write_text('v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt .5 .5\nf 1/1 2/2 3/3\nf 1/5 3/3 4/4\n')
-(OUT/'uppercase.OBJ').write_text(base+'f 1 2 3\n')
+(OUT/'negative.obj').write_text(base+'vt 0\nvt 1 0 0\nvt .5 1\nvn 0 0 2\ns 1\nf -3/-3/-1 -2/-2/-1 -1/-1/-1\n', encoding="utf-8", newline="\n")
+(OUT/'normal-only.obj').write_text(base+'vn 0 0 3\nf 1//1 2//1 3//1\n', encoding="utf-8", newline="\n")
+(OUT/'uv-only.obj').write_text(base+'vt 0 0\nvt 1 0\nvt .5 1\nf 1/1 2/2 3/3\n', encoding="utf-8", newline="\n")
+(OUT/'seam.obj').write_text('v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt .5 .5\nf 1/1 2/2 3/3\nf 1/5 3/3 4/4\n', encoding="utf-8", newline="\n")
+(OUT/'uppercase.OBJ').write_text(base+'f 1 2 3\n', encoding="utf-8", newline="\n")
 rejects=[]
 def bad(name,data):
  path=OUT/name;path.write_bytes(data.encode() if isinstance(data,str) else data);rejects.append(name)
@@ -82,9 +82,9 @@ bad('reject-binary-truncated.stl',b[:-1]);bad('reject-binary-count.stl',b[:80]+s
 bad('reject-binary-nan.stl',b[:84]+struct.pack('<f',float('nan'))+b[88:])
 bad('reject-binary-large.stl',b[:96]+struct.pack('<f',1e10)+b[100:])
 # Dispatch rejects these before opening or invoking any external application.
-for ext in ('fbx','ply','dae','blend','gltf'):(OUT/('unsupported.'+ext)).write_text('unsupported input')
-(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
-(OUT/'manifest.json').write_text(json.dumps({'models':{name:{'triangles':len(triangles(faces)),'bounds':[list(map(min,zip(*v))),list(map(max,zip(*v)))]} for name,(v,faces) in models.items()},'rejects':len(rejects)},indent=2)+'\n')
+for ext in ('fbx','ply','dae','blend','gltf'):(OUT/('unsupported.'+ext)).write_text('unsupported input', encoding="utf-8", newline="\n")
+(OUT/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
+(OUT/'manifest.json').write_text(json.dumps({'models':{name:{'triangles':len(triangles(faces)),'bounds':[list(map(min,zip(*v))),list(map(max,zip(*v)))]} for name,(v,faces) in models.items()},'rejects':len(rejects)},indent=2)+'\n', encoding="utf-8", newline="\n")
 # Product demo input is an original, self-contained OBJ without sidecars.
-asset=ROOT/'examples/model_formats/assets/cube.obj';asset.parent.mkdir(parents=True,exist_ok=True);asset.write_text(obj(*models['cube']))
+asset=ROOT/'examples/model_formats/assets/cube.obj';asset.parent.mkdir(parents=True,exist_ok=True);asset.write_text(obj(*models['cube']), encoding="utf-8", newline="\n")
 print('Prepared 3 original solids in GLB/OBJ/ASCII-STL/binary-STL plus solid-header variants;',len(rejects),'rejects')

@@ -62,6 +62,7 @@ pub struct Particle2D {
 pub struct ParticleSystem2D {
     particles []Particle2D
     config EmitterConfig2D
+    prev_origin fm.Vec2
     gradient ColorGradient
     size_curve FloatCurve
     has_size_curve bool
@@ -183,6 +184,7 @@ pub fn new_particle_system_2d(capacity int, seed int, config EmitterConfig2D) Pa
     << ParticleSystem2D{
         particles: particles,
         config: config,
+        prev_origin: config.origin,
         gradient: grad,
         size_curve: new_float_curve(),
         has_size_curve: false,
@@ -223,6 +225,7 @@ pub fn (sys $&ParticleSystem2D) clear() {
         sys.particles[i].alive = false
         sys.particles[i].age = 0.0
     }
+    sys.prev_origin = sys.config.origin
     sys.emit_accum = 0.0
     sys.pending_burst = 0
     sys.alive = 0
@@ -238,7 +241,7 @@ pub fn (sys &ParticleSystem2D) particle_at(index int) Particle2D {
     << sys.particles[index]
 }
 
-fn spawn_one_2d(rng $&VfxRng, cfg &EmitterConfig2D) Particle2D {
+fn spawn_one_2d_at(rng $&VfxRng, cfg &EmitterConfig2D, spawn_origin fm.Vec2) Particle2D {
     axis := safe_norm_2(cfg.direction, fm.vec2(0.0, -1.0)) >>>
     base_angle := math.atan2(axis.y, axis.x)
     $offset := fm.vec2(0.0, 0.0)
@@ -279,7 +282,7 @@ fn spawn_one_2d(rng $&VfxRng, cfg &EmitterConfig2D) Particle2D {
     ang_v := rng.range(cfg.angular_vel_min, cfg.angular_vel_max) >>>
 
     << Particle2D{
-        pos: cfg.origin.add(offset),
+        pos: spawn_origin.add(offset),
         vel: cfg.base_velocity.add(dir.scaled(speed)),
         age: 0.0,
         lifetime: life,
@@ -290,6 +293,46 @@ fn spawn_one_2d(rng $&VfxRng, cfg &EmitterConfig2D) Particle2D {
     }
 }
 
+fn integrate_particle_2d(p $&Particle2D, cfg &EmitterConfig2D, gw fm.Vec2, elapsed f64, step_dt f64) int {
+    p.age += step_dt
+    if p.age >= p.lifetime {
+        p.alive = false
+        << 0
+    }
+    p.vel = p.vel.add(gw.scaled(step_dt))
+    if cfg.turbulence_strength > 0.0 {
+        tx := math.sin(p.pos.y * cfg.turbulence_freq + elapsed * 2.1)
+        ty := math.cos(p.pos.x * cfg.turbulence_freq - elapsed * 1.7)
+        p.vel = p.vel.add(fm.vec2(tx, ty).scaled(cfg.turbulence_strength * step_dt))
+    }
+    if cfg.vortex_strength != 0.0 {
+        rel := p.pos.sub(cfg.vortex_center)
+        rlen := rel.length()
+        if rlen > 1e-4 {
+            tang := fm.vec2(-rel.y / rlen, rel.x / rlen)
+            p.vel = p.vel.add(tang.scaled(cfg.vortex_strength * step_dt))
+        }
+    }
+    if cfg.drag > 0.0 {
+        p.vel = p.vel.scaled(math.exp(-cfg.drag * step_dt))
+    }
+    p.pos = p.pos.add(p.vel.scaled(step_dt))
+    p.rotation += p.angular_vel * step_dt
+
+    $col := 0
+    if cfg.floor_enabled && p.pos.y > cfg.floor_y {
+        p.pos = fm.vec2(p.pos.x, cfg.floor_y)
+        if p.vel.y > 0.0 {
+            p.vel = fm.vec2(
+                p.vel.x * math.max(0.0, 1.0 - cfg.floor_friction),
+                -p.vel.y * cfg.floor_restitution
+            )
+            col = 1
+        }
+    }
+    << col
+}
+
 pub fn (sys $&ParticleSystem2D) step(dt f64) int {
     if !valid_f(dt) || dt < 0.0 || dt > 1.0 {
         >> errors.new("nexus vfx: 2D particle dt must be in 0..1")
@@ -297,67 +340,52 @@ pub fn (sys $&ParticleSystem2D) step(dt f64) int {
     sys.config.validate() >>>
     cfg := &sys.config
 
-    $to_spawn := sys.pending_burst
+    $burst_spawn := sys.pending_burst
     sys.pending_burst = 0
+    emit_prev := sys.emit_accum
+    $emit_window := 0.0
+    $cont_spawn := 0
     if cfg.emitting && cfg.emit_rate > 0.0 && dt > 0.0 {
-        sys.emit_accum += cfg.emit_rate * dt
+        emit_window = cfg.emit_rate * dt
+        sys.emit_accum += emit_window
         n := int(math.floor(sys.emit_accum))
         if n > 0 {
             sys.emit_accum -= f64(n)
-            to_spawn += n
+            cont_spawn = n
         }
     }
     sys.elapsed += dt
     sys.collisions = 0
     $alive_n := 0
+    $cont_idx := 0
     gw := cfg.gravity.add(cfg.wind)
 
     for i in 0:sys.particles.len {
         if sys.particles[i].alive {
             p := $&sys.particles[i]
-            p.age += dt
-            if p.age >= p.lifetime {
-                p.alive = false
-            } else {
-                p.vel = p.vel.add(gw.scaled(dt))
-                if cfg.turbulence_strength > 0.0 {
-                    tx := math.sin(p.pos.y * cfg.turbulence_freq + sys.elapsed * 2.1)
-                    ty := math.cos(p.pos.x * cfg.turbulence_freq - sys.elapsed * 1.7)
-                    p.vel = p.vel.add(fm.vec2(tx, ty).scaled(cfg.turbulence_strength * dt))
-                }
-                if cfg.vortex_strength != 0.0 {
-                    rel := p.pos.sub(cfg.vortex_center)
-                    rlen := rel.length()
-                    if rlen > 1e-4 {
-                        tang := fm.vec2(-rel.y / rlen, rel.x / rlen)
-                        p.vel = p.vel.add(tang.scaled(cfg.vortex_strength * dt))
-                    }
-                }
-                if cfg.drag > 0.0 {
-                    p.vel = p.vel.scaled(math.exp(-cfg.drag * dt))
-                }
-                p.pos = p.pos.add(p.vel.scaled(dt))
-                p.rotation += p.angular_vel * dt
-
-                if cfg.floor_enabled && p.pos.y > cfg.floor_y {
-                    p.pos = fm.vec2(p.pos.x, cfg.floor_y)
-                    if p.vel.y > 0.0 {
-                        p.vel = fm.vec2(
-                            p.vel.x * math.max(0.0, 1.0 - cfg.floor_friction),
-                            -p.vel.y * cfg.floor_restitution
-                        )
-                        sys.collisions += 1
-                    }
-                }
+            sys.collisions += integrate_particle_2d(p, cfg, gw, sys.elapsed, dt)
+            if p.alive { alive_n += 1 }
+        }
+        if !sys.particles[i].alive {
+            if burst_spawn > 0 {
+                sys.particles[i] = spawn_one_2d_at($&sys.rng, cfg, cfg.origin) >>>
+                burst_spawn -= 1
                 alive_n += 1
+            } else if cont_idx < cont_spawn {
+                t_frac := clamp_01((f64(cont_idx + 1) - emit_prev) / math.max(emit_window, 1e-12))
+                spawn_pos := sys.prev_origin.add(cfg.origin.sub(sys.prev_origin).scaled(t_frac))
+                sub_dt := dt * (1.0 - t_frac)
+                $np := spawn_one_2d_at($&sys.rng, cfg, spawn_pos) >>>
+                if sub_dt > 0.0 {
+                    sys.collisions += integrate_particle_2d($&np, cfg, gw, sys.elapsed, sub_dt)
+                }
+                sys.particles[i] = np
+                if np.alive { alive_n += 1 }
+                cont_idx += 1
             }
         }
-        if !sys.particles[i].alive && to_spawn > 0 {
-            sys.particles[i] = spawn_one_2d($&sys.rng, cfg) >>>
-            to_spawn -= 1
-            alive_n += 1
-        }
     }
+    sys.prev_origin = cfg.origin
     sys.alive = alive_n
     << alive_n
 }

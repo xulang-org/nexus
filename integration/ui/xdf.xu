@@ -395,7 +395,12 @@ fn emit_dashed_polyline(frame $&UiFrame, pts &[]fm.Vec2, closed bool, dashes &[]
         << emit_polyline_stroke(frame, pts, closed, width, color, cap_style) >>>
     }
     $pat_len := 0.0
-    for d in dashes { pat_len = pat_len + d }
+    for d in dashes {
+        if !fm.finite(d) || d <= 0.000001 {
+            << emit_polyline_stroke(frame, pts, closed, width, color, cap_style) >>>
+        }
+        pat_len = pat_len + d
+    }
     if pat_len <= 0.000001 {
         << emit_polyline_stroke(frame, pts, closed, width, color, cap_style) >>>
     }
@@ -471,6 +476,9 @@ fn emit_xdf_path(frame $&UiFrame, s &XdfState, xdf &string, payload_off int, pay
     $dash_lens := []f64{}
     for i in 0:dashes_n {
         dl := xdf_f64(xdf, payload_off + 48 + i * 8) >>>
+        if dl <= 1e-6 {
+            >> errors.new("nexus ui: non-positive XDF_PATH dash length")
+        }
         dash_lens.push(dl)
     }
 
@@ -623,22 +631,7 @@ fn push_transformed_clip(frame $&UiFrame, s $&XdfState, x f64, y f64, w f64, h f
     << 0
 }
 
-// Replays a sealed XDF1 binary buffer produced by #ui/draw Frame.export_xdf()
-// onto a UiFrame inside viewport, preserving transforms, clips, paths and text.
-pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
-    recording(frame) >>>
-    if xdf.len < XDF_HEADER_LEN { >> errors.new("nexus ui: XDF1 buffer shorter than 32-byte header") }
-    if xdf_u32(xdf, 0) != XDF_MAGIC_LE { >> errors.new("nexus ui: invalid XDF1 magic") }
-    version := xdf_u32(xdf, 4)
-    if version != 1 && version != 2 { >> errors.new("nexus ui: unsupported XDF1 version") }
-    total_bytes := xdf_u32(xdf, 8)
-    cmd_count := xdf_u32(xdf, 12)
-    if total_bytes != xdf.len || total_bytes < XDF_HEADER_LEN {
-        >> errors.new("nexus ui: corrupt XDF1 total length")
-    }
-
-    frame.push_clip(viewport) >>>
-    $state := default_xdf_state()
+fn replay_xdf_inner(frame $&UiFrame, xdf &string, viewport &layout.Rect, state $&XdfState, total_bytes int, cmd_count int) int {
     $stack := []XdfState{}
     $off := XDF_HEADER_LEN
     $seen := 0
@@ -676,7 +669,7 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
             state.stroke_width = sw
         } else if op == XDF_OP_SAVE {
             if plen != 0 || stack.len >= MAX_XDF_SAVE_DEPTH { >> errors.new("nexus ui: invalid XDF_SAVE") }
-            stack.push(clone_xdf_state(&state))
+            stack.push(clone_xdf_state(state))
         } else if op == XDF_OP_RESTORE {
             if plen != 0 || stack.len == 0 { >> errors.new("nexus ui: unbalanced XDF_RESTORE") }
             prev := stack[stack.len - 1]
@@ -685,7 +678,16 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
                 frame.pop_clip() >>>
                 state.clip_depth = state.clip_depth - 1
             }
-            state = prev
+            state.a = prev.a
+            state.b = prev.b
+            state.c = prev.c
+            state.d = prev.d
+            state.tx = prev.tx
+            state.ty = prev.ty
+            state.fill_color = prev.fill_color
+            state.stroke_color = prev.stroke_color
+            state.stroke_width = prev.stroke_width
+            state.clip_depth = prev.clip_depth
         } else if op == XDF_OP_ORIGIN {
             if plen != 0 { >> errors.new("nexus ui: invalid XDF_ORIGIN") }
             state.a = 1.0
@@ -725,38 +727,38 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
         } else if op == XDF_OP_CLIP_RECT {
             if plen != 32 { >> errors.new("nexus ui: invalid XDF_CLIP_RECT") }
             rr := xdf_read_rect(xdf, p) >>>
-            push_transformed_clip(frame, $&state, rr.x, rr.y, rr.width, rr.height) >>>
+            push_transformed_clip(frame, state, rr.x, rr.y, rr.width, rr.height) >>>
         } else if op == XDF_OP_RECT {
             if plen != 32 { >> errors.new("nexus ui: invalid XDF_RECT") }
             rr := xdf_read_rect(xdf, p) >>>
-            emit_quad_transformed(frame, &state, rr.x, rr.y, rr.width, rr.height, state.fill_color) >>>
+            emit_quad_transformed(frame, state, rr.x, rr.y, rr.width, rr.height, state.fill_color) >>>
         } else if op == XDF_OP_RECT_LINE {
             if plen != 32 { >> errors.new("nexus ui: invalid XDF_RECT_LINE") }
             rr := xdf_read_rect(xdf, p) >>>
-            emit_stroke_rect_transformed(frame, &state, rr.x, rr.y, rr.width, rr.height,
+            emit_stroke_rect_transformed(frame, state, rr.x, rr.y, rr.width, rr.height,
                 state.stroke_width, state.stroke_color) >>>
         } else if op == XDF_OP_FILL_RECT {
             if plen != 36 { >> errors.new("nexus ui: invalid XDF_FILL_RECT") }
             rr := xdf_read_rect(xdf, p) >>>
-            emit_quad_transformed(frame, &state, rr.x, rr.y, rr.width, rr.height, xdf_u32(xdf, p + 32)) >>>
+            emit_quad_transformed(frame, state, rr.x, rr.y, rr.width, rr.height, xdf_u32(xdf, p + 32)) >>>
         } else if op == XDF_OP_STROKE_RECT {
             if plen != 44 { >> errors.new("nexus ui: invalid XDF_STROKE_RECT") }
             rr := xdf_read_rect(xdf, p) >>>
             sw := xdf_f64(xdf, p + 32) >>>
-            emit_stroke_rect_transformed(frame, &state, rr.x, rr.y, rr.width, rr.height,
+            emit_stroke_rect_transformed(frame, state, rr.x, rr.y, rr.width, rr.height,
                 sw, xdf_u32(xdf, p + 40)) >>>
         } else if op == XDF_OP_LINE {
             if plen != 44 { >> errors.new("nexus ui: invalid XDF_LINE") }
-            p0 := xdf_read_point(&state, xdf, p) >>>
-            p1 := xdf_read_point(&state, xdf, p + 16) >>>
+            p0 := xdf_read_point(state, xdf, p) >>>
+            p1 := xdf_read_point(state, xdf, p + 16) >>>
             raw_lw := xdf_f64(xdf, p + 32) >>>
-            lw := math.max(0.5, raw_lw * xdf_scale(&state))
+            lw := math.max(0.5, raw_lw * xdf_scale(state))
             emit_thick_segment(frame, p0, p1, lw, xdf_u32(xdf, p + 40), false) >>>
         } else if op == XDF_OP_TEXT {
             if plen < 28 { >> errors.new("nexus ui: invalid XDF_TEXT") }
-            pos := xdf_read_point(&state, xdf, p) >>>
+            pos := xdf_read_point(state, xdf, p) >>>
             raw_sz := xdf_f64(xdf, p + 16) >>>
-            size_px := raw_sz * xdf_scale(&state)
+            size_px := raw_sz * xdf_scale(state)
             col := xdf_color_from_u32(xdf_u32(xdf, p + 24))
             txt := xdf_slice_string(xdf, p + 28, plen - 28)
             if txt.len > 0 && size_px > 0.0 && (col.value() & 255) > 0 {
@@ -769,7 +771,7 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
             cx := xdf_f64(xdf, p) >>>
             cy := xdf_f64(xdf, p + 8) >>>
             r := xdf_f64(xdf, p + 16) >>>
-            emit_ellipse_transformed(frame, &state, cx, cy, r, r, state.fill_color) >>>
+            emit_ellipse_transformed(frame, state, cx, cy, r, r, state.fill_color) >>>
         } else if op == XDF_OP_ELLIPSE {
             if plen != 32 { >> errors.new("nexus ui: invalid XDF_ELLIPSE") }
             ex := xdf_f64(xdf, p) >>>
@@ -778,18 +780,18 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
             eh := xdf_f64(xdf, p + 24) >>>
             rx := ew * 0.5
             ry := eh * 0.5
-            emit_ellipse_transformed(frame, &state, ex + rx, ey + ry,
+            emit_ellipse_transformed(frame, state, ex + rx, ey + ry,
                 rx, ry, state.fill_color) >>>
         } else if op == XDF_OP_TRIANGLE {
             if plen != 48 { >> errors.new("nexus ui: invalid XDF_TRIANGLE") }
-            t0 := xdf_read_point(&state, xdf, p) >>>
-            t1 := xdf_read_point(&state, xdf, p + 16) >>>
-            t2 := xdf_read_point(&state, xdf, p + 32) >>>
+            t0 := xdf_read_point(state, xdf, p) >>>
+            t1 := xdf_read_point(state, xdf, p + 16) >>>
+            t2 := xdf_read_point(state, xdf, p + 32) >>>
             if (state.fill_color & 255) > 0 {
                 frame.record_triangle(t0, t1, t2, state.fill_color) >>>
             }
         } else if op == XDF_OP_PATH {
-            emit_xdf_path(frame, &state, xdf, p, plen) >>>
+            emit_xdf_path(frame, state, xdf, p, plen) >>>
         } else if op == XDF_OP_IMAGE || op == XDF_OP_TEXT_LAYOUT || op == XDF_OP_DISPLAY_LIST {
             >> errors.new("nexus ui: host-owned resource opcodes require the in-process UI host")
         } else {
@@ -802,6 +804,36 @@ pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
 
     if seen != cmd_count { >> errors.new("nexus ui: XDF1 command count mismatch") }
     if stack.len != 0 || state.clip_depth != 0 { >> errors.new("nexus ui: unbalanced XDF1 state stack") }
+    << 0
+}
+
+// Replays a sealed XDF1 binary buffer produced by #ui/draw Frame.export_xdf()
+// onto a UiFrame inside viewport, preserving transforms, clips, paths and text.
+pub fn (frame $&UiFrame) replay_xdf(xdf &string, viewport &layout.Rect) int {
+    recording(frame) >>>
+    if xdf.len < XDF_HEADER_LEN { >> errors.new("nexus ui: XDF1 buffer shorter than 32-byte header") }
+    if xdf_u32(xdf, 0) != XDF_MAGIC_LE { >> errors.new("nexus ui: invalid XDF1 magic") }
+    version := xdf_u32(xdf, 4)
+    if version != 1 && version != 2 { >> errors.new("nexus ui: unsupported XDF1 version") }
+    total_bytes := xdf_u32(xdf, 8)
+    cmd_count := xdf_u32(xdf, 12)
+    if total_bytes != xdf.len || total_bytes < XDF_HEADER_LEN {
+        >> errors.new("nexus ui: corrupt XDF1 total length")
+    }
+
+    frame.push_clip(viewport) >>>
+    $state := default_xdf_state()
+    replay_xdf_inner(frame, xdf, viewport, $&state, total_bytes, cmd_count) >>> (err) {
+        $pops := state.clip_depth + 1
+        while pops > 0 {
+            _ := frame.pop_clip() >>> (pop_err) {
+                _ := pop_err
+                << 0
+            }
+            pops -= 1
+        }
+        >> err
+    }
     frame.pop_clip() >>>
     << 0
 }

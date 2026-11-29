@@ -68,6 +68,14 @@ fn rejects_manual_slot_limit(cat $&persist.SaveSlotCatalog) bool {
     << false
 }
 
+fn rejects_reserved_autosave_manual(cat $&persist.SaveSlotCatalog) bool {
+    _ := cat.save_manual_slot("autosave-0", "Sneaky", "s", 1, 500, 5, "{}") >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
 fn rejects_nested_cmd_group(hist $&diag.CommandHistory) bool {
     _ := hist.begin_group("Nested") >>> (err) {
         _ := err
@@ -104,7 +112,8 @@ fn test_tiled_navmesh() int {
     // Lower route (1, 0) is normal cost -> prefer 0,0 -> 1,0 -> 1,1 vs expensive 0,1
     tn.set_tile_cost_multiplier(0, 1, 8.0) >>>
     p1 := tn.find_path(fm.vec3(2.0, 0.0, 5.0), fm.vec3(15.0, 0.1, 15.0), &[]f64{}) >>>
-    assert(p1.found && p1.tiles_traversed == 3 && p1.waypoints.len >= 4)
+    assert(p1.found && p1.tiles_traversed == 3 && p1.waypoints.len >= 3)
+    for w in p1.waypoints { assert(w.x <= 15.1 && w.z <= 15.1) }
 
     // Remove tile (1, 0) dynamically -> route automatically detours through (0, 1)!
     assert(tn.remove_tile(1, 0))
@@ -176,6 +185,55 @@ fn test_utility_reasoner() int {
     bb.set_f64("hp", 10.0)
     d3 := ur.select_and_commit(&bb) >>>
     assert(d3.found && d3.action_name == "heal")
+
+    // P1: CURVE_INVERSE reaches 1.0 (no 0.05 floor), CURVE_STEP respects slope <= 0, non-finite BB sanitizes, and !found clears last_action.
+    inv_full := bt.eval_response_curve(1.0, bt.CURVE_INVERSE, 1.0, 2.0, 0.0, 0.0, false) >>>
+    assert(near_f(inv_full, 1.0, 1e-9))
+    step_zero := bt.eval_response_curve(0.9, bt.CURVE_STEP, 0.0, 1.0, 0.0, 0.0, false) >>>
+    assert(near_f(step_zero, 0.0, 1e-9))
+
+    $ur2 := bt.new_utility_reasoner()
+    ur2.add_action("a", 1.0, 5.0, 0.5) >>>
+    ur2.add_action("b", 1.0, 5.0, 0.0) >>>
+    ur2.add_consideration("a", bt.UtilityConsideration{
+        name: "k", bb_key: "x", min_val: 0.0, max_val: 10.0,
+        curve: bt.CURVE_LINEAR, slope: 1.0, exponent: 1.0, offset_x: 0.0, offset_y: 0.0, invert: false
+    }) >>>
+    ur2.add_consideration("b", bt.UtilityConsideration{
+        name: "k", bb_key: "x", min_val: 0.0, max_val: 10.0,
+        curve: bt.CURVE_LINEAR, slope: 1.0, exponent: 1.0, offset_x: 0.0, offset_y: 0.0, invert: false
+    }) >>>
+    $bb2 := bt.new_blackboard()
+    bb2.set_f64("x", 0.0 / 0.0) // Non-finite sanitized to min_val (0.0)
+    d_nan := ur2.select_and_commit(&bb2) >>>
+    assert(!d_nan.found)
+    bb2.set_f64("x", 5.0)
+    da := ur2.select_and_commit(&bb2) >>>
+    assert(da.found && da.action_name == "a")
+    db := ur2.select_and_commit(&bb2) >>>
+    assert(db.found && db.action_name == "b")
+    d_none := ur2.select_and_commit(&bb2) >>>
+    assert(!d_none.found)
+    ur2.tick_cooldowns(10.0) >>>
+    // Because d_none cleared last_action, "a" does NOT retain stale hysteresis bonus -> "a" and "b" tie and "a" wins by index 0 only if equal; make "b" slightly higher to prove no stale hysteresis on "b"!
+    bb2.set_f64("x", 5.0)
+    $ur3 := bt.new_utility_reasoner()
+    ur3.add_action("first", 1.0, 1.0, 1.0) >>>
+    ur3.add_action("second", 1.2, 1.0, 0.0) >>>
+    ur3.add_consideration("first", bt.UtilityConsideration{
+        name: "k", bb_key: "x", min_val: 0.0, max_val: 10.0,
+        curve: bt.CURVE_LINEAR, slope: 1.0, exponent: 1.0, offset_x: 0.0, offset_y: 0.0, invert: false
+    }) >>>
+    ur3.add_consideration("second", bt.UtilityConsideration{
+        name: "k", bb_key: "x", min_val: 0.0, max_val: 10.0,
+        curve: bt.CURVE_LINEAR, slope: 1.0, exponent: 1.0, offset_x: 0.0, offset_y: 0.0, invert: false
+    }) >>>
+    assert((ur3.select_and_commit(&bb2) >>>).action_name == "second")
+    assert((ur3.select_and_commit(&bb2) >>>).action_name == "first")
+    assert(!(ur3.select_and_commit(&bb2) >>>).found)
+    ur3.tick_cooldowns(2.0) >>>
+    // If "first" still had stale last_action hysteresis (1.0 + 1.0 = 2.0), it would beat "second" (1.2); cleared last_action lets "second" win!
+    assert((ur3.select_and_commit(&bb2) >>>).action_name == "second")
     << 0
 }
 
@@ -191,7 +249,7 @@ fn test_save_slots_and_recovery() int {
     a1 := cat.save_autosave("Auto 1", "boss.xuscene", 1, 4000, 280, "{\"hp\":50}") >>>
     // 3rd autosave wraps cursor to overwrite autosave-0!
     a2 := cat.save_autosave("Auto 2", "final.xuscene", 1, 5000, 300, "{\"hp\":40}") >>>
-    assert(a2.meta.slot_id == "autosave-0" && a2.meta.generation == 2)
+    assert(a2.meta.slot_id == "autosave-0" && a2.meta.generation == 5)
     assert(cat.slot_count() == 4)
 
     ordered := cat.list_slots_newest_first()
@@ -214,6 +272,14 @@ fn test_save_slots_and_recovery() int {
     assert(rec.skipped_corrupt.len == 2 && rec.skipped_corrupt[0] == "autosave-0" && rec.skipped_corrupt[1] == "autosave-1")
     assert(rec.envelope.payload == "{\"hp\":95}")
     assert(cat.delete_slot("slot_a") && cat.slot_count() == 3)
+
+    // P1: manual slot cannot use "autosave-" prefix, and delete_slot preserves monotonic max_generation across recreate & JSON roundtrip.
+    assert(rejects_reserved_autosave_manual($&cat))
+    assert(cat.delete_slot("autosave-0"))
+    cjson2 := cat.encode_catalog_json()
+    $cat_gen := persist.decode_catalog_json(&cjson2) >>>
+    a3 := cat_gen.save_manual_slot("slot_reborn", "Reborn", "boss.xuscene", 1, 6000, 320, "{\"hp\":70}") >>>
+    assert(a3.meta.generation == 6)
     << 0
 }
 

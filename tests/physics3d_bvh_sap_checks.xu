@@ -5,6 +5,46 @@ p #"github.com/xulang-org/nexus/physics3d"
 #math
 #time
 
+fn pack_pair_keys(pairs &[]int) []int {
+    $keys := []int{}
+    $k := 0
+    while k < pairs.len {
+        a := pairs[k]
+        b := pairs[k + 1]
+        assert(a < b)
+        keys.push(a * 1024 + b)
+        k += 2
+    }
+    for i in 1:keys.len {
+        key := keys[i]
+        $j := i - 1
+        while j >= 0 && keys[j] > key {
+            keys[j + 1] = keys[j]
+            j -= 1
+        }
+        keys[j + 1] = key
+    }
+    << keys
+}
+
+fn brute_force_pair_keys(bounds &[]fm.Aabb3) []int {
+    $pairs := []int{}
+    n := bounds.len
+    for i in 0:n {
+        ba := bounds[i]
+        for j in i + 1:n {
+            bb := bounds[j]
+            if ba.maximum.x >= bb.minimum.x && ba.minimum.x <= bb.maximum.x &&
+                ba.maximum.y >= bb.minimum.y && ba.minimum.y <= bb.maximum.y &&
+                ba.maximum.z >= bb.minimum.z && ba.minimum.z <= bb.maximum.z {
+                pairs.push(i)
+                pairs.push(j)
+            }
+        }
+    }
+    << pack_pair_keys(&pairs)
+}
+
 fn run() int {
     // 1. Build a 16x32 heightfield grid = 1024 static triangles.
     $tris := []p.StaticTriangle3D{}
@@ -68,7 +108,113 @@ fn run() int {
     }
     ray_ms := (time.now() - t1) / 1000000
     assert(any_hits == 500 && tri_hits >= 490)
-    println("PASS: physics3d BVH+SAP gate (1024 triangles x 130 bodies x 20 sub-stepped frames in " + str(step_ms) + "ms, 1000 BVH rays in " + str(ray_ms) + "ms, pairs=" + str(total_pairs) + ")")
+
+    // 4. Shared-edge watertight raycasts on adjacent terrain triangles across grid diagonals.
+    $edge_hits := 0
+    for k in 1:16 {
+        frac := f64(k) / 16.0
+        rx := -14.0 + frac * 2.0
+        rz := -30.0 - frac * 2.0
+        eh := world.raycast_all(fm.vec3(rx, 5.0, rz), fm.vec3(0.0, -1.0, 0.0), 10.0, 1) >>>
+        if eh.kind == p.HIT_STATIC_TRIANGLE && eh.normal.y > 0.99 {
+            edge_hits += 1
+        }
+    }
+    assert(edge_hits == 15)
+
+    // 5. Clustered + far outlier static triangles to exercise 12-bin SAH split & ordered BVH traversal.
+    $sah_tris := []p.StaticTriangle3D{}
+    for i in 0:32 {
+        ox := f64(i) * 0.05
+        sah_tris.push(p.static_triangle_3d(fm.vec3(ox, 0.0, 0.0), fm.vec3(ox + 0.04, 0.0, 1.0), fm.vec3(ox + 0.04, 0.0, 0.0), 1) >>>)
+    }
+    sah_tris.push(p.static_triangle_3d(fm.vec3(500.0, 0.0, 0.0), fm.vec3(501.0, 0.0, 1.0), fm.vec3(501.0, 0.0, 0.0), 1) >>>)
+    sah_w := p.new_rigid_world(fm.vec3(0.0, -9.8, 0.0), []p.StaticBox3D{}, []p.StaticRamp3D{}, sah_tris) >>>
+    h_near := sah_w.raycast_all(fm.vec3(0.52, 3.0, 0.3), fm.vec3(0.0, -1.0, 0.0), 6.0, 1) >>>
+    h_far := sah_w.raycast_all(fm.vec3(500.6, 3.0, 0.3), fm.vec3(0.0, -1.0, 0.0), 6.0, 1) >>>
+    assert(h_near.kind == p.HIT_STATIC_TRIANGLE && h_far.kind == p.HIT_STATIC_TRIANGLE)
+
+    // 6. Terdiman (2007) Variance-Based SAP Dynamic Axis Selection:
+    //    128-box tall vertical Y-stack (identical X/Z) selects Y axis (1) and finds 0 overlapping pairs.
+    $ystack := []fm.Aabb3{}
+    for k in 0:128 {
+        cy := 1.0 + f64(k) * 1.2
+        ystack.push(fm.aabb3(fm.vec3(-0.5, cy - 0.45, -0.5), fm.vec3(0.5, cy + 0.45, 0.5)) >>>)
+    }
+    $sap_st := p.new_sap_state()
+    ypairs := p.sap_broadphase_pairs_cached($&sap_st, &ystack)
+    assert(sap_st.selected_axis() == 1 && ypairs.len == 0)
+
+    // Also verify inside RigidWorld3D with 128 vertically stacked separated boxes.
+    $yworld := p.new_rigid_world(fm.vec3(0.0, 0.0, 0.0), []p.StaticBox3D{}, []p.StaticRamp3D{}, []p.StaticTriangle3D{}) >>>
+    for k in 0:128 {
+        cy := 1.0 + f64(k) * 1.2
+        yb := p.dynamic_box_3d(fm.vec3(0.0, cy, 0.0), fm.vec3(0.45, 0.45, 0.45), 1.0, 0.0, 0.5) >>>
+        yworld.add_body(yb) >>>
+    }
+    yrep := yworld.step(1.0 / 60.0, 1, 1) >>>
+    assert(yrep.broadphase_pairs == 0)
+
+    // 7. Cross-axis parity checks (X-dominant, Y-dominant, Z-dominant permutations produce identical canonical pairs)
+    //    and cached state transitions cleanly across axis switches.
+    $bx := []fm.Aabb3{}
+    $by := []fm.Aabb3{}
+    $bz := []fm.Aabb3{}
+    for i in 0:40 {
+        u0 := f64(i) * 1.1
+        u1 := u0 + 1.45
+        v0 := f64((i * 7) % 5) * 0.6
+        v1 := v0 + 1.35
+        w0 := f64((i * 3) % 4) * 0.7
+        w1 := w0 + 1.15
+        bx.push(fm.aabb3(fm.vec3(u0, v0, w0), fm.vec3(u1, v1, w1)) >>>)
+        by.push(fm.aabb3(fm.vec3(w0, u0, v0), fm.vec3(w1, u1, v1)) >>>)
+        bz.push(fm.aabb3(fm.vec3(v0, w0, u0), fm.vec3(v1, w1, u1)) >>>)
+    }
+    ref_keys := brute_force_pair_keys(&bx)
+    assert(ref_keys.len > 10)
+    $st_x := p.new_sap_state()
+    $st_y := p.new_sap_state()
+    $st_z := p.new_sap_state()
+    kx := pack_pair_keys(&p.sap_broadphase_pairs_cached($&st_x, &bx))
+    ky := pack_pair_keys(&p.sap_broadphase_pairs_cached($&st_y, &by))
+    kz := pack_pair_keys(&p.sap_broadphase_pairs_cached($&st_z, &bz))
+    assert(st_x.selected_axis() == 0 && st_y.selected_axis() == 1 && st_z.selected_axis() == 2)
+    assert(kx.len == ref_keys.len && ky.len == ref_keys.len && kz.len == ref_keys.len)
+    for idx in 0:ref_keys.len {
+        assert(kx[idx] == ref_keys[idx] && ky[idx] == ref_keys[idx] && kz[idx] == ref_keys[idx])
+    }
+    // Cached state transitions cleanly across X -> Y -> Z -> Y axis switches.
+    assert(pack_pair_keys(&p.sap_broadphase_pairs_cached($&sap_st, &bx)).len == ref_keys.len && sap_st.selected_axis() == 0)
+    assert(pack_pair_keys(&p.sap_broadphase_pairs_cached($&sap_st, &by)).len == ref_keys.len && sap_st.selected_axis() == 1)
+    assert(pack_pair_keys(&p.sap_broadphase_pairs_cached($&sap_st, &bz)).len == ref_keys.len && sap_st.selected_axis() == 2)
+    assert(p.sap_broadphase_pairs_cached($&sap_st, &ystack).len == 0 && sap_st.selected_axis() == 1)
+
+    // 8. Regression: DynamicBvh3D stays AVL/SAH-balanced across 256 sequential insertions, removals, and moves.
+    $dbvh := p.new_dynamic_bvh_3d()
+    $proxies := []int{}
+    for k in 0:256 {
+        fx := f64(k) * 2.0
+        b := fm.aabb3(fm.vec3(fx, 0.0, 0.0), fm.vec3(fx + 1.0, 1.0, 1.0)) >>>
+        proxies.push(dbvh.create_proxy(b, k))
+    }
+    h_full := dbvh.tree_height()
+    assert(dbvh.proxy_count() == 256 && h_full <= 16)
+    for k in 0:128 {
+        dbvh.destroy_proxy(proxies[k * 2]) >>>
+    }
+    assert(dbvh.proxy_count() == 128 && dbvh.tree_height() <= 14)
+    for k in 0:64 {
+        pid := proxies[k * 2 + 1]
+        fx := f64(k) * 3.0 + 10.0
+        nb := fm.aabb3(fm.vec3(fx, 0.5, 0.0), fm.vec3(fx + 1.0, 1.5, 1.0)) >>>
+        dbvh.move_proxy(pid, nb, fm.vec3(1.0, 0.5, 0.0)) >>>
+    }
+    assert(dbvh.tree_height() <= 14)
+    qhits := dbvh.query_aabb(fm.aabb3(fm.vec3(9.5, 0.0, -1.0), fm.vec3(14.5, 2.0, 2.0)) >>>) >>>
+    assert(qhits.len >= 2)
+
+    println("PASS: physics3d BVH+SAP gate (1024 triangles x 130 bodies x 20 sub-stepped frames in " + str(step_ms) + "ms, 1000 BVH rays in " + str(ray_ms) + "ms, pairs=" + str(total_pairs) + ", sap_y_stack=0, cross_axis_pairs=" + str(ref_keys.len) + ", dbvh_h=" + str(h_full) + ")")
     << 0
 }
 

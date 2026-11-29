@@ -170,6 +170,70 @@ def lighting_constants(root: Path) -> list[str]:
     return []
 
 
+CONST_SKIP = {'.git', 'build', 'docs', 'native', '__pycache__'}
+TOP_CONST_RE = re.compile(r'^(?:pub\s+)?const\b')
+TOP_NON_CONST_RE = re.compile(r'^(?:pub\s+)?(?:struct|enum|interface|type|fn|extern|static|static_assert)\b')
+
+
+def check_source_const_placement(source: str, label: str) -> list[str]:
+    errors = []
+    seen_other = False
+    brace_depth = 0
+    in_block_comment = False
+    in_string = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        at_top = (brace_depth == 0 and not in_block_comment and not in_string)
+        stripped = line.lstrip()
+        if at_top and stripped and not stripped.startswith('//') and not stripped.startswith('/*'):
+            if TOP_CONST_RE.match(stripped):
+                if seen_other:
+                    errors.append(f'{label}:{lineno}: top-level const declaration must appear before struct/enum/fn declarations')
+            elif TOP_NON_CONST_RE.match(stripped):
+                seen_other = True
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ''
+            if in_block_comment:
+                if ch == '*' and nxt == '/':
+                    in_block_comment = False
+                    i += 2
+                    continue
+            elif in_string:
+                if ch == '\\':
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+            else:
+                if ch == '/' and nxt == '/':
+                    break
+                if ch == '/' and nxt == '*':
+                    in_block_comment = True
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = True
+                elif ch == '{':
+                    brace_depth += 1
+                elif ch == '}' and brace_depth > 0:
+                    brace_depth -= 1
+            i += 1
+    return errors
+
+
+def const_placement(root: Path) -> list[str]:
+    errors = []
+    for path in sorted(root.rglob('*.xu')):
+        relative = path.relative_to(root)
+        if any(part in CONST_SKIP for part in relative.parts):
+            continue
+        source = path.read_text(encoding='utf-8')
+        errors.extend(check_source_const_placement(source, relative.as_posix()))
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--graph', action='store_true', help='print concrete local package edges')
@@ -180,6 +244,7 @@ def main() -> int:
     errors += native_exports(ROOT, policy)
     errors += scene_constants(ROOT)
     errors += lighting_constants(ROOT)
+    errors += const_placement(ROOT)
     for name, reason in policy.get('reserved_roots', {}).items():
         if (ROOT / name).exists():
             errors.append(f'{name}: reserved root: {reason}')
@@ -187,7 +252,7 @@ def main() -> int:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
-    print(f'PASS: {len(units)} Xu source files, {len(policy["packages"])} packages; layer/package permissions, native/frontend ownership, declarations, mirrored constants, and acyclic imports')
+    print(f'PASS: {len(units)} Xu source files, {len(policy["packages"])} packages; layer/package permissions, native/frontend ownership, declarations, mirrored constants, const order, and acyclic imports')
     if args.graph:
         for source in sorted(graph):
             if source.startswith('@'):

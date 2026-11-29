@@ -166,8 +166,8 @@ d,b=with_tangents();b=b[:-16]+struct.pack('<4f',1,0,0,-1);write('bad-tangent-mix
 d,b=with_tangents();d['accessors'][5]['componentType']=5123;d['accessors'][5]['normalized']=True;write('bad-tangent-encoding',d,b);bad.append(('bad-tangent-encoding.glb','TANGENT requires float VEC4'))
 d,b=with_tangents();d['accessors'][5]['count']=2;write('bad-tangent-count',d,b);bad.append(('bad-tangent-count.glb','incompatible vertex attribute'))
 d,b=with_tangents();b=b[:-48]+struct.pack('<I',0x7fc00000)+b[-44:];write('bad-tangent-nan',d,b);bad.append(('bad-tangent-nan.glb','non-finite input'))
-(OUT/'reject-list.txt').write_text(''.join(name+'|'+needle+'\n' for name,needle in bad))
+(OUT/'reject-list.txt').write_text(''.join(name+'|'+needle+'\n' for name,needle in bad), encoding="utf-8", newline="\n")
 print('Generated',len(bad),'rejection cases and valid index/color/UV/TRS/matrix/scene variants')
 d,b=base(); d['extras']={'extensions':{'arbitrary_metadata':[1,2,3]}}; write('extras-metadata',d,b)
 import hashlib
-(OUT/'triangle.sha256').write_text(hashlib.sha256((OUT/'triangle.glb').read_bytes()).hexdigest())
+(OUT/'triangle.sha256').write_text(hashlib.sha256((OUT/'triangle.glb').read_bytes()).hexdigest(), encoding="utf-8", newline="\n")

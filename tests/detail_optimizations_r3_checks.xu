@@ -47,8 +47,9 @@ fn srgb_encode_u8(linear_v f64) int {
     c := 2.43
     d := 0.59
     e := 0.14
-    num := linear_v * (a * linear_v + b)
-    den := linear_v * (c * linear_v + d) + e
+    t := linear_v * 0.6
+    num := t * (a * t + b)
+    den := t * (c * t + d) + e
     $mapped := num / den
     if mapped < 0.0 { mapped = 0.0 }
     if mapped > 1.0 { mapped = 1.0 }
@@ -108,7 +109,7 @@ fn check_pbr_multiscatter() int {
     r_val := ch_r(px)
     g_val := ch_g(px)
     b_val := ch_b(px)
-    // Multi-scattering energy compensation restores rough metallic energy substantially (~201 vs single-scatter ~154) and keeps gold hue!
+    // Multi-scattering energy compensation restores rough metallic energy substantially (~170 vs single-scatter ~117 with 0.6x ACES) and keeps gold hue!
     assert(r_val > single_r_u8 + 30)
     assert(r_val > g_val && g_val > b_val)
 
@@ -234,6 +235,46 @@ fn check_bloom_2d() int {
     << 0
 }
 
+fn check_sdf_border_parity() int {
+    w := 96
+    h := 80
+    cprog := shd2.load_canvas("build/canvas-shaders") >>>
+    sprog := shd2.load_ui_sdf("build/canvas-shaders") >>>
+    bg := colors.rgba8(10, 10, 20, 255) >>>
+    fill := colors.rgba8(240, 40, 40, 255) >>>
+    border := colors.rgba8(40, 240, 40, 128) >>>
+
+    $sdf := canvas.new_sdf_batch()
+    sdf.rounded_rect(fm.rect2(16.0, 16.0, 64.0, 48.0), 8.0, fill, 4.0, border) >>>
+
+    $r_gpu := ren2.open_2d("SDF Border GPU", w, h, gpu.METAL, &cprog) >>>
+    r_gpu.enable_sdf(&sprog) >>>
+    r_gpu.begin(bg) >>>
+    r_gpu.submit_sdf(&sdf) >>>
+    gpu_in := r_gpu.read_pixel(48, 40) >>>
+    gpu_bd := r_gpu.read_pixel(18, 40) >>>
+    gpu_ed := r_gpu.read_pixel(16, 40) >>>
+    r_gpu.present() >>>
+    r_gpu.close() >>>
+
+    $r_soft := ren2.open_2d_headless(w, h) >>>
+    r_soft.begin(bg) >>>
+    r_soft.submit_sdf(&sdf) >>>
+    soft_in := r_soft.read_pixel(48, 40) >>>
+    soft_bd := r_soft.read_pixel(18, 40) >>>
+    soft_ed := r_soft.read_pixel(16, 40) >>>
+    r_soft.present() >>>
+    r_soft.close() >>>
+
+    // Semi-transparent green border over opaque red fill preserves red under-layer (~120 R, ~140 G).
+    assert(ch_r(gpu_in) >= 235 && ch_g(gpu_in) <= 45)
+    assert(ch_r(gpu_bd) > 100 && ch_g(gpu_bd) > 120)
+    assert(abs_i(ch_r(gpu_in) - ch_r(soft_in)) <= 3 && abs_i(ch_g(gpu_in) - ch_g(soft_in)) <= 3)
+    assert(abs_i(ch_r(gpu_bd) - ch_r(soft_bd)) <= 3 && abs_i(ch_g(gpu_bd) - ch_g(soft_bd)) <= 3)
+    assert(abs_i(ch_r(gpu_ed) - ch_r(soft_ed)) <= 3 && abs_i(ch_g(gpu_ed) - ch_g(soft_ed)) <= 3)
+    << 0
+}
+
 fn check_skeleton_2d() int {
     $sk := canvas.new_skeleton_2d()
     b0 := sk.add_bone("root", -1, fm.vec2(0.0, 0.0), 0.0, 0.0) >>>
@@ -356,6 +397,14 @@ fn quat_dist(a fm.Vec4, b fm.Vec4) f64 {
     << 1.0 - math.min(1.0, d)
 }
 
+fn quat_z_angle(q_in fm.Vec4) f64 {
+    $q := q_in
+    if q.w < 0.0 {
+        q = fm.vec4(-q.x, -q.y, -q.z, -q.w)
+    }
+    << 2.0 * math.atan2(q.z, q.w)
+}
+
 fn check_asm_inertialization_and_sync() int {
     raw := build_two_clip_glb()
     asset := gltf.decode_glb_geometry(&raw) >>>
@@ -400,6 +449,30 @@ fn check_asm_inertialization_and_sync() int {
     sm2 := anim.decode_state_machine_json(&js) >>>
     assert((sm2.state_sync_group(walk_id) >>>) == 1)
     assert((sm2.state_sync_group(run_id) >>>) == 1)
+
+    // Velocity-matching inertialization C^1 slope continuity across fast transition:
+    // walk rotates Z at +1.2 rad/s, run rotates Z at +3.2 rad/s.
+    $sm_c1 := anim.new_state_machine()
+    w_c1 := sm_c1.add_clip_state("walk", 0, true, 1.0) >>>
+    r_c1 := sm_c1.add_clip_state("run", 1, true, 1.0) >>>
+    sm_c1.enable_inertialization(0.12) >>>
+    sm_c1.add_transition(w_c1, r_c1, 0.25, false, 0.0, &[anim.TransitionCondition{kind: anim.COND_GT, param: "speed", threshold: 0.5}]) >>>
+    sm_c1.set_float("speed", 0.0)
+    dt_pre := 0.01
+    p_c0 := sm_c1.advance(&asset, dt_pre) >>>
+    p_c1 := sm_c1.advance(&asset, dt_pre) >>>
+    ang0 := quat_z_angle(p_c0.pose[1].rotation)
+    ang1 := quat_z_angle(p_c1.pose[1].rotation)
+    slope_before := (ang1 - ang0) / dt_pre
+    assert(near_f(slope_before, 1.2, 0.02))
+
+    sm_c1.set_float("speed", 1.0)
+    dt_fast := 0.001
+    p_c2 := sm_c1.advance(&asset, dt_fast) >>>
+    assert(p_c2.active_state == r_c1 && sm_c1.is_inertializing())
+    ang2 := quat_z_angle(p_c2.pose[1].rotation)
+    slope_after := (ang2 - ang1) / dt_fast
+    assert(math.abs(slope_after - slope_before) < 0.1)
     << 0
 }
 
@@ -545,6 +618,7 @@ fn run() int {
     check_pbr_multiscatter() >>>
     check_pcss_shadows() >>>
     check_bloom_2d() >>>
+    check_sdf_border_parity() >>>
     check_skeleton_2d() >>>
     check_asm_inertialization_and_sync() >>>
     check_rigid3d_6dof() >>>

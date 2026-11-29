@@ -14,6 +14,13 @@ static inline float3 reconstruct_view(float4x4 inv_proj, float2 uv, float depth)
     return v.xyz / max(v.w, 1e-6);
 }
 
+static inline float integrate_arc(float h1, float h2, float n) {
+    return 0.25 * (
+        -cos(2.0 * h1 - n) + cos(n) + 2.0 * h1 * sin(n) +
+        -cos(2.0 * h2 - n) + cos(n) + 2.0 * h2 * sin(n)
+    );
+}
+
 kernel void main0(
     depth2d<float> src_depth [[texture(0)]],
     texture2d<float> src_normal [[texture(1)]],
@@ -35,7 +42,11 @@ kernel void main0(
         return;
     }
 
-    float3 P = reconstruct_view(params.inv_proj, uv, d);
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    float4 P_raw = params.inv_proj * float4(ndc_x, ndc_y, d, 1.0);
+    float inv_w = max(P_raw.w, 1e-6);
+    float3 P = P_raw.xyz / inv_w;
     float3 nw = src_normal.sample(normal_sampler, uv, level(0.0)).xyz;
     float nlen = length(nw);
     if (nlen < 1e-4) {
@@ -43,40 +54,108 @@ kernel void main0(
         return;
     }
     float3 N = normalize((params.view * float4(nw / nlen, 0.0)).xyz);
-    float3 V = normalize(-P);
+    float is_ortho = step(abs((params.inv_proj * float4(0.0, 0.0, 1.0, 0.0)).w), 1e-6);
+    float3 V = (is_ortho > 0.5) ? float3(0.0, 0.0, 1.0) : normalize(-P);
 
     float radius = params.info.z;
     float bias = params.info.w;
-    float dist_view = max(-P.z, 0.1);
-    float screen_radius = clamp((radius / dist_view) * 0.45, inv_res.x * 2.0, 0.18);
+    float fx = 0.5 / max(abs(params.inv_proj[0][0]), 1e-5);
+    float fy = 0.5 / max(abs(params.inv_proj[1][1]), 1e-5);
+    float2 screen_r = float2(radius * inv_w) * float2(fx, fy);
+    float max_sr = max(screen_r.x, screen_r.y);
+    if (max_sr > 0.18) {
+        screen_r *= (0.18 / max_sr);
+    }
+    screen_r = max(screen_r, inv_res * 2.0);
 
-    // Deterministic spatial hash rotation to avoid structured banding without external noise texture.
-    float rot = fract(sin(dot(float2(gid), float2(12.9898, 78.233))) * 43758.5453) * 6.283185307;
-
-    float occ_sum = 0.0;
-    const int DIRS = 8;
+    const float PI = 3.14159265359;
+    const float HALF_PI = 1.57079632679;
+    const int SLICES = 4;
     const int STEPS = 3;
-    for (int d_i = 0; d_i < DIRS; ++d_i) {
-        float ang = rot + float(d_i) * (6.283185307 / float(DIRS));
+    // Jimenez 4x4 spatial rotation + radial jitter for clean convergence under 5x5 bilateral blur.
+    uint px = gid.x & 3u;
+    uint py = gid.y & 3u;
+    float rot = (float(((px + py) & 3u) * 4u + px) / 16.0) * (PI / float(SLICES));
+    float rad_jitter = (float((py + 4u - px) & 3u) + 0.5) * 0.25;
+
+    float vis_sum = 0.0;
+    for (int s_idx = 0; s_idx < SLICES; ++s_idx) {
+        float ang = rot + float(s_idx) * (PI / float(SLICES));
         float2 dir_uv = float2(cos(ang), sin(ang));
-        float max_h = 0.0;
-        for (int s_i = 1; s_i <= STEPS; ++s_i) {
-            float t = float(s_i) / float(STEPS);
-            float2 suv = uv + dir_uv * (screen_radius * t * t);
-            if (suv.x <= 0.0 || suv.x >= 1.0 || suv.y <= 0.0 || suv.y >= 1.0) break;
-            float sd = src_depth.sample(depth_sampler, suv);
-            if (sd <= 1e-6) continue;
-            float3 Q = reconstruct_view(params.inv_proj, suv, sd);
-            float3 diff = Q - P;
-            float dlen = length(diff);
-            if (dlen < 1e-4 || dlen > radius) continue;
-            float horizon = dot(diff / dlen, N) - bias;
-            float falloff = clamp(1.0 - (dlen / radius) * (dlen / radius), 0.0, 1.0);
-            max_h = max(max_h, horizon * falloff);
+        float3 dir_view = float3(dir_uv.x, -dir_uv.y, 0.0);
+        float3 pn_raw = cross(dir_view, V);
+        float pn_len = length(pn_raw);
+        if (pn_len < 1e-5) {
+            vis_sum += 1.0;
+            continue;
         }
-        occ_sum += clamp(max_h, 0.0, 1.0);
+        float3 plane_normal = pn_raw / pn_len;
+        float3 tangent = normalize(cross(V, plane_normal));
+
+        float3 n_proj = N - plane_normal * dot(N, plane_normal);
+        float n_proj_len = length(n_proj);
+        if (n_proj_len < 1e-5) continue;
+
+        float3 n_slice = n_proj / n_proj_len;
+        float n_angle = clamp(atan2(dot(n_slice, tangent), dot(n_slice, V)), -HALF_PI + 1e-4, HALF_PI - 1e-4);
+
+        float h1_unocc = n_angle + HALF_PI;
+        float h2_unocc = n_angle - HALF_PI;
+        float base_cos1 = cos(h1_unocc);
+        float base_cos2 = cos(h2_unocc);
+        float max_cos1 = base_cos1;
+        float max_cos2 = base_cos2;
+
+        for (int s_i = 1; s_i <= STEPS; ++s_i) {
+            float t = (float(s_i - 1) + rad_jitter) / float(STEPS);
+            float2 step_uv = dir_uv * max(screen_r * (t * t), inv_res * (0.65 * float(s_i)));
+
+            float2 suv1 = (floor((uv + step_uv) * params.info.xy) + 0.5) * inv_res;
+            if (suv1.x > 0.0 && suv1.x < 1.0 && suv1.y > 0.0 && suv1.y < 1.0) {
+                float sd1 = src_depth.sample(depth_sampler, suv1);
+                if (sd1 > 1e-6) {
+                    float3 diff1 = reconstruct_view(params.inv_proj, suv1, sd1) - P;
+                    float dlen1 = length(diff1);
+                    if (dlen1 > 1e-4) {
+                        if (dlen1 < radius) {
+                            float falloff1 = clamp(1.0 - (dlen1 / radius) * (dlen1 / radius), 0.0, 1.0);
+                            float hcos1 = mix(base_cos1, dot(diff1 / dlen1, V) - bias, falloff1);
+                            max_cos1 = max(max_cos1, hcos1);
+                        } else if (dlen1 > radius * 1.5) {
+                            float thin1 = clamp((dlen1 - radius * 1.5) / radius, 0.0, 1.0);
+                            max_cos1 = mix(max_cos1, base_cos1, 0.35 * thin1);
+                        }
+                    }
+                }
+            }
+
+            float2 suv2 = (floor((uv - step_uv) * params.info.xy) + 0.5) * inv_res;
+            if (suv2.x > 0.0 && suv2.x < 1.0 && suv2.y > 0.0 && suv2.y < 1.0) {
+                float sd2 = src_depth.sample(depth_sampler, suv2);
+                if (sd2 > 1e-6) {
+                    float3 diff2 = reconstruct_view(params.inv_proj, suv2, sd2) - P;
+                    float dlen2 = length(diff2);
+                    if (dlen2 > 1e-4) {
+                        if (dlen2 < radius) {
+                            float falloff2 = clamp(1.0 - (dlen2 / radius) * (dlen2 / radius), 0.0, 1.0);
+                            float hcos2 = mix(base_cos2, dot(diff2 / dlen2, V) - bias, falloff2);
+                            max_cos2 = max(max_cos2, hcos2);
+                        } else if (dlen2 > radius * 1.5) {
+                            float thin2 = clamp((dlen2 - radius * 1.5) / radius, 0.0, 1.0);
+                            max_cos2 = mix(max_cos2, base_cos2, 0.35 * thin2);
+                        }
+                    }
+                }
+            }
+        }
+
+        float h1 = acos(clamp(max_cos1, -1.0, 1.0));
+        float h2 = -acos(clamp(max_cos2, -1.0, 1.0));
+        h1 = n_angle + min(h1 - n_angle, HALF_PI);
+        h2 = n_angle + max(h2 - n_angle, -HALF_PI);
+        vis_sum += integrate_arc(h1, h2, n_angle) * n_proj_len;
     }
 
-    float ao = clamp(1.0 - (occ_sum / float(DIRS)) * (1.0 + 0.35 * max(dot(N, V), 0.0)), 0.0, 1.0);
+    float ao = clamp(vis_sum / float(SLICES), 0.0, 1.0);
     dst_ao.write(float4(ao, 0.0, 0.0, 1.0), gid);
 }

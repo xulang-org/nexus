@@ -48,7 +48,8 @@ void main() {
     vec3 lp = vec3(position.x * s_xz, position.y * s_y, position.z * s_xz);
     float cy = inst.rot_wind.x, sy = inst.rot_wind.y;
     vec3 rot_p = vec3(lp.x * cy + lp.z * sy, lp.y, -lp.x * sy + lp.z * cy);
-    vec3 rot_n = vec3(normal.x * cy + normal.z * sy, normal.y, -normal.x * sy + normal.z * cy);
+    vec3 sn = normal / vec3(max(s_xz, 1e-4), max(s_y, 1e-4), max(s_xz, 1e-4));
+    vec3 rot_n = normalize(vec3(sn.x * cy + sn.z * sy, sn.y, -sn.x * sy + sn.z * cy));
 
     float h_frac = clamp(max(uv.y, position.y * u.fade_extra.y), 0.0, 1.0);
     float bend = (h_frac * h_frac) / max(u.fade_extra.z, 0.25);
@@ -68,7 +69,7 @@ void main() {
     world_pos.xz += wdir * disp_main + perp * disp_cross;
     world_pos.y -= min(abs(disp_main) * 0.18, s_y * 0.35 * h_frac);
 
-    vec3 bent_n = normalize(rot_n + vec3(wdir.x * disp_main, 0.35, wdir.y * disp_main));
+    vec3 bent_n = normalize(rot_n + vec3(wdir.x * disp_main, min(abs(disp_main) * 0.5, 0.35), wdir.y * disp_main));
 
     gl_Position = u.view_proj * vec4(world_pos, 1.0);
     vertex_color = color;

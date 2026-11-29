@@ -126,7 +126,7 @@ reject('name-type',change(lambda d:d['materials'][0].update(name=7)),'json:')
 reject('alpha-cutoff',change(lambda d:d['materials'][0].update(alphaCutoff=-.1)),'alphaCutoff')
 # Repeated overlapping image records must not multiply the encoded-data budget.
 d,b=base([mat()],[b'\x89PNG\r\n\x1a\n'+b'x'*(3000000-8)]);d['images']*=3;write('bad-image-copy-budget',d,b);bad.append(('bad-image-copy-budget.glb','embedded image byte budget'))
-(OUT/'reject-list.txt').write_text(''.join(name+'|'+needle+'\n' for name,needle in bad))
+(OUT/'reject-list.txt').write_text(''.join(name+'|'+needle+'\n' for name,needle in bad), encoding="utf-8", newline="\n")
 # Original demonstration: eight named materials, embedded PNGs, shared geometry.
 def panel_pixels(kind):
     values=[]

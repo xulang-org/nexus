@@ -26,15 +26,26 @@ vec2 oct_encode(vec3 v) {
     return p * 0.5 + 0.5;
 }
 
+uint oct_vis_index(uint base, int ix, int iy, int res) {
+    if (ix < 0) { ix = 0; iy = res - 1 - iy; }
+    else if (ix >= res) { ix = res - 1; iy = res - 1 - iy; }
+    if (iy < 0) { iy = 0; ix = res - 1 - ix; }
+    else if (iy >= res) { iy = res - 1; ix = res - 1 - ix; }
+    ix = clamp(ix, 0, res - 1);
+    iy = clamp(iy, 0, res - 1);
+    return base + uint(iy * res + ix);
+}
+
 vec2 sample_oct_vis(uint probe_idx, uint vis_res, vec3 dir) {
     uint texels = vis_res * vis_res, base = probe_idx * texels;
     vec2 euv = clamp(oct_encode(dir), vec2(0.0), vec2(1.0));
-    float fx = clamp(euv.x * float(vis_res) - 0.5, 0.0, float(vis_res - 1u));
-    float fy = clamp(euv.y * float(vis_res) - 0.5, 0.0, float(vis_res - 1u));
-    uint x0 = uint(floor(fx)), y0 = uint(floor(fy)), x1 = min(x0 + 1u, vis_res - 1u), y1 = min(y0 + 1u, vis_res - 1u);
-    float tx = fx - float(x0), ty = fy - float(y0);
-    vec2 m00 = probe_vis[base + y0 * vis_res + x0], m10 = probe_vis[base + y0 * vis_res + x1];
-    vec2 m01 = probe_vis[base + y1 * vis_res + x0], m11 = probe_vis[base + y1 * vis_res + x1];
+    float fx = euv.x * float(vis_res) - 0.5;
+    float fy = euv.y * float(vis_res) - 0.5;
+    int ix0 = int(floor(fx)), iy0 = int(floor(fy)), ix1 = ix0 + 1, iy1 = iy0 + 1;
+    float tx = fx - float(ix0), ty = fy - float(iy0);
+    int res = int(vis_res);
+    vec2 m00 = probe_vis[oct_vis_index(base, ix0, iy0, res)], m10 = probe_vis[oct_vis_index(base, ix1, iy0, res)];
+    vec2 m01 = probe_vis[oct_vis_index(base, ix0, iy1, res)], m11 = probe_vis[oct_vis_index(base, ix1, iy1, res)];
     return mix(mix(m00, m10, tx), mix(m01, m11, tx), ty);
 }
 
@@ -60,7 +71,6 @@ void main() {
 
     bool use_chebyshev = (u.dims_flags.y > 0.5);
     uint vis_res = max(uint(u.tint_visres.w), 1u);
-    float min_cheb = clamp(u.bias_misc.x, 0.0, 0.2);
 
     vec3 sum_irr = vec3(0.0);
     float sum_w = 0.0;
@@ -84,10 +94,13 @@ void main() {
                     vec2 moments = sample_oct_vis(pid, vis_res, to_bias / max(dist, 1e-5));
                     float cheb = 1.0;
                     if (dist > moments.x) {
-                        float var = max(abs(moments.y - moments.x * moments.x), 1e-4), diff = dist - moments.x;
-                        cheb = max(pow(var / (var + diff * diff), 3.0), min_cheb);
+                        float var = max(moments.y - moments.x * moments.x, 1e-4), diff = dist - moments.x;
+                        float p_cheb = var / (var + diff * diff);
+                        cheb = max(p_cheb * p_cheb * p_cheb, 0.0);
                     }
-                    w = w_tri * w_bf * cheb;
+                    float w_vis = w_bf * cheb;
+                    if (w_vis < 0.2) w_vis *= (w_vis * w_vis) / 0.04;
+                    w = w_tri * w_vis;
                 }
                 sum_irr += max(sh.dc.xyz + sh.px.xyz * N.x + sh.py.xyz * N.y + sh.pz.xyz * N.z, vec3(0.0)) * w;
                 sum_w += w;
