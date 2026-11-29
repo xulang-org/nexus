@@ -9,6 +9,170 @@ fn vec_close(a fm.Vec3, b fm.Vec3) bool {
     << math.abs(a.x - b.x) < 1e-9 && math.abs(a.y - b.y) < 1e-9 && math.abs(a.z - b.z) < 1e-9
 }
 
+fn expect_bad_tag_add(tags $&ecs.EcsTagSet, h ecs.EntityHandle, tag string) bool {
+    _ := tags.add(h, tag) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_tpl(mask int) bool {
+    _ := ecs.default_entity_template(mask) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_queue_spawn(buf $&ecs.EcsCommandBuffer, mask int) bool {
+    _ := buf.queue_spawn(mask) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_queue_tpl(buf $&ecs.EcsCommandBuffer, tpl &ecs.EntityTemplate) bool {
+    _ := buf.queue_spawn_template(tpl, fm.vec3(0.0, 0.0, 0.0)) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expect_bad_spawn_tpl(world $&ecs.EcsWorld, tpl &ecs.EntityTemplate) bool {
+    _ := world.spawn_from_template(tpl) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn test_chunk_reuse_stores_and_commands() int {
+    // A. Chunk reuse on repeated spawn/despawn and migrate_entity cycles.
+    $w := ecs.new_ecs_world()
+    base_mask := ecs.COMP_TRANSFORM
+    for _ in 0:10 {
+        batch := w.spawn_batch(base_mask, ecs.CHUNK_CAPACITY) >>>
+        assert(w.chunk_count() == 1)
+        for h in batch { w.despawn(h) >>> }
+        assert(w.entity_count() == 0 && w.chunk_count() == 1)
+    }
+
+    mig_batch := w.spawn_batch(base_mask, ecs.CHUNK_CAPACITY) >>>
+    assert(w.chunk_count() == 1)
+    for _ in 0:5 {
+        for h in mig_batch { w.add_component(h, ecs.COMP_VELOCITY) >>> }
+        assert(w.chunk_count() == 2)
+        for h in mig_batch { w.remove_component(h, ecs.COMP_VELOCITY) >>> }
+        assert(w.chunk_count() == 2)
+    }
+
+    // B. Invalid handle rejection, stale generation safety, and swap-remove in EcsTagSet & 4 custom stores.
+    $tags := ecs.new_tag_set()
+    $ints := ecs.new_int_store()
+    $floats := ecs.new_float_store()
+    $strs := ecs.new_string_store()
+    $vecs := ecs.new_vec3_store()
+
+    bad_neg := ecs.EntityHandle{id: -1, generation: 1}
+    bad_gen := ecs.EntityHandle{id: 0, generation: 0}
+    assert(expect_bad_tag_add($&tags, bad_neg, "x"))
+    assert(expect_bad_tag_add($&tags, bad_gen, "x"))
+    assert(!tags.has(bad_neg, "x") && !tags.remove_entity(bad_gen))
+    ints.set(bad_neg, 1)
+    ints.set(bad_gen, 2)
+    floats.set(bad_neg, 1.0)
+    strs.set(bad_neg, "bad")
+    vecs.set(bad_neg, fm.vec3(1.0, 2.0, 3.0))
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+
+    e_old := w.spawn(base_mask) >>>
+    tags.add(e_old, "old") >>>
+    ints.set(e_old, 11)
+    floats.set(e_old, 11.5)
+    strs.set(e_old, "old_str")
+    vecs.set(e_old, fm.vec3(1.0, 1.0, 1.0))
+    w.despawn(e_old) >>>
+
+    // Reuse slot e_old.id with higher generation.
+    e_new := w.spawn(base_mask) >>>
+    assert(e_new.id == e_old.id && e_new.generation > e_old.generation)
+    tags.add(e_new, "live") >>>
+    ints.set(e_new, 99)
+    floats.set(e_new, 99.5)
+    strs.set(e_new, "live_str")
+    vecs.set(e_new, fm.vec3(9.0, 8.0, 7.0))
+
+    // Stale e_old must NOT overwrite e_new or remove e_new's entries!
+    assert(expect_bad_tag_add($&tags, e_old, "stale"))
+    assert(!tags.remove(e_old, "live") && !tags.remove_entity(e_old))
+    ints.set(e_old, -999)
+    floats.set(e_old, -999.0)
+    strs.set(e_old, "corrupt")
+    vecs.set(e_old, fm.vec3(-1.0, -1.0, -1.0))
+    assert(!ints.remove(e_old) && !floats.remove(e_old) && !strs.remove(e_old) && !vecs.remove(e_old))
+    assert(tags.has(e_new, "live") && !tags.has(e_old, "live"))
+    assert((ints.get(e_new) >>>) == 99)
+    assert(math.abs((floats.get(e_new) >>>) - 99.5) < 1e-9)
+    assert((strs.get(e_new) >>>) == "live_str")
+    assert(vec_close(vecs.get(e_new) >>>, fm.vec3(9.0, 8.0, 7.0)))
+
+    // Swap-remove preserves remaining entries and drops tombstones completely.
+    e_a := w.spawn(base_mask) >>>
+    e_b := w.spawn(base_mask) >>>
+    tags.add(e_a, "a") >>>
+    tags.add(e_b, "b") >>>
+    ints.set(e_a, 100)
+    ints.set(e_b, 200)
+    floats.set(e_a, 1.5)
+    floats.set(e_b, 2.5)
+    strs.set(e_a, "sa")
+    strs.set(e_b, "sb")
+    vecs.set(e_a, fm.vec3(1.0, 0.0, 0.0))
+    vecs.set(e_b, fm.vec3(2.0, 0.0, 0.0))
+
+    assert(tags.remove_entity(e_new))
+    assert(tags.remove(e_a, "a"))
+    assert(ints.remove(e_new) && ints.remove(e_a))
+    assert(floats.remove(e_new) && floats.remove(e_a))
+    assert(strs.remove(e_new) && strs.remove(e_a))
+    assert(vecs.remove(e_new) && vecs.remove(e_a))
+    assert(ints.len() == 1 && floats.len() == 1 && strs.len() == 1 && vecs.len() == 1)
+    assert(ints.entries().len == 1 && ints.entries()[0].id == e_b.id)
+    assert((ints.get(e_b) >>>) == 200 && (strs.get(e_b) >>>) == "sb")
+    assert(tags.has(e_b, "b") && tags.entities_with("b").len == 1)
+    assert(tags.remove_entity(e_b) && ints.remove(e_b) && floats.remove(e_b) && strs.remove(e_b) && vecs.remove(e_b))
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+
+    for k in 0:200 {
+        h := w.spawn(base_mask) >>>
+        tags.add(h, "loop") >>>
+        ints.set(h, k)
+        floats.set(h, f64(k))
+        strs.set(h, str(k))
+        vecs.set(h, fm.vec3(f64(k), 0.0, 0.0))
+        assert(tags.remove_entity(h) && ints.remove(h) && floats.remove(h) && strs.remove(h) && vecs.remove(h))
+        w.despawn(h) >>>
+    }
+    assert(ints.len() == 0 && floats.len() == 0 && strs.len() == 0 && vecs.len() == 0)
+    assert(tags.entities_with("loop").len == 0)
+
+    // C. Reject mask <= 0 in ecs/commands.xu.
+    assert(expect_bad_tpl(0) && expect_bad_tpl(-1))
+    $buf := ecs.new_command_buffer()
+    assert(expect_bad_queue_spawn($&buf, 0) && expect_bad_queue_spawn($&buf, -2))
+    $zero_tpl := ecs.default_entity_template(ecs.COMP_TRANSFORM) >>>
+    zero_tpl.mask = 0
+    assert(expect_bad_spawn_tpl($&w, &zero_tpl))
+    assert(expect_bad_queue_tpl($&buf, &zero_tpl))
+    zero_tpl.mask = -4
+    assert(expect_bad_spawn_tpl($&w, &zero_tpl))
+    assert(expect_bad_queue_tpl($&buf, &zero_tpl))
+    << 0
+}
+
 fn run() int {
     // 1. Conflict graph & parallel stage scheduler test.
     systems := [ecs.sys_integrate_velocity(),
@@ -253,6 +417,8 @@ fn run() int {
     }
 
     pool4.close() >>>
+
+    test_chunk_reuse_stores_and_commands() >>>
 
     println("PASS: Archetype Chunk ECS + Disjoint Xu Coroutine Persistent Pool (stages=" +
         str(sched.stages.len) + ", 618 live verified, 20480x20 bench: seq=" +

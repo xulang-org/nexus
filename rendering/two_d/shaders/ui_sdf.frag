@@ -9,15 +9,17 @@ void main() {
     float r = clamp(params.z, 0.0, min(half_size.x, half_size.y));
     vec2 q = abs(local_pos) - half_size + vec2(r);
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    float aa = max(length(vec2(dFdx(d), dFdy(d))), 1.0);
+    float aa = max(length(vec2(dFdx(d), dFdy(d))), 1e-4);
     float outer_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
     float border_w = max(params.w, 0.0);
     vec4 fill_p = vec4(fill_color.rgb * fill_color.a, fill_color.a);
-    vec4 col = fill_p;
     if (border_w > 0.0 && half_size.x > 0.0 && half_size.y > 0.0) {
-        float inner_t = smoothstep(-border_w - 0.5 * aa, -border_w + 0.5 * aa, d);
+        float inner_cov = 1.0 - smoothstep(-border_w - 0.5 * aa, -border_w + 0.5 * aa, d);
+        float border_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
         vec4 border_p = vec4(border_color.rgb * border_color.a, border_color.a);
-        col = mix(fill_p, border_p, inner_t);
+        vec4 border_over_fill = border_p + fill_p * (1.0 - border_p.a);
+        color = fill_p * inner_cov + border_over_fill * border_cov;
+    } else {
+        color = fill_p * outer_cov;
     }
-    color = col * outer_cov;
 }

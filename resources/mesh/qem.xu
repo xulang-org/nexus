@@ -88,30 +88,63 @@ fn qem_solve_pair(qu &QemQuadric, qv &QemQuadric, pu fm.Vec3, pv fm.Vec3) QemHea
         best_pos = mid
     }
 
-    // Solve A * v* = b via symmetric 3x3 cofactors / Cramer when |det(A)| > 1e-10.
-    c00 := q.a11 * q.a22 - q.a12 * q.a12
-    c01 := q.a02 * q.a12 - q.a01 * q.a22
-    c02 := q.a01 * q.a12 - q.a02 * q.a11
-    c11 := q.a00 * q.a22 - q.a02 * q.a02
-    c12 := q.a01 * q.a02 - q.a00 * q.a12
-    c22 := q.a00 * q.a11 - q.a01 * q.a01
-    det := q.a00 * c00 + q.a01 * c01 + q.a02 * c02
-
-    if math.abs(det) > 1e-10 {
-        inv_det := 1.0 / det
-        b0 := -q.a03
-        b1 := -q.a13
-        b2 := -q.a23
-        opt := fm.vec3(
-            (c00 * b0 + c01 * b1 + c02 * b2) * inv_det,
-            (c01 * b0 + c11 * b1 + c12 * b2) * inv_det,
-            (c02 * b0 + c12 * b1 + c22 * b2) * inv_det
+    // Evaluate optimal point along segment pu + t * (pv - pu), t in [0, 1].
+    trace := q.a00 + q.a11 + q.a22
+    d := pv.sub(pu)
+    edge_len := d.length()
+    scale_l4 := math.max(trace * edge_len * edge_len, 1e-24)
+    ad := fm.vec3(
+        q.a00 * d.x + q.a01 * d.y + q.a02 * d.z,
+        q.a01 * d.x + q.a11 * d.y + q.a12 * d.z,
+        q.a02 * d.x + q.a12 * d.y + q.a22 * d.z
+    )
+    denom := d.dot(ad)
+    if denom > 1e-14 * scale_l4 {
+        apu_b := fm.vec3(
+            q.a00 * pu.x + q.a01 * pu.y + q.a02 * pu.z + q.a03,
+            q.a01 * pu.x + q.a11 * pu.y + q.a12 * pu.z + q.a13,
+            q.a02 * pu.x + q.a12 * pu.y + q.a22 * pu.z + q.a23
         )
-        if opt.is_finite() {
-            err_opt := qem_eval(&q, opt)
-            if err_opt <= best_err + 1e-12 {
-                best_pos = opt
-                best_err = err_opt
+        t_opt := -d.dot(apu_b) / denom
+        if fm.finite(t_opt) && t_opt > 0.0 && t_opt < 1.0 {
+            seg_pt := pu.add(d.scaled(t_opt))
+            if seg_pt.is_finite() {
+                err_seg := qem_eval(&q, seg_pt)
+                if err_seg < best_err {
+                    best_err = err_seg
+                    best_pos = seg_pt
+                }
+            }
+        }
+    }
+
+    // Solve A * v* = b via symmetric 3x3 cofactors when relatively well-conditioned and spatially bounded.
+    if trace > 1e-12 {
+        c00 := q.a11 * q.a22 - q.a12 * q.a12
+        c01 := q.a02 * q.a12 - q.a01 * q.a22
+        c02 := q.a01 * q.a12 - q.a02 * q.a11
+        c11 := q.a00 * q.a22 - q.a02 * q.a02
+        c12 := q.a01 * q.a02 - q.a00 * q.a12
+        c22 := q.a00 * q.a11 - q.a01 * q.a01
+        det := q.a00 * c00 + q.a01 * c01 + q.a02 * c02
+
+        if math.abs(det) > 1e-6 * trace * trace * trace {
+            inv_det := 1.0 / det
+            b0 := -q.a03
+            b1 := -q.a13
+            b2 := -q.a23
+            opt := fm.vec3(
+                (c00 * b0 + c01 * b1 + c02 * b2) * inv_det,
+                (c01 * b0 + c11 * b1 + c12 * b2) * inv_det,
+                (c02 * b0 + c12 * b1 + c22 * b2) * inv_det
+            )
+            max_radius := 1.5 * math.max(edge_len, 1e-4)
+            if opt.is_finite() && opt.distance(mid) <= max_radius {
+                err_opt := qem_eval(&q, opt)
+                if err_opt <= best_err + 1e-12 * scale_l4 {
+                    best_pos = opt
+                    best_err = err_opt
+                }
             }
         }
     }
@@ -215,18 +248,84 @@ fn qem_contains_int(list &[]int, val int) bool {
     << false
 }
 
-fn qem_can_collapse(
+struct QemTopologyCheck {
+    ok bool
+    cand_tris []int
+}
+
+fn qem_seam_cell_hash(ix int, iy int, iz int) int {
+    << ((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791)) & 0x7FFFFFFF
+}
+
+fn qem_detect_seam_vertices(pos &[]fm.Vec3) []bool {
+    nv := pos.len
+    $is_seam := []bool{}
+    $next_v := []int{}
+    is_seam.reserve(nv)
+    next_v.reserve(nv)
+    for _ in 0:nv {
+        is_seam.push(false)
+        next_v.push(-1)
+    }
+    $cell_head := map[int]int{}
+    $large_verts := []int{}
+    inv_cell := 10000.0
+    eps_sq := 1e-10
+    for i in 0:nv {
+        p := pos[i]
+        if math.abs(p.x) >= 1e12 || math.abs(p.y) >= 1e12 || math.abs(p.z) >= 1e12 {
+            for j in large_verts {
+                if p.distance_sq(pos[j]) <= eps_sq {
+                    is_seam[i] = true
+                    is_seam[j] = true
+                }
+            }
+            large_verts.push(i)
+            ->
+        }
+        ix := int(math.floor(p.x * inv_cell))
+        iy := int(math.floor(p.y * inv_cell))
+        iz := int(math.floor(p.z * inv_cell))
+        for dz in -1:2 {
+            for dy in -1:2 {
+                for dx in -1:2 {
+                    key := qem_seam_cell_hash(ix + dx, iy + dy, iz + dz)
+                    if !cell_head.has(key) { -> }
+                    $j := cell_head[key]
+                    while j >= 0 {
+                        if p.distance_sq(pos[j]) <= eps_sq {
+                            is_seam[i] = true
+                            is_seam[j] = true
+                        }
+                        j = next_v[j]
+                    }
+                }
+            }
+        }
+        my_key := qem_seam_cell_hash(ix, iy, iz)
+        if cell_head.has(my_key) {
+            next_v[i] = cell_head[my_key]
+        }
+        cell_head[my_key] = i
+    }
+    << is_seam
+}
+
+fn qem_can_collapse_topology(
     u int,
     v int,
-    new_pos fm.Vec3,
-    pos &[]fm.Vec3,
     tri_v0 &[]int,
     tri_v1 &[]int,
     tri_v2 &[]int,
     tri_alive &[]bool,
     v_tris &[][]int,
+    is_boundary_vert &[]bool,
+    is_seam_vert &[]bool,
     active_tris int
-) bool {
+) QemTopologyCheck {
+    if is_seam_vert[u] || is_seam_vert[v] {
+        << QemTopologyCheck{ok: false, cand_tris: []int{}}
+    }
     $nu := []int{}
     $nv_adj := []int{}
     $uv_tris := 0
@@ -246,7 +345,11 @@ fn qem_can_collapse(
         }
     }
     if uv_tris == 0 || active_tris - uv_tris < 1 {
-        << false
+        << QemTopologyCheck{ok: false, cand_tris: []int{}}
+    }
+    // Dey, Edelsbrunner & Guha (1999) boundary link condition: prevent boundary bowtie pinches.
+    if is_boundary_vert[u] && is_boundary_vert[v] && uv_tris != 1 {
+        << QemTopologyCheck{ok: false, cand_tris: []int{}}
     }
 
     for ti in v_tris[v] {
@@ -268,11 +371,25 @@ fn qem_can_collapse(
         }
     }
     if common != uv_tris {
-        << false
+        << QemTopologyCheck{ok: false, cand_tris: []int{}}
     }
 
+    << QemTopologyCheck{ok: true, cand_tris: cand_tris}
+}
+
+fn qem_preserves_normals(
+    u int,
+    v int,
+    new_pos fm.Vec3,
+    pos &[]fm.Vec3,
+    tri_v0 &[]int,
+    tri_v1 &[]int,
+    tri_v2 &[]int,
+    cand_tris &[]int
+) bool {
     // Reject collapses that invert incident triangle normals or create degenerate faces.
-    for ti in cand_tris {
+    for ci in 0:cand_tris.len {
+        ti := cand_tris[ci]
         a := tri_v0[ti]
         b := tri_v1[ti]
         c := tri_v2[ti]
@@ -325,6 +442,7 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
     $color := []int{}
     $was_lit := []bool{}
     $alive := []bool{}
+    $is_boundary_vert := []bool{}
     $ver := []int{}
     $q := []QemQuadric{}
     $v_tris := [][]int{}
@@ -335,6 +453,7 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
     color.reserve(nv)
     was_lit.reserve(nv)
     alive.reserve(nv)
+    is_boundary_vert.reserve(nv)
     ver.reserve(nv)
     q.reserve(nv)
     v_tris.reserve(nv)
@@ -347,10 +466,12 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
         color.push(sv.color)
         was_lit.push(sv.normal.dot(sv.normal) > 0.0)
         alive.push(true)
+        is_boundary_vert.push(false)
         ver.push(0)
         q.push(qem_zero())
         v_tris.push([]int{})
     }
+    is_seam_vert := qem_detect_seam_vertices(&pos)
 
     $tri_v0 := []int{}
     $tri_v1 := []int{}
@@ -384,6 +505,7 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
             ->
         }
         n := qem_tri_normal_or_zero(pos[a], pos[b], pos[c])
+        area := 0.5 * pos[b].sub(pos[a]).cross(pos[c].sub(pos[a])).length()
         tri_norm.push(n)
         tri_alive.push(true)
         active_tris += 1
@@ -391,11 +513,11 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
         v_tris[b].push(ti)
         v_tris[c].push(ti)
 
-        if n.dot(n) > 0.5 {
+        if n.dot(n) > 0.5 && area > 0.0 {
             d := -n.dot(pos[a])
-            qem_add_plane($&q[a], n, d, 1.0)
-            qem_add_plane($&q[b], n, d, 1.0)
-            qem_add_plane($&q[c], n, d, 1.0)
+            qem_add_plane($&q[a], n, d, area)
+            qem_add_plane($&q[b], n, d, area)
+            qem_add_plane($&q[c], n, d, area)
         }
 
         e_pairs := [[a, b], [b, c], [c, a]]
@@ -425,12 +547,14 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
         << qem_clone_mesh(src) >>>
     }
 
-    // Add boundary-edge penalty planes (perpendicular to incident face, weighted by edge_len * 10.0).
+    // Add boundary-edge penalty planes (perpendicular to incident face, weighted by edge_len^2 * 10.0) and mark boundary verts.
     for ei in 0:edge_keys.len {
         key := edge_keys[ei]
         if edge_count[key] == 1 {
             eu := edge_u[ei]
             ev := edge_v[ei]
+            is_boundary_vert[eu] = true
+            is_boundary_vert[ev] = true
             ti := edge_tri[key]
             n_tri := tri_norm[ti]
             edge_vec := pos[ev].sub(pos[eu])
@@ -439,8 +563,9 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
                 n_perp := edge_vec.cross(n_tri).normalized_or_zero()
                 if n_perp.dot(n_perp) > 0.5 {
                     d_perp := -n_perp.dot(pos[eu])
-                    qem_add_plane($&q[eu], n_perp, d_perp, edge_len * 10.0)
-                    qem_add_plane($&q[ev], n_perp, d_perp, edge_len * 10.0)
+                    b_weight := edge_len * edge_len * 10.0
+                    qem_add_plane($&q[eu], n_perp, d_perp, b_weight)
+                    qem_add_plane($&q[ev], n_perp, d_perp, b_weight)
                 }
             }
         }
@@ -467,16 +592,46 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
         if u == v || !alive[u] || !alive[v] || top.ver_u != ver[u] || top.ver_v != ver[v] {
             ->
         }
-        if !qem_can_collapse(u, v, top.pos, &pos, &tri_v0, &tri_v1, &tri_v2, &tri_alive, &v_tris, active_tris) {
+        topo := qem_can_collapse_topology(u, v, &tri_v0, &tri_v1, &tri_v2, &tri_alive, &v_tris, &is_boundary_vert, &is_seam_vert, active_tris)
+        if !topo.ok {
             ->
         }
+        $chosen_pos := top.pos
+        if !qem_preserves_normals(u, v, chosen_pos, &pos, &tri_v0, &tri_v1, &tri_v2, &topo.cand_tris) {
+            q_uv := qem_add(&q[u], &q[v])
+            $c_pts := [pos[u], pos[v], pos[u].lerp(pos[v], 0.5)]
+            $c_errs := [qem_eval(&q_uv, c_pts[0]), qem_eval(&q_uv, c_pts[1]), qem_eval(&q_uv, c_pts[2])]
+            for i in 0:2 {
+                for j in (i + 1):3 {
+                    if c_errs[j] < c_errs[i] {
+                        te := c_errs[i]
+                        c_errs[i] = c_errs[j]
+                        c_errs[j] = te
+                        tp := c_pts[i]
+                        c_pts[i] = c_pts[j]
+                        c_pts[j] = tp
+                    }
+                }
+            }
+            $found_fb := false
+            for ci in 0:3 {
+                if qem_preserves_normals(u, v, c_pts[ci], &pos, &tri_v0, &tri_v1, &tri_v2, &topo.cand_tris) {
+                    chosen_pos = c_pts[ci]
+                    found_fb = true
+                    <-
+                }
+            }
+            if !found_fb {
+                ->
+            }
+        }
 
-        // Interpolate vertex attributes along edge (u, v) toward optimal position.
+        // Interpolate vertex attributes along edge (u, v) toward chosen position.
         seg := pos[v].sub(pos[u])
         seg_len2 := seg.dot(seg)
         $t := 0.5
         if seg_len2 > 1e-24 {
-            t = top.pos.sub(pos[u]).dot(seg) / seg_len2
+            t = chosen_pos.sub(pos[u]).dot(seg) / seg_len2
             if t < 0.0 { t = 0.0 }
             if t > 1.0 { t = 1.0 }
         }
@@ -494,8 +649,9 @@ pub fn simplify_mesh_qem_count(src &MeshData3D, target_triangles int) MeshData3D
             }
         }
 
-        pos[u] = top.pos
+        pos[u] = chosen_pos
         q[u] = qem_add(&q[u], &q[v])
+        is_boundary_vert[u] = is_boundary_vert[u] || is_boundary_vert[v]
         alive[v] = false
         ver[u] += 1
         ver[v] += 1

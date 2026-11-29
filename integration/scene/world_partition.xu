@@ -219,6 +219,50 @@ pub fn (wp $&WorldPartitionGrid) register_cell_entity(
     << registry.assign_new_guid(wid + "", tree, node_id, tag, persistent_across_cells) >>>
 }
 
+fn node_depth_in_tree(tree &nexus.SceneTree, id int) int {
+    $d := 0
+    $cur := id
+    while cur > 0 && tree.is_alive(cur) && d < 1024 {
+        info := tree.node_info(cur) >>> (err) {
+            _ := err
+            <-
+        }
+        if info.parent <= 0 { <- }
+        cur = info.parent
+        d += 1
+    }
+    << d
+}
+
+fn make_unique_host_name(
+    orig string,
+    cell_tree &nexus.SceneTree,
+    cell_parent int,
+    host_tree &nexus.SceneTree,
+    host_parent int
+) string {
+    $k := 1
+    while k < 100000 {
+        suffix := "__" + str(k)
+        max_base := 255 - suffix.len
+        $base := orig + ""
+        if base.len > max_base {
+            base = base[0:max_base]
+        }
+        cand := base + suffix
+        hc := host_tree.find_child(host_parent, cand + "") >>>
+        $cc := 0
+        if cell_parent > 0 {
+            cc = cell_tree.find_child(cell_parent, cand + "") >>>
+        }
+        if hc == 0 && cc == 0 {
+            << cand
+        }
+        k += 1
+    }
+    << orig
+}
+
 pub fn (wp $&WorldPartitionGrid) unload_cell_tree(
     registry $&PersistentEntityRegistry,
     cx int,
@@ -229,19 +273,74 @@ pub fn (wp $&WorldPartitionGrid) unload_cell_tree(
     host_parent int
 ) int {
     wid := cell_world_id(cx, cz)
-    $transfer_guids := []persist.EntityGuid{}
+    $cand_guids := []persist.EntityGuid{}
+    $cand_nodes := []int{}
     for idx in 0:registry.records.len {
         rec := &registry.records[idx]
-        if rec.world_id == wid && rec.persistent_across_worlds && !rec.retired && rec.node_id > 0 {
-            transfer_guids.push(persist.EntityGuid{value: rec.guid.value + ""})
+        if rec.world_id == wid && rec.persistent_across_worlds && !rec.retired &&
+            rec.node_id > 0 && cell_tree.is_alive(rec.node_id) {
+            ninfo := cell_tree.node_info(rec.node_id) >>>
+            if !ninfo.queued_free {
+                cand_guids.push(persist.EntityGuid{value: rec.guid.value + ""})
+                cand_nodes.push(rec.node_id)
+            }
         }
     }
+
+    // Drop any candidate whose ancestor in cell_tree is also being transferred
+    // (transfer_entity_world transfers the whole subtree).
+    $transfer_guids := []persist.EntityGuid{}
+    $transfer_nodes := []int{}
+    $transfer_depths := []int{}
+    for i in 0:cand_nodes.len {
+        nid := cand_nodes[i]
+        $has_anc := false
+        for j in 0:cand_nodes.len {
+            if i != j && (cell_tree.is_ancestor_of(cand_nodes[j], nid) >>>) {
+                has_anc = true
+                <-
+            }
+        }
+        if !has_anc {
+            transfer_guids.push(cand_guids[i])
+            transfer_nodes.push(nid)
+            transfer_depths.push(node_depth_in_tree(cell_tree, nid))
+        }
+    }
+
+    // Sort remaining roots top-down by depth ascending, then node_id ascending.
+    for i in 1:transfer_guids.len {
+        g_val := transfer_guids[i]
+        n_val := transfer_nodes[i]
+        d_val := transfer_depths[i]
+        $j := i - 1
+        while j >= 0 && (transfer_depths[j] > d_val || (transfer_depths[j] == d_val && transfer_nodes[j] > n_val)) {
+            transfer_guids[j + 1] = transfer_guids[j]
+            transfer_nodes[j + 1] = transfer_nodes[j]
+            transfer_depths[j + 1] = transfer_depths[j]
+            j -= 1
+        }
+        transfer_guids[j + 1] = g_val
+        transfer_nodes[j + 1] = n_val
+        transfer_depths[j + 1] = d_val
+    }
+
     $transferred := 0
     for gi in 0:transfer_guids.len {
         g := transfer_guids[gi]
         if !registry.has_guid(&g) { -> }
         rref := registry.ref_for_guid(&g) >>>
         if rref.world_id != wid { -> }
+        nid := transfer_nodes[gi]
+        if cell_tree.is_alive(nid) {
+            ninfo := cell_tree.node_info(nid) >>>
+            if persistent_host_tree.find_child(host_parent, ninfo.name + "") > 0 {
+                orig_name := ninfo.name + ""
+                cell_tree.set_meta_str(nid, "__wp_orig_name", orig_name + "") >>>
+                uniq := make_unique_host_name(orig_name, cell_tree, ninfo.parent, persistent_host_tree, host_parent) >>>
+                cell_tree.rename(nid, uniq) >>>
+            }
+        }
         registry.transfer_entity_world(
             &g, wid + "", cell_tree, persistent_host_world + "", persistent_host_tree, host_parent
         ) >>>
@@ -287,6 +386,9 @@ pub struct PartitionStreamingScheduler {
     loaded_coords []PartitionCellCoord
     in_flight map[string]bool
     in_flight_coords []PartitionCellCoord
+    in_flight_unloads map[string]bool
+    in_flight_tokens map[string]int
+    next_load_token int
     queued map[string]bool
     queued_coords []PartitionCellCoord
     cell_io_bytes map[string]int
@@ -316,6 +418,9 @@ pub fn new_partition_streaming_scheduler(
         loaded_coords: []PartitionCellCoord{},
         in_flight: map[string]bool{},
         in_flight_coords: []PartitionCellCoord{},
+        in_flight_unloads: map[string]bool{},
+        in_flight_tokens: map[string]int{},
+        next_load_token: 1,
         queued: map[string]bool{},
         queued_coords: []PartitionCellCoord{},
         cell_io_bytes: map[string]int{}
@@ -396,6 +501,7 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
 
     $next_flight := []PartitionCellCoord{}
     fm_map := $&s.in_flight
+    tm_map := $&s.in_flight_tokens
     for coord in s.in_flight_coords {
         $min_d2 := 1000000000
         for ac in anchor_cells {
@@ -407,6 +513,7 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
         if min_d2 > ur2 {
             k := cell_world_id(coord.cx, coord.cz)
             if fm_map.has(k + "") { fm_map.delete(k + "") }
+            if tm_map.has(k + "") { tm_map.delete(k + "") }
             cancelled.push(coord)
         } else {
             next_flight.push(coord)
@@ -464,6 +571,9 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
             k := cell_world_id(coord.cx, coord.cz)
             if qm.has(k + "") { qm.delete(k + "") }
             fm_map[k + ""] = true
+            tok := s.next_load_token
+            s.next_load_token += 1
+            tm_map[k + ""] = tok
             s.in_flight_coords.push(coord)
             dispatched_loads.push(coord)
             used_bytes += cost
@@ -473,10 +583,13 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
     }
     s.queued_coords = remaining_queued
 
-    // 4. Select loaded cells strictly outside unload_radius (farthest first) up to max_unloads_per_tick.
+    // 4. Select loaded cells strictly outside unload_radius (farthest first) up to max_unloads_per_tick,
+    // excluding cells already in-flight for unloading.
     $unload_cands := []PartitionCellCoord{}
     $unload_d2 := []f64{}
     for coord in s.loaded_coords {
+        uk := cell_world_id(coord.cx, coord.cz)
+        if s.in_flight_unloads.has(uk + "") { -> }
         $min_d2 := 1000000000
         for ac in anchor_cells {
             dx := coord.cx - ac.cx
@@ -504,8 +617,12 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
     $dispatched_unloads := []PartitionCellCoord{}
     $limit_un := s.budget.max_unloads_per_tick
     if unload_cands.len < limit_un { limit_un = unload_cands.len }
+    um := $&s.in_flight_unloads
     for i in 0:limit_un {
-        dispatched_unloads.push(unload_cands[i])
+        uc := unload_cands[i]
+        uk := cell_world_id(uc.cx, uc.cz)
+        um[uk + ""] = true
+        dispatched_unloads.push(uc)
     }
 
     << PartitionStreamTick{
@@ -517,11 +634,21 @@ pub fn (s $&PartitionStreamingScheduler) update_and_schedule(anchors &[]fm.Vec3)
     }
 }
 
+pub fn (s &PartitionStreamingScheduler) load_token(cx int, cz int) int {
+    key := cell_world_id(cx, cz)
+    if s.in_flight.has(key + "") && s.in_flight_tokens.has(key + "") {
+        << s.in_flight_tokens[key + ""]
+    }
+    << 0
+}
+
 pub fn (s $&PartitionStreamingScheduler) complete_load(cx int, cz int) bool {
     key := cell_world_id(cx, cz)
     if !s.in_flight.has(key + "") { << false }
     fm_map := $&s.in_flight
     fm_map.delete(key + "")
+    tm_map := $&s.in_flight_tokens
+    if tm_map.has(key + "") { tm_map.delete(key + "") }
     $next_f := []PartitionCellCoord{}
     for c in s.in_flight_coords {
         if c.cx != cx || c.cz != cz { next_f.push(c) }
@@ -535,11 +662,21 @@ pub fn (s $&PartitionStreamingScheduler) complete_load(cx int, cz int) bool {
     << true
 }
 
+pub fn (s $&PartitionStreamingScheduler) complete_load_token(cx int, cz int, token int) bool {
+    if token <= 0 { << false }
+    key := cell_world_id(cx, cz)
+    if !s.in_flight.has(key + "") || !s.in_flight_tokens.has(key + "") { << false }
+    if s.in_flight_tokens[key + ""] != token { << false }
+    << s.complete_load(cx, cz)
+}
+
 pub fn (s $&PartitionStreamingScheduler) fail_load(cx int, cz int) bool {
     key := cell_world_id(cx, cz)
     if !s.in_flight.has(key + "") { << false }
     fm_map := $&s.in_flight
     fm_map.delete(key + "")
+    tm_map := $&s.in_flight_tokens
+    if tm_map.has(key + "") { tm_map.delete(key + "") }
     $next_f := []PartitionCellCoord{}
     for c in s.in_flight_coords {
         if c.cx != cx || c.cz != cz { next_f.push(c) }
@@ -555,6 +692,8 @@ pub fn (s $&PartitionStreamingScheduler) fail_load(cx int, cz int) bool {
 
 pub fn (s $&PartitionStreamingScheduler) complete_unload(cx int, cz int) bool {
     key := cell_world_id(cx, cz)
+    um := $&s.in_flight_unloads
+    if um.has(key + "") { um.delete(key + "") }
     if !s.loaded.has(key + "") { << false }
     lm := $&s.loaded
     lm.delete(key + "")

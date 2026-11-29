@@ -4,6 +4,7 @@
 #math
 #os
 #strings
+fm #"github.com/xulang-org/nexus/foundation/math"
 persist #"github.com/xulang-org/nexus/resources/persistence"
 fsnap #"github.com/xulang-org/nexus/internal/file_snapshot"
 scene_io #"github.com/xulang-org/nexus/integration/scene"
@@ -204,6 +205,94 @@ fn run() int {
     for _ in 0:64 {
         assert(rejects_oversize_read(big_path + "", 8))
     }
+
+    // 8. PartitionStreamingScheduler: in_flight_unloads dedup + monotonic load tokens.
+    $sched := scene_io.new_partition_streaming_scheduler(16.0, 0, 1, scene_io.PartitionStreamBudget{
+        max_loads_per_tick: 2,
+        max_unloads_per_tick: 2,
+        io_byte_budget_per_tick: 100
+    }) >>>
+    st_load := sched.update_and_schedule(&[fm.vec3(8.0, 0.0, 8.0)]) >>>
+    assert(st_load.dispatch_loads.len == 1)
+    tok1 := sched.load_token(0, 0)
+    assert(tok1 > 0)
+    // Cancel via retreat, then re-enter -> new token must be strictly greater and old token rejected!
+    st_retreat := sched.update_and_schedule(&[fm.vec3(500.0, 0.0, 500.0)]) >>>
+    assert(st_retreat.cancelled_loads.len == 1)
+    assert(!sched.complete_load_token(0, 0, tok1))
+    assert(!sched.complete_load(0, 0))
+    st_reenter := sched.update_and_schedule(&[fm.vec3(8.0, 0.0, 8.0)]) >>>
+    assert(st_reenter.dispatch_loads.len == 1)
+    tok2 := sched.load_token(0, 0)
+    assert(tok2 > tok1)
+    assert(!sched.complete_load_token(0, 0, tok1))
+    assert(sched.complete_load_token(0, 0, tok2))
+    assert(sched.is_loaded(0, 0))
+    // Retreat again: unload dispatches once and stays suppressed while in-flight until complete_unload.
+    st_un1 := sched.update_and_schedule(&[fm.vec3(500.0, 0.0, 500.0)]) >>>
+    assert(st_un1.dispatch_unloads.len == 1)
+    st_un2 := sched.update_and_schedule(&[fm.vec3(500.0, 0.0, 500.0)]) >>>
+    assert(st_un2.dispatch_unloads.len == 0)
+    assert(sched.complete_unload(0, 0))
+    assert(!sched.is_loaded(0, 0))
+
+    // 9. WorldPartitionGrid.unload_cell_tree: ancestor-dedup (child registered before parent) + duplicate host name preservation.
+    $wp := scene_io.new_world_partition(16.0, 1, 2) >>>
+    $wp_reg := scene_io.new_persistent_registry()
+    wp_reg.register_world("host") >>>
+    $host_t := nexus.new_scene_tree_3d("Host", 32) >>>
+    $c0_t := nexus.new_scene_tree_3d("Cell", 32) >>>
+    $c1_t := nexus.new_scene_tree_3d("Cell", 32) >>>
+
+    c0_parent := c0_t.add_child_3d(c0_t.root(), "Guard") >>>
+    c0_child := c0_t.add_child_3d(c0_parent, "Shield") >>>
+    // Register child BEFORE parent to exercise ancestor-drop + top-down ordering.
+    c0_child_ref := wp.register_cell_entity($&wp_reg, 0, 0, &c0_t, c0_child, "shield", true) >>>
+    c0_parent_ref := wp.register_cell_entity($&wp_reg, 0, 0, &c0_t, c0_parent, "guard", true) >>>
+    c1_guard := c1_t.add_child_3d(c1_t.root(), "Guard") >>>
+    c1_guard_ref := wp.register_cell_entity($&wp_reg, 1, 0, &c1_t, c1_guard, "guard", true) >>>
+
+    host_root := host_t.root()
+    m0 := wp.unload_cell_tree($&wp_reg, 0, 0, $&c0_t, "host", $&host_t, host_root) >>>
+    assert(m0 == 1)
+    r_c0p := wp_reg.resolve(&c0_parent_ref, "host", &host_t)
+    r_c0c := wp_reg.resolve(&c0_child_ref, "host", &host_t)
+    assert(r_c0p.status == scene_io.RESOLVE_LIVE && r_c0c.status == scene_io.RESOLVE_LIVE)
+    assert((host_t.node_info(r_c0c.node_id) >>>).parent == r_c0p.node_id)
+
+    m1 := wp.unload_cell_tree($&wp_reg, 1, 0, $&c1_t, "host", $&host_t, host_root) >>>
+    assert(m1 == 1)
+    r_c1 := wp_reg.resolve(&c1_guard_ref, "host", &host_t)
+    assert(r_c1.status == scene_io.RESOLVE_LIVE)
+    // Transfer renamed Guard back into a clean cell tree -> restores original "Guard" name!
+    $c1_reloaded := nexus.new_scene_tree_3d("Cell", 32) >>>
+    c1_root := c1_reloaded.root()
+    restored_id := wp_reg.transfer_entity_world(&c1_guard_ref.guid, "host", $&host_t, scene_io.cell_world_id(1, 0), $&c1_reloaded, c1_root) >>>
+    assert((c1_reloaded.node_info(restored_id) >>>).name == "Guard")
+
+    // 10. 2-pass rebind_world: retired record sharing fallback_path with live record must NOT prune the live node.
+    $rb_reg := scene_io.new_persistent_registry()
+    rb_reg.register_world("w") >>>
+    $rb_t1 := nexus.new_scene_tree_3d("Root", 16) >>>
+    n_old := rb_t1.add_child_3d(rb_t1.root(), "Slot") >>>
+    n_dead := rb_t1.add_child_3d(rb_t1.root(), "DeadOnly") >>>
+    old_ref := rb_reg.assign_new_guid("w", &rb_t1, n_old, "old", false) >>>
+    _ := rb_reg.assign_new_guid("w", &rb_t1, n_dead, "dead", false) >>>
+    rb_reg.retire_entity(&old_ref.guid) >>>
+    rb_reg.retire_entity(&(rb_reg.guid_for_node("w", n_dead) >>>)) >>>
+    rb_t1.queue_free(n_old) >>>
+    _ := rb_t1.flush_free() >>>
+    n_new := rb_t1.add_child_3d(rb_t1.root(), "Slot") >>>
+    new_ref := rb_reg.assign_new_guid("w", &rb_t1, n_new, "new", false) >>>
+
+    $rb_t2 := nexus.new_scene_tree_3d("Root", 16) >>>
+    fresh_slot := rb_t2.add_child_3d(rb_t2.root(), "Slot") >>>
+    _ := rb_t2.add_child_3d(rb_t2.root(), "DeadOnly") >>>
+    rb_rep := rb_reg.rebind_world("w", $&rb_t2, true) >>>
+    assert(rb_rep.retired_pruned == 1 && rb_rep.rebound == 1 && rb_rep.missing == 0)
+    assert(rb_t2.find_child(rb_t2.root(), "DeadOnly") == 0)
+    assert(rb_t2.find_child(rb_t2.root(), "Slot") == fresh_slot)
+    assert((rb_reg.guid_for_node("w", fresh_slot) >>>).equals(&new_ref.guid))
 
     println("PASS: persistent_entities_checks (EntityGuid + CrossWorld resolve/transfer + Reload rebind/prune + SHA-256 v1->v3 SaveMigrationChain)")
     << 0

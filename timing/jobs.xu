@@ -35,6 +35,7 @@ pub struct BudgetedJobQueue {
     max_in_flight int
     next_id int
     total_dispatched_units int
+    terminal_since_prune int
     jobs []JobEntry
     id_to_index map[int]int
 }
@@ -48,6 +49,7 @@ pub fn new_job_queue(unit_budget_per_tick int, max_in_flight int) BudgetedJobQue
         max_in_flight: max_in_flight,
         next_id: 1,
         total_dispatched_units: 0,
+        terminal_since_prune: 0,
         jobs: []JobEntry{},
         id_to_index: map[int]int{}
     }
@@ -67,9 +69,14 @@ pub fn (q $&BudgetedJobQueue) enqueue(
         >> errors.new("nexus timing: job max_retries must be in [0, 64]")
     }
     $clean_deps := []int{}
+    $dep_blocked := false
     for d in depends_on {
         if !q.id_to_index.has(d) {
             >> errors.new("nexus timing: unknown dependency job id " + str(d))
+        }
+        ds := q.jobs[q.id_to_index[d]].status
+        if ds == JOB_FAILED || ds == JOB_CANCELLED {
+            dep_blocked = true
         }
         $dup := false
         for ex in clean_deps {
@@ -83,6 +90,11 @@ pub fn (q $&BudgetedJobQueue) enqueue(
     id := q.next_id
     q.next_id += 1
     idx := q.jobs.len
+    $init_status := JOB_PENDING
+    if dep_blocked {
+        init_status = JOB_CANCELLED
+        q.terminal_since_prune += 1
+    }
     q.jobs.push(JobEntry{
         id: id,
         tag: tag + "",
@@ -91,7 +103,7 @@ pub fn (q $&BudgetedJobQueue) enqueue(
         depends_on: clean_deps,
         max_retries: max_retries,
         retries: 0,
-        status: JOB_PENDING
+        status: init_status
     })
     q.id_to_index[id] = idx
     << id
@@ -135,9 +147,60 @@ fn (q $&BudgetedJobQueue) cascade_blocked_dependents() {
             }
             if blocked {
                 q.jobs[i].status = JOB_CANCELLED
+                q.terminal_since_prune += 1
                 changed = true
             }
         }
+    }
+}
+
+pub fn (q $&BudgetedJobQueue) prune_terminal() int {
+    $referenced := map[int]bool{}
+    for i in 0:q.jobs.len {
+        st := q.jobs[i].status
+        if st == JOB_PENDING || st == JOB_RUNNING {
+            for d in q.jobs[i].depends_on {
+                referenced[d] = true
+            }
+        }
+    }
+    $kept := []JobEntry{}
+    $next_map := map[int]int{}
+    $pruned := 0
+    for i in 0:q.jobs.len {
+        j := &q.jobs[i]
+        is_term := j.status == JOB_DONE || j.status == JOB_FAILED || j.status == JOB_CANCELLED
+        if is_term && !referenced.has(j.id) {
+            pruned += 1
+        } else {
+            $deps := []int{}
+            for d in j.depends_on { deps.push(d) }
+            next_map[j.id] = kept.len
+            kept.push(JobEntry{
+                id: j.id,
+                tag: j.tag + "",
+                priority: j.priority,
+                cost_units: j.cost_units,
+                depends_on: deps,
+                max_retries: j.max_retries,
+                retries: j.retries,
+                status: j.status
+            })
+        }
+    }
+    q.jobs = kept
+    q.id_to_index = next_map
+    q.terminal_since_prune = 0
+    << pruned
+}
+
+pub fn (q &BudgetedJobQueue) tracked_count() int {
+    << q.jobs.len
+}
+
+fn (q $&BudgetedJobQueue) maybe_auto_prune() {
+    if q.terminal_since_prune >= 128 && q.jobs.len >= 256 {
+        _ := q.prune_terminal()
     }
 }
 
@@ -147,7 +210,9 @@ pub fn (q $&BudgetedJobQueue) cancel(job_id int) bool {
     st := q.jobs[idx].status
     if st != JOB_PENDING && st != JOB_RUNNING { << false }
     q.jobs[idx].status = JOB_CANCELLED
+    q.terminal_since_prune += 1
     q.cascade_blocked_dependents()
+    q.maybe_auto_prune()
     << true
 }
 
@@ -157,11 +222,13 @@ pub fn (q $&BudgetedJobQueue) cancel_by_tag(tag string) int {
         st := q.jobs[i].status
         if q.jobs[i].tag == tag && (st == JOB_PENDING || st == JOB_RUNNING) {
             q.jobs[i].status = JOB_CANCELLED
+            q.terminal_since_prune += 1
             count += 1
         }
     }
     if count > 0 {
         q.cascade_blocked_dependents()
+        q.maybe_auto_prune()
     }
     << count
 }
@@ -175,7 +242,7 @@ fn (q &BudgetedJobQueue) is_job_ready(idx int) bool {
 }
 
 pub fn (q $&BudgetedJobQueue) dispatch_tick() []int {
-    q.cascade_blocked_dependents()
+    q.maybe_auto_prune()
     $running := 0
     $ready_idxs := []int{}
     for i in 0:q.jobs.len {
@@ -235,6 +302,8 @@ pub fn (q $&BudgetedJobQueue) complete(job_id int) int {
         >> errors.new("nexus timing: cannot complete non-running job " + str(job_id))
     }
     q.jobs[idx].status = JOB_DONE
+    q.terminal_since_prune += 1
+    q.maybe_auto_prune()
     << 0
 }
 
@@ -253,7 +322,9 @@ pub fn (q $&BudgetedJobQueue) fail(job_id int) int {
         << JOB_PENDING
     }
     q.jobs[idx].status = JOB_FAILED
+    q.terminal_since_prune += 1
     q.cascade_blocked_dependents()
+    q.maybe_auto_prune()
     << JOB_FAILED
 }
 

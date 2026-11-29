@@ -149,6 +149,8 @@ def main() -> int:
 
         env_xb = os.environ.copy()
         env_xb['XU_NEXUS_XBOX_DRIVER'] = str(xb_lib)
+        env_xb['XU_NEXUS_PS_DRIVER'] = str(ps_lib)
+        env_xb['XU_NEXUS_SWITCH_DRIVER'] = '/nonexistent/switch.dylib'
         env_xb['NEXUS_CONSOLE_TEST_MODE'] = 'xbox'
         subprocess.run([str(binary)], cwd=ROOT, env=env_xb, check=True)
 
@@ -161,6 +163,23 @@ def main() -> int:
         env_sw['XU_NEXUS_SWITCH_DRIVER'] = str(sw_lib)
         env_sw['NEXUS_CONSOLE_TEST_MODE'] = 'switch'
         subprocess.run([str(binary)], cwd=ROOT, env=env_sw, check=True)
+
+        long_src = tmpdir / 'fake_xbox_long.c'
+        long_lib = tmpdir / ('libfake_xbox_long' + ext)
+        long_tail = XBOX_DRIVER_TAIL.replace(
+            'return snprintf(out, (size_t)cap, "XboxFakeTag");',
+            '''char long_tag[640];
+    memset(long_tag, 'X', 639);
+    long_tag[639] = '\\0';
+    return snprintf(out, (size_t)cap, "%s", long_tag);'''
+        )
+        long_src.write_text(COMMON_DRIVER_HEAD + long_tail, encoding='utf-8')
+        subprocess.run([cc, '-shared', '-fPIC', '-O2', '-std=c11', str(long_src), '-o', str(long_lib)], check=True)
+
+        env_long = os.environ.copy()
+        env_long['XU_NEXUS_XBOX_DRIVER'] = str(long_lib)
+        env_long['NEXUS_CONSOLE_TEST_MODE'] = 'longstr'
+        subprocess.run([str(binary)], cwd=ROOT, env=env_long, check=True)
 
     print('PASS: console_native_bridge_checks (fallback + Xbox GDK + PlayStation + Switch dlopen C ABI)')
     return 0
