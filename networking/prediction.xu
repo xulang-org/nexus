@@ -5,6 +5,9 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 #errors
 #math
 
+pub const MAX_REDUNDANT_INPUTS = 8
+pub const INPUT_BUNDLE_MAGIC = 0x4E58
+
 pub struct PlayerInputCmd {
     pub seq int
     pub tick int
@@ -89,16 +92,41 @@ pub fn decode_input_cmd(raw &[]u8) PlayerInputCmd {
 }
 
 pub fn quantize_player_input(cmd &PlayerInputCmd) PlayerInputCmd {
-    fallback := PlayerInputCmd{
-        seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
-        yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
-    }
-    enc := encode_input_cmd(cmd) >>> (err) { << fallback }
-    << decode_input_cmd(&enc) >>> (err) {
+    if !fm.finite(cmd.move_x) || !fm.finite(cmd.move_z) || !fm.finite(cmd.dt) {
         << PlayerInputCmd{
             seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
             yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
         }
+    }
+    mx := quantize_dequant_f64(cmd.move_x, -1.0, 1.0, 8) >>> (err) {
+        << PlayerInputCmd{
+            seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
+            yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
+        }
+    }
+    mz := quantize_dequant_f64(cmd.move_z, -1.0, 1.0, 8) >>> (err) {
+        << PlayerInputCmd{
+            seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
+            yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
+        }
+    }
+    yaw := quantize_dequant_angle_rad(cmd.yaw, 12) >>> (err) {
+        << PlayerInputCmd{
+            seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
+            yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
+        }
+    }
+    dt := quantize_dequant_f64(cmd.dt, 0.0, 0.1, 10) >>> (err) {
+        << PlayerInputCmd{
+            seq: cmd.seq, tick: cmd.tick, move_x: cmd.move_x, move_z: cmd.move_z,
+            yaw: cmd.yaw, jump: cmd.jump, sprint: cmd.sprint, dt: cmd.dt
+        }
+    }
+    u32_seq := cmd.seq & 4294967295
+    u32_tick := cmd.tick & 4294967295
+    << PlayerInputCmd{
+        seq: u32_seq, tick: u32_tick, move_x: mx, move_z: mz,
+        yaw: yaw, jump: cmd.jump, sprint: cmd.sprint, dt: dt
     }
 }
 
@@ -176,13 +204,13 @@ pub fn new_client_predictor(initial PredictedBodyState) ClientPredictor {
 }
 
 pub fn (cp $&ClientPredictor) record_and_predict(cmd PlayerInputCmd) PredictedBodyState {
-    cp.pending.push(cmd)
-    if cp.pending.len > 128 {
-        $trimmed := []PlayerInputCmd{}
-        for i in (cp.pending.len - 128):cp.pending.len {
-            trimmed.push(cp.pending[i])
+    if cp.pending.len < 128 {
+        cp.pending.push(cmd)
+    } else {
+        for i in 0:127 {
+            cp.pending[i] = cp.pending[i + 1]
         }
-        cp.pending = trimmed
+        cp.pending[127] = cmd
     }
     cp.current = simulate_player_tick(cp.current, &cmd)
     << cp.current
@@ -301,13 +329,13 @@ pub fn (ei $&EntityInterpolator) push_sample(sample InterpSample) {
             <<
         }
     }
-    ei.samples.push(sample)
-    if ei.samples.len > 32 {
-        $trimmed := []InterpSample{}
-        for i in (ei.samples.len - 32):ei.samples.len {
-            trimmed.push(ei.samples[i])
+    if ei.samples.len < 32 {
+        ei.samples.push(sample)
+    } else {
+        for i in 0:31 {
+            ei.samples[i] = ei.samples[i + 1]
         }
-        ei.samples = trimmed
+        ei.samples[31] = sample
     }
 }
 
@@ -361,13 +389,15 @@ pub fn (ei &EntityInterpolator) sample(client_time_s f64) InterpResult {
         }
     }
 
-    // Find bracket [i, i+1] where s0.time_s <= render_t <= s1.time_s.
+    // Find bracket [i, i+1] where s0.time_s <= render_t <= s1.time_s (search newest-first).
     $idx := 0
-    for i in 0:(n - 1) {
-        if ei.samples[i + 1].time_s >= render_t {
-            idx = i
+    $si := n - 2
+    while si >= 0 {
+        if ei.samples[si].time_s <= render_t {
+            idx = si
             <-
         }
+        si -= 1
     }
     ni := idx + 1
     s0 := &ei.samples[idx]
@@ -416,8 +446,7 @@ pub fn (ei &EntityInterpolator) sample(client_time_s f64) InterpResult {
     }
 }
 
-pub const MAX_REDUNDANT_INPUTS = 8
-pub const INPUT_BUNDLE_MAGIC = 0x4E58
+// --- Redundant Input Window & Adaptive Jitter Buffer ---
 
 pub struct InputRedundancyWindow {
     max_window int

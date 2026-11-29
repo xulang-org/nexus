@@ -425,6 +425,11 @@ pub struct AnimationStateMachine {
     offset_vel_pos []fm.Vec3
     offset_vel_rot []fm.Vec3
     offset_vel_scale []fm.Vec3
+    add_ref_cache []gltf.NodeTrs
+    add_ref_cache_clip int
+    add_ref_cache_time f64
+    add_ref_cache_hash string
+    add_ref_cache_valid bool
 }
 
 pub fn new_state_machine() AnimationStateMachine {
@@ -478,7 +483,12 @@ pub fn new_state_machine() AnimationStateMachine {
         offset_scale: []fm.Vec3{},
         offset_vel_pos: []fm.Vec3{},
         offset_vel_rot: []fm.Vec3{},
-        offset_vel_scale: []fm.Vec3{}
+        offset_vel_scale: []fm.Vec3{},
+        add_ref_cache: []gltf.NodeTrs{},
+        add_ref_cache_clip: -1,
+        add_ref_cache_time: 0.0,
+        add_ref_cache_hash: "",
+        add_ref_cache_valid: false
     }
 }
 
@@ -686,12 +696,14 @@ pub fn (sm $&AnimationStateMachine) set_additive_layer(
     sm.add_looping = looping
     sm.add_speed = speed
     sm.add_time = 0.0
+    sm.add_ref_cache_valid = false
     << 0
 }
 
 pub fn (sm $&AnimationStateMachine) clear_additive_layer() {
     sm.has_additive = false
     sm.add_weight = 0.0
+    sm.add_ref_cache_valid = false
 }
 
 pub fn (sm &AnimationStateMachine) active_state() int {
@@ -1020,13 +1032,10 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
     }
 
     // 3. Evaluate pose & cross-fade / inertialization.
-    curr_pose := sm.sample_state(asset, curr_sid, new_phase) >>>
-    $out_pose := []gltf.NodeTrs{}
+    $out_pose := sm.sample_state(asset, curr_sid, new_phase) >>>
     if sm.blending && sm.prev_state >= 0 {
         prev_pose := sm.sample_state(asset, sm.prev_state, sm.prev_phase) >>>
-        out_pose = blend_poses(&prev_pose, &curr_pose, alpha) >>>
-    } else {
-        for i in 0:curr_pose.len { out_pose.push(curr_pose[i]) }
+        out_pose = blend_poses(&prev_pose, &out_pose, alpha) >>>
     }
     if sm.inertial_active {
         sm.inertial_elapsed += dt
@@ -1062,30 +1071,44 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
             }
         }
     }
-    if dt > 1e-6 && sm.has_last_pose && sm.last_pose.len == out_pose.len {
-        inv_dt := 1.0 / dt
-        $vp := []fm.Vec3{}
-        $vr := []fm.Vec3{}
-        $vs := []fm.Vec3{}
-        for i in 0:out_pose.len {
-            cur := &out_pose[i]
-            prv := &sm.last_pose[i]
-            vp.push(cur.translation.sub(prv.translation).scaled(inv_dt))
-            dq := safe_quat_norm(quat_mul(cur.rotation, quat_conj(prv.rotation)), quat_identity())
-            vr.push(clamp_vec3_len(quat_to_rotvec(dq).scaled(inv_dt), 200.0))
-            vs.push(cur.scale.sub(prv.scale).scaled(inv_dt))
+    if sm.inertial_enabled {
+        n_nodes := out_pose.len
+        if dt > 1e-6 && sm.has_last_pose && sm.last_pose.len == n_nodes {
+            inv_dt := 1.0 / dt
+            if sm.last_vel_pos.len != n_nodes {
+                sm.last_vel_pos = []fm.Vec3{}
+                sm.last_vel_rot = []fm.Vec3{}
+                sm.last_vel_scale = []fm.Vec3{}
+                for _ in 0:n_nodes {
+                    sm.last_vel_pos.push(fm.vec3(0.0, 0.0, 0.0))
+                    sm.last_vel_rot.push(fm.vec3(0.0, 0.0, 0.0))
+                    sm.last_vel_scale.push(fm.vec3(0.0, 0.0, 0.0))
+                }
+            }
+            for i in 0:n_nodes {
+                cur := &out_pose[i]
+                prv := &sm.last_pose[i]
+                sm.last_vel_pos[i] = cur.translation.sub(prv.translation).scaled(inv_dt)
+                dq := safe_quat_norm(quat_mul(cur.rotation, quat_conj(prv.rotation)), quat_identity())
+                sm.last_vel_rot[i] = clamp_vec3_len(quat_to_rotvec(dq).scaled(inv_dt), 200.0)
+                sm.last_vel_scale[i] = cur.scale.sub(prv.scale).scaled(inv_dt)
+                sm.last_pose[i] = out_pose[i]
+            }
+            sm.prev_dt = dt
+        } else {
+            if dt > 1e-6 { sm.prev_dt = dt }
+            if sm.last_pose.len == n_nodes {
+                for i in 0:n_nodes { sm.last_pose[i] = out_pose[i] }
+            } else {
+                $saved_last := []gltf.NodeTrs{}
+                for i in 0:n_nodes { saved_last.push(out_pose[i]) }
+                sm.last_pose = saved_last
+            }
         }
-        sm.last_vel_pos = vp
-        sm.last_vel_rot = vr
-        sm.last_vel_scale = vs
-        sm.prev_dt = dt
-    } else if dt > 1e-6 {
-        sm.prev_dt = dt
+        sm.has_last_pose = n_nodes > 0
+    } else {
+        sm.has_last_pose = false
     }
-    $saved_last := []gltf.NodeTrs{}
-    for i in 0:out_pose.len { saved_last.push(out_pose[i]) }
-    sm.last_pose = saved_last
-    sm.has_last_pose = out_pose.len > 0
 
     // 4. Optional root motion extraction (on active clip state).
     $rm := zero_root_motion()
@@ -1153,8 +1176,16 @@ pub fn (sm $&AnimationStateMachine) advance(asset &gltf.GlbGeometry, dt f64) Ani
         }
         sm.add_time = next_at
         ad_pose := asset.sample_trs_pose(sm.add_clip, next_at) >>>
-        ref_pose := asset.sample_trs_pose(sm.add_ref_clip, sm.add_ref_time) >>>
-        out_pose = apply_additive_pose(&out_pose, &ad_pose, &ref_pose, sm.add_weight) >>>
+        ah := asset.content_hash()
+        if !sm.add_ref_cache_valid || sm.add_ref_cache_clip != sm.add_ref_clip ||
+            sm.add_ref_cache_time != sm.add_ref_time || sm.add_ref_cache_hash != ah {
+            sm.add_ref_cache = asset.sample_trs_pose(sm.add_ref_clip, sm.add_ref_time) >>>
+            sm.add_ref_cache_clip = sm.add_ref_clip
+            sm.add_ref_cache_time = sm.add_ref_time
+            sm.add_ref_cache_hash = ah
+            sm.add_ref_cache_valid = true
+        }
+        out_pose = apply_additive_pose(&out_pose, &ad_pose, &sm.add_ref_cache, sm.add_weight) >>>
     }
 
     << AnimStepResult{

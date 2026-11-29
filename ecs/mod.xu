@@ -75,6 +75,8 @@ pub struct EcsChunk {
 pub struct EcsArchetype {
     pub mask int
     pub chunks []EcsChunk
+    pub chunk_counts []int
+    pub non_full_hint int
     pub entity_count int
 }
 
@@ -171,7 +173,7 @@ fn (world $&EcsWorld) ensure_archetype(mask int) int {
         << world.mask_to_arch[mask]
     }
     idx := world.archetypes.len
-    world.archetypes.push(EcsArchetype{mask: mask, chunks: []EcsChunk{}, entity_count: 0})
+    world.archetypes.push(EcsArchetype{mask: mask, chunks: []EcsChunk{}, chunk_counts: []int{}, non_full_hint: 0, entity_count: 0})
     world.mask_to_arch[mask] = idx
     << idx
 }
@@ -274,15 +276,20 @@ fn append_default_row(ch &EcsChunk, mask int, eid int) int {
 }
 
 fn find_or_add_chunk(arch $&EcsArchetype, mask int) int {
-    for i in 0:arch.chunks.len {
-        chk := &arch.chunks[i]
-        meta := <-chk.meta
-        has_space := meta.count < CHUNK_CAPACITY
-        chk.meta <- meta
-        if has_space { << i }
+    $i := arch.non_full_hint
+    if i < 0 { i = 0 }
+    while i < arch.chunk_counts.len {
+        if arch.chunk_counts[i] < CHUNK_CAPACITY {
+            arch.non_full_hint = i
+            << i
+        }
+        i += 1
     }
     arch.chunks.push(new_chunk(mask))
-    << arch.chunks.len - 1
+    arch.chunk_counts.push(0)
+    idx := arch.chunks.len - 1
+    arch.non_full_hint = idx
+    << idx
 }
 
 pub fn (world $&EcsWorld) spawn(mask int) EntityHandle {
@@ -307,6 +314,7 @@ pub fn (world $&EcsWorld) spawn(mask int) EntityHandle {
 
     chk := &arch.chunks[ci]
     row := append_default_row(chk, mask, eid)
+    arch.chunk_counts[ci] += 1
     arch.entity_count += 1
     world.live_count += 1
     world.slots[eid] = EntitySlot{alive: true, generation: gen, archetype_idx: ai, chunk_idx: ci, row: row}
@@ -317,9 +325,178 @@ pub fn (world $&EcsWorld) spawn_batch(mask int, count int) []EntityHandle {
     if count < 0 || world.live_count + count > MAX_ENTITIES {
         >> errors.new("nexus ecs: invalid batch count or exceeds capacity")
     }
+    ai := world.ensure_archetype(mask) >>>
     $out := []EntityHandle{}
+    if count == 0 { << out }
+
+    $eids := []int{}
     for _ in 0:count {
-        out.push(world.spawn(mask) >>>)
+        $eid := 0
+        $gen := 1
+        if world.free_ids_len > 0 {
+            last := world.free_ids_len - 1
+            eid = world.free_ids[last]
+            world.free_ids_len = last
+            gen = world.slots[eid].generation
+            world.slots[eid].alive = true
+            world.slots[eid].archetype_idx = ai
+        } else {
+            eid = world.slots.len
+            world.slots.push(EntitySlot{alive: true, generation: 1, archetype_idx: ai, chunk_idx: -1, row: -1})
+        }
+        eids.push(eid)
+        out.push(EntityHandle{id: eid, generation: gen})
+    }
+
+    $batch_ci := []int{}
+    $batch_row0 := []int{}
+    $batch_take := []int{}
+    arch := $&world.archetypes[ai]
+    $cursor := 0
+    while cursor < count {
+        ci := find_or_add_chunk(arch, mask)
+        cur_cnt := arch.chunk_counts[ci]
+        $take := count - cursor
+        avail := CHUNK_CAPACITY - cur_cnt
+        if take > avail { take = avail }
+        chk := &arch.chunks[ci]
+
+        $meta := <-chk.meta
+        row0 := meta.count
+        for j in 0:take {
+            r := row0 + j
+            eid := eids[cursor + j]
+            if r < meta.entity_ids.len {
+                meta.entity_ids[r] = eid
+            } else {
+                meta.entity_ids.push(eid)
+            }
+        }
+        meta.count = row0 + take
+        chk.meta <- meta
+
+        if (mask & COMP_TRANSFORM) != 0 {
+            $tc := <-chk.transforms
+            z3 := fm.vec3(0.0, 0.0, 0.0)
+            s3 := fm.vec3(1.0, 1.0, 1.0)
+            id4 := fm.identity_3d()
+            for j in 0:take {
+                r := row0 + j
+                if r < tc.positions.len {
+                    tc.positions[r] = z3
+                    tc.scales[r] = s3
+                    tc.world_mats[r] = id4
+                } else {
+                    tc.positions.push(z3)
+                    tc.scales.push(s3)
+                    tc.world_mats.push(id4)
+                }
+            }
+            chk.transforms <- tc
+        }
+        if (mask & COMP_VELOCITY) != 0 {
+            $vc := <-chk.velocities
+            z3 := fm.vec3(0.0, 0.0, 0.0)
+            for j in 0:take {
+                r := row0 + j
+                if r < vc.lin.len {
+                    vc.lin[r] = z3
+                    vc.ang[r] = z3
+                } else {
+                    vc.lin.push(z3)
+                    vc.ang.push(z3)
+                }
+            }
+            chk.velocities <- vc
+        }
+        if (mask & COMP_BOUNDS) != 0 {
+            $bc := <-chk.bounds
+            ub := unit_box()
+            for j in 0:take {
+                r := row0 + j
+                if r < bc.local.len {
+                    bc.local[r] = ub
+                    bc.world[r] = ub
+                } else {
+                    bc.local.push(ub)
+                    bc.world.push(ub)
+                }
+            }
+            chk.bounds <- bc
+        }
+        if (mask & COMP_HEALTH) != 0 {
+            $hc := <-chk.healths
+            for j in 0:take {
+                r := row0 + j
+                if r < hc.hp.len {
+                    hc.hp[r] = 100.0
+                    hc.max_hp[r] = 100.0
+                    hc.regen[r] = 0.0
+                    hc.alive[r] = true
+                } else {
+                    hc.hp.push(100.0)
+                    hc.max_hp.push(100.0)
+                    hc.regen.push(0.0)
+                    hc.alive.push(true)
+                }
+            }
+            chk.healths <- hc
+        }
+        if (mask & COMP_PARTICLE) != 0 {
+            $pc := <-chk.particles
+            for j in 0:take {
+                r := row0 + j
+                if r < pc.age.len {
+                    pc.age[r] = 0.0
+                    pc.lifetime[r] = 1.0
+                    pc.damping[r] = 0.0
+                    pc.alive[r] = true
+                } else {
+                    pc.age.push(0.0)
+                    pc.lifetime.push(1.0)
+                    pc.damping.push(0.0)
+                    pc.alive.push(true)
+                }
+            }
+            chk.particles <- pc
+        }
+        if (mask & COMP_AUDIO) != 0 {
+            $ac := <-chk.audios
+            for j in 0:take {
+                r := row0 + j
+                if r < ac.max_dist.len {
+                    ac.max_dist[r] = 10.0
+                    ac.gain[r] = 1.0
+                    ac.attenuated[r] = 1.0
+                } else {
+                    ac.max_dist.push(10.0)
+                    ac.gain.push(1.0)
+                    ac.attenuated.push(1.0)
+                }
+            }
+            chk.audios <- ac
+        }
+
+        arch.chunk_counts[ci] = cur_cnt + take
+        arch.entity_count += take
+        batch_ci.push(ci)
+        batch_row0.push(row0)
+        batch_take.push(take)
+        cursor += take
+    }
+
+    world.live_count += count
+    $slot_pos := 0
+    for bi in 0:batch_ci.len {
+        bci := batch_ci[bi]
+        brow0 := batch_row0[bi]
+        btake := batch_take[bi]
+        for j in 0:btake {
+            eid := eids[slot_pos + j]
+            world.slots[eid].chunk_idx = bci
+            world.slots[eid].row = brow0 + j
+        }
+        slot_pos += btake
     }
     << out
 }
@@ -417,6 +594,8 @@ pub fn (world $&EcsWorld) despawn(h EntityHandle) int {
         world.free_ids.push(h.id)
     }
     world.free_ids_len += 1
+    arch.chunk_counts[sci] -= 1
+    if sci < arch.non_full_hint { arch.non_full_hint = sci }
     arch.entity_count -= 1
     world.live_count -= 1
     << 0

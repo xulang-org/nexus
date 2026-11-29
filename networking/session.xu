@@ -29,27 +29,27 @@ pub struct ServerSession {
     bounds SnapshotBounds
     entities []NetEntityState
     peers []ServerPeerState
+    entity_map map[int]int
+    peer_map map[int]int
 }
 
 pub fn new_server_session() ServerSession {
     << ServerSession{
         bounds: default_snapshot_bounds(),
         entities: []NetEntityState{},
-        peers: []ServerPeerState{}
+        peers: []ServerPeerState{},
+        entity_map: map[int]int{},
+        peer_map: map[int]int{}
     }
 }
 
 fn (s &ServerSession) find_peer_idx(peer_id int) int {
-    for i in 0:s.peers.len {
-        if s.peers[i].peer_id == peer_id { << i }
-    }
+    if s.peer_map.has(peer_id) { << s.peer_map[peer_id] }
     << -1
 }
 
 fn (s &ServerSession) find_entity_idx(net_id int) int {
-    for i in 0:s.entities.len {
-        if s.entities[i].net_id == net_id { << i }
-    }
+    if s.entity_map.has(net_id) { << s.entity_map[net_id] }
     << -1
 }
 
@@ -62,16 +62,19 @@ pub fn (s $&ServerSession) add_peer(peer_id int, interest InterestConfig) int {
     }
     idx := s.peers.len
     im := new_interest_manager(interest) >>>
+    $hist := []WorldSnapshot{}
+    for _ in 0:32 { hist.push(new_world_snapshot(-1, 0)) }
     s.peers.push(ServerPeerState{
         peer_id: peer_id,
         channel: new_reliable_channel(),
         interest: im,
         has_baseline: false,
         baseline: new_world_snapshot(0, 0),
-        sent_history: []WorldSnapshot{},
+        sent_history: hist,
         sent_history_pos: 0,
         last_input_seq: 0
     })
+    s.peer_map[peer_id] = idx
     << idx
 }
 
@@ -81,6 +84,7 @@ pub fn (s $&ServerSession) spawn_entity(ent NetEntityState) int {
     }
     idx := s.entities.len
     s.entities.push(ent)
+    s.entity_map[ent.net_id] = idx
     << idx
 }
 
@@ -95,10 +99,16 @@ pub fn (s $&ServerSession) remove_entity(net_id int) int {
     idx := s.find_entity_idx(net_id)
     if idx < 0 { >> errors.new("nexus net: entity not found") }
     $next := []NetEntityState{}
+    $next_map := map[int]int{}
     for i in 0:s.entities.len {
-        if i != idx { next.push(s.entities[i]) }
+        if i != idx {
+            e := s.entities[i]
+            next_map[e.net_id] = next.len
+            next.push(e)
+        }
     }
     s.entities = next
+    s.entity_map = next_map
     << 0
 }
 
@@ -213,6 +223,12 @@ pub fn (s $&ServerSession) on_packet_from_peer(peer_id int, raw &[]u8, now_ms f6
     << rpcs
 }
 
+fn record_sent_snapshot(p $&ServerPeerState, snap WorldSnapshot) {
+    pos := p.sent_history_pos
+    p.sent_history[pos] = snap
+    p.sent_history_pos = (pos + 1) & 31
+}
+
 pub fn (s $&ServerSession) build_outbound_for_peer(
     peer_id int,
     tick int,
@@ -232,23 +248,22 @@ pub fn (s $&ServerSession) build_outbound_for_peer(
         &s.entities, peer_id, observer_pos, tick, ack_seq, &s.peers[pidx].baseline, use_baseline
     )
 
-    delta := encode_snapshot_delta_bounded(&snap, &s.peers[pidx].baseline, use_baseline, &s.bounds, 1340) >>>
-    effective := decode_snapshot_delta(&delta, &s.peers[pidx].baseline, &s.bounds) >>>
+    $effective := new_world_snapshot(0, 0)
+    delta := encode_snapshot_delta_bounded_with_effective(&snap, &s.peers[pidx].baseline, use_baseline, &s.bounds, 1340, $&effective) >>>
+
+    dlen := delta.len
+    $snap_payload := []u8{}
+    snap_payload.push(u8(MSG_SNAPSHOT))
+    snap_payload.push(u8(dlen & 255))
+    snap_payload.push(u8((dlen >> 8) & 255))
+    for i in 0:dlen {
+        snap_payload.push(delta[i])
+    }
 
     // Store the exact wire-effective (quantized + budget-emitted) snapshot so server and client baselines stay bit-identical.
     p := $&s.peers[pidx]
-    if p.sent_history.len < 32 {
-        p.sent_history.push(clone_snapshot(&effective))
-    } else {
-        pos := p.sent_history_pos % 32
-        p.sent_history[pos] = clone_snapshot(&effective)
-        p.sent_history_pos = (pos + 1) % 32
-    }
+    record_sent_snapshot(p, effective)
 
-    $bw := new_bit_writer()
-    bw.write_u8(MSG_SNAPSHOT) >>>
-    bw.write_bytes(&delta) >>>
-    snap_payload := bw.finish()
     ch1 := $&s.peers[pidx].channel
     pkt := ch1.send(CHANNEL_UNRELIABLE, PKT_DATA, &snap_payload, now_ms) >>>
     out.push(NetPacket{data: pkt})
@@ -302,6 +317,7 @@ pub struct ClientSession {
     interp_delay_s f64
     max_extrap_s f64
     remotes []RemoteInterpEntry
+    remote_map map[int]int
     recent_inputs []PlayerInputCmd
     rpcs []NetRpcEvent
 }
@@ -334,6 +350,7 @@ pub fn new_client_session(
         interp_delay_s: interp_delay_s,
         max_extrap_s: max_extrap_s,
         remotes: []RemoteInterpEntry{},
+        remote_map: map[int]int{},
         recent_inputs: []PlayerInputCmd{},
         rpcs: []NetRpcEvent{}
     }
@@ -447,16 +464,13 @@ fn (cs $&ClientSession) smooth_sample_time_s(tick int, client_time_s f64) f64 {
 
 fn (cs $&ClientSession) push_remote_state(ent &NetEntityState, tick int, time_s f64) {
     $idx := -1
-    for i in 0:cs.remotes.len {
-        if cs.remotes[i].net_id == ent.net_id {
-            idx = i
-            <-
-        }
-    }
-    if idx < 0 {
+    if cs.remote_map.has(ent.net_id) {
+        idx = cs.remote_map[ent.net_id]
+    } else {
         idx = cs.remotes.len
         interp := new_entity_interpolator(cs.interp_delay_s, cs.max_extrap_s) >>> (err) { << }
         cs.remotes.push(RemoteInterpEntry{net_id: ent.net_id, interp: interp})
+        cs.remote_map[ent.net_id] = idx
     }
     itp := $&cs.remotes[idx].interp
     itp.push_sample(InterpSample{
@@ -521,14 +535,30 @@ pub fn (cs $&ClientSession) on_packet_from_server(raw &[]u8, now_ms f64, client_
                 }
 
                 // Prune despawned remote entities no longer in snapshot.
-                $kept_remotes := []RemoteInterpEntry{}
+                $snap_ids := map[int]bool{}
+                for ei in 0:snap.entities.len {
+                    snap_ids[snap.entities[ei].net_id] = true
+                }
+                $any_pruned := false
                 for ri in 0:cs.remotes.len {
-                    rid := cs.remotes[ri].net_id
-                    if find_entity_idx(&snap.entities, rid) >= 0 {
-                        kept_remotes.push(clone_remote_entry(&cs.remotes[ri]))
+                    if !snap_ids.has(cs.remotes[ri].net_id) {
+                        any_pruned = true
+                        <-
                     }
                 }
-                cs.remotes = kept_remotes
+                if any_pruned {
+                    $kept_remotes := []RemoteInterpEntry{}
+                    $next_rmap := map[int]int{}
+                    for ri in 0:cs.remotes.len {
+                        rid := cs.remotes[ri].net_id
+                        if snap_ids.has(rid) {
+                            next_rmap[rid] = kept_remotes.len
+                            kept_remotes.push(clone_remote_entry(&cs.remotes[ri]))
+                        }
+                    }
+                    cs.remotes = kept_remotes
+                    cs.remote_map = next_rmap
+                }
             }
         } else if tag == MSG_RPC_EVENT {
             ev_id := br.read_u32() >>>
@@ -553,10 +583,9 @@ fn clone_remote_entry(src &RemoteInterpEntry) RemoteInterpEntry {
 }
 
 pub fn (cs &ClientSession) sample_remote_entity(net_id int, client_time_s f64) InterpResult {
-    for i in 0:cs.remotes.len {
-        if cs.remotes[i].net_id == net_id {
-            << cs.remotes[i].interp.sample(client_time_s)
-        }
+    if cs.remote_map.has(net_id) {
+        idx := cs.remote_map[net_id]
+        << cs.remotes[idx].interp.sample(client_time_s)
     }
     << InterpResult{
         valid: false,
