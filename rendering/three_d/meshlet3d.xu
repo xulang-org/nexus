@@ -353,11 +353,8 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
 
     w := device.target_width * device.render_scale
     h := device.target_height * device.render_scale
-    stats := dev.stats() >>>
-    internal_bytes := device.target_width * device.target_height * 8 + 4
-    if stats.texture_count + 1 > 513 + device.targets.len || w * h * 4 > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    check_rt_vram_budget(device, 1, w * h * 4,
+        "nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     cdesc := gpu.ComputeResourcesDesc{
         format: program.format,
@@ -968,6 +965,46 @@ pub fn (mv $&MeshletVisRenderer3D) cull(
     << 0
 }
 
+pub fn (mv $&MeshletVisRenderer3D) cull_graph(
+    device $&Device3D,
+    eye fm.Vec3,
+    view_projection fm.Mat4,
+    enable_cone_cull bool
+) int {
+    device.alive() >>>
+    if mv.closed || !mv.committed || !mv.owner.matches(device) {
+        >> errors.new("nexus meshlet: closed, uncommitted or foreign renderer")
+    }
+    if !eye.is_finite() || !view_projection.is_finite() {
+        >> errors.new("nexus meshlet: invalid camera parameters")
+    }
+    if mv.instances_dirty {
+        >> errors.new("nexus meshlet: call sync_instances before cull_graph")
+    }
+    enc := acquire_graph_encoder(device) >>>
+    empty_dims := []int{}
+    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0) >>>
+    dummy_hiz := HizPyramid3D{
+        owner: device.reference(),
+        pipelines: []gpu.ComputePipeline{},
+        samplers: []gpu.Sampler{},
+        mips: []gpu.Texture{},
+        rt_budget: []chan RtBudgetTracker{},
+        rt_alloc_bytes: 0,
+        rt_alloc_count: 0,
+        mip_widths: []int{},
+        mip_heights: []int{},
+        source_width: 0,
+        source_height: 0,
+        ready: false,
+        closed: true
+    }
+    mv.record_cull_pass(device, enc, &pbytes, false, &dummy_hiz) >>>
+    device.graph_pass_count += 1
+    mv.culled = true
+    << 0
+}
+
 pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz(
     device &Device3D,
     hiz &HizPyramid3D,
@@ -994,6 +1031,35 @@ pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz(
     mv.record_cull_pass(device, $&enc, &pbytes, true, hiz) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
+    mv.culled = true
+    << 0
+}
+
+pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz_graph(
+    device $&Device3D,
+    hiz &HizPyramid3D,
+    eye fm.Vec3,
+    view_projection fm.Mat4,
+    enable_cone_cull bool,
+    depth_epsilon f64
+) int {
+    device.alive() >>>
+    if mv.closed || !mv.committed || !mv.owner.matches(device) {
+        >> errors.new("nexus meshlet: closed, uncommitted or foreign renderer")
+    }
+    if hiz.closed || !hiz.owner.matches(device) || !hiz.ready {
+        >> errors.new("nexus meshlet: closed, foreign or unbuilt Hi-Z pyramid")
+    }
+    if !eye.is_finite() || !view_projection.is_finite() || !fm.finite(depth_epsilon) || depth_epsilon < 0.0 || depth_epsilon > 0.1 {
+        >> errors.new("nexus meshlet: invalid camera or depth epsilon")
+    }
+    if mv.instances_dirty {
+        >> errors.new("nexus meshlet: call sync_instances before cull_graph")
+    }
+    enc := acquire_graph_encoder(device) >>>
+    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon) >>>
+    mv.record_cull_pass(device, enc, &pbytes, true, hiz) >>>
+    device.graph_pass_count += 1
     mv.culled = true
     << 0
 }
@@ -1045,9 +1111,9 @@ fn (mv &MeshletVisRenderer3D) shade_uniform_bytes(
     << word_bytes(&words) >>>
 }
 
-fn (mv &MeshletVisRenderer3D) render_and_shade_core(
+fn (mv &MeshletVisRenderer3D) validate_render_and_shade(
     device &Device3D,
-    hdr $&HdrTarget3D,
+    hdr &HdrTarget3D,
     clustered &ClusteredRenderer3D,
     gi_enabled bool,
     irr &IrradianceGpu3D,
@@ -1058,11 +1124,8 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     ibl &EnvironmentIbl3D,
     view fm.Mat4,
     view_projection fm.Mat4,
-    sky_linear fm.Vec3,
-    two_sided bool
+    sky_linear fm.Vec3
 ) int {
-    device.alive() >>>
-    if device.active { >> errors.new("nexus meshlet: run render_and_shade_into before device.begin") }
     if mv.closed || !mv.committed || !mv.culled || !mv.owner.matches(device) {
         >> errors.new("nexus meshlet: renderer must be committed and culled before render_and_shade_into")
     }
@@ -1091,9 +1154,26 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     if !view.is_affine() || !view_projection.is_finite() || !sky_linear.is_finite() || !fm.finite(gi_strength) {
         >> errors.new("nexus meshlet: invalid camera or sky inputs")
     }
+    << 0
+}
 
-    $enc := dev.command_encoder() >>>
-
+fn (mv &MeshletVisRenderer3D) record_render_and_shade_passes(
+    device &Device3D,
+    enc $&gpu.CommandEncoder,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    gi_enabled bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ShadowBinding3D,
+    ibl_enabled bool,
+    ibl &EnvironmentIbl3D,
+    view fm.Mat4,
+    view_projection fm.Mat4,
+    sky_linear fm.Vec3,
+    two_sided bool
+) int {
     // Pass 1: Visibility Buffer rasterization (writes ONLY R32_UINT vis_id + DEPTH32F, zero shading overdraw).
     c_vis := gpu.ColorAttachment{
         view: mv.textures[0].view(0) >>>,
@@ -1185,13 +1265,73 @@ fn (mv &MeshletVisRenderer3D) render_and_shade_core(
     cpass.dispatch((mv.width + 7) / 8, (mv.height + 7) / 8, 1) >>>
     cpass.end() >>>
 
-    $fence := enc.submit() >>>
-    fence.close() >>>
     hdr.draw_count = 1
     hdr.lit_draws = 1
     hdr.light_candidates = clustered.light_count
     hdr.selected_lights = clustered.light_count
     hdr.ready = true
+    << 0
+}
+
+fn (mv &MeshletVisRenderer3D) render_and_shade_core(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    gi_enabled bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ShadowBinding3D,
+    ibl_enabled bool,
+    ibl &EnvironmentIbl3D,
+    view fm.Mat4,
+    view_projection fm.Mat4,
+    sky_linear fm.Vec3,
+    two_sided bool
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus meshlet: run render_and_shade_into before device.begin") }
+    mv.validate_render_and_shade(
+        device, hdr, clustered, gi_enabled, irr, gi_strength,
+        has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear
+    ) >>>
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    mv.record_render_and_shade_passes(
+        device, $&enc, hdr, clustered, gi_enabled, irr, gi_strength,
+        has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear, two_sided
+    ) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    << 0
+}
+
+fn (mv &MeshletVisRenderer3D) render_and_shade_core_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    gi_enabled bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ShadowBinding3D,
+    ibl_enabled bool,
+    ibl &EnvironmentIbl3D,
+    view fm.Mat4,
+    view_projection fm.Mat4,
+    sky_linear fm.Vec3,
+    two_sided bool
+) int {
+    mv.validate_render_and_shade(
+        device, hdr, clustered, gi_enabled, irr, gi_strength,
+        has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear
+    ) >>>
+    enc := acquire_graph_encoder(device) >>>
+    mv.record_render_and_shade_passes(
+        device, enc, hdr, clustered, gi_enabled, irr, gi_strength,
+        has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear, two_sided
+    ) >>>
+    device.graph_pass_count += 2
     << 0
 }
 
@@ -1216,6 +1356,26 @@ pub fn (mv &MeshletVisRenderer3D) render_and_shade_into(
     ) >>>
 }
 
+pub fn (mv &MeshletVisRenderer3D) render_and_shade_into_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    gi_enabled bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    view fm.Mat4,
+    view_projection fm.Mat4,
+    sky_linear fm.Vec3,
+    two_sided bool
+) int {
+    empty_shadow := no_shadow_binding()
+    empty_ibl := empty_environment_ibl_3d(device)
+    << mv.render_and_shade_core_graph(
+        device, hdr, clustered, gi_enabled, irr, gi_strength,
+        false, &empty_shadow, false, &empty_ibl, view, view_projection, sky_linear, two_sided
+    ) >>>
+}
+
 pub fn (mv &MeshletVisRenderer3D) render_and_shade_pbr(
     device &Device3D,
     hdr $&HdrTarget3D,
@@ -1233,6 +1393,28 @@ pub fn (mv &MeshletVisRenderer3D) render_and_shade_pbr(
     two_sided bool
 ) int {
     << mv.render_and_shade_core(
+        device, hdr, clustered, gi_enabled, irr, gi_strength,
+        has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear, two_sided
+    ) >>>
+}
+
+pub fn (mv &MeshletVisRenderer3D) render_and_shade_pbr_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    gi_enabled bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ShadowBinding3D,
+    ibl_enabled bool,
+    ibl &EnvironmentIbl3D,
+    view fm.Mat4,
+    view_projection fm.Mat4,
+    sky_linear fm.Vec3,
+    two_sided bool
+) int {
+    << mv.render_and_shade_core_graph(
         device, hdr, clustered, gi_enabled, irr, gi_strength,
         has_shadow, shadow, ibl_enabled, ibl, view, view_projection, sky_linear, two_sided
     ) >>>
@@ -1284,13 +1466,10 @@ pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
     target_size(w, h) >>>
     if mv.width == w && mv.height == h { << 0 }
 
-    dev := device.gpu_device() >>>
-    stats := dev.stats() >>>
-    internal_bytes := device.target_width * device.target_height * 8 + 4
     old_bytes := mv.width * mv.height * 4
-    if stats.texture_count > 513 + device.targets.len || w * h * 4 > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    dev := device.gpu_device() >>>
+    check_rt_vram_budget(device, 0, w * h * 4 - old_bytes,
+        "nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     for i in 0:mv.textures.len {
         t := $&mv.textures[i]

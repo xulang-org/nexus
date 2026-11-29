@@ -2,9 +2,12 @@
 import argparse
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 from canvas_shaders import prepare, vulkan_shader_command
+
+INCLUDE_RE = re.compile(rb'^\s*#\s*include\s+"([^"]+\.inc)"\s*$', re.MULTILINE)
 
 
 def main():
@@ -35,10 +38,20 @@ def discover_shaders(source: Path):
     return items
 
 
-def expand_includes(raw: bytes, source: Path) -> bytes:
-    for include in ('lighting.inc', 'shadow.inc'):
-        raw = raw.replace(f'#include "{include}"'.encode(), (source / include).read_bytes())
-    return raw
+def expand_includes(raw: bytes, source: Path, stack: tuple[str, ...] = ()) -> bytes:
+    if len(stack) > 8:
+        raise RuntimeError(f'Recursive shader include depth exceeded: {" -> ".join(stack)}')
+
+    def _replace(match: re.Match[bytes]) -> bytes:
+        name = match.group(1).decode('utf-8')
+        if name in stack:
+            raise RuntimeError(f'Cyclic shader include detected: {" -> ".join(stack)} -> {name}')
+        inc_path = source / name
+        if not inc_path.is_file():
+            raise FileNotFoundError(f'Missing shader include: {inc_path}')
+        return expand_includes(inc_path.read_bytes(), source, stack + (name,))
+
+    return INCLUDE_RE.sub(_replace, raw)
 
 
 def prepare_mesh(backend, out_dir):
@@ -57,11 +70,11 @@ def prepare_mesh(backend, out_dir):
             output.write_bytes(data)
         elif backend == 'd3d12':
             subprocess.run(
-                [compiler, '-T', profile, '-E', 'main', '-Fo', str(output), str(source / f'{shader}.hlsl')],
+                [compiler, '-T', profile, '-E', 'main', '-I', str(source), '-Fo', str(output), str(source / f'{shader}.hlsl')],
                 check=True,
             )
         else:
-            subprocess.run([*vulkan, '-o', str(output), str(source / shader)], check=True)
+            subprocess.run([*vulkan, '-I' + str(source), '-o', str(output), str(source / shader)], check=True)
     print(f'Prepared {backend} cross-backend 3D shader artifacts in {out_dir}')
 
 
