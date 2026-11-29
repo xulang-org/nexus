@@ -77,7 +77,13 @@ pub struct JointedWorld3D {
     layers []int
     masks []int
     joints []JointConstraint3D
+    no_collide_pairs map[int]bool
     initial_depenetration_done bool
+}
+
+fn joint_pair_key(a int, b int) int {
+    if a < b { << a * 65536 + b }
+    << b * 65536 + a
 }
 
 fn q_ident() fm.Quaternion { << fm.quaternion(0.0, 0.0, 0.0, 1.0) }
@@ -94,13 +100,15 @@ fn q_mul(a fm.Quaternion, b fm.Quaternion) fm.Quaternion {
 }
 
 fn q_rotate(q fm.Quaternion, v fm.Vec3) fm.Vec3 {
-    qv := fm.quaternion(v.x, v.y, v.z, 0.0)
-    res := q_mul(q_mul(q, qv), q_conj(q))
-    << fm.vec3(res.x, res.y, res.z)
+    qv := fm.vec3(q.x, q.y, q.z)
+    t := qv.cross(v).scaled(2.0)
+    << v.add(t.scaled(q.w)).add(qv.cross(t))
 }
 
 fn q_rotate_inv(q fm.Quaternion, v fm.Vec3) fm.Vec3 {
-    << q_rotate(q_conj(q), v)
+    qv := fm.vec3(-q.x, -q.y, -q.z)
+    t := qv.cross(v).scaled(2.0)
+    << v.add(t.scaled(q.w)).add(qv.cross(t))
 }
 
 fn q_integrate(q fm.Quaternion, delta_axis fm.Vec3) fm.Quaternion {
@@ -234,6 +242,7 @@ pub fn new_jointed_world_3d(
         layers: []int{},
         masks: []int{},
         joints: []JointConstraint3D{},
+        no_collide_pairs: map[int]bool{},
         initial_depenetration_done: false
     }
 }
@@ -376,6 +385,7 @@ pub fn (world $&JointedWorld3D) add_ball_socket_joint(
         lambda_limit_max: 0.0,
         lambda_motor: 0.0
     })
+    world.no_collide_pairs[joint_pair_key(a, b)] = true
     << id
 }
 
@@ -432,6 +442,7 @@ pub fn (world $&JointedWorld3D) add_hinge_joint(
         lambda_limit_max: 0.0,
         lambda_motor: 0.0
     })
+    world.no_collide_pairs[joint_pair_key(a, b)] = true
     << id
 }
 
@@ -480,6 +491,13 @@ pub fn (world $&JointedWorld3D) set_joint_collide_connected(joint_id int, enable
         >> errors.new("nexus joints: invalid joint id")
     }
     world.joints[joint_id].collide_connected = enabled
+    world.no_collide_pairs = map[int]bool{}
+    for ji in 0:world.joints.len {
+        j := &world.joints[ji]
+        if !j.collide_connected {
+            world.no_collide_pairs[joint_pair_key(j.a, j.b)] = true
+        }
+    }
     << 0
 }
 
@@ -784,7 +802,9 @@ struct ContactList3D {
     b []int
     la []fm.Vec3
     lb []fm.Vec3
+    static_pt []fm.Vec3
     ns []fm.Vec3
+    sep_offset []f64
     lambda_n []f64
     lt []fm.Vec3
 }
@@ -796,7 +816,9 @@ fn new_contact_list_3d() ContactList3D {
         b: []int{},
         la: []fm.Vec3{},
         lb: []fm.Vec3{},
+        static_pt: []fm.Vec3{},
         ns: []fm.Vec3{},
+        sep_offset: []f64{},
         lambda_n: []f64{},
         lt: []fm.Vec3{}
     }
@@ -808,13 +830,21 @@ fn (cl $&ContactList3D) record(
     b int,
     la fm.Vec3,
     lb fm.Vec3,
-    nrm fm.Vec3
+    spt fm.Vec3,
+    nrm fm.Vec3,
+    pen f64
 ) int {
     if cl.key_index.has(key) {
         ki := cl.key_index[key]
         cl.la[ki] = la
         cl.lb[ki] = lb
+        cl.static_pt[ki] = spt
+        if cl.ns[ki].dot(nrm) < 0.999999 {
+            lt := cl.lt[ki]
+            cl.lt[ki] = lt.sub(nrm.scaled(lt.dot(nrm)))
+        }
         cl.ns[ki] = nrm
+        cl.sep_offset[ki] = pen
         << ki
     }
     ki := cl.a.len
@@ -823,7 +853,9 @@ fn (cl $&ContactList3D) record(
     cl.b.push(b)
     cl.la.push(la)
     cl.lb.push(lb)
+    cl.static_pt.push(spt)
     cl.ns.push(nrm)
+    cl.sep_offset.push(pen)
     cl.lambda_n.push(0.0)
     cl.lt.push(fm.vec3(0.0, 0.0, 0.0))
     << ki
@@ -845,13 +877,15 @@ fn (world $&JointedWorld3D) solve_contact_point(
     la := q_rotate_inv(qa, ra)
     $rb := fm.vec3(0.0, 0.0, 0.0)
     $lb := fm.vec3(0.0, 0.0, 0.0)
+    $spt := wp
     if b >= 0 {
         pb := world.positions[b]
         qb := world.orientations[b]
         rb = wp.sub(pb)
         lb = q_rotate_inv(qb, rb)
+        spt = fm.vec3(0.0, 0.0, 0.0)
     }
-    ki := cl.record(key, a, b, la, lb, n)
+    ki := cl.record(key, a, b, la, lb, spt, n, pen)
     lam := cl.lambda_n[ki]
     $wa := 0.0
     $wb := 0.0
@@ -880,6 +914,50 @@ fn (world $&JointedWorld3D) solve_contact_point(
     << true
 }
 
+fn (world $&JointedWorld3D) reproject_contact_list(cl $&ContactList3D) {
+    for k in 0:cl.a.len {
+        a := cl.a[k]
+        b := cl.b[k]
+        n := cl.ns[k]
+        pa := world.positions[a]
+        wa_p := pa.add(q_rotate(world.orientations[a], cl.la[k]))
+        $wb_p := cl.static_pt[k]
+        $rb := fm.vec3(0.0, 0.0, 0.0)
+        if b >= 0 {
+            pb := world.positions[b]
+            wb_p = pb.add(q_rotate(world.orientations[b], cl.lb[k]))
+            rb = wb_p.sub(pb)
+        }
+        pen := cl.sep_offset[k] - wa_p.sub(wb_p).dot(n)
+        if pen <= 1e-9 { -> }
+        ra := wa_p.sub(pa)
+        $wa := 0.0
+        $wb := 0.0
+        if world.inv_mass[a] > 0.0 {
+            wa = world.inv_mass[a] + world.rotational_gen_mass(a, ra.cross(n))
+        }
+        if b >= 0 && world.inv_mass[b] > 0.0 {
+            wb = world.inv_mass[b] + world.rotational_gen_mass(b, rb.cross(n))
+        }
+        wsum := wa + wb
+        if wsum <= 1e-18 { -> }
+        lam := cl.lambda_n[k]
+        new_lam := math.max(0.0, lam + pen / wsum)
+        d_lam := new_lam - lam
+        cl.lambda_n[k] = new_lam
+        if d_lam <= 1e-15 { -> }
+        p := n.scaled(d_lam)
+        if world.inv_mass[a] > 0.0 {
+            world.positions[a] = world.positions[a].add(p.scaled(world.inv_mass[a]))
+            world.apply_angular_delta(a, ra.cross(p), 1.0)
+        }
+        if b >= 0 && world.inv_mass[b] > 0.0 {
+            world.positions[b] = world.positions[b].sub(p.scaled(world.inv_mass[b]))
+            world.apply_angular_delta(b, rb.cross(p), -1.0)
+        }
+    }
+}
+
 struct SegmentClip3D {
     hit bool
     t0 f64
@@ -890,30 +968,50 @@ fn clip_segment_aabb(p0 fm.Vec3, p1 fm.Vec3, bmin fm.Vec3, bmax fm.Vec3) Segment
     d := p1.sub(p0)
     $t0 := 0.0
     $t1 := 1.0
-    pc := [p0.x, p0.y, p0.z]
-    dc := [d.x, d.y, d.z]
-    mn := [bmin.x, bmin.y, bmin.z]
-    mx := [bmax.x, bmax.y, bmax.z]
-    for k in 0:3 {
-        if math.abs(dc[k]) <= 1e-12 {
-            if pc[k] < mn[k] || pc[k] > mx[k] {
-                << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0}
-            }
-        } else {
-            inv := 1.0 / dc[k]
-            $u0 := (mn[k] - pc[k]) * inv
-            $u1 := (mx[k] - pc[k]) * inv
-            if u0 > u1 {
-                tmp := u0
-                u0 = u1
-                u1 = tmp
-            }
-            if u0 > t0 { t0 = u0 }
-            if u1 < t1 { t1 = u1 }
-            if t0 > t1 {
-                << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0}
-            }
+    if math.abs(d.x) <= 1e-12 {
+        if p0.x < bmin.x || p0.x > bmax.x { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
+    } else {
+        inv := 1.0 / d.x
+        $u0 := (bmin.x - p0.x) * inv
+        $u1 := (bmax.x - p0.x) * inv
+        if u0 > u1 {
+            tmp := u0
+            u0 = u1
+            u1 = tmp
         }
+        if u0 > t0 { t0 = u0 }
+        if u1 < t1 { t1 = u1 }
+        if t0 > t1 { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
+    }
+    if math.abs(d.y) <= 1e-12 {
+        if p0.y < bmin.y || p0.y > bmax.y { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
+    } else {
+        inv := 1.0 / d.y
+        $u0 := (bmin.y - p0.y) * inv
+        $u1 := (bmax.y - p0.y) * inv
+        if u0 > u1 {
+            tmp := u0
+            u0 = u1
+            u1 = tmp
+        }
+        if u0 > t0 { t0 = u0 }
+        if u1 < t1 { t1 = u1 }
+        if t0 > t1 { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
+    }
+    if math.abs(d.z) <= 1e-12 {
+        if p0.z < bmin.z || p0.z > bmax.z { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
+    } else {
+        inv := 1.0 / d.z
+        $u0 := (bmin.z - p0.z) * inv
+        $u1 := (bmax.z - p0.z) * inv
+        if u0 > u1 {
+            tmp := u0
+            u0 = u1
+            u1 = tmp
+        }
+        if u0 > t0 { t0 = u0 }
+        if u1 < t1 { t1 = u1 }
+        if t0 > t1 { << SegmentClip3D{hit: false, t0: 0.0, t1: 0.0} }
     }
     << SegmentClip3D{hit: true, t0: t0, t1: t1}
 }
@@ -938,19 +1036,20 @@ fn obb_depth_along_neg(p fm.Vec3, q fm.Quaternion, he fm.Vec3, wp fm.Vec3, dir f
     loc := q_rotate_inv(q, wp.sub(p))
     n_loc := q_rotate_inv(q, dir)
     $t_min := 1e30
-    lc := [loc.x, loc.y, loc.z]
-    nc := [n_loc.x, n_loc.y, n_loc.z]
-    hc := [he.x, he.y, he.z]
-    for k in 0:3 {
-        if math.abs(nc[k]) > 1e-12 {
-            $t := 0.0
-            if nc[k] > 0.0 {
-                t = (lc[k] + hc[k]) / nc[k]
-            } else {
-                t = (hc[k] - lc[k]) / (-nc[k])
-            }
-            if t < t_min { t_min = t }
-        }
+    if math.abs(n_loc.x) > 1e-12 {
+        $t := 0.0
+        if n_loc.x > 0.0 { t = (loc.x + he.x) / n_loc.x } else { t = (he.x - loc.x) / (-n_loc.x) }
+        if t < t_min { t_min = t }
+    }
+    if math.abs(n_loc.y) > 1e-12 {
+        $t := 0.0
+        if n_loc.y > 0.0 { t = (loc.y + he.y) / n_loc.y } else { t = (he.y - loc.y) / (-n_loc.y) }
+        if t < t_min { t_min = t }
+    }
+    if math.abs(n_loc.z) > 1e-12 {
+        $t := 0.0
+        if n_loc.z > 0.0 { t = (loc.z + he.z) / n_loc.z } else { t = (he.z - loc.z) / (-n_loc.z) }
+        if t < t_min { t_min = t }
     }
     if t_min >= 1e29 { << 0.0 }
     << math.max(0.0, t_min)
@@ -1721,14 +1820,7 @@ fn (world $&JointedWorld3D) integrate_gyroscopic_torque(i int, h f64) {
 }
 
 fn (world &JointedWorld3D) pair_connected_no_collide(a int, b int) bool {
-    for ji in 0:world.joints.len {
-        j := &world.joints[ji]
-        if j.collide_connected { -> }
-        if (j.a == a && j.b == b) || (j.a == b && j.b == a) {
-            << true
-        }
-    }
-    << false
+    << world.no_collide_pairs.has(joint_pair_key(a, b))
 }
 
 fn (world &JointedWorld3D) collect_dynamic_candidates() []int {
@@ -1776,7 +1868,7 @@ pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int
                     for ji in 0:world.joints.len {
                         world.solve_joint(ji, inv_h2)
                     }
-                    world.solve_all_static_geometry_cached($&dummy_cl, &pre_cands) >>>
+                    world.reproject_contact_list($&dummy_cl)
                 }
             }
         }
@@ -1809,20 +1901,21 @@ pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int
         static_cands := world.collect_static_candidates(0.25) >>>
         pair_count := dyn_pairs.len / 2
         $cl := new_contact_list_3d()
-        for _ in 0:solver_iters {
+        for it in 0:solver_iters {
             for ji in 0:world.joints.len {
                 world.solve_joint(ji, inv_h2)
+            }
+            if it == 0 {
+                for pi in 0:pair_count {
+                    _ := world.solve_dynamic_obb_pair(dyn_pairs[pi * 2], dyn_pairs[pi * 2 + 1], inv_h2, $&cl) >>>
+                }
+                world.solve_all_static_geometry_cached($&cl, &static_cands) >>>
+            } else if cl.a.len > 0 {
+                world.reproject_contact_list($&cl)
             }
             if cl.a.len > 0 {
                 world.solve_contact_static_friction($&cl)
             }
-            for pi in 0:pair_count {
-                _ := world.solve_dynamic_obb_pair(dyn_pairs[pi * 2], dyn_pairs[pi * 2 + 1], inv_h2, $&cl) >>>
-            }
-            world.solve_all_static_geometry_cached($&cl, &static_cands) >>>
-        }
-        if solver_iters == 1 && cl.a.len > 0 {
-            world.solve_contact_static_friction($&cl)
         }
 
         for i in 0:n {
