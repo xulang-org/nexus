@@ -125,18 +125,97 @@ pub fn (m &NavObstacleManager) point_blocked(p fm.Vec3) bool {
     << false
 }
 
+fn box_intersects_tri_xz_sat(
+    center fm.Vec3,
+    hx f64,
+    pad_y f64,
+    hz f64,
+    a fm.Vec3,
+    b fm.Vec3,
+    c fm.Vec3
+) bool {
+    // 1. Y-interval overlap
+    tri_ymin := math.min(a.y, math.min(b.y, c.y))
+    tri_ymax := math.max(a.y, math.max(b.y, c.y))
+    if tri_ymax < center.y - pad_y || tri_ymin > center.y + pad_y {
+        << false
+    }
+
+    // 2. Box X and Z axes in XZ plane
+    ax := a.x - center.x
+    az := a.z - center.z
+    bx := b.x - center.x
+    bz := b.z - center.z
+    cx := c.x - center.x
+    cz := c.z - center.z
+    if math.max(ax, math.max(bx, cx)) < -hx || math.min(ax, math.min(bx, cx)) > hx {
+        << false
+    }
+    if math.max(az, math.max(bz, cz)) < -hz || math.min(az, math.min(bz, cz)) > hz {
+        << false
+    }
+
+    // 3. 3D triangle plane normal axis against padded box
+    n := b.sub(a).cross(c.sub(a))
+    if n.dot(n) > 1e-16 {
+        d_c := n.dot(a.sub(center))
+        r_proj := hx * math.abs(n.x) + pad_y * math.abs(n.y) + hz * math.abs(n.z)
+        if math.abs(d_c) > r_proj {
+            << false
+        }
+    }
+
+    // 4. Triangle edge normals in 2D XZ plane
+    exs := [bx - ax, cx - bx, ax - cx]
+    ezs := [bz - az, cz - bz, az - cz]
+    for ei in 0:3 {
+        nx := -ezs[ei]
+        nz := exs[ei]
+        if math.abs(nx) <= 1e-12 && math.abs(nz) <= 1e-12 { -> }
+        p0 := ax * nx + az * nz
+        p1 := bx * nx + bz * nz
+        p2 := cx * nx + cz * nz
+        tri_min := math.min(p0, math.min(p1, p2))
+        tri_max := math.max(p0, math.max(p1, p2))
+        box_r := hx * math.abs(nx) + hz * math.abs(nz)
+        if tri_max < -box_r || tri_min > box_r {
+            << false
+        }
+    }
+    << true
+}
+
 pub fn (m &NavObstacleManager) poly_blocked(nav &NavMesh3D, poly_idx int) bool {
     if poly_idx < 0 || poly_idx >= nav.polys.len { << true }
     p := &nav.polys[poly_idx]
     a := nav.vertices[p.v0]
     b := nav.vertices[p.v1]
     c := nav.vertices[p.v2]
+    tri_ymin := math.min(a.y, math.min(b.y, c.y))
+    tri_ymax := math.max(a.y, math.max(b.y, c.y))
+    a2 := fm.vec3(a.x, 0.0, a.z)
+    b2 := fm.vec3(b.x, 0.0, b.z)
+    c2 := fm.vec3(c.x, 0.0, c.z)
     for i in 0:m.obstacles.len {
         o := &m.obstacles[i]
         if !o.active { -> }
-        if obstacle_blocks_point(o, p.center) { << true }
-        cp := closest_point_tri(o.center, a, b, c)
-        if obstacle_blocks_point(o, cp) { << true }
+        if o.is_box {
+            if box_intersects_tri_xz_sat(
+                o.center, o.half_extents.x, o.half_extents.y + 1.5, o.half_extents.z, a, b, c
+            ) {
+                << true
+            }
+        } else {
+            pad_y := o.radius + 1.5
+            if tri_ymax < o.center.y - pad_y || tri_ymin > o.center.y + pad_y { -> }
+            p2 := fm.vec3(o.center.x, 0.0, o.center.z)
+            cp2 := closest_point_tri(p2, a2, b2, c2)
+            dx := cp2.x - o.center.x
+            dz := cp2.z - o.center.z
+            if dx * dx + dz * dz <= o.radius * o.radius {
+                << true
+            }
+        }
     }
     << false
 }
@@ -173,22 +252,26 @@ pub fn (nav &NavMesh3D) find_path_avoiding(
         << [s_hit.point, g_hit.point]
     }
 
+    min_w := math.min(1.0, min_area_cost_weight(area_costs))
     n := nav.polys.len
     $g_score := []f64{}
     $f_score := []f64{}
     $parent := []int{}
     $state := []int{}
     $heap_pos := []int{}
-    for _ in 0:n {
+    $entry_pt := []fm.Vec3{}
+    for pi in 0:n {
         g_score.push(1e30)
         f_score.push(1e30)
         parent.push(-1)
         state.push(0)
         heap_pos.push(-1)
+        entry_pt.push(nav.polys[pi].center)
     }
 
     g_score[s_hit.poly_id] = 0.0
-    f_score[s_hit.poly_id] = s_hit.point.sub(g_hit.point).length()
+    f_score[s_hit.poly_id] = s_hit.point.sub(g_hit.point).length() * min_w
+    entry_pt[s_hit.poly_id] = s_hit.point
     state[s_hit.poly_id] = 1
     $open_heap := [s_hit.poly_id]
     heap_pos[s_hit.poly_id] = 0
@@ -212,6 +295,7 @@ pub fn (nav &NavMesh3D) find_path_avoiding(
         state[cur] = 2
 
         cur_poly := &nav.polys[cur]
+        cur_w := area_cost_val(area_costs, cur_poly.area_id)
         for e in 0:3 {
             nbr := poly_neighbor(cur_poly, e)
             if nbr < 0 || state[nbr] == 2 { -> }
@@ -219,16 +303,21 @@ pub fn (nav &NavMesh3D) find_path_avoiding(
             nbr_poly := &nav.polys[nbr]
             if (nbr_poly.flags & include_mask) == 0 { -> }
 
-            $cost_mul := 1.0
-            if area_costs.len > nbr_poly.area_id && area_costs[nbr_poly.area_id] > 0.0 {
-                cost_mul = area_costs[nbr_poly.area_id]
+            ev := poly_edge_verts(nav, cur, e)
+            mid := nav.vertices[ev[0]].add(nav.vertices[ev[1]]).scaled(0.5)
+            $step_cost := entry_pt[cur].sub(mid).length() * cur_w
+            $h := 0.0
+            if nbr == g_hit.poly_id {
+                nbr_w := area_cost_val(area_costs, nbr_poly.area_id)
+                step_cost += mid.sub(g_hit.point).length() * nbr_w
+            } else {
+                h = mid.sub(g_hit.point).length() * min_w
             }
-            step_cost := cur_poly.center.sub(nbr_poly.center).length() * cost_mul
             tentative_g := g_score[cur] + step_cost
             if tentative_g < g_score[nbr] {
                 parent[nbr] = cur
                 g_score[nbr] = tentative_g
-                h := nbr_poly.center.sub(g_hit.point).length()
+                entry_pt[nbr] = mid
                 f_score[nbr] = tentative_g + h
                 if state[nbr] == 0 {
                     state[nbr] = 1

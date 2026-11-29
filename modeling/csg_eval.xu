@@ -228,10 +228,10 @@ fn push_bsp_stack(stack $&[]int, sp int, val int) int {
 }
 
 // Naylor (1990) bounded splitting-plane heuristic over up to K=16 evenly spaced candidates.
-fn select_split_plane(polys &[]BspPoly) fm.Plane3D {
+fn select_split_plane(polys &[]BspPoly) int {
     n := polys.len
     if n <= 2 {
-        << polys[0].plane
+        << 0
     }
     eps := csg_eps()
     $cand_limit := n
@@ -279,7 +279,7 @@ fn select_split_plane(polys &[]BspPoly) fm.Plane3D {
             if best_score == 0 { <- }
         }
     }
-    << polys[best_idx].plane
+    << best_idx
 }
 
 fn (t $&BspTree) build_into(node_idx int, polys &[]BspPoly, depth int) int {
@@ -313,14 +313,20 @@ fn (t $&BspTree) build_into(node_idx int, polys &[]BspPoly, depth int) int {
         } else {
             out_root = nid
         }
+        $best_idx := -1
         if !t.nodes[nid].has_plane {
-            t.nodes[nid].plane = select_split_plane(&stack[sp].polys)
+            best_idx = select_split_plane(&stack[sp].polys)
+            t.nodes[nid].plane = stack[sp].polys[best_idx].plane
             t.nodes[nid].has_plane = true
         }
         pl := t.nodes[nid].plane
         $front_list := []BspPoly{}
         $back_list := []BspPoly{}
         for i in 0:stack[sp].polys.len {
+            if i == best_idx {
+                t.nodes[nid].coplanar.push(clone_bsp_poly(&stack[sp].polys[i]))
+                ->
+            }
             split_polygon(pl, &stack[sp].polys[i], $&t.nodes[nid].coplanar, $&t.nodes[nid].coplanar, $&front_list, $&back_list)
         }
         stack[sp].polys = []BspPoly{}
@@ -580,12 +586,137 @@ fn bsp_to_editable(name string, polys &[]BspPoly) rm.EditableMesh {
             }
         }
         if vids.len >= 3 {
-            m.add_polygon(~vids, ~uvs, true, p.plane.normal, true, p.material_slot, p.smoothing_group) >>>
+            // Validate welded face Newell normal against p.plane.normal to drop inverted/zero slivers.
+            $wnx := 0.0
+            $wny := 0.0
+            $wnz := 0.0
+            vc := vids.len
+            for wi in 0:vc {
+                $wni := wi + 1
+                if wni >= vc { wni = 0 }
+                pa := m.vertices[vids[wi]].position
+                pb := m.vertices[vids[wni]].position
+                wnx += (pa.y - pb.y) * (pa.z + pb.z)
+                wny += (pa.z - pb.z) * (pa.x + pb.x)
+                wnz += (pa.x - pb.x) * (pa.y + pb.y)
+            }
+            wn := fm.vec3(wnx, wny, wnz)
+            if wn.length_sq() > 1e-18 && wn.dot(p.plane.normal) > 0.0 {
+                m.add_polygon(~vids, ~uvs, true, p.plane.normal, true, p.material_slot, p.smoothing_group) >>>
+            }
         }
     }
     if m.faces.len == 0 {
         >> errors.new("nexus CSG: boolean result collapsed to empty mesh")
     }
+
+    // Resolve BSP-induced T-junctions by splicing collinear split vertices into face edges.
+    $vx_order := []int{}
+    for vi in 0:m.vertices.len { vx_order.push(vi) }
+    for si in 1:vx_order.len {
+        key_v := vx_order[si]
+        key_x := m.vertices[key_v].position.x
+        $sj := si - 1
+        while sj >= 0 && m.vertices[vx_order[sj]].position.x > key_x {
+            vx_order[sj + 1] = vx_order[sj]
+            sj -= 1
+        }
+        vx_order[sj + 1] = key_v
+    }
+    tj_eps := 1e-5
+    tj_eps_sq := tj_eps * tj_eps
+    for fi in 0:m.faces.len {
+        orig_c := ~m.faces[fi].corners
+        nc := orig_c.len
+        if nc < 3 { -> }
+        $face_vset := map[int]bool{}
+        for cid in orig_c { face_vset[m.corners[cid].vertex] = true }
+        $new_cids := []int{}
+        $changed := false
+        for k in 0:nc {
+            $nxt := k + 1
+            if nxt >= nc { nxt = 0 }
+            cid_a := orig_c[k]
+            cid_b := orig_c[nxt]
+            new_cids.push(cid_a)
+            va := m.corners[cid_a].vertex
+            vb := m.corners[cid_b].vertex
+            pa := m.vertices[va].position
+            pb := m.vertices[vb].position
+            ab := pb.sub(pa)
+            len_sq := ab.length_sq()
+            if len_sq <= 1e-14 { -> }
+            min_x := math.min(pa.x, pb.x) - tj_eps
+            max_x := math.max(pa.x, pb.x) + tj_eps
+            min_y := math.min(pa.y, pb.y) - tj_eps
+            max_y := math.max(pa.y, pb.y) + tj_eps
+            min_z := math.min(pa.z, pb.z) - tj_eps
+            max_z := math.max(pa.z, pb.z) + tj_eps
+            // Binary search lower bound in vx_order
+            $lo := 0
+            $hi := vx_order.len
+            while lo < hi {
+                mid := (lo + hi) / 2
+                if m.vertices[vx_order[mid]].position.x < min_x { lo = mid + 1 } else { hi = mid }
+            }
+            $hits_v := []int{}
+            $hits_t := []f64{}
+            $si := lo
+            while si < vx_order.len {
+                vc := vx_order[si]
+                pc := m.vertices[vc].position
+                if pc.x > max_x { <- }
+                si += 1
+                if vc == va || vc == vb || face_vset.has(vc) { -> }
+                if pc.y < min_y || pc.y > max_y || pc.z < min_z || pc.z > max_z { -> }
+                t := pc.sub(pa).dot(ab) / len_sq
+                if t > 1e-5 && t < 1.0 - 1e-5 {
+                    proj := pa.add(ab.scaled(t))
+                    if proj.distance_sq(pc) <= tj_eps_sq {
+                        hits_v.push(vc)
+                        hits_t.push(t)
+                    }
+                }
+            }
+            if hits_v.len > 0 {
+                changed = true
+                for hi_i in 1:hits_v.len {
+                    kv := hits_v[hi_i]
+                    kt := hits_t[hi_i]
+                    $hj := hi_i - 1
+                    while hj >= 0 && hits_t[hj] > kt {
+                        hits_v[hj + 1] = hits_v[hj]
+                        hits_t[hj + 1] = hits_t[hj]
+                        hj -= 1
+                    }
+                    hits_v[hj + 1] = kv
+                    hits_t[hj + 1] = kt
+                }
+                ca := &m.corners[cid_a]
+                cb := &m.corners[cid_b]
+                has_uv := ca.has_uv && cb.has_uv
+                has_n := ca.has_normal && cb.has_normal
+                uva := ca.uv
+                uvb := cb.uv
+                na := ca.normal
+                nb := cb.normal
+                for hi_i in 0:hits_v.len {
+                    vc := hits_v[hi_i]
+                    t := hits_t[hi_i]
+                    face_vset[vc] = true
+                    muv := uva.lerp(uvb, t)
+                    $mn := fm.vec3(0.0, 0.0, 0.0)
+                    if has_n { mn = na.lerp(nb, t).normalized_or_zero() }
+                    mid_cid := m.add_corner(vc, muv, has_uv, mn, has_n) >>>
+                    new_cids.push(mid_cid)
+                }
+            }
+        }
+        if changed {
+            m.faces[fi].corners = ~new_cids
+        }
+    }
+
     compute_normals($&m) >>>
     << m
 }
