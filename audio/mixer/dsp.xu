@@ -55,6 +55,8 @@ struct ReverbState {
     comb_r CombBank
     ap_l CombBank
     ap_r CombBank
+    scratch_l []f64
+    scratch_r []f64
 }
 
 struct LimiterState {
@@ -71,6 +73,12 @@ struct LimiterState {
     la_buf_r []f64
     la_pk []f64
     ring_max f64
+    la_step int
+    deq_step []int
+    deq_val []f64
+    deq_head int
+    deq_tail int
+    deq_count int
 }
 
 struct BusDsp {
@@ -139,7 +147,13 @@ fn default_limiter_state() LimiterState {
         la_buf_l: []f64{},
         la_buf_r: []f64{},
         la_pk: []f64{},
-        ring_max: 0.0
+        ring_max: 0.0,
+        la_step: 0,
+        deq_step: []int{},
+        deq_val: []f64{},
+        deq_head: 0,
+        deq_tail: 0,
+        deq_count: 0
     }
 }
 
@@ -158,15 +172,25 @@ fn clone_limiter_state(src &LimiterState) LimiterState {
             la_buf_l: []f64{},
             la_buf_r: []f64{},
             la_pk: []f64{},
-            ring_max: 0.0
+            ring_max: 0.0,
+            la_step: 0,
+            deq_step: []int{},
+            deq_val: []f64{},
+            deq_head: 0,
+            deq_tail: 0,
+            deq_count: 0
         }
     }
     $bl := []f64{}
     $br := []f64{}
     $pk := []f64{}
+    $ds := []int{}
+    $dv := []f64{}
     for v in src.la_buf_l { bl.push(v) }
     for v in src.la_buf_r { br.push(v) }
     for v in src.la_pk { pk.push(v) }
+    for s in src.deq_step { ds.push(s) }
+    for v in src.deq_val { dv.push(v) }
     << LimiterState{
         enabled: src.enabled,
         threshold: src.threshold,
@@ -180,7 +204,28 @@ fn clone_limiter_state(src &LimiterState) LimiterState {
         la_buf_l: bl,
         la_buf_r: br,
         la_pk: pk,
-        ring_max: src.ring_max
+        ring_max: src.ring_max,
+        la_step: src.la_step,
+        deq_step: ds,
+        deq_val: dv,
+        deq_head: src.deq_head,
+        deq_tail: src.deq_tail,
+        deq_count: src.deq_count
+    }
+}
+
+fn default_reverb_state() ReverbState {
+    << ReverbState{
+        enabled: false,
+        feedback: 0.84,
+        damp: 0.35,
+        wet: 0.0,
+        comb_l: empty_comb_bank(),
+        comb_r: empty_comb_bank(),
+        ap_l: empty_comb_bank(),
+        ap_r: empty_comb_bank(),
+        scratch_l: []f64{},
+        scratch_r: []f64{}
     }
 }
 
@@ -208,9 +253,7 @@ fn default_bus_dsp() BusDsp {
     << BusDsp{
         filter: default_biquad(),
         delay: DelayState{enabled: false, samples: 0, feedback: 0.0, wet: 0.0, cursor: 0, buf_l: []f64{}, buf_r: []f64{}},
-        reverb: ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
-            comb_l: empty_comb_bank(), comb_r: empty_comb_bank(),
-            ap_l: empty_comb_bank(), ap_r: empty_comb_bank()},
+        reverb: default_reverb_state(),
         limiter: default_limiter_state(),
         epoch: 0
     }
@@ -221,9 +264,7 @@ fn clone_bus_dsp(src &BusDsp) BusDsp {
         << BusDsp{
             filter: clone_biquad(&src.filter),
             delay: DelayState{enabled: false, samples: 0, feedback: 0.0, wet: 0.0, cursor: 0, buf_l: []f64{}, buf_r: []f64{}},
-            reverb: ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
-                comb_l: empty_comb_bank(), comb_r: empty_comb_bank(),
-                ap_l: empty_comb_bank(), ap_r: empty_comb_bank()},
+            reverb: default_reverb_state(),
             limiter: clone_limiter_state(&src.limiter),
             epoch: src.epoch
         }
@@ -238,7 +279,8 @@ fn clone_bus_dsp(src &BusDsp) BusDsp {
         reverb: ReverbState{
             enabled: src.reverb.enabled, feedback: src.reverb.feedback, damp: src.reverb.damp, wet: src.reverb.wet,
             comb_l: clone_comb_bank(&src.reverb.comb_l), comb_r: clone_comb_bank(&src.reverb.comb_r),
-            ap_l: clone_comb_bank(&src.reverb.ap_l), ap_r: clone_comb_bank(&src.reverb.ap_r)
+            ap_l: clone_comb_bank(&src.reverb.ap_l), ap_r: clone_comb_bank(&src.reverb.ap_r),
+            scratch_l: []f64{}, scratch_r: []f64{}
         },
         limiter: clone_limiter_state(&src.limiter),
         epoch: src.epoch
@@ -291,37 +333,95 @@ fn make_biquad(mode int, rate int, cutoff_hz f64, q f64) BiquadState {
     }
 }
 
-fn comb_bank_tick(bank $&CombBank, input f64, fb f64, damp f64) f64 {
-    $sum := 0.0
-    for i in 0:bank.sizes.len {
-        idx := bank.offsets[i] + bank.cursors[i]
-        out := bank.buf[idx]
-        filt := flush_denormal(out * (1.0 - damp) + bank.lp[i] * damp)
-        bank.lp[i] = filt
-        bank.buf[idx] = flush_denormal(input + filt * fb)
-        $next_c := bank.cursors[i] + 1
-        if next_c >= bank.sizes[i] { next_c = 0 }
-        bank.cursors[i] = next_c
-        sum += out
+fn comb_bank_block(bank $&CombBank, sig &[]f64, out_scratch $&[]f64, frames int, fb f64, damp f64) {
+    one_minus_damp := 1.0 - damp
+    for ci in 0:bank.sizes.len {
+        off := bank.offsets[ci]
+        sz := bank.sizes[ci]
+        $cur := bank.cursors[ci]
+        $lp := bank.lp[ci]
+        for i in 0:frames {
+            idx := off + cur
+            out := bank.buf[idx]
+            $filt := out * one_minus_damp + lp * damp
+            if filt > -1e-18 && filt < 1e-18 { filt = 0.0 }
+            lp = filt
+            $nxt := sig[i] * 0.15 + filt * fb
+            if nxt > -1e-18 && nxt < 1e-18 { nxt = 0.0 }
+            bank.buf[idx] = nxt
+            cur += 1
+            if cur >= sz { cur = 0 }
+            out_scratch[i] = out_scratch[i] + out
+        }
+        bank.cursors[ci] = cur
+        bank.lp[ci] = lp
     }
-    << sum
 }
 
-fn allpass_bank_tick(bank $&CombBank, input f64) f64 {
-    $cur := input
+fn allpass_bank_block(bank $&CombBank, scratch $&[]f64, frames int) {
     g := 0.5
     g2_comp := 1.0 - g * g
-    for i in 0:bank.sizes.len {
-        idx := bank.offsets[i] + bank.cursors[i]
-        bufout := bank.buf[idx]
-        out := -g * cur + g2_comp * bufout
-        bank.buf[idx] = flush_denormal(cur + bufout * g)
-        $next_c := bank.cursors[i] + 1
-        if next_c >= bank.sizes[i] { next_c = 0 }
-        bank.cursors[i] = next_c
-        cur = out
+    for ai in 0:bank.sizes.len {
+        off := bank.offsets[ai]
+        sz := bank.sizes[ai]
+        $cur := bank.cursors[ai]
+        for i in 0:frames {
+            idx := off + cur
+            bufout := bank.buf[idx]
+            x := scratch[i]
+            scratch[i] = -g * x + g2_comp * bufout
+            $nw := x + bufout * g
+            if nw > -1e-18 && nw < 1e-18 { nw = 0.0 }
+            bank.buf[idx] = nw
+            cur += 1
+            if cur >= sz { cur = 0 }
+        }
+        bank.cursors[ai] = cur
     }
-    << cur
+}
+
+fn rebuild_limiter_deque(lim $&LimiterState) {
+    la_n := lim.la_samples
+    if la_n <= 0 {
+        lim.la_step = 0
+        lim.deq_head = 0
+        lim.deq_tail = 0
+        lim.deq_count = 0
+        lim.ring_max = 0.0
+        <<
+    }
+    while lim.deq_step.len < la_n {
+        lim.deq_step.push(0)
+        lim.deq_val.push(0.0)
+    }
+    $head := 0
+    $tail := 0
+    $cnt := 0
+    c0 := lim.la_cursor
+    for k in 0:la_n {
+        idx := (c0 + k) % la_n
+        pk := lim.la_pk[idx]
+        while cnt > 0 {
+            $b := tail - 1
+            if b < 0 { b = la_n - 1 }
+            if lim.deq_val[b] <= pk {
+                tail = b
+                cnt -= 1
+            } else {
+                <-
+            }
+        }
+        lim.deq_step[tail] = k
+        lim.deq_val[tail] = pk
+        tail += 1
+        if tail >= la_n { tail = 0 }
+        cnt += 1
+    }
+    lim.la_step = la_n
+    lim.deq_head = head
+    lim.deq_tail = tail
+    lim.deq_count = cnt
+    lim.ring_max = lim.deq_val[head]
 }
 
 fn soft_ceiling_sample(x f64, thresh f64, ceil_amp f64) f64 {
@@ -374,8 +474,46 @@ fn biquad_tick(f $&BiquadState, left $&[]f64, right $&[]f64, i int) {
 fn process_bus_effects(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
     if dsp.filter.mode != DSP_FILTER_NONE {
         f := $&dsp.filter
-        for i in 0:frames {
+        $steady_start := f.ramp_remaining
+        if steady_start > frames { steady_start = frames }
+        for i in 0:steady_start {
             biquad_tick(f, left, right, i)
+        }
+        if steady_start < frames {
+            b0 := f.b0
+            b1 := f.b1
+            b2 := f.b2
+            a1 := f.a1
+            a2 := f.a2
+            $z1_l := f.z1_l
+            $z2_l := f.z2_l
+            $z1_r := f.z1_r
+            $z2_r := f.z2_r
+            for i in steady_start:frames {
+                xl := left[i]
+                yl := b0 * xl + z1_l
+                $nz1_l := b1 * xl - a1 * yl + z2_l
+                if nz1_l > -1e-18 && nz1_l < 1e-18 { nz1_l = 0.0 }
+                z1_l = nz1_l
+                $nz2_l := b2 * xl - a2 * yl
+                if nz2_l > -1e-18 && nz2_l < 1e-18 { nz2_l = 0.0 }
+                z2_l = nz2_l
+                left[i] = yl
+
+                xr := right[i]
+                yr := b0 * xr + z1_r
+                $nz1_r := b1 * xr - a1 * yr + z2_r
+                if nz1_r > -1e-18 && nz1_r < 1e-18 { nz1_r = 0.0 }
+                z1_r = nz1_r
+                $nz2_r := b2 * xr - a2 * yr
+                if nz2_r > -1e-18 && nz2_r < 1e-18 { nz2_r = 0.0 }
+                z2_r = nz2_r
+                right[i] = yr
+            }
+            f.z1_l = z1_l
+            f.z2_l = z2_l
+            f.z1_r = z1_r
+            f.z2_r = z2_r
         }
     }
     if dsp.delay.enabled && dsp.delay.samples > 0 {
@@ -384,20 +522,24 @@ fn process_bus_effects(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
         fb := d.feedback
         wet := d.wet
         dry_mix := 1.0 - wet * 0.25
+        $cur := d.cursor
         for i in 0:frames {
-            cur := d.cursor
             dl := d.buf_l[cur]
             dr := d.buf_r[cur]
             xl := left[i]
             xr := right[i]
-            d.buf_l[cur] = flush_denormal(xl + dl * fb)
-            d.buf_r[cur] = flush_denormal(xr + dr * fb)
-            $next_c := cur + 1
-            if next_c >= n { next_c = 0 }
-            d.cursor = next_c
+            $nl := xl + dl * fb
+            if nl > -1e-18 && nl < 1e-18 { nl = 0.0 }
+            d.buf_l[cur] = nl
+            $nr := xr + dr * fb
+            if nr > -1e-18 && nr < 1e-18 { nr = 0.0 }
+            d.buf_r[cur] = nr
+            cur += 1
+            if cur >= n { cur = 0 }
             left[i] = xl * dry_mix + dl * wet
             right[i] = xr * dry_mix + dr * wet
         }
+        d.cursor = cur
     }
     if dsp.reverb.enabled {
         rv := $&dsp.reverb
@@ -405,15 +547,21 @@ fn process_bus_effects(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
         damp := rv.damp
         wet := rv.wet
         dry_mix := 1.0 - wet * 0.35
+        while rv.scratch_l.len < frames {
+            rv.scratch_l.push(0.0)
+            rv.scratch_r.push(0.0)
+        }
         for i in 0:frames {
-            xl := left[i]
-            xr := right[i]
-            cl := comb_bank_tick($&rv.comb_l, xl * 0.15, fb, damp)
-            cr := comb_bank_tick($&rv.comb_r, xr * 0.15, fb, damp)
-            al := allpass_bank_tick($&rv.ap_l, cl)
-            ar := allpass_bank_tick($&rv.ap_r, cr)
-            left[i] = xl * dry_mix + al * wet
-            right[i] = xr * dry_mix + ar * wet
+            rv.scratch_l[i] = 0.0
+            rv.scratch_r[i] = 0.0
+        }
+        comb_bank_block($&rv.comb_l, left, $&rv.scratch_l, frames, fb, damp)
+        comb_bank_block($&rv.comb_r, right, $&rv.scratch_r, frames, fb, damp)
+        allpass_bank_block($&rv.ap_l, $&rv.scratch_l, frames)
+        allpass_bank_block($&rv.ap_r, $&rv.scratch_r, frames)
+        for i in 0:frames {
+            left[i] = left[i] * dry_mix + rv.scratch_l[i] * wet
+            right[i] = right[i] * dry_mix + rv.scratch_r[i] * wet
         }
     }
 }
@@ -425,58 +573,117 @@ fn process_bus_limiter(dsp $&BusDsp, left $&[]f64, right $&[]f64, frames int) {
     ceil_amp := lim.ceiling
     att := lim.attack_coeff
     rel := lim.release_coeff
+    one_minus_att := 1.0 - att
+    one_minus_rel := 1.0 - rel
     knee_lo := thresh * 0.75
-    span := thresh * 0.5
+    knee_hi := thresh * 1.25
+    inv_span := 1.0 / (thresh * 0.5)
+    soft_knee := math.min(ceil_amp, math.max(thresh, ceil_amp * 0.96))
+    soft_span := ceil_amp - soft_knee
+    $inv_soft_span := 0.0
+    if soft_span > 1e-9 { inv_soft_span = 1.0 / soft_span }
     la_n := lim.la_samples
+    $cur := lim.la_cursor
+    $la_step := lim.la_step
+    $deq_head := lim.deq_head
+    $deq_tail := lim.deq_tail
+    $deq_count := lim.deq_count
+    $env := lim.envelope
     $min_gain := 1.0
     for i in 0:frames {
         in_l := left[i]
         in_r := right[i]
-        pk := math.max(math.abs(in_l), math.abs(in_r))
+        al := math.abs(in_l)
+        ar := math.abs(in_r)
+        $pk := al
+        if ar > pk { pk = ar }
         $out_l := in_l
         $out_r := in_r
         $la_pk := pk
         if la_n > 0 {
-            cur := lim.la_cursor
             out_l = lim.la_buf_l[cur]
             out_r = lim.la_buf_r[cur]
-            old_pk := lim.la_pk[cur]
             lim.la_buf_l[cur] = in_l
             lim.la_buf_r[cur] = in_r
             lim.la_pk[cur] = pk
-            $next_c := cur + 1
-            if next_c >= la_n { next_c = 0 }
-            lim.la_cursor = next_c
-            if pk >= lim.ring_max {
-                lim.ring_max = pk
-            } else if old_pk >= lim.ring_max - 1e-12 {
-                $rm := 0.0
-                for k in 0:la_n {
-                    if lim.la_pk[k] > rm { rm = lim.la_pk[k] }
+            cur += 1
+            if cur >= la_n { cur = 0 }
+            expire := la_step - la_n
+            if deq_count > 0 && lim.deq_step[deq_head] <= expire {
+                deq_head += 1
+                if deq_head >= la_n { deq_head = 0 }
+                deq_count -= 1
+            }
+            while deq_count > 0 {
+                $b := deq_tail - 1
+                if b < 0 { b = la_n - 1 }
+                if lim.deq_val[b] <= pk {
+                    deq_tail = b
+                    deq_count -= 1
+                } else {
+                    <-
                 }
-                lim.ring_max = rm
             }
-            la_pk = lim.ring_max
+            lim.deq_step[deq_tail] = la_step
+            lim.deq_val[deq_tail] = pk
+            deq_tail += 1
+            if deq_tail >= la_n { deq_tail = 0 }
+            deq_count += 1
+            la_step += 1
+            la_pk = lim.deq_val[deq_head]
         }
-        if la_pk > lim.envelope {
-            lim.envelope = flush_denormal(lim.envelope * att + la_pk * (1.0 - att))
+        if la_pk > env {
+            env = env * att + la_pk * one_minus_att
         } else {
-            lim.envelope = flush_denormal(lim.envelope * rel + la_pk * (1.0 - rel))
+            env = env * rel + la_pk * one_minus_rel
         }
+        if env > -1e-18 && env < 1e-18 { env = 0.0 }
         $gain := 1.0
-        if lim.envelope > knee_lo && lim.envelope > 1e-9 {
+        if env > knee_lo && env > 1e-9 {
             $target_lvl := thresh
-            if lim.envelope < thresh * 1.25 {
-                u := (lim.envelope - knee_lo) / span
+            if env < knee_hi {
+                u := (env - knee_lo) * inv_span
                 // Exact C1 quadratic soft-knee smoothly joining slope 1 at u=0 to slope 0 at u=1.
-                target_lvl = knee_lo + span * (u - 0.5 * u * u)
+                target_lvl = knee_lo + (thresh * 0.5) * (u - 0.5 * u * u)
             }
-            gain = math.min(1.0, target_lvl / lim.envelope)
+            g_cand := target_lvl / env
+            if g_cand < 1.0 { gain = g_cand }
         }
         if gain < min_gain { min_gain = gain }
-        left[i] = soft_ceiling_sample(out_l * gain, thresh, ceil_amp)
-        right[i] = soft_ceiling_sample(out_r * gain, thresh, ceil_amp)
+        $sl_val := out_l * gain
+        asl := math.abs(sl_val)
+        if asl > soft_knee {
+            if soft_span <= 1e-9 {
+                if sl_val < 0.0 { sl_val = -ceil_amp } else { sl_val = ceil_amp }
+            } else {
+                exl := (asl - soft_knee) * inv_soft_span
+                liml := soft_knee + soft_span * (exl / (1.0 + exl))
+                if sl_val < 0.0 { sl_val = -liml } else { sl_val = liml }
+            }
+        }
+        left[i] = sl_val
+        $sr_val := out_r * gain
+        asr := math.abs(sr_val)
+        if asr > soft_knee {
+            if soft_span <= 1e-9 {
+                if sr_val < 0.0 { sr_val = -ceil_amp } else { sr_val = ceil_amp }
+            } else {
+                exr := (asr - soft_knee) * inv_soft_span
+                limr := soft_knee + soft_span * (exr / (1.0 + exr))
+                if sr_val < 0.0 { sr_val = -limr } else { sr_val = limr }
+            }
+        }
+        right[i] = sr_val
     }
+    if la_n > 0 {
+        lim.la_cursor = cur
+        lim.la_step = la_step
+        lim.deq_head = deq_head
+        lim.deq_tail = deq_tail
+        lim.deq_count = deq_count
+        lim.ring_max = lim.deq_val[deq_head]
+    }
+    lim.envelope = env
     lim.gain_reduction_min = min_gain
 }
 
@@ -573,7 +780,9 @@ pub fn (mixer $&Mixer) enable_bus_reverb(bus int, room_size f64, damping f64, we
         comb_l: new_comb_bank(&comb_taps, mixer.rate, 0),
         comb_r: new_comb_bank(&comb_taps, mixer.rate, 23),
         ap_l: new_comb_bank(&ap_taps, mixer.rate, 0),
-        ap_r: new_comb_bank(&ap_taps, mixer.rate, 23)
+        ap_r: new_comb_bank(&ap_taps, mixer.rate, 23),
+        scratch_l: []f64{},
+        scratch_r: []f64{}
     }
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
@@ -582,8 +791,7 @@ pub fn (mixer $&Mixer) enable_bus_reverb(bus int, room_size f64, damping f64, we
 
 pub fn (mixer $&Mixer) disable_bus_reverb(bus int) int {
     mixer.bus_index(bus) >>>
-    mixer.buses[bus].dsp.reverb = ReverbState{enabled: false, feedback: 0.84, damp: 0.35, wet: 0.0,
-        comb_l: empty_comb_bank(), comb_r: empty_comb_bank(), ap_l: empty_comb_bank(), ap_r: empty_comb_bank()}
+    mixer.buses[bus].dsp.reverb = default_reverb_state()
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
     << 0
@@ -614,10 +822,14 @@ pub fn (mixer $&Mixer) enable_bus_limiter(bus int, threshold_db f64, ceiling_db 
     $la_l := []f64{}
     $la_r := []f64{}
     $la_pk := []f64{}
+    $deq_s := []int{}
+    $deq_v := []f64{}
     for _ in 0:la_n {
         la_l.push(0.0)
         la_r.push(0.0)
         la_pk.push(0.0)
+        deq_s.push(0)
+        deq_v.push(0.0)
     }
     mixer.buses[bus].dsp.limiter = LimiterState{
         enabled: true,
@@ -632,7 +844,13 @@ pub fn (mixer $&Mixer) enable_bus_limiter(bus int, threshold_db f64, ceiling_db 
         la_buf_l: la_l,
         la_buf_r: la_r,
         la_pk: la_pk,
-        ring_max: 0.0
+        ring_max: 0.0,
+        la_step: 0,
+        deq_step: deq_s,
+        deq_val: deq_v,
+        deq_head: 0,
+        deq_tail: 0,
+        deq_count: 0
     }
     mixer.buses[bus].dsp.epoch += 1
     mixer.revision += 1
@@ -769,6 +987,7 @@ fn restore_limiter_undo(u &LimiterUndo, lim $&LimiterState) {
         lim.la_buf_r[idx] = u.buf_r[k]
         lim.la_pk[idx] = u.buf_pk[k]
     }
+    rebuild_limiter_deque(lim)
 }
 
 fn save_delay_undo(u $&DelayUndo, d &DelayState, frames int) {

@@ -439,14 +439,27 @@ fn sample_clip_at_phase_from(
         ph = wrap_phase(ph, period)
     }
     at := ph / rate
-    weight := f64(ph % rate) / f64(rate)
+    rem := ph % rate
+    if clip_id >= 0 {
+        clip := &clips[clip_id]
+        ch_cnt := source.channels
+        a := clip.sample_unchecked(at * ch_cnt + channel)
+        if rem == 0 { << f64(a) }
+        $next := at + 1
+        if next >= source.frames {
+            if looping { next = 0 } else { next = at }
+        }
+        b := clip.sample_unchecked(next * ch_cnt + channel)
+        << f64(a) + f64(b - a) * (f64(rem) / f64(rate))
+    }
+    a := source_sample_from(clips, streams, clip_id, at, channel) >>>
+    if rem == 0 { << f64(a) }
     $next := at + 1
     if next >= source.frames {
         if looping { next = 0 } else { next = at }
     }
-    a := source_sample_from(clips, streams, clip_id, at, channel) >>>
     b := source_sample_from(clips, streams, clip_id, next, channel) >>>
-    << f64(a) + f64(b - a) * weight
+    << f64(a) + f64(b - a) * (f64(rem) / f64(rate))
 }
 fn mix_voice_into_from(
     clips &[]pcm.Clip,
@@ -495,48 +508,234 @@ fn mix_voice_into_from(
     if !voice.looping && !source.streaming && itd_abs > 0 {
         drain_period = period + itd_abs * step
     }
+
+    if !source.streaming {
+        clip_idx := voice.clip
+        clip := &clips[clip_idx]
+        ch_cnt := source.channels
+        src_frames := source.frames
+        if src_frames < 1 || clip.sample_count() < src_frames * ch_cnt || ch_cnt < 1 || ch_cnt > 2 {
+            >> errors.new("nexus audio: sample index outside clip")
+        }
+        looping := voice.looping
+        fade_total := voice.fade_total
+        lpf_alpha_l := voice.lpf_alpha_l
+        lpf_alpha_r := voice.lpf_alpha_r
+        itd := voice.itd_frames
+        inv_rate := 1.0 / f64(rate)
+
+        sp_settled := (!primed || (cur_sp_l == target_sp_l && cur_sp_r == target_sp_r &&
+            cur_al_l == lpf_alpha_l && cur_al_r == lpf_alpha_r)) &&
+            (target_sp_l == 0.0 || math.abs(target_sp_l) >= 1e-18) &&
+            (target_sp_r == 0.0 || math.abs(target_sp_r) >= 1e-18)
+        if step == rate && (phase % rate) == 0 && itd == 0 && fade_total == 0 &&
+            lpf_alpha_l >= 0.999999 && lpf_alpha_r >= 0.999999 && sp_settled {
+            primed = true
+            cur_sp_l = target_sp_l
+            cur_sp_r = target_sp_r
+            cur_al_l = lpf_alpha_l
+            cur_al_r = lpf_alpha_r
+            gain := bus_gain * (f64(voice.gain) / 1000.0)
+            gain_l := gain * pan_l * cur_sp_l
+            gain_r := gain * pan_r * cur_sp_r
+            $at := phase / rate
+            $last_l := lpf_l
+            $last_r := lpf_r
+            $has_sample := false
+            if ch_cnt == 1 {
+                for frame in 0:frames {
+                    if at >= src_frames {
+                        if looping {
+                            at = at % src_frames
+                        } else {
+                            active = false
+                            <-
+                        }
+                    }
+                    s := f64(clip.sample_unchecked(at))
+                    left[frame] = left[frame] + s * gain_l
+                    right[frame] = right[frame] + s * gain_r
+                    last_l = s
+                    last_r = s
+                    has_sample = true
+                    at += 1
+                }
+            } else {
+                for frame in 0:frames {
+                    if at >= src_frames {
+                        if looping {
+                            at = at % src_frames
+                        } else {
+                            active = false
+                            <-
+                        }
+                    }
+                    base := at * 2
+                    sl := f64(clip.sample_unchecked(base))
+                    sr := f64(clip.sample_unchecked(base + 1))
+                    left[frame] = left[frame] + sl * gain_l
+                    right[frame] = right[frame] + sr * gain_r
+                    last_l = sl
+                    last_r = sr
+                    has_sample = true
+                    at += 1
+                }
+            }
+            if has_sample {
+                lpf_l = flush_voice_denormal(last_l)
+                lpf_r = flush_voice_denormal(last_r)
+            }
+            phase = at * rate
+            if looping {
+                phase = wrap_phase(phase, period)
+            } else if phase >= drain_period {
+                active = false
+            }
+            << VoiceRenderOutcome{
+                phase: phase,
+                active: active,
+                fade_position: fade_position,
+                lpf_l: lpf_l,
+                lpf_r: lpf_r,
+                cur_spatial_l: cur_sp_l,
+                cur_spatial_r: cur_sp_r,
+                cur_alpha_l: cur_al_l,
+                cur_alpha_r: cur_al_r,
+                spatial_primed: primed,
+                underrun: underrun
+            }
+        }
+
+        for frame in 0:frames {
+            if phase >= drain_period {
+                if looping {
+                    phase = wrap_phase(phase, period)
+                } else {
+                    active = false
+                    <-
+                }
+            }
+            if looping && phase >= period {
+                phase = wrap_phase(phase, period)
+            }
+            at := phase / rate
+            $l := 0.0
+            $r := 0.0
+            if phase < period {
+                rem := phase % rate
+                if rem == 0 {
+                    if ch_cnt == 1 {
+                        l = f64(clip.sample_unchecked(at))
+                        r = l
+                    } else {
+                        base := at * 2
+                        l = f64(clip.sample_unchecked(base))
+                        r = f64(clip.sample_unchecked(base + 1))
+                    }
+                } else {
+                    weight := f64(rem) * inv_rate
+                    $next := at + 1
+                    if next >= src_frames {
+                        if looping { next = 0 } else { next = at }
+                    }
+                    if ch_cnt == 1 {
+                        a := clip.sample_unchecked(at)
+                        b := clip.sample_unchecked(next)
+                        l = f64(a) + f64(b - a) * weight
+                        r = l
+                    } else {
+                        ba := at * 2
+                        bn := next * 2
+                        a := clip.sample_unchecked(ba)
+                        b := clip.sample_unchecked(bn)
+                        l = f64(a) + f64(b - a) * weight
+                        c := clip.sample_unchecked(ba + 1)
+                        d := clip.sample_unchecked(bn + 1)
+                        r = f64(c) + f64(d - c) * weight
+                    }
+                }
+            }
+            if itd > 0 {
+                l = sample_clip_at_phase_from(clips, streams, &source, voice.clip, phase - itd * step, looping, rate, 0) >>>
+            } else if itd < 0 {
+                $ch_r := 0
+                if ch_cnt == 2 { ch_r = 1 }
+                r = sample_clip_at_phase_from(clips, streams, &source, voice.clip, phase - (-itd) * step, looping, rate, ch_r) >>>
+            }
+            if !primed {
+                cur_sp_l = target_sp_l
+                cur_sp_r = target_sp_r
+                cur_al_l = lpf_alpha_l
+                cur_al_r = lpf_alpha_r
+                primed = true
+            } else {
+                cur_sp_l = flush_voice_denormal(cur_sp_l + (target_sp_l - cur_sp_l) * smooth_c)
+                cur_sp_r = flush_voice_denormal(cur_sp_r + (target_sp_r - cur_sp_r) * smooth_c)
+                cur_al_l = cur_al_l + (lpf_alpha_l - cur_al_l) * smooth_c
+                cur_al_r = cur_al_r + (lpf_alpha_r - cur_al_r) * smooth_c
+            }
+            if cur_al_l < 0.999999 {
+                lpf_l = flush_voice_denormal(lpf_l + cur_al_l * (l - lpf_l))
+                l = lpf_l
+            } else {
+                lpf_l = flush_voice_denormal(l)
+            }
+            if cur_al_r < 0.999999 {
+                lpf_r = flush_voice_denormal(lpf_r + cur_al_r * (r - lpf_r))
+                r = lpf_r
+            } else {
+                lpf_r = flush_voice_denormal(r)
+            }
+            if !voice.fade_hold && fade_position < fade_total { fade_position = fade_position + 1 }
+            gain := bus_gain * (gain_at(voice, fade_position) / 1000.0)
+            left[frame] = left[frame] + l * gain * pan_l * cur_sp_l
+            right[frame] = right[frame] + r * gain * pan_r * cur_sp_r
+            phase = phase + step
+            if voice.fade_stop && fade_total > 0 && fade_position >= fade_total {
+                active = false
+                <-
+            }
+        }
+        if looping { phase = wrap_phase(phase, period)
+        } else if phase >= drain_period { active = false }
+        << VoiceRenderOutcome{
+            phase: phase,
+            active: active,
+            fade_position: fade_position,
+            lpf_l: lpf_l,
+            lpf_r: lpf_r,
+            cur_spatial_l: cur_sp_l,
+            cur_spatial_r: cur_sp_r,
+            cur_alpha_l: cur_al_l,
+            cur_alpha_r: cur_al_r,
+            spatial_primed: primed,
+            underrun: underrun
+        }
+    }
+
     for frame in 0:frames {
-        if !source.streaming && phase >= drain_period {
-            if voice.looping { phase = wrap_phase(phase, period)
-            } else { active = false
-                <- }
-        }
-        if voice.looping && !source.streaming && phase >= period {
-            phase = wrap_phase(phase, period)
-        }
         at := phase / rate
-        if source.streaming && at >= source.frames {
+        if at >= source.frames {
             if source.eof { active = false } else { underrun = true }
             <-
         }
-        $l := 0.0
-        $r := 0.0
-        if source.streaming || phase < period {
-            weight := f64(phase % rate) / f64(rate)
-            $next := at + 1
-            if next >= source.frames {
-                if source.streaming && !source.eof && weight > 0.0 {
-                    underrun = true
-                    <-
-                }
-                if !source.streaming && voice.looping { next = 0 } else { next = at }
+        weight := f64(phase % rate) / f64(rate)
+        $next := at + 1
+        if next >= source.frames {
+            if !source.eof && weight > 0.0 {
+                underrun = true
+                <-
             }
-            a := source_sample_from(clips, streams, voice.clip, at, 0) >>>
-            b := source_sample_from(clips, streams, voice.clip, next, 0) >>>
-            l = f64(a) + f64(b - a) * weight
-            r = l
-            if source.channels == 2 {
-                c := source_sample_from(clips, streams, voice.clip, at, 1) >>>
-                d := source_sample_from(clips, streams, voice.clip, next, 1) >>>
-                r = f64(c) + f64(d - c) * weight
-            }
+            next = at
         }
-        if voice.itd_frames > 0 && !source.streaming {
-            l = sample_clip_at_phase_from(clips, streams, &source, voice.clip, phase - voice.itd_frames * step, voice.looping, rate, 0) >>>
-        } else if voice.itd_frames < 0 && !source.streaming {
-            $ch_r := 0
-            if source.channels == 2 { ch_r = 1 }
-            r = sample_clip_at_phase_from(clips, streams, &source, voice.clip, phase - (-voice.itd_frames) * step, voice.looping, rate, ch_r) >>>
+        a := source_sample_from(clips, streams, voice.clip, at, 0) >>>
+        b := source_sample_from(clips, streams, voice.clip, next, 0) >>>
+        $l := f64(a) + f64(b - a) * weight
+        $r := l
+        if source.channels == 2 {
+            c := source_sample_from(clips, streams, voice.clip, at, 1) >>>
+            d := source_sample_from(clips, streams, voice.clip, next, 1) >>>
+            r = f64(c) + f64(d - c) * weight
         }
         if !primed {
             cur_sp_l = target_sp_l
@@ -572,8 +771,7 @@ fn mix_voice_into_from(
             <-
         }
     }
-    if !source.streaming && voice.looping { phase = wrap_phase(phase, period)
-    } else if source.eof && phase >= drain_period { active = false }
+    if source.eof && phase >= drain_period { active = false }
     << VoiceRenderOutcome{
         phase: phase,
         active: active,
@@ -635,6 +833,7 @@ pub fn (mixer &Mixer) prepare(frames int) MixBlock {
     $sp_primed := []bool{}
     $underruns := 0
     $samples := []int{}
+    samples.reserve(frames * 2)
     $dsp_next := []BusDsp{}
 
     if !dsp_mode {
@@ -847,6 +1046,7 @@ pub fn (mixer $&Mixer) render(frames int) []int {
     ensure_scratch_buses($&mixer.scratch_l, $&mixer.scratch_r, needed_buses, frames)
 
     $samples := []int{}
+    samples.reserve(frames * 2)
     $outcomes := []VoiceRenderOutcome{}
     $ran_voice := []bool{}
     for i in 0:mixer.voices.len {
