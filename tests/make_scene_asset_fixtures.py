@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build/scene-asset-fixtures'
 out.mkdir(parents=True, exist_ok=True)
 (out/'deeper').mkdir(exist_ok=True)
-(out/'deeper/keep.xuscene').write_text('keep old')
+(out/'deeper/keep.xuscene').write_text('keep old', encoding="utf-8", newline="\n")
 uid = '11001100110011001100110011001100'
 uid2 = '22002200220022002200220022002200'
 I = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]
@@ -22,7 +22,7 @@ def node(parent, name, kind='Node3D', pos=(0,0,0)):
 def reference(path, data, identity=uid):
     return dict(uid=identity, type='glb_model', path=path, sha256=hashlib.sha256(data).hexdigest())
 def scene(nodes, refs, surfaces): return dict(format='xu.scene', version=1, nodes=nodes, resources=refs, surfaces=surfaces,audio_buses=[],audio_emitters=[],scripts=[],script_connections=[],lights=[])
-def write(name, data): (out / name).write_text(json.dumps(data, ensure_ascii=False, separators=(',',':'))+'\n')
+def write(name, data): (out / name).write_text(json.dumps(data, ensure_ascii=False, separators=(',',':'))+'\n', encoding="utf-8", newline="\n")
 base_bytes = (root / 'build/glb-material-fixtures/base.glb').read_bytes()
 (out / 'base.glb').write_bytes(base_bytes)
 base = scene([node(-1,'World'),node(0,'Panel')], [reference('base.glb', base_bytes)], [dict(node=1,resource=uid,primitive=0)])
@@ -113,7 +113,7 @@ original_scene=scene(nodes,[reference('panels.glb',original)],[dict(node=i+1,res
 raw=json.dumps(original_scene,ensure_ascii=False,indent=2)+'\n'
 path=source_assets/'world.xuscene'
 if path.exists():assert path.read_text()==raw
-else:path.write_text(raw)
+else:path.write_text(raw, encoding="utf-8", newline="\n")
 # A fresh-process save/load sample keeps scene and resources in the same folder.
 demo=root/'build/scene-assets';demo.mkdir(exist_ok=True)
 shutil.copyfile(source_assets/'panels.glb',demo/'panels.glb');shutil.copyfile(path,demo/'world.xuscene')
@@ -160,5 +160,5 @@ for name, profile in [
     name = 'lod-reject-' + name + '.xuscene'
     write(name, invalid)
     rejects.append(name)
-(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
+(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
 print(f'Scene resource fixtures: {len(rejects)} strict rejects; original 10-node/8-surface pinned PBR gallery')

@@ -20,7 +20,7 @@ base['nodes'][3]['transform'] = [-2, .25, .5, 3, 12.75, -20.5]
 base['nodes'][3]['visible'] = False
 base['nodes'][3]['process'] = 'always'
 def write(name, value):
-    (out / name).write_text(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n')
+    (out / name).write_text(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n', encoding="utf-8", newline="\n")
 write('valid.xuscene', base)
 for kind in ['Node', 'Node2D', 'Node3D']:
     write(kind + '.xuscene', dict(format='xu.scene', version=1, nodes=[node(-1, kind, kind)], resources=[],surfaces=[],audio_buses=[],audio_emitters=[],scripts=[],script_connections=[],lights=[]))
@@ -140,6 +140,6 @@ for name, value in {
     'json-budget': b'{"format":"xu.scene","version":1,"nodes":[],"unsupported":[' + b'0,'*131072 + b'0]}'
 }.items():
     (out / (name + '.xuscene')).write_bytes(value); rejects.append(name + '.xuscene')
-(out / 'reject-list.txt').write_text('\n'.join(rejects) + '\n')
+(out / 'reject-list.txt').write_text('\n'.join(rejects) + '\n', encoding="utf-8", newline="\n")
 (out / 'destination-dir').mkdir(exist_ok=True)
 print(f'Scene fixtures: {len(rejects)} malformed/version/topology/transform/budget rejects; mixed 2D/3D and all root kinds')

@@ -15,7 +15,7 @@ for r in world['resources']:
  if r['type']=='xu_bytecode':shutil.copyfile(root/'build/scene-scripts'/r['path'],out/('mover.xubc' if r['uid']==u1 else 'indicator.xubc'))
 source=(project/'mover.xus').read_text();schema=json.loads((project/'mover.schema.json').read_text())
 def compile(name,text,metadata):
- src=out/(name+'.xus');meta=out/(name+'.schema.json');src.write_text(text);meta.write_text(json.dumps(metadata))
+ src=out/(name+'.xus');meta=out/(name+'.schema.json');src.write_text(text, encoding="utf-8", newline="\n");meta.write_text(json.dumps(metadata), encoding="utf-8", newline="\n")
  subprocess.run([str(tool),'build',str(src),str(meta),str(out/(name+'.xubc'))],check=True,stdout=subprocess.DEVNULL)
 next_source=source.replace('axis * self.speed * delta','axis * self.speed * delta * 2.0').replace('ticks','steps').replace('"moved"','"advanced"')
 next_schema=copy.deepcopy(schema);next_schema['fields'][0]['name']='steps';next_schema['signals'][0]['name']='advanced'
@@ -26,13 +26,13 @@ drop_signal=copy.deepcopy(schema);drop_signal['signals']=[];compile('drop-signal
 wrong_class=copy.deepcopy(schema);wrong_class['class']='Other';compile('wrong-class',source.replace('Mover','Other'),wrong_class)
 compile('runtime-fail',source.replace('<< movement','<< 1.0 / delta'),schema)
 indicator=(project/'indicator.xus').read_text();indicator_schema=json.loads((project/'indicator.schema.json').read_text());indicator_schema['handlers'][0]['name']='on_advanced';compile('indicator-next',indicator.replace('on_moved','on_advanced'),indicator_schema)
-raw=(out/'mover.xubc').read_bytes();(out/'alias.xubc').write_bytes(raw);(out/'broken.xubc').write_text('broken');(out/'oversized.xubc').write_bytes(b'x'*131073)
+raw=(out/'mover.xubc').read_bytes();(out/'alias.xubc').write_bytes(raw);(out/'broken.xubc').write_text('broken', encoding="utf-8", newline="\n");(out/'oversized.xubc').write_bytes(b'x'*131073)
 def node(parent,name,kind='Node'):return dict(parent=parent,name=name,type=kind,visible=True,process='inherit')
 def ref(name,key):return dict(uid=key,type='xu_bytecode',path=name,sha256=hashlib.sha256((out/name).read_bytes()).hexdigest())
 def attachment(index,key,value):return dict(node=index,resource=key,initial=[dict(id=3,value=value)])
 base=dict(format='xu.scene',version=1,nodes=[node(-1,'World'),node(0,'Mover'),node(0,'Receiver')],resources=[ref('mover.xubc',u1),ref('indicator.xubc',u2)],surfaces=[],audio_buses=[],audio_emitters=[],scripts=[attachment(1,u1,.9),attachment(2,u2,5)],script_connections=[dict(source=1,signal=1,target=2,handler=1)])
 base['lights']=[]
-def write(name,value):(out/(name+'.xuscene')).write_text(json.dumps(value,separators=(',',':'))+'\n')
+def write(name,value):(out/(name+'.xuscene')).write_text(json.dumps(value,separators=(',',':'))+'\n', encoding="utf-8", newline="\n")
 write('base',base)
 for name,mutate in [('bad-field',lambda d:d['scripts'][0]['initial'][0].update(id=99)),('bad-signal',lambda d:d['script_connections'][0].update(signal=99)),('bad-handler',lambda d:d['script_connections'][0].update(handler=99)),('hash',lambda d:d['resources'][0].update(sha256='0'*64)),('missing',lambda d:d['resources'][0].update(path='absent.xubc')),('broken',lambda d:d['resources'].__setitem__(0,ref('broken.xubc',u1))),('oversized',lambda d:d['resources'].__setitem__(0,ref('oversized.xubc',u1)))]:
  d=copy.deepcopy(base);mutate(d);write(name,d)
@@ -61,7 +61,7 @@ for key in ['source','target','signal','handler']:
  bad('route-missing-'+key,lambda d,k=key:d['script_connections'][0].pop(k))
  for label,value in [('negative',-1),('high',2147483648),('null',None),('float',.5)]:bad('route-'+key+'-'+label,lambda d,k=key,v=value:d['script_connections'][0].__setitem__(k,v))
 bad('route-nonscript',lambda d:d['script_connections'][0].update(source=0));bad('route-duplicate',lambda d:d['script_connections'].append(copy.deepcopy(d['script_connections'][0])));bad('route-extra',lambda d:d['script_connections'][0].update(deferred=True));bad('version-7-missing-arrays',lambda d:d.update(version=7));bad('unsupported-version',lambda d:d.update(version=10))
-(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
+(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
 # Keep a standalone copy for the GPU runner's deterministic mid-frame switch.
 shutil.copyfile(out/'next.xubc',root/'build/scene-scripts/next.xubc')
 print(f'Scene script fixtures: {len(rejects)} strict rejects; compiled stable-ID rename/removal/identity/failure candidates')

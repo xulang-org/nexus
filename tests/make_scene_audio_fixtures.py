@@ -24,7 +24,7 @@ def ref(path,data,key=uid):return dict(uid=key,type='wav_clip',path=path,sha256=
 def bus(parent,name,volume=1,muted=False,paused=False):return dict(parent=parent,name=name,volume=volume,muted=muted,paused=paused)
 def emitter(index=1,key=uid,route=0,**kwargs):
  d=dict(node=index,resource=key,bus=route,volume=1,pan=0,looping=True,autoplay=True,spatial='none',listener=-1,max_distance=0);d.update(kwargs);return d
-def write(name,data): (out/(name+'.xuscene')).write_text(json.dumps(data,ensure_ascii=False,separators=(',',':'))+'\n')
+def write(name,data): (out/(name+'.xuscene')).write_text(json.dumps(data,ensure_ascii=False,separators=(',',':'))+'\n', encoding="utf-8", newline="\n")
 raw=wave();(out/'tone.wav').write_bytes(raw);(out/'alias.wav').write_bytes(raw)
 base=dict(format='xu.scene',version=1,nodes=[node(-1,'World','Node3D'),node(0,'Sound')],resources=[ref('tone.wav',raw)],surfaces=[],audio_buses=[bus(-1,'Master',.5),bus(0,'Effects',.5)],audio_emitters=[emitter(route=1)])
 base['scripts']=[];base['script_connections']=[];base['lights']=[]
@@ -69,7 +69,7 @@ for label,changes in [('listener-high',dict(listener=2)),('listener-negative',di
  def mutation(d,c=changes):
   d['nodes'][1]=node(0,'Sound','Node3D');d['audio_emitters'][0].update(spatial='3d',listener=0,max_distance=10);d['audio_emitters'][0].update(c)
  bad('spatial-'+label,mutation)
-(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n')
+(out/'reject-list.txt').write_text('\n'.join(rejects)+'\n', encoding="utf-8", newline="\n")
 # Standalone authored scene and combined scene reuse the project's original chime.
 assets=root/'examples/scene_audio/assets';assets.mkdir(parents=True,exist_ok=True)
 chime=(root/'examples/audio/assets/chime.wav').read_bytes()
@@ -79,7 +79,7 @@ for path,data in [(assets/'chime.wav',chime)]:
 original=copy.deepcopy(base);original['nodes'][0]['name']='AudioRoom';original['resources']=[ref('chime.wav',chime)];original['audio_emitters'][0]['volume']=.4
 path=assets/'world.xuscene';text=json.dumps(original,ensure_ascii=False,indent=2)+'\n'
 if path.exists():assert path.read_text()==text
-else:path.write_text(text)
+else:path.write_text(text, encoding="utf-8", newline="\n")
 av=root/'examples/scene_av/assets';av.mkdir(parents=True,exist_ok=True)
 combined=json.loads((root/'examples/scene_assets/assets/world.xuscene').read_text());combined['lights']=[dict(node=0,type='directional',direction=[.4,.7,1],radiance=[2.5,2.5,2.5])];combined.update(version=1);combined['nodes'].append(node(0,'Music'));combined['resources'].append(ref('chime.wav',chime));combined['audio_buses']=[bus(-1,'Master',.5)];combined['audio_emitters']=[emitter(10,volume=.3)]
 for name,data in [('panels.glb',(root/'examples/scene_assets/assets/panels.glb').read_bytes()),('chime.wav',chime)]:
@@ -88,7 +88,7 @@ for name,data in [('panels.glb',(root/'examples/scene_assets/assets/panels.glb')
  else:path.write_bytes(data)
 path=av/'world.xuscene';text=json.dumps(combined,ensure_ascii=False,indent=2)+'\n'
 if path.exists():assert path.read_text()==text
-else:path.write_text(text)
+else:path.write_text(text, encoding="utf-8", newline="\n")
 for source,name in [(assets,'scene-audio'),(av,'scene-av')]:
  target=root/'build'/name;target.mkdir(exist_ok=True)
  for path in source.iterdir():

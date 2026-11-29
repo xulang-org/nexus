@@ -13,7 +13,7 @@ def source(body,fields=('ticks','distance'),module='scripts/player',class_name='
 
 def compile_case(name,text,schema=SCHEMA,expected=None):
     s=OUT/(name+'.xus');m=OUT/(name+'.json');o=OUT/(name+'.xubc')
-    s.write_text(text);m.write_text(json.dumps(schema))
+    s.write_text(text, encoding="utf-8", newline="\n");m.write_text(json.dumps(schema), encoding="utf-8", newline="\n")
     if expected is not None:o.write_bytes((OUT/'v1.xubc').read_bytes())
     before=o.read_bytes() if o.exists() else None
     result=subprocess.run([str(TOOL),'build',str(s),str(m),str(o)],capture_output=True,text=True,timeout=5)
@@ -74,7 +74,7 @@ for name,text,schema,expected in bad:compile_case('bad-'+name,text,schema,expect
 magic='XUNEXUS-SCRIPT-1\n'
 base=json.loads((OUT/'v1.xubc').read_text().split('\n',1)[1]);rejected=[]
 def invalid(name,change,needle,reference=None):
-    d=copy.deepcopy(base if reference is None else reference);change(d);p=OUT/('invalid-'+name+'.xubc');p.write_text(magic+json.dumps(d));rejected.append((p.name,needle))
+    d=copy.deepcopy(base if reference is None else reference);change(d);p=OUT/('invalid-'+name+'.xubc');p.write_text(magic+json.dumps(d), encoding="utf-8", newline="\n");rejected.append((p.name,needle))
 invalid('opcode',lambda d:d['code'][0].__setitem__(0,999),'unknown opcode')
 invalid('jump',lambda d:d['code'][0].__setitem__(slice(None),[18,9999,0,0,1,1]),'jump target')
 invalid('register',lambda d:d['code'][0].__setitem__(1,9999),'register operand')
@@ -95,7 +95,7 @@ invalid('extra',lambda d:d.__setitem__('native',True),'object shape')
 invalid('no-return',lambda d:d['code'].__setitem__(-1,[18,0,0,0,1,1]),'end with return')
 invalid('boolean',lambda d:(d['registers'].append(2),d['code'].__setitem__(0,[2,len(d['registers'])-1,2,0,1,1])),'boolean literal')
 # Structurally valid bytecode reading a not-yet-initialized register is a VM error.
-uninit=copy.deepcopy(base);uninit['registers'].append(1);uninit['code'].insert(0,[20,0,len(uninit['registers'])-1,0,1,1]);uninit['functions'][0]['end']+=1;(OUT/'uninitialized.xubc').write_text(magic+json.dumps(uninit))
+uninit=copy.deepcopy(base);uninit['registers'].append(1);uninit['code'].insert(0,[20,0,len(uninit['registers'])-1,0,1,1]);uninit['functions'][0]['end']+=1;(OUT/'uninitialized.xubc').write_text(magic+json.dumps(uninit), encoding="utf-8", newline="\n")
 # Additional valid and rejected profiles below are included in the final summary.
 reordered=copy.deepcopy(SCHEMA);reordered['fields'].reverse()
 compile_case('reorder',source('    self.ticks += 1.0\n    movement := axis * 180.0 * delta\n    self.distance += movement\n    << movement'),reordered)
@@ -119,7 +119,7 @@ uninit_signal=copy.deepcopy(base);uninit_signal['signals']=[{'id':11,'name':'mov
 uninit_signal['registers'].append(1)
 uninit_signal['code'].insert(0,[21,0,len(uninit_signal['registers'])-1,0,1,1])
 uninit_signal['functions'][0]['end']+=1
-(OUT/'signal-uninitialized.xubc').write_text(magic+json.dumps(uninit_signal))
+(OUT/'signal-uninitialized.xubc').write_text(magic+json.dumps(uninit_signal), encoding="utf-8", newline="\n")
 for name,body,needle in [
     ('unknown','    emit_signal("missing", 1.0)\n    << delta','not declared'),
     ('missing','    emit_signal("moved")\n    << delta','literal signal name'),
@@ -152,12 +152,12 @@ invalid('signal-duplicate',lambda d:d['signals'].extend([{'id':11,'name':'a'},{'
 invalid('signal-duplicate-name',lambda d:d['signals'].extend([{'id':11,'name':'a'},{'id':12,'name':'a'}]),'duplicate signal ID/name')
 invalid('signal-limit',lambda d:d['signals'].extend([{'id':i+1,'name':'s'+str(i)} for i in range(33)]),'array limit')
 old=copy.deepcopy(base);old['format']=1;old.pop('signals');old.pop('functions')
-(OUT/'invalid-old-format.xubc').write_text('XUGAME-SCALAR-1\n'+json.dumps(old))
+(OUT/'invalid-old-format.xubc').write_text('XUGAME-SCALAR-1\n'+json.dumps(old), encoding="utf-8", newline="\n")
 old2=copy.deepcopy(base);old2['format']=2;old2.pop('functions')
-(OUT/'invalid-format-two.xubc').write_text('XUGAME-SCALAR-2\n'+json.dumps(old2))
+(OUT/'invalid-format-two.xubc').write_text('XUGAME-SCALAR-2\n'+json.dumps(old2), encoding="utf-8", newline="\n")
 
 retired=copy.deepcopy(base);retired['format']=3
-(OUT/'invalid-format-three.xubc').write_text('XUGAME-SCALAR-3\n'+json.dumps(retired))
+(OUT/'invalid-format-three.xubc').write_text('XUGAME-SCALAR-3\n'+json.dumps(retired), encoding="utf-8", newline="\n")
 invalid('retired-format-number',lambda d:d.__setitem__('format',3),'incompatible format')
 
 receiver={'profile':'xu-scalar-v1','module':'scripts/receiver','class':'Receiver',
@@ -211,7 +211,7 @@ for name,entries,needle in [
 receiver_ir=json.loads((OUT/'receiver.xubc').read_text().split('\n',1)[1])
 leak=copy.deepcopy(receiver_ir)
 leak['code'][leak['functions'][1]['entry']]=[20,0,2,0,1,1]
-(OUT/'receiver-register-leak.xubc').write_text(magic+json.dumps(leak))
+(OUT/'receiver-register-leak.xubc').write_text(magic+json.dumps(leak), encoding="utf-8", newline="\n")
 invalid('function-start',lambda d:d['functions'][0].__setitem__('entry',1),'function name/code range')
 invalid('function-end',lambda d:d['functions'][0].__setitem__('end',len(d['code'])+1),'function name/code range')
 invalid('function-gap',lambda d:d['functions'][1].__setitem__('entry',d['functions'][1]['entry']+1),'function name/code range',receiver_ir)
@@ -223,5 +223,5 @@ invalid('handler-id',lambda d:d['functions'][0].__setitem__('id',0),'handler ide
 invalid('handler-duplicate',lambda d:d['functions'][1].__setitem__('id',41),'duplicate function',receiver_ir)
 invalid('handler-argument',lambda d:d['code'].__setitem__(0,[3,2,1,0,1,1]),'register operand/type',receiver_ir)
 invalid('cross-function-jump',lambda d:d['code'].__setitem__(0,[18,d['functions'][1]['entry'],0,0,1,1]),'jump target',receiver_ir)
-(OUT/'reject-list.txt').write_text(''.join(p+'|'+needle+'\n' for p,needle in rejected))
+(OUT/'reject-list.txt').write_text(''.join(p+'|'+needle+'\n' for p,needle in rejected), encoding="utf-8", newline="\n")
 print(f"Script fixtures: {counts['valid']} valid programs, {counts['rejected']} source/schema rejections preserving last artifact, {len(rejected)} invalid bytecode cases")

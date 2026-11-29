@@ -232,7 +232,7 @@ def build_hd2d_scene() -> None:
         ],
         "tilemaps_2d": [],
     }
-    (assets / "world.xuscene").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    (assets / "world.xuscene").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def build_isometric_2d_scene() -> None:
@@ -328,7 +328,7 @@ def build_isometric_2d_scene() -> None:
             },
         ],
     }
-    (assets / "world.xuscene").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    (assets / "world.xuscene").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
