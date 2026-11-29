@@ -41,6 +41,38 @@ float3 ycocg_to_rgb(float3 ycc) {
     );
 }
 
+float3 sample_history_catmull_rom(float2 uv, float2 tex_size, float2 inv_res) {
+    float2 sample_pos = uv * tex_size;
+    float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tex_pos1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+    float2 uv_min = 0.5 * inv_res;
+    float2 uv_max = 1.0 - 0.5 * inv_res;
+    float2 tc0 = clamp((tex_pos1 - 1.0) * inv_res, uv_min, uv_max);
+    float2 tc3 = clamp((tex_pos1 + 2.0) * inv_res, uv_min, uv_max);
+    float2 tc12 = clamp((tex_pos1 + offset12) * inv_res, uv_min, uv_max);
+
+    float wt = w12.x * w0.y;
+    float wl = w0.x * w12.y;
+    float wc = w12.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wb = w12.x * w3.y;
+    float wsum = wt + wl + wc + wr + wb;
+
+    float3 result =
+        prev_history.SampleLevel(prev_sampler, float2(tc12.x, tc0.y), 0.0).rgb * wt +
+        prev_history.SampleLevel(prev_sampler, float2(tc0.x, tc12.y), 0.0).rgb * wl +
+        prev_history.SampleLevel(prev_sampler, float2(tc12.x, tc12.y), 0.0).rgb * wc +
+        prev_history.SampleLevel(prev_sampler, float2(tc3.x, tc12.y), 0.0).rgb * wr +
+        prev_history.SampleLevel(prev_sampler, float2(tc12.x, tc3.y), 0.0).rgb * wb;
+    return max(result / max(wsum, 1e-5), float3(0.0, 0.0, 0.0));
+}
+
 float3 ray_clip_aabb(float3 hist, float3 mean, float3 aabb_min, float3 aabb_max) {
     float3 dir = hist - mean;
     float t = 1.0;
@@ -107,7 +139,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 
     float3 curr_ycc = rgb_to_ycocg(karis_tone(curr));
     float2 sample_prev_uv = clamp(prev_uv, float2(0.0001, 0.0001), float2(0.9999, 0.9999));
-    float3 hist_raw_ycc = rgb_to_ycocg(karis_tone(prev_history.SampleLevel(prev_sampler, sample_prev_uv, 0.0).rgb));
+    float3 hist_rgb = sample_history_catmull_rom(sample_prev_uv, info.xy, inv_res);
+    float3 hist_raw_ycc = rgb_to_ycocg(karis_tone(hist_rgb));
     float3 hist_ycc = ray_clip_aabb(hist_raw_ycc, mean, aabb_min, aabb_max);
 
     float luma_diff = max(0.0, abs(hist_raw_ycc.x - mean.x) - sigma.x) / max(max(hist_raw_ycc.x, mean.x), 0.1);

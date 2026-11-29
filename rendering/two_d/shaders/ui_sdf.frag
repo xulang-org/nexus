@@ -9,7 +9,7 @@ void main() {
     float r = clamp(params.z, 0.0, min(half_size.x, half_size.y));
     vec2 q = abs(local_pos) - half_size + vec2(r);
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    float aa = max(fwidth(d), 0.75);
+    float aa = max(length(vec2(dFdx(d), dFdy(d))), 1.0);
     float outer_cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
     float border_w = max(params.w, 0.0);
     vec4 fill_p = vec4(fill_color.rgb * fill_color.a, fill_color.a);

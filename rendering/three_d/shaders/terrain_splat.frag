@@ -116,10 +116,14 @@ vec3 light_contrib(vec3 base, float metallic, float roughness, vec3 normal, vec3
     return pbr_direct(base, metallic, roughness, normal, position, eye, light, src.radiance_inner.xyz * atten);
 }
 
+float srgb_channel(float value) {
+    return value <= 0.0031308 ? 12.92 * value : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
+
 vec3 aces_srgb(vec3 hdr_rgb, float exposure) {
     vec3 c = max(hdr_rgb * exposure, vec3(0.0));
     vec3 mapped = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
-    return pow(mapped, vec3(1.0 / 2.2));
+    return vec3(srgb_channel(mapped.x), srgb_channel(mapped.y), srgb_channel(mapped.z));
 }
 
 void main() {

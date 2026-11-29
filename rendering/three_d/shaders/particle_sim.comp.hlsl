@@ -68,7 +68,8 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
                 if (shape_kind == 1) {
                     float u = rand_next(rng) * 2.0 - 1.0, phi = rand_next(rng) * 6.283185307, rr = sqrt(max(0.0, 1.0 - u * u));
                     float3 radial = float3(rr * cos(phi), u, rr * sin(phi));
-                    float r_frac = lerp(clamp(sp1, 0.0, 1.0), 1.0, pow(rand_next(rng), 0.33333334));
+                    float r_min = clamp(sp1, 0.0, 1.0);
+                    float r_frac = pow(lerp(r_min * r_min * r_min, 1.0, rand_next(rng)), 1.0 / 3.0);
                     spawn_offset = radial * (sp0 * r_frac);
                     emit_dir = length(radial) > 1e-4 ? normalize(radial) : axis;
                 } else if (shape_kind == 2) {
