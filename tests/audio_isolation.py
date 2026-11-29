@@ -54,6 +54,6 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-audio-isolation-') as temporar
     for overrides in ({'SDL_AUDIO_DRIVER': 'xu_no_audio'}, {'XU_NEXUS_SDL_AUDIO_LIBRARY': '/nonexistent/audio-isolation'}):
         rejected = environment | overrides
         subprocess.run([str(binary), '--expect-failure'], cwd=target, env=rejected, check=True, timeout=20)
-    assert not (target / 'native/game_gpu.xulib').exists()
+    assert not (target / 'native/nexus_image.xulib').exists()
     assert not list(target.glob('*.xu')) and not (target / 'rendering').exists() and not (target / 'integration/audio').exists() and not (target / 'integration/rendering').exists()
     print('PASS: audio device output without GPU/scene/window/shader dependencies')
