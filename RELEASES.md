@@ -1,5 +1,17 @@
 # Nexus Engine Releases
 
+## v0.1.3
+
+Architecture modularization Phase 0–1, GPU 1080p–4K performance overhaul, major physics/rendering/AI algorithm upgrades, cross-subsystem CPU optimization & reliability waves, and WebGL host improvements, verified green across all 5 desktop CI platforms on **Xu SDK v0.14.4**.
+
+### Highlights
+
+- **Rendering & Shader Architecture (`Phase 1`, `PR #27`)**: Introduces `rendering/three_d/shaders_common` unifying shared WGSL/MSL/GLSL/HLSL include snippets (`pbr.inc`, `shadow.inc`, `clustered.inc`, `math.inc`), single-submit `FrameGraph3D`, cached `TextureSampling3D` GPU samplers, and deferred 2D canvas batching across sprites, primitives, and text.
+- **1080p–4K GPU Performance & WebGL Host (`Wave 3 Batch 9`, `PR #11`, `PR #23`)**: Enforces strict 256 MiB RT VRAM separation across 1080p–4K targets, half-resolution GTAO/SSR with separable bilateral blur, zero `fence.wait` GPU stalls, workgroup-parallel DDGI probe updates and VisBuffer culling, plus WebGL 3D camera orbit/filtering fixes and 2D VBO reuse.
+- **Algorithm & Paper Upgrades (`PR #13`, `PR #17`, `PR #18`)**: Adds QEM mesh LOD simplification with boundary/seam preservation, SAH BVH acceleration, watertight Woop ray-triangle intersection, multi-scatter GGX PBR energy compensation, Neo-Hookean softbodies, Dual Quaternion Skinning (`DQS`) blended with skeletal ragdolls, adaptive DDGI irradiance probes, shadowed volumetric fog, and reactive Behavior Trees.
+- **Engine Reliability & CPU Hotspot Optimizations (`Waves 1–3`, `PR #12`–`#15`, `#19`–`#25`)**: Resolves P0/P1 correctness issues and hot-path allocations across XPBD physics/joints/vehicle/2D platformers, 3D navigation (`SSFA`/`RVO2`/tiled portals), multiplayer networking (delta baselines, ack/expiry, AOI, prediction quantization), audio mixer/DSP/ADPCM, Archetype ECS, glTF/skeletal animation, native C bridges (`console`, `steam`, `taptap`), and unified toolbar dropdown styling (`PR #10`).
+- **Contract Gate & Multi-Platform CI Parity (`Phase 0`, `PR #16`, `PR #26`)**: Enforces repo-wide top-level `const` placement before declarations, adds the 20-script isolation dependency closure verifier (`tools/check_isolation_deps.py`), unifies build/check/headless test lists (`tools/manifest.py`), and validates 6 prebuilt tools across `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, and `windows-x64`.
+
 ## v0.1.2
 
 Unified Project Editor, real-time 3D effects pipeline, XACP automation, `>>>` error-handling syntax migration, and **Xu SDK v0.14.4** alignment.

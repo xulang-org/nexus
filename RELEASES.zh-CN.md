@@ -1,5 +1,17 @@
 # Nexus Engine 发布说明
 
+## v0.1.3
+
+架构重构阶段 0–1、1080p–4K GPU 性能重构、核心物理/渲染/AI 论文级算法升级、全子系统 P0/P1 修复与 CPU 热点优化，以及 WebGL 宿主增强版本，完整通过五大桌面平台 CI 实测并对齐 **Xu SDK v0.14.4**。
+
+### 核心亮点
+
+- **渲染与着色器架构重构（`Phase 1`, `PR #27`）**：新增 `rendering/three_d/shaders_common` 统一 3D 着色器公共片段（`pbr.inc`/`shadow.inc`/`clustered.inc`/`math.inc`）、单次提交 `FrameGraph3D`、GPU 采样器缓存复用与 2D `CanvasRenderer` 延迟合批提交。
+- **1080p–4K GPU 性能与 WebGL 宿主增强（`Wave 3 Batch 9`, `PR #11`, `PR #23`）**：落实 1080p–4K 256 MiB RT 显存预算隔离、半分辨率 GTAO/SSR 与可分离双边模糊、消除 `fence.wait` 管线停顿、Workgroup 并行 DDGI 探针更新与 VisBuffer 剔除，并修复 WebGL 3D 轨道相机/纹理过滤及复用 2D VBO。
+- **核心算法与论文级特性升级（`PR #13`, `PR #17`, `PR #18`）**：引入带边界与 UV 接缝保护的 QEM 网格 LOD 简化、SAH BVH 加速、水密射线-三角形求交、多次散射 GGX PBR 能量补偿、Neo-Hookean 弹性软体、DQS 双四元数蒙皮（接入骨骼布娃娃）、自适应 DDGI、带阴影体积雾与反应式行为树。
+- **全子系统可靠性与 CPU 热点优化（`Waves 1–3`, `PR #12`–`#15`, `#19`–`#25`）**：集中修复并优化 XPBD 物理/关节/载具/2D 平台、3D 导航（`SSFA`/`RVO2`/分块传送门）、多人联机同步（增量基线/Ack/过期/AOI/预测平滑）、音频混音/DSP/ADPCM、Archetype ECS、glTF 与骨骼动画、原生 C 桥接（`console`/`steam`/`taptap`）以及编辑器下拉样式统一（`PR #10`）。
+- **架构契约门禁与五平台 CI 对齐（`Phase 0`, `PR #16`, `PR #26`）**：建立全仓顶层 `const` 声明顺序门禁、20 项最小依赖隔离闭包校验（`tools/check_isolation_deps.py`）与统一 CI 清单（`tools/manifest.py`），五大桌面平台（`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）全量编译/测试与 6 个发行工具验证全部通过。
+
 ## v0.1.2
 
 统一三维项目编辑器、实时 3D 光影/大气/后处理特效管线、XACP 自动化控制与 `>>>` 错误处理语法迁移版本，完整对齐 **Xu SDK v0.14.4**。
