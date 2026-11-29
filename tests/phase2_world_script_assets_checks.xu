@@ -1,0 +1,463 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+ev #"github.com/xulang-org/nexus/foundation/events"
+nexus #"github.com/xulang-org/nexus/scene"
+phys #"github.com/xulang-org/nexus/physics3d"
+rw #"github.com/xulang-org/nexus/integration/world"
+sa #"github.com/xulang-org/nexus/integration/scene_audio"
+inp #"github.com/xulang-org/nexus/input"
+mixer #"github.com/xulang-org/nexus/audio/mixer"
+nav #"github.com/xulang-org/nexus/navigation"
+vfx #"github.com/xulang-org/nexus/vfx"
+bc #"github.com/xulang-org/nexus/script/bytecode"
+sc #"github.com/xulang-org/nexus/script/compiler"
+vm #"github.com/xulang-org/nexus/script/vm"
+host #"github.com/xulang-org/nexus/script/host"
+rt #"github.com/xulang-org/nexus/integration/script_runtime"
+ss #"github.com/xulang-org/nexus/integration/scene_script"
+node_files #"github.com/xulang-org/nexus/integration/scene"
+resource #"github.com/xulang-org/nexus/resources/scene"
+proj_man #"github.com/xulang-org/nexus/resources/project"
+bm #"github.com/xulang-org/nexus/integration/bundle"
+avfs #"github.com/xulang-org/nexus/integration/assets"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
+#errors
+#math
+#os
+#path/filepath
+
+fn check(cond bool, msg string) int {
+    if !cond { >> errors.new("phase2_world_script_assets_checks: " + msg) }
+    << 0
+}
+
+fn near(a f64, b f64) bool { << math.abs(a - b) < 1e-5 }
+
+fn clean_dir(path string) int {
+    os.remove_all(path) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << 0
+}
+
+fn poll_rejected(bus $&ev.EventBus, h ev.SubscriptionHandle) bool {
+    _ := bus.poll(h) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn decode_manifest_rejected(raw string) bool {
+    _ := proj_man.decode_manifest(&raw) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn vfs_resolve_rejected(vfs &avfs.AssetVfs, key string) bool {
+    _ := vfs.resolve_path(key) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn vfs_uid_rejected(vfs &avfs.AssetVfs, uid string) bool {
+    _ := vfs.resolve_uid(uid) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn server_state_rejected(srv &avfs.AssetServer, id avfs.AssetId) bool {
+    _ := srv.state(id) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn world_add_temp(w $&rw.RuntimeWorld, name string) int {
+    wt := $&w.tree
+    << wt.add_child_3d(wt.root(), name) >>>
+}
+
+fn world_queue_free_and_event(w $&rw.RuntimeWorld, wc int) int {
+    wt := $&w.tree
+    wt.queue_free(wc) >>>
+    eb := $&w.events
+    _ := eb.enqueue(ev.make_event("world.flush", 0, 0, 1, 1, 0.0, fm.vec3(0.0, 0.0, 0.0), "ok", "")) >>>
+    << 0
+}
+
+fn test_scene_events_math_physics_world_audio() int {
+    // 1. SceneTree topology/free epochs & cached preorder.
+    $tree := nexus.new_scene_tree_3d("Root", 16) >>>
+    e0 := tree.topology_epoch()
+    f0 := tree.free_epoch()
+    a := tree.add_child_3d(tree.root(), "A") >>>
+    b := tree.add_child_3d(tree.root(), "B") >>>
+    _ := tree.add_child_3d(b, "B_Child") >>>
+    check(tree.topology_epoch() > e0, "topology_epoch did not advance on add_child_3d") >>>
+    pre0 := tree.cached_preorder()
+    check(pre0.len == 4, "cached_preorder length mismatch") >>>
+    tree.queue_free(b) >>>
+    check(tree.pending_free_count() == 2, "pending_free_count expected 2 for subtree B") >>>
+    freed := tree.flush_free() >>>
+    check(freed.len == 2 && tree.pending_free_count() == 0, "flush_free did not release subtree") >>>
+    check(tree.free_epoch() > f0, "free_epoch did not advance on flush_free") >>>
+    pre1 := tree.cached_preorder()
+    check(pre1.len == 2 && pre1[1] == a, "cached_preorder stale after flush_free") >>>
+
+    // 2. EventBus: priority ordering, exact + prefix match, unsubscribe/reuse, ring history.
+    $bus := ev.new_event_bus(32, 3) >>>
+    h_exact := bus.subscribe("combat.hit", "crit", 5) >>>
+    h_pref := bus.subscribe_prefix("combat.", "", 1) >>>
+    h_temp := bus.subscribe("ui.click", "", 0) >>>
+    check(bus.unsubscribe(h_temp), "unsubscribe should return true") >>>
+    check(!bus.is_subscribed(h_temp) && poll_rejected($&bus, h_temp), "stale subscription handle must fail poll") >>>
+    h_reused := bus.subscribe("ui.click", "", 0) >>>
+    check(h_reused.id == h_temp.id && h_reused.generation > h_temp.generation, "unsubscribed slot should reuse id with incremented generation") >>>
+
+    _ := bus.enqueue(ev.make_event("combat.hit", 1, 2, 3, 10, 1.0, fm.vec3(0.0, 0.0, 0.0), "low", "crit")) >>>
+    _ := bus.enqueue(ev.make_event("combat.hit", 1, 2, 10, 20, 2.0, fm.vec3(0.0, 0.0, 0.0), "high", "crit")) >>>
+    _ := bus.enqueue(ev.make_event("combat.miss", 1, 2, 6, 30, 3.0, fm.vec3(0.0, 0.0, 0.0), "miss", "")) >>>
+    _ := bus.enqueue(ev.make_event("ui.click", 1, 2, 1, 40, 4.0, fm.vec3(0.0, 0.0, 0.0), "btn", "")) >>>
+    delivered := bus.flush() >>>
+    // h_exact matches low(3<5 no!), high(10>=5 & crit -> yes), so h_exact gets 1; h_pref gets low, high, miss (3); h_reused gets click (1) => 5 total.
+    check(delivered == 5, "event bus delivered count expected 5") >>>
+    inbox_exact := bus.poll(h_exact) >>>
+    check(inbox_exact.len == 1 && inbox_exact[0].str_val == "high", "exact subscriber filter failed") >>>
+    inbox_pref := bus.poll(h_pref) >>>
+    check(inbox_pref.len == 3 && inbox_pref[0].priority == 10 && inbox_pref[1].priority == 6 && inbox_pref[2].priority == 3, "priority desc sort failed") >>>
+    inbox_click := bus.poll(h_reused) >>>
+    check(inbox_click.len == 1 && inbox_click[0].str_val == "btn", "resubscribed slot must receive event once") >>>
+    hist := bus.recent_events(10)
+    // Capacity is 3, pushed 4 events in priority order (10, 6, 3, 1) -> last 3 kept: 6, 3, 1.
+    check(hist.len == 3 && hist[0].priority == 6 && hist[1].priority == 3 && hist[2].priority == 1, "ring buffer history wrap failed") >>>
+
+    // 3. Foundation Math Quaternions.
+    q0 := fm.quat_identity()
+    q1 := fm.quat_from_euler_yxz(0.0, math.pi() * 0.5, 0.0)
+    v_rot := q1.rotate_vec3(fm.vec3(0.0, 0.0, 1.0))
+    check(near(v_rot.x, 1.0) && near(v_rot.z, 0.0), "quaternion rotate_vec3 mismatch") >>>
+    q_half := q0.slerp(q1, 0.5)
+    check(near(q_half.angle_to(q0) >>>, math.pi() * 0.25), "quaternion slerp half-angle mismatch") >>>
+    m_rot := q1.rotation_matrix()
+    check(near(m_rot.c2.x, 1.0) && near(m_rot.c0.z, -1.0), "quaternion rotation_matrix mismatch") >>>
+
+    // 4. StaticColliderSet3D raycast & layer mask.
+    sbox := phys.StaticBox3D{
+        bounds: fm.aabb3(fm.vec3(2.0, -1.0, -1.0), fm.vec3(4.0, 1.0, 1.0)) >>>,
+        layer: 1,
+        trigger: false
+    }
+    stri := phys.StaticTriangle3D{
+        a: fm.vec3(6.0, -2.0, -2.0),
+        b: fm.vec3(6.0, 2.0, 0.0),
+        c: fm.vec3(6.0, -2.0, 2.0),
+        layer: 2
+    }
+    scolliders := phys.new_static_collider_set_3d([sbox], []phys.StaticRamp3D{}, [stri]) >>>
+    check(scolliders.box_count() == 1 && scolliders.triangle_count() == 1 && scolliders.total_count() == 2, "static collider counts mismatch") >>>
+    hit_box := scolliders.raycast(fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 0.0, 0.0), 10.0, 3) >>>
+    check(hit_box.hit && !hit_box.is_triangle && near(hit_box.distance, 2.0), "static collider failed to hit nearest box") >>>
+    hit_tri := scolliders.raycast(fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 0.0, 0.0), 10.0, 2) >>>
+    check(hit_tri.hit && hit_tri.is_triangle && near(hit_tri.distance, 6.0), "static collider mask did not isolate triangle") >>>
+
+    // 5. RuntimeWorld unified step, hitstop, and flush_frame.
+    $world := rw.new_runtime_world_3d("WorldRoot", 16, 60, 4, 32, 8) >>>
+    wc := world_add_temp($&world, "TempNode") >>>
+    world.set_time_scale(0.5) >>>
+    step_scaled := world.step(0.1) >>>
+    check(!step_scaled.paused && near(step_scaled.scaled_delta, 0.05), "RuntimeWorld time_scale step mismatch") >>>
+    world.trigger_hitstop(0.2) >>>
+    step_hitstop := world.step(0.1) >>>
+    check(step_hitstop.in_hitstop && near(step_hitstop.scaled_delta, 0.0), "RuntimeWorld hitstop should freeze scaled_delta") >>>
+    check(world.preorder().len == 2, "RuntimeWorld preorder expected 2 before free") >>>
+    world_queue_free_and_event($&world, wc) >>>
+    freed_w := world.flush_frame() >>>
+    pre_w := world.preorder().len
+    check(freed_w.len == 1 && pre_w == 1 && world.events.pending_count() == 0, "RuntimeWorld flush_frame mismatch") >>>
+
+    // 6. AudioBindings attach to external SceneTree + play/sync/render/close.
+    $ab := sa.load_audio_bindings("examples/scene_audio/assets/world.xuscene", 8000) >>>
+    $atree := nexus.new_scene_tree_3d("ExtAudio", 16) >>>
+    aparent := atree.root()
+    aroot := ab.instantiate($&atree, aparent, "AudioMount") >>>
+    check(ab.root() == aroot && ab.clip_count() == 1 && ab.bus_count() == 2, "AudioBindings metadata mismatch") >>>
+    _ := ab.play(&atree, 0) >>>
+    check(ab.is_playing(0) >>>, "AudioBindings emitter should be playing") >>>
+    ab.sync(&atree) >>>
+    apcm := ab.render(&atree, 8) >>>
+    check(apcm.len == 16 && (ab.position_frames(0) >>>) > 0.0, "AudioBindings render/position mismatch") >>>
+    ab.close() >>>
+    << 0
+}
+
+fn test_script_vm_nav_cache_and_dispatch(tmp_root string) int {
+    // 1. VM empty_step_outcome & ALU ops.
+    empty_out := vm.empty_step_outcome()
+    check(empty_out.status == vm.STEP_COMPLETED && empty_out.value == 0.0, "vm.empty_step_outcome mismatch") >>>
+
+    // 2. NavMesh3D.cache_signature + HOST_NAV_* cache + disconnected island guard + dispatch_signals + ScriptScene accessors.
+    src_sender := "@sender_p2\n" +
+        "struct SenderP2 {\n    val f64\n}\n" +
+        "pub fn (self \$&SenderP2) physics_process(delta f64, axis f64) f64 {\n" +
+        "    d1 := nav_path_length(0.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    d2 := nav_path_length(0.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    emit_signal(\"ping\", d1 + d2 + delta * 0.0 + axis * 0.0)\n" +
+        "    self.val = (10.0 - 2.0) * 0.5 + 1.0\n" +
+        "    << d1\n" +
+        "}\n" +
+        "pub fn (self \$&SenderP2) waiter(x f64) f64 {\n" +
+        "    p := yield_signal(10.0)\n" +
+        "    self.val = x + p\n" +
+        "    << self.val\n" +
+        "}\n"
+    schema_sender := "{\"profile\":\"xu-scalar-v1\",\"module\":\"sender_p2\",\"class\":\"SenderP2\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"val\",\"type\":\"f64\",\"default\":0.0}]," +
+        "\"signals\":[{\"id\":10,\"name\":\"ping\"}]," +
+        "\"coroutines\":[{\"id\":100,\"name\":\"waiter\"}]}"
+    src_recv := "@recv_p2\n" +
+        "struct RecvP2 {\n    got f64\n}\n" +
+        "pub fn (self \$&RecvP2) physics_process(delta f64, axis f64) f64 {\n" +
+        "    << self.got + delta * 0.0 + axis * 0.0\n" +
+        "}\n" +
+        "pub fn (self \$&RecvP2) on_ping(v f64) f64 {\n" +
+        "    self.got = v\n" +
+        "    << v\n" +
+        "}\n"
+    schema_recv := "{\"profile\":\"xu-scalar-v1\",\"module\":\"recv_p2\",\"class\":\"RecvP2\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"got\",\"type\":\"f64\",\"default\":0.0}]," +
+        "\"handlers\":[{\"id\":41,\"name\":\"on_ping\"}]}"
+
+    mod_s := sc.compile(src_sender, schema_sender, "sender_p2.xus") >>>
+    mod_r := sc.compile(src_recv, schema_recv, "recv_p2.xus") >>>
+    raw_s := mod_s.encode() >>>
+    raw_r := mod_r.encode() >>>
+
+    // Save bytecode and a 3-node scene to test ScriptScene accessors (root, script_id, scripts, scripts_mut).
+    sc_dir := filepath.join([tmp_root + "", "script-scene"])
+    os.mkdir_all(sc_dir + "") >>>
+    snapshot.write_atomic(filepath.join([sc_dir + "", "sender.xubc"]), &raw_s) >>>
+    snapshot.write_atomic(filepath.join([sc_dir + "", "recv.xubc"]), &raw_r) >>>
+    hs := sha256.sum256(raw_s + "")
+    hr := sha256.sum256(raw_r + "")
+    $stree := nexus.new_scene_tree_3d("ScriptRoot", 8) >>>
+    _ := stree.add_child_3d(stree.root(), "Sender") >>>
+    _ := stree.add_child_3d(stree.root(), "Receiver") >>>
+    base_doc := node_files.capture_nodes(&stree, stree.root()) >>>
+    uid_s := "11111111111111111111111111111111"
+    uid_r := "22222222222222222222222222222222"
+    refs := [
+        resource.ResourceReference{uid: uid_s + "", kind: "xu_bytecode", path: "sender.xubc", content_hash: hs},
+        resource.ResourceReference{uid: uid_r + "", kind: "xu_bytecode", path: "recv.xubc", content_hash: hr}
+    ]
+    attachs := [
+        resource.ScriptAttachment{node: 1, resource_uid: uid_s + "", initial: []resource.ScriptInitial{}},
+        resource.ScriptAttachment{node: 2, resource_uid: uid_r + "", initial: []resource.ScriptInitial{}}
+    ]
+    conns := [
+        resource.ScriptConnection{source: 1, signal: 10, target: 2, handler: 41}
+    ]
+    full_doc := resource.with_attachments(
+        &base_doc, refs, []resource.Surface{}, []resource.AudioBus{}, []resource.AudioEmitter{},
+        attachs, conns, []resource.LightAttachment{}
+    ) >>>
+
+    $sscene := ss.prepare(full_doc, sc_dir + "") >>>
+    $rtree := nexus.new_scene_tree_3d("Runtime", 8) >>>
+    rparent := rtree.root()
+    inst_root := sscene.instantiate($&rtree, rparent, "Inst") >>>
+    check((sscene.root() >>>) == inst_root, "ScriptScene.root() mismatch") >>>
+    sid0 := sscene.script_id(0) >>>
+    sid1 := sscene.script_id(1) >>>
+    check(sscene.script_count() == 2 && (sscene.scripts() >>>).is_active(sid0) && sid1 >= 0, "ScriptScene.scripts() mismatch") >>>
+
+    // NavMesh3D cache_signature & HOST_NAV_* cache hit/miss.
+    verts_a := [fm.vec3(-1.0, 0.0, -1.0), fm.vec3(5.0, 0.0, -1.0), fm.vec3(5.0, 0.0, 1.0), fm.vec3(-1.0, 0.0, 1.0)]
+    inds_a := [0, 2, 1, 0, 3, 2]
+    areas_a := [0, 0]
+    flags_a := [1, 1]
+    nav_a := nav.build_navmesh(&verts_a, &inds_a, 0.78, &areas_a, &flags_a) >>>
+    verts_b := [fm.vec3(-1.0, 0.0, -2.0), fm.vec3(5.0, 0.0, -2.0), fm.vec3(5.0, 0.0, 2.0), fm.vec3(-1.0, 0.0, 2.0)]
+    nav_b := nav.build_navmesh(&verts_b, &inds_a, 0.78, &areas_a, &flags_a) >>>
+    check(nav_a.cache_signature() == nav_a.cache_signature() && nav_a.cache_signature() != nav_b.cache_signature(), "NavMesh3D.cache_signature mismatch") >>>
+
+    $imap := inp.new_input_map()
+    $pworld := phys.new_rigid_world(fm.vec3(0.0, -9.8, 0.0), []phys.StaticBox3D{}, []phys.StaticRamp3D{}, []phys.StaticTriangle3D{}) >>>
+    $aud := mixer.new_mixer(48000, 4) >>>
+    $e2 := vfx.default_emitter_2d(fm.vec2(0.0, 0.0))
+    $vfx2 := vfx.new_particle_system_2d(16, 1, e2) >>>
+    $ctx := rt.new_script_host_context()
+    $coros := host.new_coroutine_scheduler()
+    sm := sscene.scripts_mut() >>>
+
+    // Spawn waiter coroutine on sender and park it on yield_signal(10.0).
+    h_wait := coros.spawn(sm, &rtree, sid0, "waiter", 100.0) >>>
+    ctx.tick_coroutines($&coros, sm, $&rtree, 0.016, &imap, true, $&pworld, true, $&aud, true, &nav_a, true, $&vfx2) >>>
+    check((coros.status(h_wait) >>>) == host.CORO_WAIT_SIGNAL, "waiter should suspend on yield_signal(10)") >>>
+
+    // Run sender.physics_process: calls nav_path_length twice with same coords => 1 miss + 1 hit, emits signal 10 (value 8.0).
+    d1 := ctx.run_physics_process(sm, $&rtree, sid0, 0.016, 0.0, &imap, true, $&pworld, true, $&aud, true, &nav_a, true, $&vfx2) >>>
+    check(near(d1, 4.0) && ctx.nav_cache_misses() == 1 && ctx.nav_cache_hits() == 1, "HOST_NAV_* cache miss/hit counts expected 1/1") >>>
+    check(near(sm.state(sid0, 1) >>>, 5.0), "ALU arithmetic result mismatch") >>>
+
+    // Run again with different NavMesh (nav_b): should invalidate cache -> 2 misses, 2 hits.
+    _ := ctx.run_physics_process(sm, $&rtree, sid0, 0.016, 0.0, &imap, true, $&pworld, true, $&aud, true, &nav_b, true, $&vfx2) >>>
+    check(ctx.nav_cache_misses() == 2 && ctx.nav_cache_hits() == 2, "NavMesh cache_signature change should invalidate cache") >>>
+
+    // dispatch_signals wakes coroutine waiter (via coros.notify_signal) AND runs connected handler recv.on_ping!
+    rep := ctx.dispatch_signals(sm, true, $&coros, $&rtree, 16, &imap, true, $&pworld, true, $&aud, true, &nav_a, true, $&vfx2) >>>
+    check(rep.delivered == 2 && rep.rejected == 0, "dispatch_signals expected 2 deliveries") >>>
+    check((coros.status(h_wait) >>>) == host.CORO_READY, "dispatch_signals did not wake signal-waiting coroutine") >>>
+    ctx.tick_coroutines($&coros, sm, $&rtree, 0.016, &imap, true, $&pworld, true, $&aud, true, &nav_a, true, $&vfx2) >>>
+    check((coros.status(h_wait) >>>) == host.CORO_COMPLETED && near(coros.result(h_wait) >>>, 108.0), "woken coroutine result mismatch") >>>
+    check(near(sm.state(sid1, 1) >>>, 8.0), "dispatch_signals did not update receiver handler state") >>>
+
+    // Disconnected island navmesh test: HOST_NAV_PATH_LENGTH -> -1.0, HOST_NAV_NEXT_* -> 0.0 without crash!
+    iso_src := "@iso_nav\nstruct IsoNav {\n    dummy f64\n}\n" +
+        "pub fn (self \$&IsoNav) physics_process(delta f64, axis f64) f64 {\n" +
+        "    l := nav_path_length(-4.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    nx := nav_next_x(-4.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    ny := nav_next_y(-4.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    nz := nav_next_z(-4.0, 0.0, 0.0, 4.0, 0.0, 0.0)\n" +
+        "    << l + nx + ny + nz + delta * 0.0 + axis * 0.0 + self.dummy * 0.0\n" +
+        "}\n"
+    iso_schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"iso_nav\",\"class\":\"IsoNav\",\"fields\":[{\"id\":1,\"name\":\"dummy\",\"type\":\"f64\",\"default\":0.0}]}"
+    iso_mod := sc.compile(iso_src, iso_schema, "iso_nav.xus") >>>
+    iso_raw := iso_mod.encode() >>>
+    $itree := nexus.new_scene_tree_3d("IsoRoot", 4) >>>
+    inode := itree.add_child_3d(itree.root(), "Agent") >>>
+    $iscripts := host.new_scene_scripts(2) >>>
+    isid := iscripts.attach(&itree, inode, bc.decode(&iso_raw) >>>) >>>
+    iso_verts := [
+        fm.vec3(-5.0, 0.0, -1.0), fm.vec3(-3.0, 0.0, -1.0), fm.vec3(-3.0, 0.0, 1.0), fm.vec3(-5.0, 0.0, 1.0),
+        fm.vec3(3.0, 0.0, -1.0), fm.vec3(5.0, 0.0, -1.0), fm.vec3(5.0, 0.0, 1.0), fm.vec3(3.0, 0.0, 1.0)
+    ]
+    iso_inds := [0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6]
+    iso_areas := [0, 0, 0, 0]
+    iso_flags := [1, 1, 1, 1]
+    iso_nav := nav.build_navmesh(&iso_verts, &iso_inds, 0.78, &iso_areas, &iso_flags) >>>
+    iso_res := ctx.run_physics_process($&iscripts, $&itree, isid, 0.016, 0.0, &imap, true, $&pworld, true, $&aud, true, &iso_nav, true, $&vfx2) >>>
+    check(near(iso_res, -1.0), "disconnected nav island should return -1.0 for path_length and 0.0 for next_*") >>>
+    << 0
+}
+
+fn test_assets_manifest_bundle_vfs_server_and_gltf(tmp_root string) int {
+    // 1. resources/project/manifest.xu encode/decode round-trip + reject malformed.
+    sample := "{\"format\":\"nexus.project\",\"version\":1,\"assets\":{\"11001100110011001100110011001100\":\"assets/a.glb\"},\"scenes\":{\"main.xuscene\":\"assets/main.xuscene\"}}"
+    dec := proj_man.decode_manifest(&sample) >>>
+    check(dec.version == 1 && dec.assets.len == 1 && dec.scenes.len == 1, "decode_manifest counts mismatch") >>>
+    enc := proj_man.encode_manifest(&dec) >>>
+    dec2 := proj_man.decode_manifest(&enc) >>>
+    check(dec2.assets[0].key == "11001100110011001100110011001100" && dec2.assets[0].path == "assets/a.glb", "manifest encode/decode round-trip mismatch") >>>
+    check(decode_manifest_rejected("{bad"), "malformed manifest JSON must be rejected") >>>
+
+    // 2. BundleMount O(1) lookup, hot-reload, rollback + AssetVfs precedence, UID, traversal guard.
+    loose_dir := filepath.join([tmp_root + "", "loose"])
+    b1_dir := filepath.join([tmp_root + "", "bundle1"])
+    b2_dir := filepath.join([tmp_root + "", "bundle2"])
+    os.mkdir_all(filepath.join([loose_dir + "", "cfg"])) >>>
+    loose_file := filepath.join([loose_dir + "", "cfg", "val.txt"])
+    snapshot.write_atomic(loose_file + "", &"from-loose") >>>
+
+    key := "phase2-hmac-test-secret"
+    s1 := [bm.BundleSource{key: "cfg/val.txt", rel_path: "cfg/val.txt", bytes: "from-bundle-v1"}]
+    s2 := [bm.BundleSource{key: "cfg/val.txt", rel_path: "cfg/val.txt", bytes: "from-bundle-v2"}]
+    _ := bm.pack_bundle(b1_dir + "", "p2-bundle", 1, &s1, &key) >>>
+    _ := bm.pack_bundle(b2_dir + "", "p2-bundle", 2, &s2, &key) >>>
+
+    $mount := bm.new_mount()
+    mount.verify_and_stage(b1_dir + "", &key) >>>
+    check(mount.has_asset("cfg/val.txt") && !mount.has_asset("missing.txt"), "BundleMount.has_asset mismatch") >>>
+    mount.verify_and_stage(b2_dir + "", &key) >>>
+    check(mount.read_asset("cfg/val.txt") >>> == "from-bundle-v2", "BundleMount v2 read mismatch") >>>
+    mount.rollback() >>>
+    check(mount.read_asset("cfg/val.txt") >>> == "from-bundle-v1", "BundleMount rollback read mismatch") >>>
+
+    $vfs := avfs.new_loose_vfs(loose_dir + "") >>>
+    vfs.register_uid("aa00", "cfg/val.txt") >>>
+    check(vfs.exists("cfg/val.txt") && vfs.read_bytes("aa00", 1024) >>> == "from-loose", "AssetVfs loose read/UID mismatch") >>>
+    bi := vfs.mount_bundle(b2_dir + "", &key) >>>
+    check(vfs.bundle_count() == 1 && vfs.read_bytes("aa00", 1024) >>> == "from-bundle-v2", "AssetVfs mounted bundle should override loose file") >>>
+    check(vfs_resolve_rejected(&vfs, "../secret.txt") && vfs_uid_rejected(&vfs, "unknown-uid"), "AssetVfs traversal/unknown UID should be rejected") >>>
+    // Re-stage v1 before rollback or mount v1+v2? Pack rollback swaps to prev; mount b1 doesn't apply prev in single step. Test rollback on a fresh 2-step bundle via AssetServer below.
+    _ := bi
+
+    // 3. AssetServer dedup, refcount, pinning, drain_unloads, state, backend handle, hot-reload version bump.
+    loose_srv := avfs.new_loose_vfs(loose_dir + "") >>>
+    $srv := avfs.new_asset_server(loose_srv)
+    id1 := srv.acquire("cfg/val.txt", avfs.ASSET_KIND_GENERIC) >>>
+    id2 := srv.acquire("cfg/val.txt", avfs.ASSET_KIND_GENERIC) >>>
+    check(id1.index == id2.index && id1.generation == id2.generation && srv.ref_count(id1) >>> == 2, "AssetServer acquire dedup/refcount mismatch") >>>
+    check((srv.release(id1) >>>) == 1, "AssetServer first release should leave refcount 1") >>>
+    srv.set_pinned(id1, true) >>>
+    check((srv.release(id1) >>>) == 0, "AssetServer second release should leave refcount 0") >>>
+    unloaded_pinned := srv.drain_unloads()
+    check(unloaded_pinned.len == 0 && srv.is_valid(id1), "pinned asset must not unload") >>>
+    srv.set_pinned(id1, false) >>>
+    unloaded := srv.drain_unloads()
+    check(unloaded.len == 1 && !srv.is_valid(id1) && server_state_rejected(&srv, id1), "unpinned 0-ref asset should unload and invalidate handle") >>>
+
+    id3 := srv.acquire("cfg/val.txt", avfs.ASSET_KIND_GENERIC) >>>
+    srv.set_backend_handle(id3, 77) >>>
+    srv.set_state(id3, avfs.ASSET_STATE_READY, "") >>>
+    check(srv.backend_handle(id3) >>> == 77 && srv.state(id3) >>> == avfs.ASSET_STATE_READY && srv.error_message(id3) >>> == "", "AssetServer handle/state mismatch") >>>
+    v0 := srv.version(id3) >>>
+    snapshot.write_atomic(loose_file + "", &"from-loose-modified-bytes") >>>
+    bumped := srv.poll_hot_reloads()
+    check(bumped.len == 1 && (srv.version(id3) >>>) == v0 + 1, "AssetServer poll_hot_reloads did not bump version") >>>
+
+    // Test second independent VFS mounting b1_dir overrides loose_dir cleanly.
+    $vfs_rb := avfs.new_loose_vfs(loose_dir + "") >>>
+    b_idx := vfs_rb.mount_bundle(b1_dir + "", &key) >>>
+    check(vfs_rb.read_bytes("cfg/val.txt", 1024) >>> == "from-bundle-v1", "vfs_rb should read bundle-v1") >>>
+    _ := b_idx
+
+    // 4. formats/gltf/mesh_convert.xu: primitive_mesh_data + merged_mesh_data.
+    glb_raw := snapshot.read("examples/scene_assets/assets/panels.glb", snapshot.MAX_BYTES) >>>
+    geom := gltf.decode_glb_geometry(&glb_raw) >>>
+    prim0 := geom.primitive_mesh_data(0, true) >>>
+    merged := geom.merged_mesh_data(true) >>>
+    $sum_verts := 0
+    $sum_tris := 0
+    for pi in 0:geom.primitive_count() {
+        p := geom.primitive_mesh_data(pi, true) >>>
+        sum_verts += p.vertices.len
+        sum_tris += p.indices.len / 3
+    }
+    check(prim0.vertices.len > 0 && merged.vertices.len == sum_verts && merged.triangle_count() == sum_tris, "merged_mesh_data vertex/triangle sum mismatch") >>>
+    for v in merged.vertices {
+        check(fm.finite(v.normal.x) && fm.finite(v.tangent.x), "merged_mesh_data produced non-finite normal/tangent") >>>
+    }
+    << 0
+}
+
+fn run() int {
+    tmp_root := filepath.join(["build", "phase2-cpu-tmp"])
+    clean_dir(tmp_root + "") >>>
+    os.mkdir_all(tmp_root + "") >>>
+    test_scene_events_math_physics_world_audio() >>>
+    test_script_vm_nav_cache_and_dispatch(tmp_root + "") >>>
+    test_assets_manifest_bundle_vfs_server_and_gltf(tmp_root + "") >>>
+    clean_dir(tmp_root + "") >>>
+    println("PASS: phase2_world_script_assets_checks (World/Scene/Events/Physics/Audio + Script VM/NavCache/Dispatch + Manifest/Bundle/AssetVfs/AssetServer/glTF)")
+    << 0
+}
+
+fn main() int {
+    run() >>> (err) {
+        eprintln("FAIL: " + err.msg())
+        << 1
+    }
+    << 0
+}

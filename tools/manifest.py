@@ -68,6 +68,7 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("tests/developer_systems_r3_checks.xu", False, None),
     ("tests/developer_systems_r4_checks.xu", False, None),
     ("tests/skeletal_animation_checks.xu", False, None),
+    ("tests/phase2_assets_gpu_checks.xu", False, None),
 )
 
 # Pure-CPU headless tests that run across all 5 CI platforms without GPU/display.
@@ -138,4 +139,5 @@ HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/developer_systems_r2_checks.xu", "developer-systems-r2-checks", (), {}),
     ("tests/developer_systems_r3_checks.xu", "developer-systems-r3-checks", (), {}),
     ("tests/developer_systems_r4_checks.xu", "developer-systems-r4-checks", (), {}),
+    ("tests/phase2_world_script_assets_checks.xu", "phase2-world-script-assets-checks", (), {}),
 )

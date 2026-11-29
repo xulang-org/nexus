@@ -53,6 +53,11 @@ pub struct SceneTree {
     slot_meta_ints [][]int
     slot_meta_f64s [][]f64
     slot_meta_bools [][]bool
+    topology_epoch int
+    free_epoch int
+    pending_free_count int
+    cached_preorder_ids []int
+    cached_preorder_epoch int
     pub paused bool
 }
 // Common identity and lifecycle data; transforms live in dimension-specific pools.
@@ -109,7 +114,12 @@ fn make_scene_tree(name string, capacity int, root_kind int) SceneTree {
         slot_meta_strs: [[]string{}],
         slot_meta_ints: [[]int{}],
         slot_meta_f64s: [[]f64{}],
-        slot_meta_bools: [[]bool{}]}
+        slot_meta_bools: [[]bool{}],
+        topology_epoch: 1,
+        free_epoch: 0,
+        pending_free_count: 0,
+        cached_preorder_ids: []int{},
+        cached_preorder_epoch: 0}
     tree.allocate_spatial(0, root_kind)
     << tree
 }
@@ -266,11 +276,13 @@ fn (tree $&SceneTree) add_typed_child(parent_id int, name string, kind int) int 
     tree.allocate_spatial(index, kind)
     tree.attach(index, parent)
     if kind == NODE_2D || kind == NODE_3D { tree.transforms_dirty = true }
+    tree.topology_epoch += 1
     << tree.node_id(index)
 }
-// Iterative pre-order traversal, bounded by the configured node capacity.
-pub fn (tree &SceneTree) subtree(id int) []int {
-    root := tree.index(id) >>>
+pub fn (tree &SceneTree) topology_epoch() int { << tree.topology_epoch }
+pub fn (tree &SceneTree) free_epoch() int { << tree.free_epoch }
+pub fn (tree &SceneTree) pending_free_count() int { << tree.pending_free_count }
+fn (tree &SceneTree) collect_subtree(root int) []int {
     $result := []int{}
     $index := root
     while true {
@@ -284,6 +296,18 @@ pub fn (tree &SceneTree) subtree(id int) []int {
         index = tree.slots[index].next
     }
     << result
+}
+pub fn (tree $&SceneTree) cached_preorder() &[]int {
+    if tree.cached_preorder_epoch != tree.topology_epoch {
+        tree.cached_preorder_ids = tree.collect_subtree(0)
+        tree.cached_preorder_epoch = tree.topology_epoch
+    }
+    << &tree.cached_preorder_ids
+}
+// Iterative pre-order traversal, bounded by the configured node capacity.
+pub fn (tree &SceneTree) subtree(id int) []int {
+    root := tree.index(id) >>>
+    << tree.collect_subtree(root)
 }
 fn (tree &SceneTree) postorder(id int) []int {
     root := tree.index(id) >>>
@@ -405,6 +429,7 @@ pub fn (tree $&SceneTree) reparent(id int, parent_id int, keep_global bool) int 
     }
     tree.detach(index)
     tree.attach(index, parent)
+    tree.topology_epoch += 1
     if keep_global && kind == NODE_2D { tree.spatial_2d[component].local = local_2d }
     if keep_global && kind == NODE_3D { tree.spatial_3d[component].local = local_3d }
     if kind == NODE_2D {
@@ -420,14 +445,23 @@ pub fn (tree $&SceneTree) reparent(id int, parent_id int, keep_global bool) int 
 pub fn (tree $&SceneTree) queue_free(id int) int {
     if id == tree.root() { >> errors.new("nexus: cannot free the tree root") }
     ids := tree.subtree(id) >>>
+    $newly_queued := false
     for child_id in ids {
         index := tree.index(child_id) >>>
-        tree.slots[index].pending_free = true
+        if !tree.slots[index].pending_free {
+            tree.slots[index].pending_free = true
+            tree.pending_free_count += 1
+            newly_queued = true
+        }
+    }
+    if newly_queued {
+        tree.free_epoch += 1
     }
     << 0
 }
 // Call at a frame boundary. Returned old IDs are EXIT notifications, children first.
 pub fn (tree $&SceneTree) flush_free() []int {
+    if tree.pending_free_count == 0 { << []int{} }
     ids := tree.postorder(tree.root()) >>>
     $freed := []int{}
     for id in ids {
@@ -443,6 +477,11 @@ pub fn (tree $&SceneTree) flush_free() []int {
         tree.slots[index].free_next = tree.free_head
         tree.free_head = index
         freed.push(id)
+    }
+    tree.pending_free_count = 0
+    if freed.len > 0 {
+        tree.topology_epoch += 1
+        tree.free_epoch += 1
     }
     << freed
 }
