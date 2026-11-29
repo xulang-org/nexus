@@ -44,11 +44,6 @@ vec3 unit_safe(vec3 value) {
     return scaled / sqrt(dot(scaled, scaled));
 }
 
-vec3 eval_probe(uint idx, vec3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
-}
-
 vec3 sample_irradiance(vec3 wpos, vec3 n) {
     int nx = int(irr.origin_nx.w), ny = int(irr.spacing_ny.w), nz = int(irr.dims_mode.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) return vec3(0.0);
@@ -58,12 +53,27 @@ vec3 sample_irradiance(vec3 wpos, vec3 n) {
     int x1 = min(x0 + 1, max(nx - 1, 0)), y1 = min(y0 + 1, max(ny - 1, 0)), z1 = min(z0 + 1, max(nz - 1, 0));
     float tx = fx - float(x0), ty = fy - float(y0), tz = fz - float(z0);
     uint nxy = uint(nx * ny), ux = uint(nx);
-    vec3 c000 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x0), n), c100 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x1), n);
-    vec3 c010 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x0), n), c110 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x1), n);
-    vec3 c001 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x0), n), c101 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x1), n);
-    vec3 c011 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x0), n), c111 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x1), n);
-    vec3 c00 = mix(c000, c100, tx), c10 = mix(c010, c110, tx), c01 = mix(c001, c101, tx), c11 = mix(c011, c111, tx);
-    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
+    vec3 sum_irr = vec3(0.0);
+    float sum_w = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = (dz == 0) ? z0 : z1;
+        float wz = (dz == 0) ? (1.0 - tz) : tz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = (dy == 0) ? y0 : y1;
+            float wy = (dy == 0) ? (1.0 - ty) : ty;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = (dx == 0) ? x0 : x1;
+                float wx = (dx == 0) ? (1.0 - tx) : tx;
+                ProbeShGpu sh = probes[uint(iz) * nxy + uint(iy) * ux + uint(ix)];
+                if (sh.dc.w < 0.5) continue;
+                float w = wx * wy * wz;
+                vec3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
+                sum_irr += irr_c * w;
+                sum_w += w;
+            }
+        }
+    }
+    return (sum_w > 1e-6) ? (sum_irr / sum_w) : vec3(0.0);
 }
 
 vec3 foliage_light(vec3 base, float roughness, float translucency, float h_frac,
@@ -88,9 +98,16 @@ vec3 foliage_light(vec3 base, float roughness, float translucency, float h_frac,
     float alpha = roughness * roughness, a2 = alpha * alpha, denom = (nh * a2 - nh) * nh + 1.0;
     float d = a2 / (3.14159265359 * max(denom * denom, 1e-12));
     float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
-    vec3 f = vec3(0.04) + vec3(0.96) * pow(1.0 - vh, 5.0);
+    vec3 f0 = vec3(0.04);
+    vec3 f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    vec4 r_ms = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    vec2 ab_ms = vec2(-1.04, 1.04) * a004 + r_ms.zw;
+    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
+    vec3 ms_comp = vec3(1.0) + f0 * (1.0 / ess - 1.0);
     vec3 diff = (vec3(1.0) - f) * base / 3.14159265359;
-    vec3 direct = (diff + d * vis * f) * src.radiance_inner.xyz * atten * nl;
+    vec3 direct = (diff + d * vis * f * ms_comp) * src.radiance_inner.xyz * atten * nl;
     float back_dot = clamp(dot(v, -lvec), 0.0, 1.0);
     float sss = pow(back_dot, 2.2) * translucency * (0.35 + 0.65 * h_frac);
     vec3 translucent = base * src.radiance_inner.xyz * atten * sss * 0.45;
@@ -113,18 +130,20 @@ float srgb_channel(float value) {
 }
 
 vec3 aces_srgb(vec3 hdr_rgb, float exposure) {
-    vec3 c = max(hdr_rgb * exposure, vec3(0.0));
+    vec3 c = max(hdr_rgb * exposure * 0.6, vec3(0.0));
     vec3 mapped = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
     return vec3(srgb_channel(mapped.x), srgb_channel(mapped.y), srgb_channel(mapped.z));
 }
 
 void main() {
+    vec2 duv_dx = dFdx(texture_uv);
+    vec2 duv_dy = dFdy(texture_uv);
     if (fade <= 0.001) discard;
     if (fm_u.params.z > 0.5 && fade < 0.999) {
         if (fade < bayer4x4(uvec2(gl_FragCoord.xy))) discard;
     }
 
-    vec4 texel = texture(albedo_tex, texture_uv);
+    vec4 texel = textureGrad(albedo_tex, texture_uv, duv_dx, duv_dy);
     float alpha = texel.a * vertex_color.a;
     if (fm_u.params.x > 0.0 && alpha < fm_u.params.x) discard;
 

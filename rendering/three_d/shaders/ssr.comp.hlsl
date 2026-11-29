@@ -61,48 +61,104 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float3 N = normalize(mul(view, float4(nr.xyz / nlen, 0.0)).xyz);
     float3 V = normalize(-P);
     float3 R = reflect(-V, N);
-    if (R.z > 0.3) {
+    if (R.z > 0.333) {
         dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
     float max_dist = info.w, thickness = zinfo.z;
-    const int STEPS = 32;
-    float step_len = max_dist / float(STEPS);
+    float z_near = zinfo.x, z_far = zinfo.y;
+    float ray_len = max_dist;
+    if (R.z > 1e-5) {
+        float dist_to_near = (-z_near - 1e-4 - P.z) / R.z;
+        if (dist_to_near <= 1e-4) {
+            dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        ray_len = min(ray_len, dist_to_near);
+    }
+    float3 end_vs = P + R * ray_len;
+
+    float4 c0 = mul(proj, float4(P, 1.0));
+    float4 c1 = mul(proj, float4(end_vs, 1.0));
+    if (c0.w <= 1e-5 || c1.w <= 1e-5) {
+        dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float k0 = 1.0 / c0.w, k1 = 1.0 / c1.w;
+    float3 ndc0 = c0.xyz * k0, ndc1 = c1.xyz * k1;
+    float2 uv0 = float2(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
+    float2 uv1 = float2(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5);
+    float2 duv = uv1 - uv0;
+
+    float s_max = 1.0;
+    if (duv.x > 1e-6) s_max = min(s_max, (1.0 - uv0.x) / duv.x);
+    else if (duv.x < -1e-6) s_max = min(s_max, (0.0 - uv0.x) / duv.x);
+    if (duv.y > 1e-6) s_max = min(s_max, (1.0 - uv0.y) / duv.y);
+    else if (duv.y < -1e-6) s_max = min(s_max, (0.0 - uv0.y) / duv.y);
+    s_max = max(s_max, 0.0);
+    if (s_max <= 1e-5) {
+        dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float2 uv_end = uv0 + duv * s_max;
+    float px_dist = length((uv_end - uv0) * info.xy);
+    int step_count = min(48, max(16, int(ceil(px_dist))));
+    float s_start = min(0.75 / max(px_dist, 1.0), 0.04 * s_max);
     float jitter = frac(52.9829189 * frac(dot(float2(gid), float2(0.06711056, 0.00583715))));
+    float pz_k0 = P.z * k0, pz_k1 = end_vs.z * k1;
+
     bool hit = false;
     float2 hit_uv = float2(0.0, 0.0);
-    float prev_t = 0.0, hit_t = step_len * 0.5;
+    float prev_s = s_start, hit_s = s_start;
 
-    for (int i = 1; i <= STEPS; ++i) {
-        float t = step_len * (float(i) - 1.0 + max(jitter, 0.05));
-        float3 sample_vp = P + R * t;
-        if (-sample_vp.z <= zinfo.x || -sample_vp.z >= zinfo.y) break;
-        float3 uvd = project_uv_z(proj, sample_vp);
-        if (uvd.x <= 0.0 || uvd.x >= 1.0 || uvd.y <= 0.0 || uvd.y >= 1.0) break;
+    for (int i = 1; i <= 48; ++i) {
+        if (i > step_count) break;
+        float u = (float(i) - 1.0 + max(jitter, 0.05)) / float(step_count);
+        float s = lerp(s_start, s_max, u);
+        float2 cuv = uv0 + duv * s;
+        if (cuv.x <= 0.0 || cuv.x >= 1.0 || cuv.y <= 0.0 || cuv.y >= 1.0) break;
+        float k = lerp(k0, k1, s);
+        float ray_dist = -lerp(pz_k0, pz_k1, s) / max(k, 1e-6);
+        if (ray_dist <= z_near || ray_dist >= z_far) break;
 
-        float fine_z = src_depth.SampleLevel(depth_sampler, uvd.xy, 0.0).r;
-        if (fine_z <= 1e-6) { prev_t = t; continue; }
-        float ray_dist = -sample_vp.z;
-        float surf_dist = view_depth_from_ndc(inv_proj, uvd.xy, fine_z);
+        float fine_z = src_depth.SampleLevel(depth_sampler, cuv, 0.0).r;
+        if (fine_z <= 1e-6) { prev_s = s; continue; }
+        float surf_dist = view_depth_from_ndc(inv_proj, cuv, fine_z);
         float delta = ray_dist - surf_dist;
-        if (delta > 0.0 && delta < thickness) { hit = true; hit_uv = uvd.xy; hit_t = t; break; }
-        prev_t = t;
+        if (delta > 0.002 && delta < thickness) {
+            float3 hnw = src_normal.SampleLevel(normal_sampler, cuv, 0.0).xyz;
+            float hnlen = length(hnw);
+            if (hnlen > 1e-4) {
+                float3 hit_n_vs = normalize(mul(view, float4(hnw / hnlen, 0.0)).xyz);
+                if (dot(R, hit_n_vs) > 0.25) {
+                    prev_s = s;
+                    continue;
+                }
+            }
+            hit = true;
+            hit_uv = cuv;
+            hit_s = s;
+            break;
+        }
+        prev_s = s;
     }
 
     if (!hit) { dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0); return; }
 
-    float lo = prev_t, hi = hit_t;
+    float lo = prev_s, hi = hit_s;
     for (int r = 0; r < 4; ++r) {
         float mid = 0.5 * (lo + hi);
-        float3 vp = P + R * mid;
-        float3 uvd = project_uv_z(proj, vp);
-        if (uvd.x > 0.0 && uvd.x < 1.0 && uvd.y > 0.0 && uvd.y < 1.0) {
-            float fz = src_depth.SampleLevel(depth_sampler, uvd.xy, 0.0).r;
+        float2 cuv = uv0 + duv * mid;
+        if (cuv.x > 0.0 && cuv.x < 1.0 && cuv.y > 0.0 && cuv.y < 1.0) {
+            float fz = src_depth.SampleLevel(depth_sampler, cuv, 0.0).r;
             if (fz > 1e-6) {
-                float sd = view_depth_from_ndc(inv_proj, uvd.xy, fz);
-                float delta = (-vp.z) - sd;
-                if (delta > 0.0 && delta < thickness) { hi = mid; hit_uv = uvd.xy; }
+                float k = lerp(k0, k1, mid);
+                float ray_dist = -lerp(pz_k0, pz_k1, mid) / max(k, 1e-6);
+                float sd = view_depth_from_ndc(inv_proj, cuv, fz);
+                float delta = ray_dist - sd;
+                if (delta > 0.002 && delta < thickness) { hi = mid; hit_uv = cuv; hit_s = mid; }
                 else lo = mid;
             } else {
                 lo = mid;
@@ -110,14 +166,27 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         }
     }
 
+    float3 hnw_final = src_normal.SampleLevel(normal_sampler, hit_uv, 0.0).xyz;
+    float hnlen_final = length(hnw_final);
+    if (hnlen_final > 1e-4) {
+        float3 hit_n_vs = normalize(mul(view, float4(hnw_final / hnlen_final, 0.0)).xyz);
+        if (dot(R, hit_n_vs) > 0.25) {
+            dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+    }
+
+    float k_hit = lerp(k0, k1, hit_s);
+    float hit_t = ((hit_s * k1) / max(k_hit, 1e-6)) * ray_len;
     float3 refl_color = src_color.SampleLevel(color_sampler, hit_uv, 0.0).rgb;
     float edge_x = min(hit_uv.x, 1.0 - hit_uv.x), edge_y = min(hit_uv.y, 1.0 - hit_uv.y);
     float edge_fade = clamp(min(edge_x, edge_y) * 8.0, 0.0, 1.0);
-    float rough_fade = clamp(1.0 - (roughness / max(info.z, 1e-4)), 0.0, 1.0);
+    float max_rough = max(info.z, 1e-4);
+    float rough_fade = 1.0 - smoothstep(max_rough * 0.25, max_rough, roughness);
     float nv = clamp(dot(N, V), 0.0, 1.0);
     float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
     float dist_fade = 1.0 - smoothstep(max_dist * 0.75, max_dist, hit_t);
-    float cam_fade = clamp(1.0 - max(R.z, 0.0) * 3.0, 0.0, 1.0);
-    float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * cam_fade, 0.0, 1.0);
+    float vz_fade = 1.0 - smoothstep(0.05, 0.333, R.z);
+    float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * vz_fade, 0.0, 1.0);
     dst_ssr[gid] = float4(refl_color, weight);
 }

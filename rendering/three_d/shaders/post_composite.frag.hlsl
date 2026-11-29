@@ -23,8 +23,9 @@ float srgb_channel(float value) {
 }
 
 float3 aces_filmic(float3 x) {
-    float3 a = x * (2.51 * x + 0.03);
-    float3 b = x * (2.43 * x + 0.59) + 0.14;
+    float3 t = x * 0.6;
+    float3 a = t * (2.51 * t + 0.03);
+    float3 b = t * (2.43 * t + 0.59) + 0.14;
     return clamp(a / max(b, float3(1e-6, 1e-6, 1e-6)), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
 }
 
@@ -39,7 +40,8 @@ float4 main(Input input) : SV_Target0 {
     float hdr_energy = max(hdr_luma, hdr_peak * 0.65);
     float ao_scope = 1.0 - smoothstep(1.0, 3.0, hdr_energy);
     float ao_raw = lerp(1.0, ao, clamp(gains.x, 0.0, 1.0) * ao_scope);
-    float3 approx_albedo = clamp(hdr / max(hdr_luma, 0.25), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)) * 0.65;
+    float3 safe_hdr = max(hdr, float3(0.0, 0.0, 0.0));
+    float3 approx_albedo = clamp(safe_hdr / (float3(1.0, 1.0, 1.0) + safe_hdr), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
     float3 mb_a = 2.0404 * approx_albedo - 0.3324;
     float3 mb_b = -4.7951 * approx_albedo + 0.6417;
     float3 mb_c = 2.7552 * approx_albedo + 0.6903;

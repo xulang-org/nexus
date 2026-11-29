@@ -38,7 +38,11 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         return;
     }
 
-    float3 P = reconstruct_view(inv_proj, uv, d);
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    float4 P_raw = mul(inv_proj, float4(ndc_x, ndc_y, d, 1.0));
+    float inv_w = max(P_raw.w, 1e-6);
+    float3 P = P_raw.xyz / inv_w;
     float3 nw = src_normal.SampleLevel(normal_sampler, uv, 0.0).xyz;
     float nlen = length(nw);
     if (nlen < 1e-4) {
@@ -46,22 +50,30 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         return;
     }
     float3 N = normalize(mul(view, float4(nw / nlen, 0.0)).xyz);
-    float3 V = normalize(-P);
+    float is_ortho = step(abs(mul(inv_proj, float4(0.0, 0.0, 1.0, 0.0)).w), 1e-6);
+    float3 V = (is_ortho > 0.5) ? float3(0.0, 0.0, 1.0) : normalize(-P);
 
     float radius = info.z;
     float bias = info.w;
-    float dist_view = max(-P.z, 0.1);
     float fx = 0.5 / max(abs(inv_proj[0][0]), 1e-5);
     float fy = 0.5 / max(abs(inv_proj[1][1]), 1e-5);
-    float2 screen_r = clamp(float2(radius / dist_view, radius / dist_view) * float2(fx, fy), inv_res * 2.0, float2(0.18, 0.18));
+    float2 screen_r = float2(radius * inv_w, radius * inv_w) * float2(fx, fy);
+    float max_sr = max(screen_r.x, screen_r.y);
+    if (max_sr > 0.18) {
+        screen_r *= (0.18 / max_sr);
+    }
+    screen_r = max(screen_r, inv_res * 2.0);
 
     const float PI = 3.14159265359;
     const float HALF_PI = 1.57079632679;
-    float rot = frac(sin(dot(float2(gid), float2(12.9898, 78.233))) * 43758.5453) * PI;
-
-    float vis_sum = 0.0;
     const int SLICES = 4;
     const int STEPS = 3;
+    uint px = gid.x & 3u;
+    uint py = gid.y & 3u;
+    float rot = (float(((px + py) & 3u) * 4u + px) / 16.0) * (PI / float(SLICES));
+    float rad_jitter = (float((py + 4u - px) & 3u) + 0.5) * 0.25;
+
+    float vis_sum = 0.0;
     for (int s_idx = 0; s_idx < SLICES; ++s_idx) {
         float ang = rot + float(s_idx) * (PI / float(SLICES));
         float2 dir_uv = float2(cos(ang), sin(ang));
@@ -90,33 +102,43 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float max_cos2 = base_cos2;
 
         for (int s_i = 1; s_i <= STEPS; ++s_i) {
-            float t = float(s_i) / float(STEPS);
-            float2 step_uv = dir_uv * (screen_r * t * t);
+            float t = (float(s_i - 1) + rad_jitter) / float(STEPS);
+            float2 step_uv = dir_uv * max(screen_r * (t * t), inv_res * (0.65 * float(s_i)));
 
-            float2 suv1 = uv + step_uv;
+            float2 suv1 = (floor((uv + step_uv) * info.xy) + 0.5) * inv_res;
             if (suv1.x > 0.0 && suv1.x < 1.0 && suv1.y > 0.0 && suv1.y < 1.0) {
                 float sd1 = src_depth.SampleLevel(depth_sampler, suv1, 0.0).r;
                 if (sd1 > 1e-6) {
                     float3 diff1 = reconstruct_view(inv_proj, suv1, sd1) - P;
                     float dlen1 = length(diff1);
-                    if (dlen1 > 1e-4 && dlen1 < radius) {
-                        float falloff1 = clamp(1.0 - (dlen1 / radius) * (dlen1 / radius), 0.0, 1.0);
-                        float hcos1 = lerp(base_cos1, dot(diff1 / dlen1, V) - bias, falloff1);
-                        max_cos1 = max(max_cos1, hcos1);
+                    if (dlen1 > 1e-4) {
+                        if (dlen1 < radius) {
+                            float falloff1 = clamp(1.0 - (dlen1 / radius) * (dlen1 / radius), 0.0, 1.0);
+                            float hcos1 = lerp(base_cos1, dot(diff1 / dlen1, V) - bias, falloff1);
+                            max_cos1 = max(max_cos1, hcos1);
+                        } else if (dlen1 > radius * 1.5) {
+                            float thin1 = clamp((dlen1 - radius * 1.5) / radius, 0.0, 1.0);
+                            max_cos1 = lerp(max_cos1, base_cos1, 0.35 * thin1);
+                        }
                     }
                 }
             }
 
-            float2 suv2 = uv - step_uv;
+            float2 suv2 = (floor((uv - step_uv) * info.xy) + 0.5) * inv_res;
             if (suv2.x > 0.0 && suv2.x < 1.0 && suv2.y > 0.0 && suv2.y < 1.0) {
                 float sd2 = src_depth.SampleLevel(depth_sampler, suv2, 0.0).r;
                 if (sd2 > 1e-6) {
                     float3 diff2 = reconstruct_view(inv_proj, suv2, sd2) - P;
                     float dlen2 = length(diff2);
-                    if (dlen2 > 1e-4 && dlen2 < radius) {
-                        float falloff2 = clamp(1.0 - (dlen2 / radius) * (dlen2 / radius), 0.0, 1.0);
-                        float hcos2 = lerp(base_cos2, dot(diff2 / dlen2, V) - bias, falloff2);
-                        max_cos2 = max(max_cos2, hcos2);
+                    if (dlen2 > 1e-4) {
+                        if (dlen2 < radius) {
+                            float falloff2 = clamp(1.0 - (dlen2 / radius) * (dlen2 / radius), 0.0, 1.0);
+                            float hcos2 = lerp(base_cos2, dot(diff2 / dlen2, V) - bias, falloff2);
+                            max_cos2 = max(max_cos2, hcos2);
+                        } else if (dlen2 > radius * 1.5) {
+                            float thin2 = clamp((dlen2 - radius * 1.5) / radius, 0.0, 1.0);
+                            max_cos2 = lerp(max_cos2, base_cos2, 0.35 * thin2);
+                        }
                     }
                 }
             }

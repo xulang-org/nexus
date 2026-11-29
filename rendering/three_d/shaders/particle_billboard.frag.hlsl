@@ -26,6 +26,8 @@ float reconstruct_view_dist(float4x4 m, float2 uv, float depth) {
 }
 
 float4 main(Input input) : SV_Target0 {
+    float2 duv_dx = ddx(input.atlas_uv);
+    float2 duv_dy = ddy(input.atlas_uv);
     float2 screen_uv = clamp(input.position.xy / max(vp_soft_mode.xy, float2(1.0, 1.0)), float2(0.0, 0.0), float2(1.0, 1.0));
     float soft_fade = 1.0;
     if (flags.x > 0.5) {
@@ -39,7 +41,7 @@ float4 main(Input input) : SV_Target0 {
         }
     }
 
-    float4 tex_c = sprite_tex.Sample(sprite_samp, input.atlas_uv);
+    float4 tex_c = sprite_tex.SampleGrad(sprite_samp, input.atlas_uv, duv_dx, duv_dy);
     float2 centered = input.local_uv * 2.0 - 1.0;
     float r2 = dot(centered, centered), shape_a = 1.0;
     int vmode = int(vp_soft_mode.w + 0.5);

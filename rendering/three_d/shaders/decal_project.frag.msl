@@ -53,11 +53,6 @@ static inline float3 unit_safe(float3 value) {
     return scaled / sqrt(dot(scaled, scaled));
 }
 
-static inline float3 eval_probe(device const ProbeShGpu* probes, uint idx, float3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0));
-}
-
 static inline float3 sample_irradiance(
     device const ProbeShGpu* probes,
     constant IrradianceUniform& irr,
@@ -69,33 +64,36 @@ static inline float3 sample_irradiance(
     int nz = int(irr.dims_mode.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) return float3(0.0);
     float3 rel = (world - irr.origin_nx.xyz) / max(irr.spacing_ny.xyz, float3(1e-4));
-    float fx = clamp(rel.x, 0.0, float(max(nx - 1, 0)));
-    float fy = clamp(rel.y, 0.0, float(max(ny - 1, 0)));
-    float fz = clamp(rel.z, 0.0, float(max(nz - 1, 0)));
-    int x0 = min(int(floor(fx)), max(nx - 1, 0));
-    int y0 = min(int(floor(fy)), max(ny - 1, 0));
-    int z0 = min(int(floor(fz)), max(nz - 1, 0));
-    int x1 = min(x0 + 1, max(nx - 1, 0));
-    int y1 = min(y0 + 1, max(ny - 1, 0));
-    int z1 = min(z0 + 1, max(nz - 1, 0));
-    float tx = fx - float(x0);
-    float ty = fy - float(y0);
-    float tz = fz - float(z0);
-    uint nxy = uint(nx * ny);
-    uint ux = uint(nx);
-    float3 c000 = eval_probe(probes, uint(z0) * nxy + uint(y0) * ux + uint(x0), n);
-    float3 c100 = eval_probe(probes, uint(z0) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c010 = eval_probe(probes, uint(z0) * nxy + uint(y1) * ux + uint(x0), n);
-    float3 c110 = eval_probe(probes, uint(z0) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c001 = eval_probe(probes, uint(z1) * nxy + uint(y0) * ux + uint(x0), n);
-    float3 c101 = eval_probe(probes, uint(z1) * nxy + uint(y0) * ux + uint(x1), n);
-    float3 c011 = eval_probe(probes, uint(z1) * nxy + uint(y1) * ux + uint(x0), n);
-    float3 c111 = eval_probe(probes, uint(z1) * nxy + uint(y1) * ux + uint(x1), n);
-    float3 c00 = mix(c000, c100, tx);
-    float3 c10 = mix(c010, c110, tx);
-    float3 c01 = mix(c001, c101, tx);
-    float3 c11 = mix(c011, c111, tx);
-    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
+    int x0 = clamp(int(floor(rel.x)), 0, nx - 1);
+    int y0 = clamp(int(floor(rel.y)), 0, ny - 1);
+    int z0 = clamp(int(floor(rel.z)), 0, nz - 1);
+    int x1 = min(x0 + 1, nx - 1);
+    int y1 = min(y0 + 1, ny - 1);
+    int z1 = min(z0 + 1, nz - 1);
+    float tx = clamp(rel.x - float(x0), 0.0, 1.0);
+    float ty = clamp(rel.y - float(y0), 0.0, 1.0);
+    float tz = clamp(rel.z - float(z0), 0.0, 1.0);
+    float3 sum_irr = float3(0.0);
+    float sum_w = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = (dz == 0) ? z0 : z1;
+        float wz = (dz == 0) ? (1.0 - tz) : tz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = (dy == 0) ? y0 : y1;
+            float wy = (dy == 0) ? (1.0 - ty) : ty;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = (dx == 0) ? x0 : x1;
+                float wx = (dx == 0) ? (1.0 - tx) : tx;
+                ProbeShGpu sh = probes[uint((iz * ny + iy) * nx + ix)];
+                if (sh.dc.w < 0.5) continue;
+                float w = wx * wy * wz;
+                float3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0));
+                sum_irr += irr_c * w;
+                sum_w += w;
+            }
+        }
+    }
+    return (sum_w > 1e-5) ? (sum_irr / sum_w) : float3(0.0);
 }
 
 static inline float3 pbr_direct(
@@ -118,8 +116,14 @@ static inline float3 pbr_direct(
         nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
     float3 f0 = mix(float3(0.04), base, metallic);
     float3 f = f0 + (float3(1.0) - f0) * pow(1.0 - vh, 5.0);
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    float4 r_ms = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    float2 ab_ms = float2(-1.04, 1.04) * a004 + r_ms.zw;
+    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
+    float3 ms_comp = float3(1.0) + f0 * (1.0 / ess - 1.0);
     float3 diff = (float3(1.0) - f) * (1.0 - metallic) * base / 3.14159265359;
-    return (diff + d * vis * f) * radiance * nl;
+    return (diff + d * vis * f * ms_comp) * radiance * nl;
 }
 
 static inline float3 light_contrib(
@@ -164,18 +168,14 @@ fragment float4 main0(
 ) {
     float2 screen_uv = clamp(in.position.xy / max(u.viewport_shape.xy, float2(1.0)), float2(0.0), float2(1.0));
     float scene_d = scene_depth_tex.sample(depth_samp, screen_uv);
-    if (scene_d <= 1e-6) discard_fragment();
+    float safe_d = max(scene_d, 1e-6);
 
     float ndc_x = screen_uv.x * 2.0 - 1.0;
     float ndc_y = 1.0 - screen_uv.y * 2.0;
-    float4 wp4 = u.inv_vp * float4(ndc_x, ndc_y, scene_d, 1.0);
+    float4 wp4 = u.inv_vp * float4(ndc_x, ndc_y, safe_d, 1.0);
     float3 world_pos = wp4.xyz / max(wp4.w, 1e-6);
 
     float3 local = (u.inv_model * float4(world_pos, 1.0)).xyz;
-    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) {
-        discard_fragment();
-    }
-
     float2 duv = float2(local.x + 0.5, local.z + 0.5);
     float2 grad_x = dfdx(duv);
     float2 grad_y = dfdy(duv);
@@ -185,6 +185,11 @@ fragment float4 main0(
     float gy_len = length(grad_y);
     if (!isfinite(gy_len)) grad_y = float2(0.0);
     else if (gy_len > 0.125) grad_y *= (0.125 / gy_len);
+
+    if (scene_d <= 1e-6) discard_fragment();
+    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) {
+        discard_fragment();
+    }
     float3 scene_n_raw = scene_normal_tex.sample(norm_samp, screen_uv, level(0.0)).xyz;
     float3 decal_up = unit_safe(u.decal_up_angle.xyz);
     float3 n = length(scene_n_raw) > 1e-4 ? unit_safe(scene_n_raw) : decal_up;
@@ -192,7 +197,7 @@ fragment float4 main0(
     float angle_min = u.decal_up_angle.w;
     float afade = 1.0;
     if (angle_min > 0.0) {
-        float ndot = abs(dot(n, decal_up));
+        float ndot = max(0.0, dot(n, decal_up));
         afade = smoothstep(angle_min, min(angle_min + 0.15, 0.999), ndot);
         if (afade <= 1e-4) discard_fragment();
     }
@@ -227,18 +232,14 @@ fragment float4 main0(
         // Additive HDR premultiplied output: src.a = 0 so destination is untouched, src.rgb adds directly.
         return float4((base + emission) * alpha, 0.0);
     }
-    if (bmode == 2) {
-        // Stain/darkener: blends darkened albedo over underlying HDR scene.
-        return float4(base * 0.15 * alpha, alpha);
-    }
 
-    float roughness = max(0.045, u.emission_rough.w);
-    float metallic = clamp(u.meta0.x, 0.0, 1.0);
+    float roughness = (bmode == 2) ? 0.9 : max(0.045, u.emission_rough.w);
+    float metallic = (bmode == 2) ? 0.0 : clamp(u.meta0.x, 0.0, 1.0);
     float3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) {
         indirect_ambient += sample_irradiance(probes, irr, world_pos, n) * irr.dims_mode.z;
     }
-    float3 linear_color = indirect_ambient * base * (1.0 - metallic) + emission;
+    float3 linear_color = indirect_ambient * base * (1.0 - metallic) + ((bmode == 2) ? float3(0.0) : emission);
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
@@ -266,6 +267,11 @@ fragment float4 main0(
             uint li = cluster_indices[base_idx + ci];
             linear_color += light_contrib(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz, lights[li]);
         }
+    }
+
+    if (bmode == 2) {
+        // Stain/darkener: blends locally-lit darkened albedo over underlying HDR scene (zero glow in pitch darkness).
+        return float4(max(linear_color, float3(0.0)) * 0.20 * alpha, alpha);
     }
 
     return float4(max(linear_color, float3(0.0)) * alpha, alpha);

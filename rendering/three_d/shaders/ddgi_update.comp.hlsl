@@ -68,11 +68,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         h_eff = h * max(0.25, 1.0 - min((delta - 0.25) * 0.6, 0.75));
     }
     float3 gamma_res = lerp(sqrt(max(new_dc, float3(0.0, 0.0, 0.0))), sqrt(max(prev.dc.xyz, float3(0.0, 0.0, 0.0))), h_eff);
+    float3 lin_dc = lerp(new_dc, max(prev.dc.xyz, float3(0.0, 0.0, 0.0)), h_eff);
+    float3 next_dc = gamma_res * gamma_res;
+    float3 sh_scale = next_dc / max(lin_dc, float3(1e-6, 1e-6, 1e-6));
     ProbeShGpu next_sh;
-    next_sh.dc = float4(gamma_res * gamma_res, validity);
-    next_sh.px = float4(lerp(new_px, prev.px.xyz, h_eff), 0.0);
-    next_sh.py = float4(lerp(new_py, prev.py.xyz, h_eff), 0.0);
-    next_sh.pz = float4(lerp(new_pz, prev.pz.xyz, h_eff), 0.0);
+    next_sh.dc = float4(next_dc, validity);
+    next_sh.px = float4(lerp(new_px, prev.px.xyz, h_eff) * sh_scale, 0.0);
+    next_sh.py = float4(lerp(new_py, prev.py.xyz, h_eff) * sh_scale, 0.0);
+    next_sh.pz = float4(lerp(new_pz, prev.pz.xyz, h_eff) * sh_scale, 0.0);
     out_probes[gid] = next_sh;
 
     uint vis_res = max(uint(depth_params.z), 1u), vis_texels = vis_res * vis_res, vis_base = gid * vis_texels;
@@ -92,7 +95,14 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
             }
             float2 cur_m = (sum_w > 1e-6) ? float2(sum_d / sum_w, sum_d2 / sum_w) : float2(max_pdist, max_pdist * max_pdist);
             float2 pm = prev_vis[vis_base + ty * vis_res + tx];
-            out_vis[vis_base + ty * vis_res + tx] = lerp(cur_m, pm, h);
+            float h_vis = h;
+            if (depth_params.w < 0.5 && prev.dc.w > 0.5 && validity > 0.5) {
+                float vis_delta = abs(cur_m.x - pm.x) / max(pm.x, 0.25);
+                if (vis_delta > 0.25) {
+                    h_vis = max(min(h, 0.25), h * (1.0 - clamp((vis_delta - 0.25) * 1.1, 0.0, 0.72)));
+                }
+            }
+            out_vis[vis_base + ty * vis_res + tx] = lerp(cur_m, pm, h_vis);
         }
     }
 }

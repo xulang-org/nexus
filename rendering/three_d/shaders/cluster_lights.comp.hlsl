@@ -81,24 +81,13 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float3 box_max = float3(-1e30, -1e30, -1e30);
 
     for (int i = 0; i < 4; ++i) {
-        float3 a;
-        float3 b;
-        if (mode_log.x < 0.5) {
-            float3 ray = unproject_ndc(inv_proj, corners[i].x, corners[i].y, 0.5);
-            float rz = max(-ray.z, 1e-6);
-            a = ray * (d0 / rz);
-            b = ray * (d1 / rz);
-        } else {
-            float3 p_near = unproject_ndc(inv_proj, corners[i].x, corners[i].y, 1.0);
-            float3 p_far = unproject_ndc(inv_proj, corners[i].x, corners[i].y, 0.0);
-            float zn = -p_near.z;
-            float zf = -p_far.z;
-            float span = max(abs(zf - zn), 1e-6);
-            float t0 = (d0 - zn) / span;
-            float t1 = (d1 - zn) / span;
-            a = lerp(p_near, p_far, t0);
-            b = lerp(p_near, p_far, t1);
-        }
+        float3 v_near = unproject_ndc(inv_proj, corners[i].x, corners[i].y, 1.0);
+        float3 v_far = unproject_ndc(inv_proj, corners[i].x, corners[i].y, 0.0);
+        float dz = v_far.z - v_near.z;
+        float t0 = abs(dz) >= 1e-6 ? (-d0 - v_near.z) / dz : 0.0;
+        float t1 = abs(dz) >= 1e-6 ? (-d1 - v_near.z) / dz : 1.0;
+        float3 a = lerp(v_near, v_far, t0);
+        float3 b = lerp(v_near, v_far, t1);
         box_min = min(box_min, min(a, b));
         box_max = max(box_max, max(a, b));
     }

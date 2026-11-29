@@ -69,7 +69,7 @@ void main() {
     world_pos.xz += wdir * disp_main + perp * disp_cross;
     world_pos.y -= min(abs(disp_main) * 0.18, s_y * 0.35 * h_frac);
 
-    vec3 bent_n = normalize(rot_n + vec3(wdir.x * disp_main, 0.35, wdir.y * disp_main));
+    vec3 bent_n = normalize(rot_n + vec3(wdir.x * disp_main, min(abs(disp_main) * 0.5, 0.35), wdir.y * disp_main));
 
     gl_Position = u.view_proj * vec4(world_pos, 1.0);
     vertex_color = color;

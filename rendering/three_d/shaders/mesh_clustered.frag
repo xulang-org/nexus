@@ -207,31 +207,40 @@ vec2 cascade_gradient(vec3 pt) {
 
 float pcss_fract(float x) { return x - floor(x); }
 float pcss_contact_hardened(vec2 uv, float receiver_z, vec2 gradient, float bias,
-    float texel, vec2 atlas_offset, vec2 atlas_size, float pcss_radius, vec2 depth_xy) {
-    vec2 cell = floor(uv / texel);
+    float texel, vec2 atlas_offset, vec2 atlas_size, float pcss_radius, vec2 depth_xy, vec2 frag_xy) {
+    vec2 cell = floor(frag_xy);
     float ign = pcss_fract(52.9829189 * pcss_fract(dot(cell, vec2(0.06711056, 0.00583715))));
     float ang = 6.2831853 * ign;
     float search_r = pcss_radius * texel;
+    float grad_lim = 0.025 * max(1.0, pcss_radius * 2.5);
     float blocker_sum = 0.0;
     float blocker_count = 0.0;
     for (int k = 0; k < 16; ++k) {
         float r = sqrt((float(k) + 0.5) / 16.0);
         float theta = float(k) * 2.39996323 + ang;
-        vec2 at = clamp(uv + vec2(cos(theta), sin(theta)) * (r * search_r), vec2(0.5 * texel), vec2(1.0 - 0.5 * texel));
+        vec2 clamped = clamp(uv + vec2(cos(theta), sin(theta)) * (r * search_r), vec2(0.5 * texel), vec2(1.0 - 0.5 * texel));
+        vec2 at = (floor(clamped / texel) + vec2(0.5)) * texel;
         vec2 atlas = (at + atlas_offset) / atlas_size;
         float sample_d = textureLod(shadow_texture, atlas, 0.0).r;
-        if (sample_d > receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias) {
-            blocker_sum += sample_d;
+        float ref_z = receiver_z + clamp(dot(gradient, at - uv), -grad_lim, grad_lim);
+        if (sample_d > ref_z + bias) {
+            if (abs(depth_xy.y) > 0.00001) {
+                float d_blk = depth_xy.x / max(sample_d + depth_xy.y, 0.00001);
+                blocker_sum += d_blk;
+            } else {
+                blocker_sum += max(0.0, sample_d - ref_z);
+            }
             blocker_count += 1.0;
         }
     }
     if (blocker_count < 0.5) return 1.0;
-    float avg_blocker = blocker_sum / blocker_count;
-    float blocker_factor = max(0.0, avg_blocker - receiver_z);
+    float blocker_factor = 0.0;
     if (abs(depth_xy.y) > 0.00001) {
+        float avg_d_blk = blocker_sum / blocker_count;
         float d_recv = depth_xy.x / max(receiver_z + depth_xy.y, 0.00001);
-        float d_blk = depth_xy.x / max(avg_blocker + depth_xy.y, 0.00001);
-        blocker_factor = max(0.0, d_recv - d_blk) / max(d_blk, 0.0001);
+        blocker_factor = max(0.0, d_recv - avg_d_blk) / max(avg_d_blk, 0.0001);
+    } else {
+        blocker_factor = blocker_sum / blocker_count;
     }
     float penumbra_texels = clamp(0.75 + blocker_factor * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
     float filter_r = penumbra_texels * texel;
@@ -239,20 +248,22 @@ float pcss_contact_hardened(vec2 uv, float receiver_z, vec2 gradient, float bias
     for (int k = 0; k < 16; ++k) {
         float r = sqrt((float(k) + 0.5) / 16.0);
         float theta = float(k) * 2.39996323 + ang;
-        vec2 at = uv + vec2(cos(theta), sin(theta)) * (r * filter_r);
-        if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { vis += 1.0; continue; }
+        vec2 raw_at = uv + vec2(cos(theta), sin(theta)) * (r * filter_r);
+        if (raw_at.x < 0.0 || raw_at.x > 1.0 || raw_at.y < 0.0 || raw_at.y > 1.0) { vis += 1.0; continue; }
+        vec2 clamped = clamp(raw_at, vec2(0.5 * texel), vec2(1.0 - 0.5 * texel));
+        vec2 at = (floor(clamped / texel) + vec2(0.5)) * texel;
         vec2 atlas = (at + atlas_offset) / atlas_size;
-        vis += (receiver_z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, atlas, 0.0).r) ? 1.0 : 0.0;
+        vis += (receiver_z + clamp(dot(gradient, at - uv), -grad_lim, grad_lim) + bias >= textureLod(shadow_texture, atlas, 0.0).r) ? 1.0 : 0.0;
     }
     return vis / 16.0;
 }
 
-float cascade_sample(vec3 pt, vec2 gradient, int layer, float bias, float texel, vec2 atlas_size, float raster_bias, float pcss_radius) {
+float cascade_sample(vec3 pt, vec2 gradient, int layer, float bias, float texel, vec2 atlas_size, float raster_bias, float pcss_radius, vec2 frag_xy) {
     if (pt.x < -1.0 || pt.x > 1.0 || pt.y < -1.0 || pt.y > 1.0 || pt.z < 0.0 || pt.z > 1.0) return 1.0;
     bias += max(abs(gradient.x), abs(gradient.y)) * texel * raster_bias;
     vec2 uv = vec2(pt.x * 0.5 + 0.5, 0.5 - pt.y * 0.5);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened(uv, pt.z, gradient, bias, texel, vec2(float(layer % 2), float(layer / 2)), atlas_size, pcss_radius, vec2(0.0));
+        return pcss_contact_hardened(uv, pt.z, gradient, bias, texel, vec2(float(layer % 2), float(layer / 2)), atlas_size, pcss_radius, vec2(0.0), frag_xy);
     }
     float visible = 0.0, total = 0.0;
     for (int y = -1; y <= 1; ++y) {
@@ -264,13 +275,13 @@ float cascade_sample(vec3 pt, vec2 gradient, int layer, float bias, float texel,
             if (weight <= 0.0) continue;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) { visible += weight; continue; }
             vec2 atlas = (at + vec2(float(layer % 2), float(layer / 2))) / atlas_size;
-            visible += (pt.z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, atlas, 0.0).r ? 1.0 : 0.0) * weight;
+            visible += (pt.z + clamp(dot(gradient, at - uv), -0.25, 0.25) + bias >= textureLod(shadow_texture, atlas, 0.0).r ? 1.0 : 0.0) * weight;
         }
     }
     return visible / total;
 }
 
-float cascade_shadow_visibility(vec3 wpos, vec3 nrm) {
+float cascade_shadow_visibility(vec3 wpos, vec3 nrm, vec2 frag_xy) {
     vec3 p0 = (s.mvp[0] * vec4(wpos, 1.0)).xyz;
     vec3 p1 = (s.mvp[1] * vec4(wpos, 1.0)).xyz;
     vec3 p2 = (s.mvp[2] * vec4(wpos, 1.0)).xyz;
@@ -285,17 +296,23 @@ float cascade_shadow_visibility(vec3 wpos, vec3 nrm) {
     if (dist > s.ranges[0].y && s.limits.z > 1.5) layer = 1;
     if (dist > s.ranges[1].y && s.limits.z > 2.5) layer = 2;
     if (dist > s.ranges[2].y && s.limits.z > 3.5) layer = 3;
-    vec3 pt = p0; vec2 g = g0; vec4 range = s.ranges[0];
-    vec3 next_p = p1; vec2 next_g = g1; vec4 next_range = s.ranges[1];
-    if (layer == 1) { pt = p1; g = g1; range = s.ranges[1]; next_p = p2; next_g = g2; next_range = s.ranges[2]; }
-    if (layer == 2) { pt = p2; g = g2; range = s.ranges[2]; next_p = p3; next_g = g3; next_range = s.ranges[3]; }
-    if (layer == 3) { pt = p3; g = g3; range = s.ranges[3]; }
+    vec3 pt = p0; vec2 g = g0; vec4 range = s.ranges[0]; float grad_scale = 1.0;
+    vec3 next_p = p1; vec2 next_g = g1; vec4 next_range = s.ranges[1]; float next_grad_scale = s.gradient_scales.y;
+    if (layer == 1) { pt = p1; g = g1; range = s.ranges[1]; grad_scale = s.gradient_scales.y; next_p = p2; next_g = g2; next_range = s.ranges[2]; next_grad_scale = s.gradient_scales.z; }
+    if (layer == 2) { pt = p2; g = g2; range = s.ranges[2]; grad_scale = s.gradient_scales.z; next_p = p3; next_g = g3; next_range = s.ranges[3]; next_grad_scale = s.gradient_scales.w; }
+    if (layer == 3) { pt = p3; g = g3; range = s.ranges[3]; grad_scale = s.gradient_scales.w; }
     float pcss_radius = max(0.0, -s.gradient_scales.x);
-    float bias = s.direction_bias.w + s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(nrm), s.direction_bias.xyz)));
-    float current = cascade_sample(pt, g, layer, bias * range.w, s.shadow_filter.x, s.depth.zw, s.limits.w, pcss_radius);
+    float slope = 1.0 - max(0.0, dot(unit_safe(nrm), s.direction_bias.xyz));
+    float layer_bias = s.direction_bias.w * range.w + s.shadow_filter.y * slope * grad_scale;
+    float layer_pcss = pcss_radius > 0.0001 ? max(0.75, pcss_radius / max(grad_scale / max(range.w, 1e-4), 1.0)) : 0.0;
+    float current = cascade_sample(pt, g, layer, layer_bias, s.shadow_filter.x, s.depth.zw, s.limits.w, layer_pcss, frag_xy);
     if (range.y > range.z && dist > range.z) {
         float next = 1.0;
-        if (float(layer + 1) < s.limits.z) next = cascade_sample(next_p, next_g, layer + 1, bias * next_range.w, s.shadow_filter.x, s.depth.zw, s.limits.w, pcss_radius);
+        if (float(layer + 1) < s.limits.z) {
+            float next_bias = s.direction_bias.w * next_range.w + s.shadow_filter.y * slope * next_grad_scale;
+            float next_pcss = pcss_radius > 0.0001 ? max(0.75, pcss_radius / max(next_grad_scale / max(next_range.w, 1e-4), 1.0)) : 0.0;
+            next = cascade_sample(next_p, next_g, layer + 1, next_bias, s.shadow_filter.x, s.depth.zw, s.limits.w, next_pcss, frag_xy);
+        }
         float alpha = clamp((dist - range.z) / (range.y - range.z), 0.0, 1.0);
         alpha = alpha * alpha * (3.0 - 2.0 * alpha);
         current = mix(current, next, alpha);
@@ -303,7 +320,7 @@ float cascade_shadow_visibility(vec3 wpos, vec3 nrm) {
     return current;
 }
 
-float shadow_visibility(vec3 wpos, vec3 nrm) {
+float shadow_visibility(vec3 wpos, vec3 nrm, vec2 frag_xy) {
     if (s.shadow_filter.w > 2.5) return point_shadow_visibility(wpos, nrm, s.direction_bias, s.shadow_filter, s.depth);
     vec4 projected = s.mvp[0] * vec4(wpos, 1.0);
     vec3 pt = projected.xyz / max(projected.w, 0.000001);
@@ -317,14 +334,14 @@ float shadow_visibility(vec3 wpos, vec3 nrm) {
     float bias = s.direction_bias.w + s.shadow_filter.y * (1.0 - max(0.0, dot(unit_safe(nrm), toward_light)));
     float pcss_radius = max(0.0, -s.gradient_scales.x);
     if (pcss_radius > 0.0001) {
-        return pcss_contact_hardened(uv, pt.z, gradient, bias, s.shadow_filter.x, vec2(0.0), vec2(1.0), pcss_radius, s.depth.xy);
+        return pcss_contact_hardened(uv, pt.z, gradient, bias, s.shadow_filter.x, vec2(0.0), vec2(1.0), pcss_radius, s.depth.xy, frag_xy);
     }
     float visibility = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             vec2 at = (floor(uv / s.shadow_filter.x) + vec2(float(x), float(y)) + vec2(0.5)) * s.shadow_filter.x;
             if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) visibility += 1.0;
-            else visibility += (pt.z + clamp(dot(gradient, at - uv), -0.025, 0.025) + bias >= textureLod(shadow_texture, at, 0.0).r) ? 1.0 : 0.0;
+            else visibility += (pt.z + clamp(dot(gradient, at - uv), -0.25, 0.25) + bias >= textureLod(shadow_texture, at, 0.0).r) ? 1.0 : 0.0;
         }
     }
     return visibility / 9.0;
@@ -341,10 +358,15 @@ void main() {
         base *= base_texel.rgb;
         alpha *= base_texel.a;
     }
-    if (p.surface.w > 0.0 && alpha < p.surface.w) discard;
+    float out_alpha = 1.0;
+    if (p.surface.w < -0.5) {
+        out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
+    } else if (p.surface.w > 0.0 && alpha < p.surface.w) {
+        discard;
+    }
     if (p.surface.z > 1.5) {
         vec3 clamped = clamp(base, vec3(0.0), vec3(1.0));
-        output_color = vec4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), 1.0);
+        output_color = vec4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
         return;
     }
     vec3 orm = vec3(1.0);
@@ -371,15 +393,19 @@ void main() {
     float occlusion = 1.0 + ao_strength * (orm.x - 1.0);
     vec3 linear_color = l.ambient_count.xyz * occlusion * base * (1.0 - metallic) + emission;
 
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (s.shadow_filter.w > 0.5) {
+        shadow_light_idx = int(s.shadow_filter.z);
+        if (s.shadow_filter.w > 3.5) shadow_vis = cascade_shadow_visibility(world, world_normal, gl_FragCoord.xy);
+        else shadow_vis = shadow_visibility(world, world_normal, gl_FragCoord.xy);
+    }
+
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
-        float visibility = 1.0;
-        if (s.shadow_filter.w > 0.5 && li == uint(s.shadow_filter.z)) {
-            if (s.shadow_filter.w > 3.5) visibility = cascade_shadow_visibility(world, world_normal);
-            else visibility = shadow_visibility(world, world_normal);
-        }
+        float visibility = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
         linear_color += source_direct(base, metallic, roughness, shading_normal, world, l.eye_exposure.xyz, lights[li]) * visibility;
     }
 
@@ -399,13 +425,9 @@ void main() {
     uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
     for (uint ci = 0u; ci < local_count; ++ci) {
         uint li = cluster_indices[base_idx + ci];
-        float visibility = 1.0;
-        if (s.shadow_filter.w > 0.5 && li == uint(s.shadow_filter.z)) {
-            if (s.shadow_filter.w > 3.5) visibility = cascade_shadow_visibility(world, world_normal);
-            else visibility = shadow_visibility(world, world_normal);
-        }
+        float visibility = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
         linear_color += source_direct(base, metallic, roughness, shading_normal, world, l.eye_exposure.xyz, lights[li]) * visibility;
     }
 
-    output_color = vec4(finish_lighting(linear_color, l.eye_exposure.w), 1.0);
+    output_color = vec4(finish_lighting(linear_color, l.eye_exposure.w), out_alpha);
 }

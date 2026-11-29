@@ -42,26 +42,40 @@ vec3 unit_safe(vec3 value) {
     return scaled / sqrt(dot(scaled, scaled));
 }
 
-vec3 eval_probe(uint idx, vec3 n) {
-    ProbeShGpu sh = probes[idx];
-    return max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
-}
-
 vec3 sample_irradiance(vec3 wpos, vec3 n) {
     int nx = int(irr.origin_nx.w), ny = int(irr.spacing_ny.w), nz = int(irr.dims_mode.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) return vec3(0.0);
     vec3 rel = (wpos - irr.origin_nx.xyz) / max(irr.spacing_ny.xyz, vec3(1e-4));
-    float fx = clamp(rel.x, 0.0, float(max(nx - 1, 0))), fy = clamp(rel.y, 0.0, float(max(ny - 1, 0))), fz = clamp(rel.z, 0.0, float(max(nz - 1, 0)));
-    int x0 = min(int(floor(fx)), max(nx - 1, 0)), y0 = min(int(floor(fy)), max(ny - 1, 0)), z0 = min(int(floor(fz)), max(nz - 1, 0));
-    int x1 = min(x0 + 1, max(nx - 1, 0)), y1 = min(y0 + 1, max(ny - 1, 0)), z1 = min(z0 + 1, max(nz - 1, 0));
-    float tx = fx - float(x0), ty = fy - float(y0), tz = fz - float(z0);
-    uint nxy = uint(nx * ny), ux = uint(nx);
-    vec3 c000 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x0), n), c100 = eval_probe(uint(z0) * nxy + uint(y0) * ux + uint(x1), n);
-    vec3 c010 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x0), n), c110 = eval_probe(uint(z0) * nxy + uint(y1) * ux + uint(x1), n);
-    vec3 c001 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x0), n), c101 = eval_probe(uint(z1) * nxy + uint(y0) * ux + uint(x1), n);
-    vec3 c011 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x0), n), c111 = eval_probe(uint(z1) * nxy + uint(y1) * ux + uint(x1), n);
-    vec3 c00 = mix(c000, c100, tx), c10 = mix(c010, c110, tx), c01 = mix(c001, c101, tx), c11 = mix(c011, c111, tx);
-    return mix(mix(c00, c10, ty), mix(c01, c11, ty), tz);
+    int x0 = clamp(int(floor(rel.x)), 0, nx - 1);
+    int y0 = clamp(int(floor(rel.y)), 0, ny - 1);
+    int z0 = clamp(int(floor(rel.z)), 0, nz - 1);
+    int x1 = min(x0 + 1, nx - 1);
+    int y1 = min(y0 + 1, ny - 1);
+    int z1 = min(z0 + 1, nz - 1);
+    float tx = clamp(rel.x - float(x0), 0.0, 1.0);
+    float ty = clamp(rel.y - float(y0), 0.0, 1.0);
+    float tz = clamp(rel.z - float(z0), 0.0, 1.0);
+    vec3 sum_irr = vec3(0.0);
+    float sum_w = 0.0;
+    for (int dz = 0; dz < 2; ++dz) {
+        int iz = (dz == 0) ? z0 : z1;
+        float wz = (dz == 0) ? (1.0 - tz) : tz;
+        for (int dy = 0; dy < 2; ++dy) {
+            int iy = (dy == 0) ? y0 : y1;
+            float wy = (dy == 0) ? (1.0 - ty) : ty;
+            for (int dx = 0; dx < 2; ++dx) {
+                int ix = (dx == 0) ? x0 : x1;
+                float wx = (dx == 0) ? (1.0 - tx) : tx;
+                ProbeShGpu sh = probes[uint((iz * ny + iy) * nx + ix)];
+                if (sh.dc.w < 0.5) continue;
+                float w = wx * wy * wz;
+                vec3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, vec3(0.0));
+                sum_irr += irr_c * w;
+                sum_w += w;
+            }
+        }
+    }
+    return (sum_w > 1e-5) ? (sum_irr / sum_w) : vec3(0.0);
 }
 
 vec3 pbr_direct(vec3 base, float metallic, float roughness, vec3 normal, vec3 position, vec3 eye, vec3 light, vec3 radiance) {
@@ -71,8 +85,14 @@ vec3 pbr_direct(vec3 base, float metallic, float roughness, vec3 normal, vec3 po
     float d = a2 / (3.14159265359 * max(denom * denom, 1e-12));
     float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
     vec3 f0 = mix(vec3(0.04), base, metallic), f = f0 + (vec3(1.0) - f0) * pow(1.0 - vh, 5.0);
+    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
+    vec4 r_ms = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
+    vec2 ab_ms = vec2(-1.04, 1.04) * a004 + r_ms.zw;
+    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
+    vec3 ms_comp = vec3(1.0) + f0 * (1.0 / ess - 1.0);
     vec3 diff = (vec3(1.0) - f) * (1.0 - metallic) * base / 3.14159265359;
-    return (diff + d * vis * f) * radiance * nl;
+    return (diff + d * vis * f * ms_comp) * radiance * nl;
 }
 
 vec3 light_contrib(vec3 base, float metallic, float roughness, vec3 normal, vec3 position, vec3 eye, LightGpu src) {
@@ -97,16 +117,14 @@ vec3 light_contrib(vec3 base, float metallic, float roughness, vec3 normal, vec3
 void main() {
     vec2 screen_uv = clamp(gl_FragCoord.xy / max(u.viewport_shape.xy, vec2(1.0)), vec2(0.0), vec2(1.0));
     float scene_d = textureLod(scene_depth_tex, screen_uv, 0.0).r;
-    if (scene_d <= 1e-6) discard;
+    float safe_d = max(scene_d, 1e-6);
 
     float ndc_x = screen_uv.x * 2.0 - 1.0;
     float ndc_y = 1.0 - screen_uv.y * 2.0;
-    vec4 wp4 = u.inv_vp * vec4(ndc_x, ndc_y, scene_d, 1.0);
+    vec4 wp4 = u.inv_vp * vec4(ndc_x, ndc_y, safe_d, 1.0);
     vec3 world_pos = wp4.xyz / max(wp4.w, 1e-6);
 
     vec3 local = (u.inv_model * vec4(world_pos, 1.0)).xyz;
-    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) discard;
-
     vec2 duv = vec2(local.x + 0.5, local.z + 0.5);
     vec2 grad_x = dFdx(duv);
     vec2 grad_y = dFdy(duv);
@@ -116,13 +134,16 @@ void main() {
     float gy_len = length(grad_y);
     if (isnan(gy_len) || isinf(gy_len)) grad_y = vec2(0.0);
     else if (gy_len > 0.125) grad_y *= (0.125 / gy_len);
+
+    if (scene_d <= 1e-6) discard;
+    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) discard;
     vec3 scene_n_raw = textureLod(scene_normal_tex, screen_uv, 0.0).xyz;
     vec3 decal_up = unit_safe(u.decal_up_angle.xyz);
     vec3 n = length(scene_n_raw) > 1e-4 ? unit_safe(scene_n_raw) : decal_up;
 
     float angle_min = u.decal_up_angle.w, afade = 1.0;
     if (angle_min > 0.0) {
-        float ndot = abs(dot(n, decal_up));
+        float ndot = max(0.0, dot(n, decal_up));
         afade = smoothstep(angle_min, min(angle_min + 0.15, 0.999), ndot);
         if (afade <= 1e-4) discard;
     }
@@ -151,12 +172,12 @@ void main() {
     vec3 emission = u.emission_rough.rgb;
     int bmode = int(u.meta0.y + 0.5);
     if (bmode == 1) { output_color = vec4((base + emission) * alpha, 0.0); return; }
-    if (bmode == 2) { output_color = vec4(base * 0.15 * alpha, alpha); return; }
 
-    float roughness = max(0.045, u.emission_rough.w), metallic = clamp(u.meta0.x, 0.0, 1.0);
+    float roughness = (bmode == 2) ? 0.9 : max(0.045, u.emission_rough.w);
+    float metallic = (bmode == 2) ? 0.0 : clamp(u.meta0.x, 0.0, 1.0);
     vec3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) indirect_ambient += sample_irradiance(world_pos, n) * irr.dims_mode.z;
-    vec3 linear_color = indirect_ambient * base * (1.0 - metallic) + emission;
+    vec3 linear_color = indirect_ambient * base * (1.0 - metallic) + ((bmode == 2) ? vec3(0.0) : emission);
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
@@ -180,5 +201,6 @@ void main() {
         }
     }
 
+    if (bmode == 2) { output_color = vec4(max(linear_color, vec3(0.0)) * 0.20 * alpha, alpha); return; }
     output_color = vec4(max(linear_color, vec3(0.0)) * alpha, alpha);
 }
