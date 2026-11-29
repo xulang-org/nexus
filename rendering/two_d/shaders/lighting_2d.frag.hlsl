@@ -65,6 +65,26 @@ float shadow_factor_2d(float2 light_pos, float2 world_pos, float softness, int o
     return vis;
 }
 
+float srgb_to_linear_ch(float c) {
+    float v = clamp(c, 0.0, 1.0);
+    if (v <= 0.04045) return v / 12.92;
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
+float3 srgb_to_linear(float3 c) {
+    return float3(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
+}
+
+float linear_to_srgb_ch(float c) {
+    float v = clamp(c, 0.0, 1.0);
+    if (v <= 0.0031308) return v * 12.92;
+    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+float3 linear_to_srgb(float3 c) {
+    return float3(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
+}
+
 float4 main(Input input) : SV_Target0 {
     float4 albedo = scene_tex.Sample(scene_sampler, input.uv);
     float2 world_pos = view_rect.xy + input.uv * view_rect.zw;
@@ -134,10 +154,11 @@ float4 main(Input input) : SV_Target0 {
         }
         lit += d2.xyz * (atten * term * vis);
     }
-    float3 exposed = lit * ambient_exposure.w;
+    float3 albedo_lin = srgb_to_linear(albedo.rgb);
+    float3 rad = albedo_lin * (lit * ambient_exposure.w);
     if (tuning.x > 0.5) {
-        exposed = exposed / (1.0 + max(exposed, float3(0.0, 0.0, 0.0)));
+        rad = rad / (1.0 + max(rad, float3(0.0, 0.0, 0.0)));
     }
-    float3 final_rgb = clamp(albedo.rgb * exposed, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float3 final_rgb = linear_to_srgb(clamp(rad, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0)));
     return float4(final_rgb * input.color.rgb, albedo.a * input.color.a);
 }

@@ -107,29 +107,122 @@ fn validate_config(cfg &AsyncAudioConfig) int {
     << 0
 }
 
+const WORKER_READER_CACHE_CAP = 4
+
+struct CachedReader {
+    active bool
+    stream_id int
+    generation int
+    path string
+    last_used int
+    reader assets.WavReader
+}
+
+struct WorkerReaderCache {
+    entries []CachedReader
+    clock int
+}
+
 fn close_reader_quiet(r $&assets.WavReader) {
     r.close() >>> (e) { << }
 }
 
-fn decode_chunk_job(worker_id int, job &DecodeJob) DecodeResult {
-    $reader := assets.open_wav_reader(job.path + "") >>> (err) {
-        << DecodeResult{
-            stream_id: job.stream_id, generation: job.generation, seq: job.seq,
-            frames: 0, worker_id: worker_id, finished: false, samples: []int{},
-            error_text: err.msg()
+fn evict_cached_slot(cache $&WorkerReaderCache, idx int) {
+    if idx < 0 || idx >= cache.entries.len { << }
+    if cache.entries[idx].active {
+        close_reader_quiet($&cache.entries[idx].reader)
+    }
+    cache.entries[idx].active = false
+    cache.entries[idx].stream_id = -1
+    cache.entries[idx].generation = 0
+    cache.entries[idx].path = ""
+    cache.entries[idx].last_used = 0
+}
+
+fn close_all_cached_readers(cache $&WorkerReaderCache) {
+    for i in 0:cache.entries.len {
+        evict_cached_slot(cache, i)
+    }
+}
+
+fn acquire_cached_reader(cache $&WorkerReaderCache, job &DecodeJob) int {
+    for i in 0:cache.entries.len {
+        if cache.entries[i].active && cache.entries[i].stream_id == job.stream_id &&
+            (cache.entries[i].generation != job.generation || cache.entries[i].path != job.path) {
+            evict_cached_slot(cache, i)
         }
     }
+    for i in 0:cache.entries.len {
+        if cache.entries[i].active && cache.entries[i].stream_id == job.stream_id &&
+            cache.entries[i].generation == job.generation && cache.entries[i].path == job.path {
+            cache.clock += 1
+            cache.entries[i].last_used = cache.clock
+            << i
+        }
+    }
+    reader := assets.open_wav_reader(job.path + "") >>>
+    $slot_idx := -1
+    for i in 0:cache.entries.len {
+        if !cache.entries[i].active {
+            slot_idx = i
+            <-
+        }
+    }
+    cache.clock += 1
+    if slot_idx >= 0 {
+        cache.entries[slot_idx] = CachedReader{
+            active: true,
+            stream_id: job.stream_id,
+            generation: job.generation,
+            path: job.path + "",
+            last_used: cache.clock,
+            reader: reader
+        }
+        << slot_idx
+    }
+    if cache.entries.len < WORKER_READER_CACHE_CAP {
+        slot_idx = cache.entries.len
+        cache.entries.push(CachedReader{
+            active: true,
+            stream_id: job.stream_id,
+            generation: job.generation,
+            path: job.path + "",
+            last_used: cache.clock,
+            reader: reader
+        })
+        << slot_idx
+    }
+    $lru_idx := 0
+    for i in 1:cache.entries.len {
+        if cache.entries[i].last_used < cache.entries[lru_idx].last_used {
+            lru_idx = i
+        }
+    }
+    evict_cached_slot(cache, lru_idx)
+    cache.entries[lru_idx] = CachedReader{
+        active: true,
+        stream_id: job.stream_id,
+        generation: job.generation,
+        path: job.path + "",
+        last_used: cache.clock,
+        reader: reader
+    }
+    << lru_idx
+}
+
+fn decode_chunk_job(worker_id int, job &DecodeJob, cache $&WorkerReaderCache) DecodeResult {
     if job.total_frames <= 0 || job.frames <= 0 || job.channels <= 0 {
-        reader_ref := $&reader
-        reader_ref.close() >>> (e) { << DecodeResult{
-            stream_id: job.stream_id, generation: job.generation, seq: job.seq,
-            frames: 0, worker_id: worker_id, finished: false, samples: []int{},
-            error_text: e.msg()
-        } }
         << DecodeResult{
             stream_id: job.stream_id, generation: job.generation, seq: job.seq,
             frames: 0, worker_id: worker_id, finished: job.finished, samples: []int{},
             error_text: "nexus async_audio: empty WAV stream"
+        }
+    }
+    slot_idx := acquire_cached_reader(cache, job) >>> (err) {
+        << DecodeResult{
+            stream_id: job.stream_id, generation: job.generation, seq: job.seq,
+            frames: 0, worker_id: worker_id, finished: false, samples: []int{},
+            error_text: err.msg()
         }
     }
 
@@ -140,8 +233,8 @@ fn decode_chunk_job(worker_id int, job &DecodeJob) DecodeResult {
         $take := remaining
         avail := job.total_frames - pos
         if take > avail { take = avail }
-        part := reader.read_frames(pos, take) >>> (err) {
-            close_reader_quiet($&reader)
+        part := cache.entries[slot_idx].reader.read_frames(pos, take) >>> (err) {
+            evict_cached_slot(cache, slot_idx)
             << DecodeResult{
                 stream_id: job.stream_id, generation: job.generation, seq: job.seq,
                 frames: 0, worker_id: worker_id, finished: false, samples: []int{},
@@ -152,14 +245,6 @@ fn decode_chunk_job(worker_id int, job &DecodeJob) DecodeResult {
         remaining -= take
         pos = (pos + take) % job.total_frames
         if !job.looping && remaining > 0 && pos == 0 { <- }
-    }
-    reader_ref := $&reader
-    reader_ref.close() >>> (err) {
-        << DecodeResult{
-            stream_id: job.stream_id, generation: job.generation, seq: job.seq,
-            frames: 0, worker_id: worker_id, finished: false, samples: []int{},
-            error_text: err.msg()
-        }
     }
     decoded_frames := samples.len / job.channels
     << DecodeResult{
@@ -199,6 +284,7 @@ fn audio_decode_worker(
     stop chan int,
     done chan int
 ) {
+    $cache := WorkerReaderCache{entries: []CachedReader{}, clock: 0}
     $running := true
     while running {
         select {
@@ -217,13 +303,14 @@ fn audio_decode_worker(
                     job_slots <- 1 {}
                     else {}
                 }
-                res := decode_chunk_job(worker_id, &job)
+                res := decode_chunk_job(worker_id, &job, $&cache)
                 if !try_send_result(results, result_slots, stop, res) {
                     running = false
                 }
             }
         }
     }
+    close_all_cached_readers($&cache)
     done <- worker_id
 }
 

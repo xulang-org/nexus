@@ -5,6 +5,7 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 #math
 
 pub const XPBD_MAX_TET_CONSTRAINTS = 8192
+pub const XPBD_MAX_NEO_CONSTRAINTS = 8192
 pub const XPBD_MAX_BEND_CONSTRAINTS = 8192
 pub const XPBD_MAX_AERO_TRIANGLES = 8192
 
@@ -15,6 +16,32 @@ struct XpbdTetVolumeConstraint {
     p3 int
     rest_volume f64
     compliance f64
+}
+
+struct XpbdNeoHookeanConstraint {
+    p0 int
+    p1 int
+    p2 int
+    p3 int
+    inv_dm0 fm.Vec3
+    inv_dm1 fm.Vec3
+    inv_dm2 fm.Vec3
+    rest_volume f64
+    mu f64
+    lam f64
+}
+
+struct Mat3Cols {
+    c0 fm.Vec3
+    c1 fm.Vec3
+    c2 fm.Vec3
+}
+
+struct TetGrad4 {
+    g0 fm.Vec3
+    g1 fm.Vec3
+    g2 fm.Vec3
+    g3 fm.Vec3
 }
 
 struct XpbdDihedralBendConstraint {
@@ -113,6 +140,94 @@ fn solve_tet_volume_constraint(
     if w1 > 0.0 { world.positions[c.p1] = p1.add(g1.scaled(d_lambda * w1)) }
     if w2 > 0.0 { world.positions[c.p2] = p2.add(g2.scaled(d_lambda * w2)) }
     if w3 > 0.0 { world.positions[c.p3] = p3.add(g3.scaled(d_lambda * w3)) }
+}
+
+fn neo_hookean_deformation_grad(world &XpbdWorld3D, c XpbdNeoHookeanConstraint) Mat3Cols {
+    x0 := world.positions[c.p0]
+    d0 := world.positions[c.p1].sub(x0)
+    d1 := world.positions[c.p2].sub(x0)
+    d2 := world.positions[c.p3].sub(x0)
+    f0 := d0.scaled(c.inv_dm0.x).add(d1.scaled(c.inv_dm0.y)).add(d2.scaled(c.inv_dm0.z))
+    f1 := d0.scaled(c.inv_dm1.x).add(d1.scaled(c.inv_dm1.y)).add(d2.scaled(c.inv_dm1.z))
+    f2 := d0.scaled(c.inv_dm2.x).add(d1.scaled(c.inv_dm2.y)).add(d2.scaled(c.inv_dm2.z))
+    << Mat3Cols{c0: f0, c1: f1, c2: f2}
+}
+
+fn neo_hookean_grad_pd_dm_inv_t(c XpbdNeoHookeanConstraint, p0 fm.Vec3, p1 fm.Vec3, p2 fm.Vec3) TetGrad4 {
+    g1 := p0.scaled(c.inv_dm0.x).add(p1.scaled(c.inv_dm1.x)).add(p2.scaled(c.inv_dm2.x))
+    g2 := p0.scaled(c.inv_dm0.y).add(p1.scaled(c.inv_dm1.y)).add(p2.scaled(c.inv_dm2.y))
+    g3 := p0.scaled(c.inv_dm0.z).add(p1.scaled(c.inv_dm1.z)).add(p2.scaled(c.inv_dm2.z))
+    g0 := g1.add(g2).add(g3).scaled(-1.0)
+    << TetGrad4{g0: g0, g1: g1, g2: g2, g3: g3}
+}
+
+fn apply_tet_grad_update(world $&XpbdWorld3D, c XpbdNeoHookeanConstraint, g TetGrad4, d_lambda f64) {
+    w0 := world.inv_mass[c.p0]
+    w1 := world.inv_mass[c.p1]
+    w2 := world.inv_mass[c.p2]
+    w3 := world.inv_mass[c.p3]
+    if w0 > 0.0 { world.positions[c.p0] = world.positions[c.p0].add(g.g0.scaled(d_lambda * w0)) }
+    if w1 > 0.0 { world.positions[c.p1] = world.positions[c.p1].add(g.g1.scaled(d_lambda * w1)) }
+    if w2 > 0.0 { world.positions[c.p2] = world.positions[c.p2].add(g.g2.scaled(d_lambda * w2)) }
+    if w3 > 0.0 { world.positions[c.p3] = world.positions[c.p3].add(g.g3.scaled(d_lambda * w3)) }
+}
+
+// Macklin & Muller (MIG 2021) Stable Neo-Hookean XPBD tetrahedral constraint solver.
+fn solve_neo_hookean_constraint(
+    world $&XpbdWorld3D,
+    ci int,
+    lambdas_d $&[]f64,
+    lambdas_h $&[]f64,
+    inv_h2 f64
+) {
+    c := world.neo_constraints[ci]
+    w0 := world.inv_mass[c.p0]
+    w1 := world.inv_mass[c.p1]
+    w2 := world.inv_mass[c.p2]
+    w3 := world.inv_mass[c.p3]
+    if w0 + w1 + w2 + w3 <= 0.0 { << }
+
+    // 1. Deviatoric step: C_D = ||F||_F, P_D = F / C_D, alpha_tilde_D = inv_h2 / (mu * V0).
+    f_d := neo_hookean_deformation_grad(world, c)
+    c_d2 := f_d.c0.dot(f_d.c0) + f_d.c1.dot(f_d.c1) + f_d.c2.dot(f_d.c2)
+    if c_d2 > 1e-24 {
+        c_d := math.sqrt(c_d2)
+        inv_cd := 1.0 / c_d
+        gd := neo_hookean_grad_pd_dm_inv_t(c, f_d.c0.scaled(inv_cd), f_d.c1.scaled(inv_cd), f_d.c2.scaled(inv_cd))
+        wsum_d := w0 * gd.g0.dot(gd.g0) + w1 * gd.g1.dot(gd.g1) + w2 * gd.g2.dot(gd.g2) + w3 * gd.g3.dot(gd.g3)
+        alpha_d := inv_h2 / (c.mu * c.rest_volume)
+        if wsum_d + alpha_d > 1e-20 {
+            d_lam_d := (-c_d - alpha_d * lambdas_d[ci]) / (wsum_d + alpha_d)
+            lambdas_d[ci] += d_lam_d
+            apply_tet_grad_update(world, c, gd, d_lam_d)
+        }
+    }
+
+    // 2. Recompute F after deviatoric correction; solve hydrostatic step:
+    //    C_H = det(F) - (1 + mu / lam), P_H = cof(F), alpha_tilde_H = inv_h2 / (lam * V0).
+    f_h := neo_hookean_deformation_grad(world, c)
+    ph0 := f_h.c1.cross(f_h.c2)
+    ph1 := f_h.c2.cross(f_h.c0)
+    ph2 := f_h.c0.cross(f_h.c1)
+    gh := neo_hookean_grad_pd_dm_inv_t(c, ph0, ph1, ph2)
+    wsum_h := w0 * gh.g0.dot(gh.g0) + w1 * gh.g1.dot(gh.g1) + w2 * gh.g2.dot(gh.g2) + w3 * gh.g3.dot(gh.g3)
+    if wsum_h <= 1e-20 { << }
+
+    det_f := f_h.c0.dot(ph0)
+    if c.lam > 1e-12 {
+        c_h := det_f - (1.0 + c.mu / c.lam)
+        alpha_h := inv_h2 / (c.lam * c.rest_volume)
+        d_lam_h := (-c_h - alpha_h * lambdas_h[ci]) / (wsum_h + alpha_h)
+        lambdas_h[ci] += d_lam_h
+        apply_tet_grad_update(world, c, gh, d_lam_h)
+    } else {
+        // Exact lambda -> 0 limit when poisson_ratio == 0.0 (preserves equilibrium at det(F) == 1).
+        s_h := c.lam * c.rest_volume / inv_h2
+        c_h_scaled := (c.lam * (det_f - 1.0) - c.mu) * (c.rest_volume / inv_h2)
+        d_lam_h := (-c_h_scaled - lambdas_h[ci]) / (wsum_h * s_h + 1.0)
+        lambdas_h[ci] += d_lam_h
+        apply_tet_grad_update(world, c, gh, d_lam_h)
+    }
 }
 
 fn solve_dihedral_bend_constraint(
@@ -418,6 +533,48 @@ fn soft_try_add_edge(world $&XpbdWorld3D, seen $&[]int, stride int, a int, b int
     << world.add_distance_constraint(lo, hi, d, compliance) >>>
 }
 
+fn five_tet_cell_indices(
+    v000 int, v100 int, v010 int, v110 int,
+    v001 int, v101 int, v011 int, v111 int,
+    parity int
+) []int {
+    if parity == 0 {
+        << [v000, v100, v110, v101, v000, v110, v010, v011, v000, v001, v101, v011, v111, v110, v101, v011, v000, v110, v101, v011]
+    }
+    << [v100, v110, v010, v111, v000, v100, v010, v001, v100, v101, v001, v111, v010, v011, v001, v111, v100, v010, v001, v111]
+}
+
+fn spawn_box_particle_grid(
+    world $&XpbdWorld3D,
+    origin fm.Vec3,
+    size fm.Vec3,
+    nx int,
+    ny int,
+    nz int,
+    node_radius f64,
+    node_mass f64,
+    layer int,
+    mask int
+) []int {
+    sx := nx + 1
+    sy := ny + 1
+    sz := nz + 1
+    dx := size.x / f64(nx)
+    dy := size.y / f64(ny)
+    dz := size.z / f64(nz)
+    $pids := []int{}
+    for iz in 0:sz {
+        for iy in 0:sy {
+            for ix in 0:sx {
+                p := fm.vec3(origin.x + f64(ix) * dx, origin.y + f64(iy) * dy, origin.z + f64(iz) * dz)
+                id := world.add_particle(p, node_radius, node_mass, 0.1, 0.5, layer, mask) >>>
+                pids.push(id)
+            }
+        }
+    }
+    << pids
+}
+
 // Builds a tetrahedralized soft-body box with 5-tet alternating parity decomposition per voxel cell,
 // structural/diagonal edges, and volumetric XPBD tetrahedral volume preservation constraints.
 pub fn (world $&XpbdWorld3D) add_soft_tetra_box(
@@ -440,22 +597,8 @@ pub fn (world $&XpbdWorld3D) add_soft_tetra_box(
     }
     sx := nx + 1
     sy := ny + 1
-    sz := nz + 1
-    total_v := sx * sy * sz
-    dx := size.x / f64(nx)
-    dy := size.y / f64(ny)
-    dz := size.z / f64(nz)
-
-    $pids := []int{}
-    for iz in 0:sz {
-        for iy in 0:sy {
-            for ix in 0:sx {
-                p := fm.vec3(origin.x + f64(ix) * dx, origin.y + f64(iy) * dy, origin.z + f64(iz) * dz)
-                id := world.add_particle(p, node_radius, node_mass, 0.1, 0.5, layer, mask) >>>
-                pids.push(id)
-            }
-        }
-    }
+    total_v := sx * sy * (nz + 1)
+    pids := spawn_box_particle_grid(world, origin, size, nx, ny, nz, node_radius, node_mass, layer, mask) >>>
 
     $seen_edges := []int{}
     $tet_ids := []int{}
@@ -473,13 +616,7 @@ pub fn (world $&XpbdWorld3D) add_soft_tetra_box(
                 v011 := pids[((iz + 1) * sy + (iy + 1)) * sx + ix]
                 v111 := pids[((iz + 1) * sy + (iy + 1)) * sx + (ix + 1)]
 
-                parity := (ix + iy + iz) & 1
-                $tets := []int{}
-                if parity == 0 {
-                    tets = [v000, v100, v110, v101, v000, v110, v010, v011, v000, v001, v101, v011, v111, v110, v101, v011, v000, v110, v101, v011]
-                } else {
-                    tets = [v100, v110, v010, v111, v000, v100, v010, v001, v100, v101, v001, v111, v010, v011, v001, v111, v100, v010, v001, v111]
-                }
+                tets := five_tet_cell_indices(v000, v100, v010, v110, v001, v101, v011, v111, (ix + iy + iz) & 1)
                 for ti in 0:5 {
                     base := ti * 4
                     a := tets[base]
@@ -509,6 +646,122 @@ pub fn (world $&XpbdWorld3D) add_soft_tetra_box(
     }
 }
 
+// Adds a Stable Neo-Hookean tetrahedral finite element (Macklin & Muller, MIG 2021).
+pub fn (world $&XpbdWorld3D) add_neo_hookean_tet(
+    p0 int, p1 int, p2 int, p3 int,
+    young_modulus f64,
+    poisson_ratio f64
+) int {
+    n := world.positions.len
+    if p0 < 0 || p0 >= n || p1 < 0 || p1 >= n || p2 < 0 || p2 >= n || p3 < 0 || p3 >= n {
+        >> errors.new("nexus xpbd: invalid neo-hookean tetrahedron vertex indices")
+    }
+    if p0 == p1 || p0 == p2 || p0 == p3 || p1 == p2 || p1 == p3 || p2 == p3 {
+        >> errors.new("nexus xpbd: neo-hookean tetrahedron vertices must be distinct")
+    }
+    if !fm.finite(young_modulus) || young_modulus <= 0.0 ||
+        !fm.finite(poisson_ratio) || poisson_ratio < 0.0 || poisson_ratio > 0.49 {
+        >> errors.new("nexus xpbd: invalid neo-hookean Young's modulus or Poisson ratio")
+    }
+    if world.neo_constraints.len >= XPBD_MAX_NEO_CONSTRAINTS {
+        >> errors.new("nexus xpbd: neo-hookean constraint budget exceeded")
+    }
+    $a2 := p2
+    $a3 := p3
+    $vol := tet_signed_volume(world.positions[p0], world.positions[p1], world.positions[a2], world.positions[a3])
+    if vol < 0.0 {
+        tmp := a2
+        a2 = a3
+        a3 = tmp
+        vol = -vol
+    }
+    if vol <= 1e-12 {
+        >> errors.new("nexus xpbd: degenerate zero-volume neo-hookean tetrahedron")
+    }
+    x0 := world.positions[p0]
+    e1 := world.positions[p1].sub(x0)
+    e2 := world.positions[a2].sub(x0)
+    e3 := world.positions[a3].sub(x0)
+    inv_det := 1.0 / (6.0 * vol)
+    // Rows of D_m^-1 are cross products of D_m columns divided by det(D_m).
+    r0 := e2.cross(e3).scaled(inv_det)
+    r1 := e3.cross(e1).scaled(inv_det)
+    r2 := e1.cross(e2).scaled(inv_det)
+    inv_dm0 := fm.vec3(r0.x, r1.x, r2.x)
+    inv_dm1 := fm.vec3(r0.y, r1.y, r2.y)
+    inv_dm2 := fm.vec3(r0.z, r1.z, r2.z)
+
+    mu := young_modulus / (2.0 * (1.0 + poisson_ratio))
+    lam := young_modulus * poisson_ratio / ((1.0 + poisson_ratio) * (1.0 - 2.0 * poisson_ratio))
+
+    id := world.neo_constraints.len
+    world.neo_constraints.push(XpbdNeoHookeanConstraint{
+        p0: p0, p1: p1, p2: a2, p3: a3,
+        inv_dm0: inv_dm0, inv_dm1: inv_dm1, inv_dm2: inv_dm2,
+        rest_volume: vol,
+        mu: mu,
+        lam: lam
+    })
+    << id
+}
+
+// Builds a Stable Neo-Hookean tetrahedral soft-body box centered at `center` using alternating 5-tet decomposition.
+pub fn (world $&XpbdWorld3D) add_neo_hookean_box(
+    center fm.Vec3,
+    size fm.Vec3,
+    nx int,
+    ny int,
+    nz int,
+    mass_per_node f64,
+    young_modulus f64,
+    poisson_ratio f64
+) SoftBodyHandle3D {
+    if nx < 1 || ny < 1 || nz < 1 || (nx + 1) * (ny + 1) * (nz + 1) > 1024 ||
+        !valid_point(center) || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 ||
+        !fm.finite(mass_per_node) || mass_per_node <= 0.0 ||
+        !fm.finite(young_modulus) || young_modulus <= 0.0 ||
+        !fm.finite(poisson_ratio) || poisson_ratio < 0.0 || poisson_ratio > 0.49 {
+        >> errors.new("nexus xpbd: invalid neo-hookean soft-body box parameters")
+    }
+    origin := center.sub(size.scaled(0.5))
+    sx := nx + 1
+    sy := ny + 1
+    min_cell := math.min(size.x / f64(nx), math.min(size.y / f64(ny), size.z / f64(nz)))
+    node_radius := clamp_f(min_cell * 0.08, 1e-4, 1.0)
+    pids := spawn_box_particle_grid(world, origin, size, nx, ny, nz, node_radius, mass_per_node, 1, 1) >>>
+
+    $tet_ids := []int{}
+    $rest_vol := 0.0
+    for iz in 0:nz {
+        for iy in 0:ny {
+            for ix in 0:nx {
+                v000 := pids[(iz * sy + iy) * sx + ix]
+                v100 := pids[(iz * sy + iy) * sx + (ix + 1)]
+                v010 := pids[(iz * sy + (iy + 1)) * sx + ix]
+                v110 := pids[(iz * sy + (iy + 1)) * sx + (ix + 1)]
+                v001 := pids[((iz + 1) * sy + iy) * sx + ix]
+                v101 := pids[((iz + 1) * sy + iy) * sx + (ix + 1)]
+                v011 := pids[((iz + 1) * sy + (iy + 1)) * sx + ix]
+                v111 := pids[((iz + 1) * sy + (iy + 1)) * sx + (ix + 1)]
+
+                tets := five_tet_cell_indices(v000, v100, v010, v110, v001, v101, v011, v111, (ix + iy + iz) & 1)
+                for ti in 0:5 {
+                    base := ti * 4
+                    tid := world.add_neo_hookean_tet(tets[base], tets[base + 1], tets[base + 2], tets[base + 3], young_modulus, poisson_ratio) >>>
+                    tet_ids.push(tid)
+                    rest_vol += world.neo_constraints[tid].rest_volume
+                }
+            }
+        }
+    }
+
+    << SoftBodyHandle3D{
+        particle_ids: pids,
+        tet_ids: tet_ids,
+        rest_volume: rest_vol
+    }
+}
+
 pub fn (world &XpbdWorld3D) current_soft_volume(handle &SoftBodyHandle3D) f64 {
     $sum := 0.0
     for tid in handle.tet_ids {
@@ -517,6 +770,18 @@ pub fn (world &XpbdWorld3D) current_soft_volume(handle &SoftBodyHandle3D) f64 {
         }
         tc := world.tet_constraints[tid]
         sum += tet_signed_volume(world.positions[tc.p0], world.positions[tc.p1], world.positions[tc.p2], world.positions[tc.p3])
+    }
+    << sum
+}
+
+pub fn (world &XpbdWorld3D) current_neo_hookean_volume(handle &SoftBodyHandle3D) f64 {
+    $sum := 0.0
+    for tid in handle.tet_ids {
+        if tid < 0 || tid >= world.neo_constraints.len {
+            >> errors.new("nexus xpbd: invalid neo-hookean tetrahedron handle")
+        }
+        nc := world.neo_constraints[tid]
+        sum += tet_signed_volume(world.positions[nc.p0], world.positions[nc.p1], world.positions[nc.p2], world.positions[nc.p3])
     }
     << sum
 }
@@ -533,5 +798,6 @@ pub fn (world &XpbdWorld3D) soft_center_of_mass(handle &SoftBodyHandle3D) fm.Vec
 }
 
 pub fn (world &XpbdWorld3D) tet_constraint_count() int { << world.tet_constraints.len }
+pub fn (world &XpbdWorld3D) neo_hookean_constraint_count() int { << world.neo_constraints.len }
 pub fn (world &XpbdWorld3D) bend_constraint_count() int { << world.bend_constraints.len }
 pub fn (world &XpbdWorld3D) aero_triangle_count() int { << world.aero_triangles.len }
