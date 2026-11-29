@@ -86,12 +86,17 @@ StructuredBuffer<ProbeShGpu> probes : register(t15, space0);
 RWTexture2D<float4> out_hdr : register(u0, space1);
 RWTexture2D<float4> out_norm_rough : register(u1, space1);
 
-float3 unit_safe(float3 value) {
-    float largest = max(abs(value.x), max(abs(value.y), abs(value.z)));
-    if (!isfinite(largest) || largest == 0.0) return float3(0.0, 0.0, 0.0);
-    float3 scaled = value / largest;
-    return scaled / sqrt(dot(scaled, scaled));
-}
+#define XU_INLINE
+#define XU_VEC2 float2
+#define XU_VEC3 float3
+#define XU_VEC4 float4
+#define XU_MIX lerp
+#define XU_FINITE isfinite
+#define XU_PROBE_PARAMS , StructuredBuffer<ProbeShGpu> probes
+#define XU_PROBE_AT(idx) probes[idx]
+#include "pbr_common.inc"
+#include "cluster_common.inc"
+#include "irradiance_common.inc"
 
 float compute_bary_derivs(float4 c0, float4 c1, float4 c2, float2 px_ndc, float2 step_ndc,
     out float3 bary, out float3 dlambda_dx, out float3 dlambda_dy) {
@@ -117,80 +122,6 @@ float compute_bary_derivs(float4 c0, float4 c1, float4 c2, float2 px_ndc, float2
     dlambda_dx = ((rx - bary * S.x) / D) * step_ndc.x;
     dlambda_dy = ((ry - bary * S.y) / D) * step_ndc.y;
     return D;
-}
-
-float3 material_direct(float3 base, float metallic, float roughness,
-    float3 normal, float3 position, float3 eye, float3 light, float3 radiance) {
-    float3 n = unit_safe(normal), v = unit_safe(eye - position), l = unit_safe(light), h = unit_safe(v + l);
-    float nv = max(dot(n, v), 0.0001), nl = max(dot(n, l), 0.0);
-    float nh = max(dot(n, h), 0.0), vh = clamp(dot(v, h), 0.0, 1.0);
-    float alpha = roughness * roughness, a2 = alpha * alpha;
-    float denominator = (nh * a2 - nh) * nh + 1.0;
-    float distribution = a2 / (3.14159265359 * max(denominator * denominator, 1e-12));
-    float visibility = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) +
-        nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.000001);
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
-    float factor = pow(1.0 - vh, 5.0);
-    float3 fresnel = f0 + (float3(1.0, 1.0, 1.0) - f0) * factor;
-    // Fdez-Aguera analytical GGX multi-scattering energy compensation.
-    float4 r_ms = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
-    float a004 = min(r_ms.x * r_ms.x, exp2(-9.28 * nv)) * r_ms.x + r_ms.y;
-    float2 ab_ms = float2(-1.04, 1.04) * a004 + r_ms.zw;
-    float ess = clamp(ab_ms.x + ab_ms.y, 0.05, 1.0);
-    float3 ms_comp = float3(1.0, 1.0, 1.0) + f0 * (1.0 / ess - 1.0);
-    float3 diffuse = (float3(1.0, 1.0, 1.0) - fresnel) * (1.0 - metallic) * base / 3.14159265359;
-    return (diffuse + distribution * visibility * fresnel * ms_comp) * radiance * nl;
-}
-
-float3 source_direct(float3 base, float metallic, float roughness,
-    float3 normal, float3 position, float3 eye, LightGpu src) {
-    float3 light = src.direction_range.xyz;
-    float attenuation = 1.0;
-    if (src.position_kind.w > 0.5) {
-        float3 delta = src.position_kind.xyz - position;
-        float distance2 = dot(delta, delta), radius2 = src.direction_range.w * src.direction_range.w;
-        if (distance2 < 1e-12 || distance2 >= radius2) return float3(0.0, 0.0, 0.0);
-        light = delta / sqrt(distance2);
-        float relative2 = distance2 / radius2;
-        float edge = max(0.0, 1.0 - relative2 * relative2);
-        attenuation = edge * edge / max(distance2, 0.0001);
-        if (src.position_kind.w > 1.5) {
-            float cosine = dot(src.direction_range.xyz, -light);
-            float transition = clamp((cosine - src.cone.x) / max(src.radiance_inner.w - src.cone.x, 0.000001), 0.0, 1.0);
-            attenuation *= transition * transition * (3.0 - 2.0 * transition);
-        }
-    }
-    return material_direct(base, metallic, roughness, normal, position, eye, light, src.radiance_inner.xyz * attenuation);
-}
-
-float3 sample_irradiance(float3 wpos, float3 n) {
-    int nx = int(irr_origin_nx.w), ny = int(irr_spacing_ny.w), nz = int(irr_dims.x);
-    if (nx <= 0 || ny <= 0 || nz <= 0) return float3(0.0, 0.0, 0.0);
-    float3 f = (wpos - irr_origin_nx.xyz) / max(irr_spacing_ny.xyz, float3(1e-4, 1e-4, 1e-4));
-    int x0 = clamp(int(floor(f.x)), 0, nx - 1), y0 = clamp(int(floor(f.y)), 0, ny - 1), z0 = clamp(int(floor(f.z)), 0, nz - 1);
-    int x1 = min(x0 + 1, nx - 1), y1 = min(y0 + 1, ny - 1), z1 = min(z0 + 1, nz - 1);
-    float tx = clamp(f.x - float(x0), 0.0, 1.0), ty = clamp(f.y - float(y0), 0.0, 1.0), tz = clamp(f.z - float(z0), 0.0, 1.0);
-    float3 sum_irr = float3(0.0, 0.0, 0.0);
-    float sum_w = 0.0;
-    for (int dz = 0; dz < 2; ++dz) {
-        int iz = (dz == 0) ? z0 : z1;
-        float wz = (dz == 0) ? (1.0 - tz) : tz;
-        for (int dy = 0; dy < 2; ++dy) {
-            int iy = (dy == 0) ? y0 : y1;
-            float wy = (dy == 0) ? (1.0 - ty) : ty;
-            for (int dx = 0; dx < 2; ++dx) {
-                int ix = (dx == 0) ? x0 : x1;
-                float wx = (dx == 0) ? (1.0 - tx) : tx;
-                ProbeShGpu sh = probes[uint((iz * ny + iy) * nx + ix)];
-                if (sh.dc.w < 0.5) continue;
-                float w = wx * wy * wz;
-                float3 irr_c = max(sh.dc.xyz + sh.px.xyz * n.x + sh.py.xyz * n.y + sh.pz.xyz * n.z, float3(0.0, 0.0, 0.0));
-                sum_irr += irr_c * w;
-                sum_w += w;
-            }
-        }
-    }
-    return (sum_w > 1e-6) ? (sum_irr / sum_w) : float3(0.0, 0.0, 0.0);
 }
 
 float2 shadow_slope_grad(float3 p, float3 px, float3 py) {
@@ -498,25 +429,22 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         for (uint di = 0u; di < dir_count; ++di) {
             uint lid = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
             float vis = (s.shadow_filter.w > 0.5 && lid == shadow_lid) ? shadow_vis : 1.0;
-            direct += source_direct(base, metallic, roughness, wn, world_pos, eye_exposure.xyz, lights[lid]) * vis;
+            direct += pbr_source_direct(base, metallic, roughness, wn, world_pos, eye_exposure.xyz,
+                lights[lid].position_kind, lights[lid].direction_range, lights[lid].radiance_inner, lights[lid].cone) * vis;
         }
         float view_depth = -mul(view, float4(world_pos, 1.0)).z;
-        uint cx = min(uint((float(gid.x) + 0.5) * inv_wh.x * float(gx)), gx - 1u);
-        uint cy = min(uint((float(gid.y) + 0.5) * inv_wh.y * float(gy)), gy - 1u);
-        float zn = screen_depth.z, zf = screen_depth.w, z_clamped = clamp(view_depth, zn, zf);
-        float z_norm = (grid_mode.w < 0.5) ? clamp(log(max(z_clamped, zn) / zn) / max(log_info.x, 1e-6), 0.0, 0.999999)
-            : clamp((z_clamped - zn) / max(zf - zn, 1e-6), 0.0, 0.999999);
-        uint cz = min(uint(z_norm * float(gz)), gz - 1u), cid = (cz * gy + cy) * gx + cx;
+        uint cid = xu_cluster_index(float2(float(gid.x) + 0.5, float(gid.y) + 0.5), view_depth, screen_depth, grid_mode, log_info);
         uint lcount = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER), list_base = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint i = 0u; i < lcount; ++i) {
             uint lid = cluster_indices[list_base + i];
             float vis = (s.shadow_filter.w > 0.5 && lid == shadow_lid) ? shadow_vis : 1.0;
-            direct += source_direct(base, metallic, roughness, wn, world_pos, eye_exposure.xyz, lights[lid]) * vis;
+            direct += pbr_source_direct(base, metallic, roughness, wn, world_pos, eye_exposure.xyz,
+                lights[lid].position_kind, lights[lid].direction_range, lights[lid].radiance_inner, lights[lid].cone) * vis;
         }
     }
 
     float3 irr = ambient_count.xyz;
-    if (log_info.y > 0.5) irr += sample_irradiance(world_pos, wn) * log_info.z;
+    if (log_info.y > 0.5) irr += xu_sample_irradiance(world_pos, wn, irr_origin_nx, irr_spacing_ny, irr_dims, probes) * log_info.z;
 
     float nv = clamp(dot(wn, to_eye), 0.001, 0.999);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);

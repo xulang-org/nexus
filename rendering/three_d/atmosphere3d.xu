@@ -429,7 +429,7 @@ fn build_apply_uniform_bytes(
     << word_bytes(&w) >>>
 }
 
-fn validate_atmosphere_common(
+fn validate_atmosphere_inputs(
     atm &AtmosphereRenderer3D,
     device &Device3D,
     clustered &ClusteredRenderer3D,
@@ -439,7 +439,6 @@ fn validate_atmosphere_common(
     cfg &AtmosphereConfig3D
 ) int {
     device.alive() >>>
-    if device.active { >> errors.new("nexus atmosphere 3D: end Device3D frame before atmosphere pass") }
     if atm.closed || !atm.owner.matches(device) {
         >> errors.new("nexus atmosphere 3D: closed or foreign AtmosphereRenderer3D")
     }
@@ -450,6 +449,20 @@ fn validate_atmosphere_common(
         >> errors.new("nexus atmosphere 3D: invalid camera matrices")
     }
     cfg.validate() >>>
+    << 0
+}
+
+fn validate_atmosphere_common(
+    atm &AtmosphereRenderer3D,
+    device &Device3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_inputs(atm, device, clustered, eye, view, proj, cfg) >>>
+    if device.active { >> errors.new("nexus atmosphere 3D: end Device3D frame before atmosphere pass") }
     << 0
 }
 
@@ -620,6 +633,38 @@ pub fn (atm &AtmosphereRenderer3D) apply_cached_into_hdr(
     << 1
 }
 
+fn record_atmosphere_hdr_passes(
+    atm &AtmosphereRenderer3D,
+    enc $&gpu.CommandEncoder,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D,
+    has_shadow bool,
+    shadow_tex &gpu.Texture,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64
+) int {
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+    $passes := 0
+    if cfg.fog_enabled {
+        record_froxel_passes(
+            atm, enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
+            has_shadow, shadow_tex, sun_shadow_vp, shadow_bias, cfg.time
+        ) >>>
+        passes += 2
+    }
+    record_apply_pass(atm, enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
+    passes += 1
+    hdr.ready = true
+    << passes
+}
+
 pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed(
     device &Device3D,
     hdr $&HdrTarget3D,
@@ -642,23 +687,48 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed(
     atm.owner.device.validate_texture(shadow_tex.reference()) >>>
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
-    vp := proj.multiply(view)
-    inv_vp := mat4_inverse(vp) >>>
-    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
-    sun_dir := cfg.sun_direction.normalized() >>>
-
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
-    if cfg.fog_enabled {
-        record_froxel_passes(
-            atm, $&enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
-            true, shadow_tex, sun_shadow_vp, shadow_bias, cfg.time
-        ) >>>
+    _ := record_atmosphere_hdr_passes(
+        atm, $&enc, hdr, clustered, eye, view, proj, cfg,
+        true, shadow_tex, sun_shadow_vp, shadow_bias
+    ) >>>(err){
+        discard_encoder($&enc)
+        >> err
     }
-    record_apply_pass(atm, $&enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
-    hdr.ready = true
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D,
+    shadow_tex &gpu.Texture,
+    sun_shadow_vp fm.Mat4,
+    shadow_bias f64
+) int {
+    validate_atmosphere_inputs(atm, device, clustered, eye, view, proj, cfg) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !sun_shadow_vp.is_finite() || !fm.finite(shadow_bias) {
+        >> errors.new("nexus atmosphere 3D: invalid shadow matrix or bias")
+    }
+    atm.owner.device.validate_texture(shadow_tex.reference()) >>>
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    enc := acquire_graph_encoder(device) >>>
+    passes := record_atmosphere_hdr_passes(
+        atm, enc, hdr, clustered, eye, view, proj, cfg,
+        true, shadow_tex, sun_shadow_vp, shadow_bias
+    ) >>>
+    device.graph_pass_count += passes
     << 1
 }
 
@@ -677,27 +747,41 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
     }
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
-    vp := proj.multiply(view)
-    inv_vp := mat4_inverse(vp) >>>
-    cam_fwd_raw := fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z)
-    cam_fwd := atm_safe_norm(cam_fwd_raw, fm.vec3(0.0, 0.0, -1.0))
-    sun_dir := cfg.sun_direction.normalized() >>>
-
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
-
-    if cfg.fog_enabled {
-        record_froxel_passes(
-            atm, $&enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
-            false, &atm.textures[0], fm.identity_3d(), 0.0, cfg.time
-        ) >>>
+    _ := record_atmosphere_hdr_passes(
+        atm, $&enc, hdr, clustered, eye, view, proj, cfg,
+        false, &atm.textures[0], fm.identity_3d(), 0.0
+    ) >>>(err){
+        discard_encoder($&enc)
+        >> err
     }
-
-    record_apply_pass(atm, $&enc, hdr, inv_vp, view, eye, sun_dir, cfg) >>>
-
     $fence := enc.submit() >>>
     fence.close() >>>
-    hdr.ready = true
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_inputs(atm, device, clustered, eye, view, proj, cfg) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    enc := acquire_graph_encoder(device) >>>
+    passes := record_atmosphere_hdr_passes(
+        atm, enc, hdr, clustered, eye, view, proj, cfg,
+        false, &atm.textures[0], fm.identity_3d(), 0.0
+    ) >>>
+    device.graph_pass_count += passes
     << 1
 }
 

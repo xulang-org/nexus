@@ -6,8 +6,6 @@
 layout #gpu/layout
 fm #"github.com/xulang-org/nexus/foundation/math"
 
-pub const RENDER_TARGET_VRAM_BUDGET = 268435456
-
 pub struct PostProcessProgram3D {
     pub format int
     pub entrypoint string
@@ -116,12 +114,17 @@ pub struct HdrTarget3D {
     cached_irr_buf []gpu.BufferRef
     cached_irr_strength f64
     cached_irr_valid bool
+    last_pipe_idx int
+    bound_clustered []gpu.BufferRef
+    bound_shadow_mode int
+    bound_irr_buf []gpu.BufferRef
     draw_count int
     lit_draws int
     light_candidates int
     selected_lights int
     width int
     height int
+    owns_encoder bool
     active bool
     transparent_pass bool
     ready bool
@@ -179,12 +182,9 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
 
     w := device.target_width * device.render_scale
     h := device.target_height * device.render_scale
-    stats := dev.stats() >>>
-    internal_bytes := device_internal_texture_bytes(device)
     needed := w * h * 20
-    if stats.texture_count + 3 > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    check_rt_vram_budget(device, 3, needed,
+        "nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     textures := hdr_allocate_textures(dev, w, h) >>>
 
@@ -255,12 +255,17 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         cached_irr_buf: []gpu.BufferRef{},
         cached_irr_strength: -1.0,
         cached_irr_valid: false,
+        last_pipe_idx: -1,
+        bound_clustered: []gpu.BufferRef{},
+        bound_shadow_mode: -1,
+        bound_irr_buf: []gpu.BufferRef{},
         draw_count: 0,
         lit_draws: 0,
         light_candidates: 0,
         selected_lights: 0,
         width: w,
         height: h,
+        owns_encoder: false,
         active: false,
         transparent_pass: false,
         ready: false,
@@ -279,13 +284,10 @@ pub fn (hdr $&HdrTarget3D) resize(device &Device3D, w int, h int) int {
     if hdr.width == w && hdr.height == h { << 0 }
 
     dev := device.gpu_device() >>>
-    stats := dev.stats() >>>
-    internal_bytes := device_internal_texture_bytes(device)
     old_bytes := hdr.width * hdr.height * 20
     needed := w * h * 20
-    if stats.texture_count > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    check_rt_vram_budget(device, 0, needed - old_bytes,
+        "nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     for i in 0:hdr.textures.len {
         t := $&hdr.textures[i]
@@ -308,6 +310,68 @@ pub fn (hdr $&HdrTarget3D) resize(device &Device3D, w int, h int) int {
     hdr.selected_lights = 0
     hdr.cached_shadow_valid = false
     hdr.cached_irr_valid = false
+    hdr.last_pipe_idx = -1
+    hdr.bound_clustered = []gpu.BufferRef{}
+    hdr.bound_shadow_mode = -1
+    hdr.bound_irr_buf = []gpu.BufferRef{}
+    << 0
+}
+
+fn (hdr $&HdrTarget3D) start_color_pass(
+    enc $&gpu.CommandEncoder,
+    clear_rgba int,
+    clear_targets bool,
+    owns_enc bool
+) int {
+    clear := rgba_color(clear_rgba) >>>
+    $load_op := gpu.LOAD
+    if clear_targets { load_op = gpu.CLEAR }
+    c0 := gpu.ColorAttachment{view: hdr.textures[0].view(0) >>>, load: load_op, store: gpu.STORE, clear: clear}
+    c1 := gpu.ColorAttachment{view: hdr.textures[1].view(0) >>>, load: load_op, store: gpu.STORE, clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}}
+    cols := [c0, c1]
+    dep := gpu.depth_attachment(&hdr.textures[2], load_op, gpu.STORE, 0.0)
+    $pass := enc.begin_render_targets(&cols, dep) >>>
+    hdr.passes = [pass]
+    hdr.owns_encoder = owns_enc
+    hdr.active = true
+    hdr.transparent_pass = false
+    hdr.ready = false
+    hdr.cached_shadow_valid = false
+    hdr.cached_irr_valid = false
+    hdr.last_pipe_idx = -1
+    hdr.bound_clustered = []gpu.BufferRef{}
+    hdr.bound_shadow_mode = -1
+    hdr.bound_irr_buf = []gpu.BufferRef{}
+    if clear_targets {
+        hdr.draw_count = 0
+        hdr.lit_draws = 0
+        hdr.light_candidates = 0
+        hdr.selected_lights = 0
+    }
+    << 0
+}
+
+fn (hdr $&HdrTarget3D) start_transparent_pass(enc $&gpu.CommandEncoder, owns_enc bool) int {
+    c0 := gpu.ColorAttachment{
+        view: hdr.textures[0].view(0) >>>,
+        load: gpu.LOAD,
+        store: gpu.STORE,
+        clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+    }
+    cols := [c0]
+    dep := gpu.depth_attachment(&hdr.textures[2], gpu.LOAD, gpu.STORE, 0.0)
+    $pass := enc.begin_render_targets(&cols, dep) >>>
+    hdr.passes = [pass]
+    hdr.owns_encoder = owns_enc
+    hdr.active = true
+    hdr.transparent_pass = true
+    hdr.ready = false
+    hdr.cached_shadow_valid = false
+    hdr.cached_irr_valid = false
+    hdr.last_pipe_idx = -1
+    hdr.bound_clustered = []gpu.BufferRef{}
+    hdr.bound_shadow_mode = -1
+    hdr.bound_irr_buf = []gpu.BufferRef{}
     << 0
 }
 
@@ -319,27 +383,11 @@ fn (hdr $&HdrTarget3D) begin_mode(device &Device3D, clear_rgba int, clear_target
     }
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
-    clear := rgba_color(clear_rgba) >>>
-    $load_op := gpu.LOAD
-    if clear_targets { load_op = gpu.CLEAR }
-    c0 := gpu.ColorAttachment{view: hdr.textures[0].view(0) >>>, load: load_op, store: gpu.STORE, clear: clear}
-    c1 := gpu.ColorAttachment{view: hdr.textures[1].view(0) >>>, load: load_op, store: gpu.STORE, clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}}
-    cols := [c0, c1]
-    dep := gpu.depth_attachment(&hdr.textures[2], load_op, gpu.STORE, 0.0)
-    $pass := enc.begin_render_targets(&cols, dep) >>>
-    hdr.encoders = [enc]
-    hdr.passes = [pass]
-    hdr.active = true
-    hdr.transparent_pass = false
-    hdr.ready = false
-    hdr.cached_shadow_valid = false
-    hdr.cached_irr_valid = false
-    if clear_targets {
-        hdr.draw_count = 0
-        hdr.lit_draws = 0
-        hdr.light_candidates = 0
-        hdr.selected_lights = 0
+    hdr.start_color_pass($&enc, clear_rgba, clear_targets, true) >>>(err){
+        discard_encoder($&enc)
+        >> err
     }
+    hdr.encoders = [enc]
     << 0
 }
 
@@ -361,22 +409,44 @@ pub fn (hdr $&HdrTarget3D) begin_transparent_overlay(device &Device3D) int {
     }
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
-    c0 := gpu.ColorAttachment{
-        view: hdr.textures[0].view(0) >>>,
-        load: gpu.LOAD,
-        store: gpu.STORE,
-        clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+    hdr.start_transparent_pass($&enc, true) >>>(err){
+        discard_encoder($&enc)
+        >> err
     }
-    cols := [c0]
-    dep := gpu.depth_attachment(&hdr.textures[2], gpu.LOAD, gpu.STORE, 0.0)
-    $pass := enc.begin_render_targets(&cols, dep) >>>
     hdr.encoders = [enc]
-    hdr.passes = [pass]
-    hdr.active = true
-    hdr.transparent_pass = true
-    hdr.ready = false
-    hdr.cached_shadow_valid = false
-    hdr.cached_irr_valid = false
+    << 0
+}
+
+pub fn (hdr $&HdrTarget3D) begin_graph(device $&Device3D, clear_rgba int) int {
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) {
+        >> errors.new("nexus 3D: closed, already active or foreign HDR target")
+    }
+    enc := acquire_graph_encoder(device) >>>
+    hdr.encoders = []gpu.CommandEncoder{}
+    hdr.start_color_pass(enc, clear_rgba, true, false) >>>
+    device.graph_pass_count += 1
+    << 0
+}
+
+pub fn (hdr $&HdrTarget3D) begin_overlay_graph(device $&Device3D) int {
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) {
+        >> errors.new("nexus 3D: closed, already active or foreign HDR target")
+    }
+    enc := acquire_graph_encoder(device) >>>
+    hdr.encoders = []gpu.CommandEncoder{}
+    hdr.start_color_pass(enc, 0, false, false) >>>
+    device.graph_pass_count += 1
+    << 0
+}
+
+pub fn (hdr $&HdrTarget3D) begin_transparent_overlay_graph(device $&Device3D) int {
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) {
+        >> errors.new("nexus 3D: closed, already active or foreign HDR target")
+    }
+    enc := acquire_graph_encoder(device) >>>
+    hdr.encoders = []gpu.CommandEncoder{}
+    hdr.start_transparent_pass(enc, false) >>>
+    device.graph_pass_count += 1
     << 0
 }
 
@@ -438,6 +508,7 @@ pub fn (hdr $&HdrTarget3D) draw_clustered_gi(
         hdr.cached_irr_buf = [buf_ref]
         hdr.cached_irr_strength = irr_strength
         hdr.cached_irr_valid = true
+        hdr.bound_irr_buf = []gpu.BufferRef{}
     }
     no_shadow := no_shadow_binding()
     << hdr.draw_hdr_internal(device, clustered, &no_shadow, &irradiance.buffers[0], &hdr.cached_irr_bytes, mesh, world, view, view_projection, material) >>>
@@ -468,6 +539,7 @@ pub fn (hdr $&HdrTarget3D) draw_clustered_ddgi(
         hdr.cached_irr_buf = [buf_ref]
         hdr.cached_irr_strength = irr_strength
         hdr.cached_irr_valid = true
+        hdr.bound_irr_buf = []gpu.BufferRef{}
     }
     no_shadow := no_shadow_binding()
     << hdr.draw_hdr_internal(device, clustered, &no_shadow, &ddgi.buffers[sh_idx], &hdr.cached_irr_bytes, mesh, world, view, view_projection, material) >>>
@@ -497,19 +569,21 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
     }
     device.reference().validate_material(mesh, material) >>>
 
-    base_mats := lit_matrix_words(world, view_projection) >>>
+    mvp := view_projection.multiply(world) >>>
+    base_mats := lit_matrix_words_with_mvp(world, mvp) >>>
     $mat_words := []int{}
     for w in base_mats { mat_words.push(w) }
     for w in matrix_words(view) >>> { mat_words.push(w) }
     vert_bytes := word_bytes(&mat_words) >>>
 
-    sign := view_projection.multiply(world).determinant_sign() >>>
+    sign := mvp.determinant_sign() >>>
     $orientation := 1.0
     if sign < 0 { orientation = -1.0 }
     params := material_hdr_words(material, orientation) >>>
     frag_bytes := word_bytes(&params) >>>
 
     $use_cached_shadow := false
+    $shadow_updated := false
     if shadow.present && shadow.has_gpu {
         if shadow.source < 0 || shadow.source >= clustered.light_count {
             >> errors.new("nexus 3D: HDR shadow light index out of range")
@@ -522,6 +596,7 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
             hdr.cached_shadow_tex = [shadow.image]
             hdr.cached_shadow_source = shadow.source
             hdr.cached_shadow_valid = true
+            shadow_updated = true
         }
         use_cached_shadow = true
     }
@@ -536,7 +611,10 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
             pidx += 1
         }
     }
-    pass.pipeline(&hdr.pipelines[pidx]) >>>
+    if hdr.last_pipe_idx != pidx {
+        pass.pipeline(&hdr.pipelines[pidx]) >>>
+        hdr.last_pipe_idx = pidx
+    }
     pass.vertex_buffer_ref(0, mesh.vertices, 0) >>>
     pass.index_buffer_ref(mesh.indices, 0, gpu.INDEX32) >>>
     maps := material.maps()
@@ -548,25 +626,35 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
             pass.sampler(gpu.FRAGMENT, i, &device.whites[0], &device.white_samplers[0]) >>>
         }
     }
-    if shadow.present && shadow.has_gpu {
-        pass.sampler_ref(gpu.FRAGMENT, 5, shadow.image, device.white_samplers[0].reference()) >>>
-    } else {
-        pass.sampler(gpu.FRAGMENT, 5, &device.whites[0], &device.white_samplers[0]) >>>
+    $shadow_mode := 0
+    if use_cached_shadow { shadow_mode = 1 }
+    if hdr.bound_shadow_mode != shadow_mode || shadow_updated {
+        if use_cached_shadow {
+            pass.sampler_ref(gpu.FRAGMENT, 5, shadow.image, device.white_samplers[0].reference()) >>>
+            pass.uniform(gpu.FRAGMENT, 2, &hdr.cached_shadow_bytes) >>>
+        } else {
+            pass.sampler(gpu.FRAGMENT, 5, &device.whites[0], &device.white_samplers[0]) >>>
+            pass.uniform(gpu.FRAGMENT, 2, &hdr.empty_shadow_bytes) >>>
+        }
+        hdr.bound_shadow_mode = shadow_mode
     }
     pass.uniform(gpu.VERTEX, 0, &vert_bytes) >>>
     pass.uniform(gpu.FRAGMENT, 0, &frag_bytes) >>>
-    light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>
-    pass.uniform(gpu.FRAGMENT, 1, &light_bytes) >>>
-    if use_cached_shadow {
-        pass.uniform(gpu.FRAGMENT, 2, &hdr.cached_shadow_bytes) >>>
-    } else {
-        pass.uniform(gpu.FRAGMENT, 2, &hdr.empty_shadow_bytes) >>>
+    c_ref := clustered.buffers[0].reference()
+    if hdr.bound_clustered.len == 0 || !hdr.bound_clustered[0].same(c_ref) {
+        light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>
+        pass.uniform(gpu.FRAGMENT, 1, &light_bytes) >>>
+        pass.storage_buffer(gpu.FRAGMENT, 0, &clustered.buffers[0]) >>>
+        pass.storage_buffer(gpu.FRAGMENT, 1, &clustered.buffers[1]) >>>
+        pass.storage_buffer(gpu.FRAGMENT, 2, &clustered.buffers[2]) >>>
+        hdr.bound_clustered = [c_ref]
     }
-    pass.uniform(gpu.FRAGMENT, 3, irr_bytes) >>>
-    pass.storage_buffer(gpu.FRAGMENT, 0, &clustered.buffers[0]) >>>
-    pass.storage_buffer(gpu.FRAGMENT, 1, &clustered.buffers[1]) >>>
-    pass.storage_buffer(gpu.FRAGMENT, 2, &clustered.buffers[2]) >>>
-    pass.storage_buffer(gpu.FRAGMENT, 3, probe_buf) >>>
+    probe_ref := probe_buf.reference()
+    if hdr.bound_irr_buf.len == 0 || !hdr.bound_irr_buf[0].same(probe_ref) {
+        pass.uniform(gpu.FRAGMENT, 3, irr_bytes) >>>
+        pass.storage_buffer(gpu.FRAGMENT, 3, probe_buf) >>>
+        hdr.bound_irr_buf = [probe_ref]
+    }
     pass.draw_indexed(mesh.count, 0, 0, 1, 0) >>>
     hdr.draw_count += 1
     if material.shaded {
@@ -581,9 +669,12 @@ pub fn (hdr $&HdrTarget3D) end() int {
     if hdr.closed || !hdr.active { >> errors.new("nexus 3D: HDR target is not recording") }
     pass := $&hdr.passes[0]
     pass.end() >>>
-    enc := $&hdr.encoders[0]
-    $fence := enc.submit() >>>
-    fence.close() >>>
+    if hdr.owns_encoder && hdr.encoders.len > 0 {
+        enc := $&hdr.encoders[0]
+        $fence := enc.submit() >>>
+        fence.close() >>>
+    }
+    hdr.owns_encoder = false
     hdr.passes = []gpu.RenderPass{}
     hdr.encoders = []gpu.CommandEncoder{}
     hdr.active = false
@@ -600,7 +691,7 @@ pub fn (hdr $&HdrTarget3D) close() int {
         p := $&hdr.passes[0]
         p.end() >>>
     }
-    if hdr.encoders.len > 0 {
+    if hdr.owns_encoder && hdr.encoders.len > 0 {
         e := $&hdr.encoders[0]
         e.close() >>>
     }
@@ -785,12 +876,8 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
     $bh := []int{}
     pp_fill_bloom_dims(w, h, $&bw, $&bh)
 
-    stats := dev.stats() >>>
-    internal_bytes := device_internal_texture_bytes(device)
     needed := pp_textures_bytes(w, h, ew, eh, &bw, &bh) + 4
-    if stats.texture_count + 13 > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    check_rt_vram_budget(device, 13, needed, "nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     $c_gtao := pp_compute_pipe(dev, program, 2, 144, &program.gtao) >>>
     $c_blur := pp_compute_pipe(dev, program, 3, 80, &program.gtao_blur) >>>
@@ -876,13 +963,9 @@ pub fn (pp $&PostProcessPipeline3D) resize(device &Device3D, w int, h int) int {
     $bw := []int{}
     $bh := []int{}
     pp_fill_bloom_dims(w, h, $&bw, $&bh)
-    stats := dev.stats() >>>
-    internal_bytes := device_internal_texture_bytes(device)
     old_bytes := pp_textures_bytes(pp.width, pp.height, pp.effect_w, pp.effect_h, &pp.bloom_w, &pp.bloom_h)
     needed := pp_textures_bytes(w, h, ew, eh, &bw, &bh)
-    if stats.texture_count > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget")
-    }
+    check_rt_vram_budget(device, 0, needed - old_bytes, "nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     for i in 0:pp.textures.len {
         t := $&pp.textures[i]
@@ -1191,6 +1274,7 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
     }
     device.cached = false
     device.draw_count += 1
+    if device.frame_graph_active { device.graph_pass_count += 1 }
     << 0
 }
 

@@ -51,8 +51,8 @@ def main() -> int:
             assert hlsl_path.is_file(), f'missing HLSL shader: {hlsl_path}'
 
             msl_text = mesh_shaders.expand_includes(msl_path.read_bytes(), SHADERS_DIR).decode('utf-8')
-            glsl_text = glsl_path.read_text(encoding='utf-8')
-            hlsl_text = hlsl_path.read_text(encoding='utf-8')
+            glsl_text = mesh_shaders.expand_includes(glsl_path.read_bytes(), SHADERS_DIR).decode('utf-8')
+            hlsl_text = mesh_shaders.expand_includes(hlsl_path.read_bytes(), SHADERS_DIR).decode('utf-8')
 
             assert 'main0(' in msl_text, f'{msl_path.name}: missing main0 entrypoint'
             assert '#version 450' in glsl_text, f'{glsl_path.name}: missing #version 450'
@@ -62,6 +62,20 @@ def main() -> int:
             check_balanced(msl_text, msl_path.name)
             check_balanced(glsl_text, glsl_path.name)
             check_balanced(hlsl_text, hlsl_path.name)
+
+            if shader in (
+                'mesh_clustered.frag',
+                'hdr_clustered.frag',
+                'mesh_indirect.frag',
+                'visbuffer_shade.comp',
+                'terrain_splat.frag',
+                'foliage_wind.frag',
+                'decal_project.frag',
+            ):
+                for raw_path in (glsl_path, hlsl_path, msl_path):
+                    raw_s = raw_path.read_text(encoding='utf-8')
+                    assert '#include "pbr_common.inc"' in raw_s, f'{raw_path.name}: must include pbr_common.inc'
+                    assert '#include "cluster_common.inc"' in raw_s, f'{raw_path.name}: must include cluster_common.inc'
 
             if stage == 'comp':
                 assert 'local_size_x' in glsl_text, f'{glsl_path.name}: missing local_size_x layout'
