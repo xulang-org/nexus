@@ -46,6 +46,17 @@ pub struct XpbdWorld3D {
     wind_velocity fm.Vec3
     air_density f64
     sap_state SapBroadphaseState
+    scratch_lambdas []f64
+    scratch_tet_lambdas []f64
+    scratch_neo_d []f64
+    scratch_neo_h []f64
+    scratch_bend_lambdas []f64
+    scratch_bvh_stack []int
+    scratch_dyn_bounds []fm.Aabb3
+    scratch_box_offs []int
+    scratch_box_cands []int
+    scratch_tri_offs []int
+    scratch_tri_cands []int
 }
 
 pub fn new_xpbd_world_3d(
@@ -109,7 +120,18 @@ pub fn new_xpbd_world_3d(
         aero_triangles: []XpbdAeroTriangle{},
         wind_velocity: zero(),
         air_density: 1.225,
-        sap_state: new_sap_state()
+        sap_state: new_sap_state(),
+        scratch_lambdas: []f64{},
+        scratch_tet_lambdas: []f64{},
+        scratch_neo_d: []f64{},
+        scratch_neo_h: []f64{},
+        scratch_bend_lambdas: []f64{},
+        scratch_bvh_stack: []int{},
+        scratch_dyn_bounds: []fm.Aabb3{},
+        scratch_box_offs: []int{},
+        scratch_box_cands: []int{},
+        scratch_tri_offs: []int{},
+        scratch_tri_cands: []int{}
     }
 }
 
@@ -326,7 +348,7 @@ fn apply_pair_friction(world $&XpbdWorld3D, a int, b int, n fm.Vec3, pen f64, mu
     }
 }
 
-fn solve_static_box_contact(world $&XpbdWorld3D, id int, box fm.Aabb3) {
+fn solve_static_box_contact(world $&XpbdWorld3D, id int, box &fm.Aabb3) {
     im := world.inv_mass[id]
     if im <= 0.0 { << }
     p := world.positions[id]
@@ -412,7 +434,7 @@ fn support_radius_along(world &XpbdWorld3D, id int, n fm.Vec3) f64 {
     << math.abs(n.x) * h.x + math.abs(n.y) * h.y + math.abs(n.z) * h.z
 }
 
-fn solve_static_triangle_contact(world $&XpbdWorld3D, id int, tri StaticTriangle3D) {
+fn solve_static_triangle_contact(world $&XpbdWorld3D, id int, tri &StaticTriangle3D) {
     if world.inv_mass[id] <= 0.0 { << }
     p := world.positions[id]
     q := closest_on_triangle(p, tri.a, tri.b, tri.c)
@@ -579,18 +601,90 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
     inv_h2 := 1.0 / (h * h)
     damp_factor := math.exp(-world.linear_damping * h)
 
-    $lambdas := []f64{}
-    for _ in 0:world.constraints.len { lambdas.push(0.0) }
-    $tet_lambdas := []f64{}
-    for _ in 0:world.tet_constraints.len { tet_lambdas.push(0.0) }
-    $neo_lambdas_d := []f64{}
-    $neo_lambdas_h := []f64{}
-    for _ in 0:world.neo_constraints.len {
-        neo_lambdas_d.push(0.0)
-        neo_lambdas_h.push(0.0)
+    for _ in world.scratch_lambdas.len:world.constraints.len { world.scratch_lambdas.push(0.0) }
+    for _ in world.scratch_tet_lambdas.len:world.tet_constraints.len { world.scratch_tet_lambdas.push(0.0) }
+    for _ in world.scratch_neo_d.len:world.neo_constraints.len {
+        world.scratch_neo_d.push(0.0)
+        world.scratch_neo_h.push(0.0)
     }
-    $bend_lambdas := []f64{}
-    for _ in 0:world.bend_constraints.len { bend_lambdas.push(0.0) }
+    for _ in world.scratch_bend_lambdas.len:world.bend_constraints.len { world.scratch_bend_lambdas.push(0.0) }
+    $lambdas := ~world.scratch_lambdas
+    $tet_lambdas := ~world.scratch_tet_lambdas
+    $neo_lambdas_d := ~world.scratch_neo_d
+    $neo_lambdas_h := ~world.scratch_neo_h
+    $bend_lambdas := ~world.scratch_bend_lambdas
+
+    n_dist := world.constraints.len
+    n_tet := world.tet_constraints.len
+    n_neo := world.neo_constraints.len
+    n_bend := world.bend_constraints.len
+    has_boxes := world.static_boxes.len > 0
+    has_tris := world.static_triangles.len > 0
+
+    $bvh_stack := ~world.scratch_bvh_stack
+    $dyn_bounds := ~world.scratch_dyn_bounds
+    $box_offs := ~world.scratch_box_offs
+    $box_cands := ~world.scratch_box_cands
+    $tri_offs := ~world.scratch_tri_offs
+    $tri_cands := ~world.scratch_tri_cands
+
+    $box_cands_len := 0
+    $tri_cands_len := 0
+    while dyn_bounds.len < n { dyn_bounds.push(fm.Aabb3{minimum: zero(), maximum: zero()}) }
+    if has_boxes {
+        while box_offs.len < n + 1 { box_offs.push(0) }
+        box_offs[0] = 0
+    }
+    if has_tris {
+        while tri_offs.len < n + 1 { tri_offs.push(0) }
+        tri_offs[0] = 0
+    }
+
+    // Hoist static BVH candidate gathering ONCE per frame with full-frame displacement margin.
+    if has_boxes || has_tris {
+        gx_pad := math.abs(world.gravity.x) * dt * dt + 0.20
+        gy_pad := math.abs(world.gravity.y) * dt * dt + 0.20
+        gz_pad := math.abs(world.gravity.z) * dt * dt + 0.20
+        for i in 0:n {
+            if world.inv_mass[i] > 0.0 {
+                bb := world.body_aabb(i)
+                v := world.velocities[i]
+                pad := fm.vec3(math.abs(v.x) * dt + gx_pad, math.abs(v.y) * dt + gy_pad, math.abs(v.z) * dt + gz_pad)
+                qbb := fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)}
+                if has_boxes {
+                    prev_len := box_cands_len
+                    raw_len := world.box_bvh.query_aabb_into(qbb, &world.static_boxes, $&bvh_stack, $&box_cands, prev_len)
+                    $wk := prev_len
+                    for rk in prev_len:raw_len {
+                        bi := box_cands[rk]
+                        if (world.masks[i] & world.static_box_layers[bi]) != 0 {
+                            box_cands[wk] = bi
+                            wk += 1
+                        }
+                    }
+                    box_cands_len = wk
+                    box_offs[i + 1] = box_cands_len
+                }
+                if has_tris {
+                    prev_len := tri_cands_len
+                    raw_len := world.tri_bvh.query_aabb_into(qbb, &world.tri_bounds, $&bvh_stack, $&tri_cands, prev_len)
+                    $wk := prev_len
+                    for rk in prev_len:raw_len {
+                        ti := tri_cands[rk]
+                        if (world.masks[i] & world.static_triangles[ti].layer) != 0 {
+                            tri_cands[wk] = ti
+                            wk += 1
+                        }
+                    }
+                    tri_cands_len = wk
+                    tri_offs[i + 1] = tri_cands_len
+                }
+            } else {
+                if has_boxes { box_offs[i + 1] = box_cands_len }
+                if has_tris { tri_offs[i + 1] = tri_cands_len }
+            }
+        }
+    }
 
     for _ in 0:substeps {
         if world.aero_triangles.len > 0 {
@@ -605,27 +699,26 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
             }
         }
 
-        for k in 0:lambdas.len { lambdas[k] = 0.0 }
-        for k in 0:tet_lambdas.len { tet_lambdas[k] = 0.0 }
-        for k in 0:neo_lambdas_d.len {
+        for k in 0:n_dist { lambdas[k] = 0.0 }
+        for k in 0:n_tet { tet_lambdas[k] = 0.0 }
+        for k in 0:n_neo {
             neo_lambdas_d[k] = 0.0
             neo_lambdas_h[k] = 0.0
         }
-        for k in 0:bend_lambdas.len { bend_lambdas[k] = 0.0 }
+        for k in 0:n_bend { bend_lambdas[k] = 0.0 }
 
-        // Compute dynamic broadphase pairs via SAP once per substep (padded by velocity margin).
-        $dyn_bounds := []fm.Aabb3{}
+        // Dynamic broadphase pairs via cached SAP over reused bounds scratch.
         for i in 0:n {
             bb := world.body_aabb(i)
             v := world.velocities[i]
             pad := fm.vec3(math.abs(v.x) * h + 0.02, math.abs(v.y) * h + 0.02, math.abs(v.z) * h + 0.02)
-            dyn_bounds.push(fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)})
+            dyn_bounds[i] = fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)}
         }
         sap_pairs := sap_broadphase_pairs_cached($&world.sap_state, &dyn_bounds)
 
         // 2. XPBD Gauss-Seidel constraint + contact iterations.
         for _ in 0:solver_iters {
-            for ci in 0:world.constraints.len {
+            for ci in 0:n_dist {
                 c := world.constraints[ci]
                 wa := world.inv_mass[c.a]
                 wb := world.inv_mass[c.b]
@@ -650,33 +743,53 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
                 if wa > 0.0 { world.positions[c.a] = world.positions[c.a].add(corr.scaled(wa)) }
                 if wb > 0.0 { world.positions[c.b] = world.positions[c.b].sub(corr.scaled(wb)) }
             }
-            for ci in 0:world.tet_constraints.len {
+            for ci in 0:n_tet {
                 solve_tet_volume_constraint(world, ci, $&tet_lambdas, inv_h2)
             }
-            for ci in 0:world.neo_constraints.len {
+            for ci in 0:n_neo {
                 solve_neo_hookean_constraint(world, ci, $&neo_lambdas_d, $&neo_lambdas_h, inv_h2)
             }
-            for ci in 0:world.bend_constraints.len {
+            for ci in 0:n_bend {
                 solve_dihedral_bend_constraint(world, ci, $&bend_lambdas, inv_h2)
             }
 
-            // Static BVH box & triangle contacts.
-            for i in 0:n {
-                if world.inv_mass[i] <= 0.0 { -> }
-                bb := world.body_aabb(i)
-                if world.static_boxes.len > 0 {
-                    hits := world.box_bvh.query_aabb(bb, &world.static_boxes)
-                    for bi in hits {
-                        if (world.masks[i] & world.static_box_layers[bi]) != 0 {
-                            solve_static_box_contact(world, i, world.static_boxes[bi])
+            // Cached static box & triangle contacts with cheap AABB early-reject.
+            if has_boxes || has_tris {
+                for i in 0:n {
+                    if world.inv_mass[i] <= 0.0 { -> }
+                    p := world.positions[i]
+                    $hx := world.radii[i]
+                    $hy := hx
+                    $hz := hx
+                    if world.is_box[i] {
+                        hx = world.half_extents[i].x
+                        hy = world.half_extents[i].y
+                        hz = world.half_extents[i].z
+                    }
+                    px0 := p.x - hx
+                    px1 := p.x + hx
+                    py0 := p.y - hy
+                    py1 := p.y + hy
+                    pz0 := p.z - hz
+                    pz1 := p.z + hz
+                    if has_boxes {
+                        for k in box_offs[i]:box_offs[i + 1] {
+                            bi := box_cands[k]
+                            sb := &world.static_boxes[bi]
+                            if px1 <= sb.minimum.x || px0 >= sb.maximum.x ||
+                               py1 <= sb.minimum.y || py0 >= sb.maximum.y ||
+                               pz1 <= sb.minimum.z || pz0 >= sb.maximum.z { -> }
+                            solve_static_box_contact(world, i, sb)
                         }
                     }
-                }
-                if world.static_triangles.len > 0 {
-                    thits := world.tri_bvh.query_aabb(bb, &world.tri_bounds)
-                    for ti in thits {
-                        if (world.masks[i] & world.static_triangles[ti].layer) != 0 {
-                            solve_static_triangle_contact(world, i, world.static_triangles[ti])
+                    if has_tris {
+                        for k in tri_offs[i]:tri_offs[i + 1] {
+                            ti := tri_cands[k]
+                            tb := &world.tri_bounds[ti]
+                            if px1 < tb.minimum.x || px0 > tb.maximum.x ||
+                               py1 < tb.minimum.y || py0 > tb.maximum.y ||
+                               pz1 < tb.minimum.z || pz0 > tb.maximum.z { -> }
+                            solve_static_triangle_contact(world, i, &world.static_triangles[ti])
                         }
                     }
                 }
@@ -697,6 +810,17 @@ pub fn (world $&XpbdWorld3D) step(dt f64, substeps int, solver_iters int) int {
             }
         }
     }
+    world.scratch_lambdas = ~lambdas
+    world.scratch_tet_lambdas = ~tet_lambdas
+    world.scratch_neo_d = ~neo_lambdas_d
+    world.scratch_neo_h = ~neo_lambdas_h
+    world.scratch_bend_lambdas = ~bend_lambdas
+    world.scratch_bvh_stack = ~bvh_stack
+    world.scratch_dyn_bounds = ~dyn_bounds
+    world.scratch_box_offs = ~box_offs
+    world.scratch_box_cands = ~box_cands
+    world.scratch_tri_offs = ~tri_offs
+    world.scratch_tri_cands = ~tri_cands
     << n
 }
 

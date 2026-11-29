@@ -6,8 +6,14 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 
 pub struct CapsuleWorld3D {
     boxes []StaticBox3D
+    box_bounds []fm.Aabb3
+    box_bvh StaticBvh3D
     ramps []StaticRamp3D
+    ramp_bounds []fm.Aabb3
+    ramp_bvh StaticBvh3D
     triangles []StaticTriangle3D
+    triangle_bounds []fm.Aabb3
+    triangle_bvh StaticBvh3D
 }
 
 pub struct CapsuleController3D {
@@ -35,12 +41,27 @@ pub struct CapsuleMotion3D {
 pub fn new_capsule_mesh_world(boxes []StaticBox3D, ramps []StaticRamp3D, triangles []StaticTriangle3D) CapsuleWorld3D {
     if boxes.len + ramps.len + triangles.len > MAX_COLLIDERS { >> errors.new("nexus physics3d: static capsule world budget exceeded") }
     check_static_boxes(&boxes) >>>
+    $box_bounds := []fm.Aabb3{}
+    for box in boxes { box_bounds.push(box.bounds) }
+    $ramp_bounds := []fm.Aabb3{}
     for ramp in ramps {
         check_ramp(ramp) >>>
         if ramp.layer <= 0 || ramp.layer > 0x7fffffff { >> errors.new("nexus physics3d: invalid ramp collision layer") }
+        ramp_bounds.push(ramp.bounds)
     }
-    for tri in triangles { check_triangle(tri) >>> }
-    << CapsuleWorld3D{boxes: boxes, ramps: ramps, triangles: triangles}
+    $tri_bounds := []fm.Aabb3{}
+    for tri in triangles {
+        check_triangle(tri) >>>
+        tri_bounds.push(triangle_bounds_unchecked(tri))
+    }
+    bbvh := build_static_bvh(&box_bounds)
+    rbvh := build_static_bvh(&ramp_bounds)
+    tbvh := build_static_bvh(&tri_bounds)
+    << CapsuleWorld3D{
+        boxes: boxes, box_bounds: box_bounds, box_bvh: bbvh,
+        ramps: ramps, ramp_bounds: ramp_bounds, ramp_bvh: rbvh,
+        triangles: triangles, triangle_bounds: tri_bounds, triangle_bvh: tbvh
+    }
 }
 
 pub fn new_capsule_world(boxes []StaticBox3D, ramps []StaticRamp3D) CapsuleWorld3D {
@@ -55,48 +76,66 @@ struct CapsuleContact {
 
 fn no_capsule_contact() CapsuleContact { << CapsuleContact{sweep: capsule_miss(), ramp: -1, triangle: -1} }
 
+fn pad_aabb_3d(b fm.Aabb3, pad f64) fm.Aabb3 {
+    << fm.Aabb3{
+        minimum: fm.vec3(b.minimum.x - pad, b.minimum.y - pad, b.minimum.z - pad),
+        maximum: fm.vec3(b.maximum.x + pad, b.maximum.y + pad, b.maximum.z + pad)
+    }
+}
+
 fn depenetrate_capsule(world &CapsuleWorld3D, body Capsule3D, solid_mask int, max_pen f64) Capsule3D {
     $cur := body
     eps := contact_epsilon()
     inner := (cur.radius - eps) * (cur.radius - eps)
+    pad := max_pen + eps * 2.0 + 0.001
     for _pass in 0:4 {
         $moved := false
-        for box in world.boxes {
-            if box.trigger || (box.layer & solid_mask) == 0 { -> }
-            delta := hull_delta(cur.center, capsule_hull(box.bounds, 0, cur.half_segment))
-            d2 := delta.dot(delta)
-            if d2 < inner && d2 > 1e-18 {
-                dist := math.sqrt(d2)
-                pen := cur.radius - dist
-                if pen <= max_pen {
-                    cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
-                    moved = true
+        qbox := pad_aabb_3d(capsule_aabb(cur), pad)
+        if world.boxes.len > 0 {
+            for bi in world.box_bvh.query_aabb(qbox, &world.box_bounds) {
+                box := world.boxes[bi]
+                if box.trigger || (box.layer & solid_mask) == 0 { -> }
+                delta := hull_delta(cur.center, capsule_hull(box.bounds, 0, cur.half_segment))
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
                 }
             }
         }
-        for ramp in world.ramps {
-            if (ramp.layer & solid_mask) == 0 { -> }
-            delta := hull_delta(cur.center, capsule_hull(ramp.bounds, ramp.direction, cur.half_segment))
-            d2 := delta.dot(delta)
-            if d2 < inner && d2 > 1e-18 {
-                dist := math.sqrt(d2)
-                pen := cur.radius - dist
-                if pen <= max_pen {
-                    cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
-                    moved = true
+        if world.ramps.len > 0 {
+            for ri in world.ramp_bvh.query_aabb(qbox, &world.ramp_bounds) {
+                ramp := world.ramps[ri]
+                if (ramp.layer & solid_mask) == 0 { -> }
+                delta := hull_delta(cur.center, capsule_hull(ramp.bounds, ramp.direction, cur.half_segment))
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
                 }
             }
         }
-        for tri in world.triangles {
-            if (tri.layer & solid_mask) == 0 { -> }
-            delta := segment_triangle_delta(cur.center, cur.half_segment, tri)
-            d2 := delta.dot(delta)
-            if d2 < inner && d2 > 1e-18 {
-                dist := math.sqrt(d2)
-                pen := cur.radius - dist
-                if pen <= max_pen {
-                    cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
-                    moved = true
+        if world.triangles.len > 0 {
+            for ti in world.triangle_bvh.query_aabb(qbox, &world.triangle_bounds) {
+                tri := world.triangles[ti]
+                if (tri.layer & solid_mask) == 0 { -> }
+                delta := segment_triangle_delta(cur.center, cur.half_segment, tri)
+                d2 := delta.dot(delta)
+                if d2 < inner && d2 > 1e-18 {
+                    dist := math.sqrt(d2)
+                    pen := cur.radius - dist
+                    if pen <= max_pen {
+                        cur = advance_capsule(cur, delta.scaled((pen + eps * 0.1) / dist))
+                        moved = true
+                    }
                 }
             }
         }
@@ -107,40 +146,49 @@ fn depenetrate_capsule(world &CapsuleWorld3D, body Capsule3D, solid_mask int, ma
 
 fn nearest_capsule(world &CapsuleWorld3D, body Capsule3D, motion fm.Vec3, solid_mask int) CapsuleContact {
     $nearest := no_capsule_contact()
-    for box in world.boxes {
-        if box.trigger || (box.layer & solid_mask) == 0 { -> }
-        hit := sweep_hull(body, motion, capsule_hull(box.bounds, 0, body.half_segment)) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static box") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: -1}
+    swept := pad_aabb_3d(swept_aabb(capsule_aabb(body), motion), contact_epsilon() * 4.0)
+    if world.boxes.len > 0 {
+        for bi in world.box_bvh.query_aabb(swept, &world.box_bounds) {
+            box := world.boxes[bi]
+            if box.trigger || (box.layer & solid_mask) == 0 { -> }
+            hit := sweep_hull(body, motion, capsule_hull(box.bounds, 0, body.half_segment)) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static box") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: -1}
+            }
         }
     }
-    for i in 0:world.ramps.len {
-        ramp := world.ramps[i]
-        if (ramp.layer & solid_mask) == 0 { -> }
-        hit := sweep_hull(body, motion, capsule_hull(ramp.bounds, ramp.direction, body.half_segment)) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static ramp") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: i, triangle: -1}
+    if world.ramps.len > 0 {
+        for i in world.ramp_bvh.query_aabb(swept, &world.ramp_bounds) {
+            ramp := world.ramps[i]
+            if (ramp.layer & solid_mask) == 0 { -> }
+            hit := sweep_hull(body, motion, capsule_hull(ramp.bounds, ramp.direction, body.half_segment)) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static ramp") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: i, triangle: -1}
+            }
         }
     }
-    for i in 0:world.triangles.len {
-        tri := world.triangles[i]
-        if (tri.layer & solid_mask) == 0 { -> }
-        hit := sweep_capsule_triangle_unchecked(body, motion, tri) >>>
-        if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static triangle") }
-        if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
-            nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: i}
+    if world.triangles.len > 0 {
+        for i in world.triangle_bvh.query_aabb(swept, &world.triangle_bounds) {
+            tri := world.triangles[i]
+            if (tri.layer & solid_mask) == 0 { -> }
+            hit := sweep_capsule_triangle_unchecked(body, motion, tri) >>>
+            if hit.started_overlapping { >> errors.new("nexus physics3d: capsule overlaps a static triangle") }
+            if hit.hit && (!nearest.sweep.hit || hit.time < nearest.sweep.time) {
+                nearest = CapsuleContact{sweep: hit, ramp: -1, triangle: i}
+            }
         }
     }
     << nearest
 }
 
 pub fn (world &CapsuleWorld3D) overlap_capsule_triggers(body Capsule3D, mask int) []int {
-    body.bounds() >>>
+    bb := body.bounds() >>>
     check_mask(mask) >>>
     $overlaps := []int{}
-    for i in 0:world.boxes.len {
+    if world.boxes.len == 0 { << overlaps }
+    for i in world.box_bvh.query_aabb(bb, &world.box_bounds) {
         box := world.boxes[i]
         if !box.trigger || (box.layer & mask) == 0 { -> }
         delta := hull_delta(body.center, capsule_hull(box.bounds, 0, body.half_segment))
