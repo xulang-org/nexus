@@ -18,6 +18,7 @@ struct MeshletInstanceGpu {
 cbuffer ViewUniform : register(b0, space1) {
     column_major float4x4 view_proj;
     column_major float4x4 view;
+    float4 flags;
 };
 
 StructuredBuffer<MeshletGpu> meshlets : register(t0, space0);
@@ -35,6 +36,7 @@ struct Input {
 struct Output {
     float4 position : SV_Position;
     nointerpolation uint meshlet_id : TEXCOORD0;
+    nointerpolation uint cull_mode : TEXCOORD1;
 };
 
 Output main(Input input) {
@@ -43,5 +45,7 @@ Output main(Input input) {
     Output output;
     output.position = mul(view_proj, mul(inst.model, float4(input.position, 1.0)));
     output.meshlet_id = input.draw_id;
+    bool two_sided = (flags.x > 0.5) || (inst.maps_normal.w > 0.5);
+    output.cull_mode = two_sided ? 0u : ((inst.scale_info.w < 0.0) ? 2u : 1u);
     return output;
 }

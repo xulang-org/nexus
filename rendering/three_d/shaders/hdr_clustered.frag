@@ -233,7 +233,7 @@ void main() {
         alpha *= base_texel.a;
     }
     alpha *= p.pbr_ext0.x;
-    if (p.surface.w > 0.0 && alpha < p.surface.w) discard;
+    bool cutout_discard = (p.surface.w > 0.0 && alpha < p.surface.w);
 
     float clearcoat = clamp(p.pbr_ext0.y, 0.0, 1.0);
     float clearcoat_roughness = max(0.045, p.pbr_ext0.z);
@@ -266,11 +266,13 @@ void main() {
     if ((mask & 4) != 0) emission *= texture(emission_texture, sample_uv).rgb;
 
     if (p.surface.z < 0.5) {
+        if (cutout_discard) discard;
         hdr_color = vec4(vertex_color.rgb, alpha);
         normal_roughness = vec4(shading_normal, roughness);
         return;
     }
     if (p.surface.z > 1.5) {
+        if (cutout_discard) discard;
         hdr_color = vec4(max(base + emission, vec3(0.0)), alpha);
         normal_roughness = vec4(shading_normal, roughness);
         return;
@@ -348,6 +350,7 @@ void main() {
         }
     }
 
+    if (cutout_discard) discard;
     hdr_color = vec4(max(linear_color, vec3(0.0)), alpha);
     normal_roughness = vec4(shading_normal, roughness);
 }

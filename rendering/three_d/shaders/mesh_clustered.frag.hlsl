@@ -368,12 +368,14 @@ float4 main(Input input, bool is_front : SV_IsFrontFace) : SV_Target0 {
         alpha *= base_texel.a;
     }
     float out_alpha = 1.0;
+    bool cutout_discard = false;
     if (p.surface.w < -0.5) {
         out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
-    } else if (p.surface.w > 0.0) {
-        clip(alpha - p.surface.w);
+    } else if (p.surface.w > 0.0 && alpha < p.surface.w) {
+        cutout_discard = true;
     }
     if (p.surface.z > 1.5) {
+        if (cutout_discard) discard;
         float3 clamped = saturate(base);
         return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
     }
@@ -437,5 +439,6 @@ float4 main(Input input, bool is_front : SV_IsFrontFace) : SV_Target0 {
         linear_color += source_direct(base, metallic, roughness, shading_normal, input.world, l.eye_exposure.xyz, lights[li]) * visibility;
     }
 
+    if (cutout_discard) discard;
     return float4(finish_lighting(linear_color, l.eye_exposure.w), out_alpha);
 }

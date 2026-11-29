@@ -185,7 +185,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float bias = max(rot_row1.w, 0.002);
     float3 shadow_ro = hit_p + n * bias;
 
-    uint lcount = min(uint(counts.z), 64u);
+    uint lcount = min(uint(counts.z), 1024u);
     float dir_scale = sky_color_dir.w;
     if (dir_scale > 0.0) {
         for (uint li = 0u; li < lcount; ++li) {

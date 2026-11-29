@@ -37,6 +37,9 @@ pub struct HizPyramid3D {
     pipelines []gpu.ComputePipeline
     samplers []gpu.Sampler
     mips []gpu.Texture
+    rt_budget []chan RtBudgetTracker
+    rt_alloc_bytes int
+    rt_alloc_count int
     mip_widths []int
     mip_heights []int
     source_width int
@@ -110,8 +113,8 @@ pub fn (device &Device3D) hiz_pyramid(program &IndirectProgram3D) HizPyramid3D {
     $internal_bytes := device.target_width * device.target_height * 8 + 4
     if device.render_scale == 2 { internal_bytes = device.target_width * device.target_height * 36 + 4 }
     if stats.texture_count + mip_widths.len > 513 + device.targets.len ||
-        total_bytes > 67108864 - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus 3D: Hi-Z pyramid exceeds texture count or 64 MiB VRAM budget")
+        total_bytes > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
+        >> errors.new("nexus 3D: Hi-Z pyramid exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     hdesc := gpu.ComputeResourcesDesc{
@@ -137,12 +140,18 @@ pub fn (device &Device3D) hiz_pyramid(program &IndirectProgram3D) HizPyramid3D {
     $samp := dev.sampler(sdesc) >>>
 
     mips := hiz_allocate_mips(dev, &mip_widths, &mip_heights) >>>
+    ab := sum_texture_bytes(&mips)
+    ac := mips.len
+    rt_budget_add(device.rt_budget, ab, ac)
 
     << HizPyramid3D{
         owner: device.reference(),
         pipelines: [depth_pipe, mip_pipe],
         samplers: [samp],
         mips: mips,
+        rt_budget: [device.rt_budget],
+        rt_alloc_bytes: ab,
+        rt_alloc_count: ac,
         mip_widths: mip_widths,
         mip_heights: mip_heights,
         source_width: sw,
@@ -172,8 +181,8 @@ pub fn (hiz $&HizPyramid3D) resize(device &Device3D, w int, h int) int {
     $internal_bytes := device.target_width * device.target_height * 8 + 4
     if device.render_scale == 2 { internal_bytes = device.target_width * device.target_height * 36 + 4 }
     if stats.texture_count - hiz.mips.len + mip_widths.len > 513 + device.targets.len ||
-        total_bytes > 67108864 - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus 3D: Hi-Z pyramid exceeds texture count or 64 MiB VRAM budget")
+        total_bytes > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
+        >> errors.new("nexus 3D: Hi-Z pyramid exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     for i in 0:hiz.mips.len {
@@ -181,6 +190,13 @@ pub fn (hiz $&HizPyramid3D) resize(device &Device3D, w int, h int) int {
         m.close() >>>
     }
     hiz.mips = hiz_allocate_mips(dev, &mip_widths, &mip_heights) >>>
+    nb := sum_texture_bytes(&hiz.mips)
+    nc := hiz.mips.len
+    if hiz.rt_budget.len > 0 {
+        rt_budget_add(hiz.rt_budget[0], nb - hiz.rt_alloc_bytes, nc - hiz.rt_alloc_count)
+    }
+    hiz.rt_alloc_bytes = nb
+    hiz.rt_alloc_count = nc
     hiz.mip_widths = mip_widths
     hiz.mip_heights = mip_heights
     hiz.source_width = w
@@ -259,7 +275,6 @@ pub fn (hiz $&HizPyramid3D) build_from_device(device $&Device3D) int {
     $enc := dev.command_encoder() >>>
     hiz.record_build_from(&device.targets[1], $&enc) >>>
     $fence := enc.submit() >>>
-    fence.wait() >>>
     fence.close() >>>
     hiz.ready = true
     << 0
@@ -291,6 +306,11 @@ pub fn (hiz $&HizPyramid3D) close() int {
     hiz.pipelines = []gpu.ComputePipeline{}
     hiz.samplers = []gpu.Sampler{}
     hiz.mips = []gpu.Texture{}
+    if hiz.rt_budget.len > 0 && (hiz.rt_alloc_bytes > 0 || hiz.rt_alloc_count > 0) {
+        rt_budget_add(hiz.rt_budget[0], -hiz.rt_alloc_bytes, -hiz.rt_alloc_count)
+        hiz.rt_alloc_bytes = 0
+        hiz.rt_alloc_count = 0
+    }
     hiz.ready = false
     hiz.closed = true
     << 0
@@ -731,7 +751,6 @@ pub fn (scene $&IndirectScene3D) cull(device $&Device3D, view_projection fm.Mat4
         $enc := dev.command_encoder() >>>
         scene.record_cull_dispatch(device, $&enc, &param_bytes) >>>
         $fence := enc.submit() >>>
-        fence.wait() >>>
         fence.close() >>>
     }
     scene.culled = true
@@ -775,7 +794,6 @@ pub fn (scene $&IndirectScene3D) cull_with_hiz(
         $enc := dev.command_encoder() >>>
         scene.record_cull_with_hiz_ref(device, $&enc, &param_bytes, hiz) >>>
         $fence := enc.submit() >>>
-        fence.wait() >>>
         fence.close() >>>
     }
     scene.culled = true

@@ -108,7 +108,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     }
     float3 in_scatter = fog_ambient_lboost.rgb * albedo + sun_rad_boost.rgb * albedo * sun_phase * sun_rad_boost.w * sun_vis;
 
-    uint lcount = min(uint(cam_fwd_count.w), 64u);
+    uint lcount = min(uint(cam_fwd_count.w), 1024u);
     float lboost = fog_ambient_lboost.w;
     if (lboost > 0.0) {
         for (uint li = 0u; li < lcount; ++li) {

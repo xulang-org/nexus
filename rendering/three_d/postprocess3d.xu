@@ -6,6 +6,8 @@
 layout #gpu/layout
 fm #"github.com/xulang-org/nexus/foundation/math"
 
+pub const RENDER_TARGET_VRAM_BUDGET = 268435456
+
 pub struct PostProcessProgram3D {
     pub format int
     pub entrypoint string
@@ -99,6 +101,9 @@ pub struct HdrTarget3D {
     textures []gpu.Texture // [0]=hdr_color RGBA16F, [1]=normal_roughness RGBA16F, [2]=depth DEPTH32F
     pipelines []gpu.GraphicsPipeline // [0..2]=opaque CULL_{NONE,BACK,FRONT}, [3..5]=transparent alpha-blend
     buffers []gpu.Buffer // [0]=dummy 64B probe fallback
+    rt_budget []chan RtBudgetTracker
+    rt_alloc_bytes int
+    rt_alloc_count int
     encoders []gpu.CommandEncoder
     passes []gpu.RenderPass
     empty_shadow_bytes []u8
@@ -177,8 +182,8 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
     stats := dev.stats() >>>
     internal_bytes := device_internal_texture_bytes(device)
     needed := w * h * 20
-    if stats.texture_count + 3 > 513 + device.targets.len || needed > 67108864 - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 64 MiB VRAM budget")
+    if stats.texture_count + 3 > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
+        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     textures := hdr_allocate_textures(dev, w, h) >>>
@@ -227,11 +232,17 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
     up.close() >>>
 
     default_irr := build_default_irr_bytes() >>>
+    ab := sum_texture_bytes(&textures)
+    ac := textures.len
+    rt_budget_add(device.rt_budget, ab, ac)
     << HdrTarget3D{
         owner: device.reference(),
         textures: textures,
         pipelines: [p_none, p_back, p_front, p_b_none, p_b_back, p_b_front],
         buffers: [dummy_probe],
+        rt_budget: [device.rt_budget],
+        rt_alloc_bytes: ab,
+        rt_alloc_count: ac,
         encoders: []gpu.CommandEncoder{},
         passes: []gpu.RenderPass{},
         empty_shadow_bytes: zero_bytes(416),
@@ -272,8 +283,8 @@ pub fn (hdr $&HdrTarget3D) resize(device &Device3D, w int, h int) int {
     internal_bytes := device_internal_texture_bytes(device)
     old_bytes := hdr.width * hdr.height * 20
     needed := w * h * 20
-    if stats.texture_count > 513 + device.targets.len || needed > 67108864 - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 64 MiB VRAM budget")
+    if stats.texture_count > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
+        >> errors.new("nexus 3D: HDR MRT target exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     for i in 0:hdr.textures.len {
@@ -281,6 +292,13 @@ pub fn (hdr $&HdrTarget3D) resize(device &Device3D, w int, h int) int {
         t.close() >>>
     }
     hdr.textures = hdr_allocate_textures(dev, w, h) >>>
+    nb := sum_texture_bytes(&hdr.textures)
+    nc := hdr.textures.len
+    if hdr.rt_budget.len > 0 {
+        rt_budget_add(hdr.rt_budget[0], nb - hdr.rt_alloc_bytes, nc - hdr.rt_alloc_count)
+    }
+    hdr.rt_alloc_bytes = nb
+    hdr.rt_alloc_count = nc
     hdr.width = w
     hdr.height = h
     hdr.ready = false
@@ -603,6 +621,11 @@ pub fn (hdr $&HdrTarget3D) close() int {
     hdr.pipelines = []gpu.GraphicsPipeline{}
     hdr.textures = []gpu.Texture{}
     hdr.buffers = []gpu.Buffer{}
+    if hdr.rt_budget.len > 0 && (hdr.rt_alloc_bytes > 0 || hdr.rt_alloc_count > 0) {
+        rt_budget_add(hdr.rt_budget[0], -hdr.rt_alloc_bytes, -hdr.rt_alloc_count)
+        hdr.rt_alloc_bytes = 0
+        hdr.rt_alloc_count = 0
+    }
     hdr.active = false
     hdr.ready = false
     hdr.closed = true
@@ -623,10 +646,15 @@ pub struct PostProcessPipeline3D {
     // [10..11]=taa_history[0..1] RGBA16F
     textures []gpu.Texture
     dummy_black []gpu.Texture
+    rt_budget []chan RtBudgetTracker
+    rt_alloc_bytes int
+    rt_alloc_count int
     bloom_w []int
     bloom_h []int
     width int
     height int
+    effect_w int
+    effect_h int
     taa_idx int
     taa_frame int
     taa_valid bool
@@ -678,18 +706,25 @@ fn pp_fill_bloom_dims(w int, h int, bw $&[]int, bh $&[]int) {
     }
 }
 
-fn pp_textures_bytes(w int, h int, bw &[]int, bh &[]int) int {
-    $total := w * h * 28 // ao_raw(2) + ao_blur(2) + ssr(8) + taa0(8) + taa1(8)
+fn pp_effect_dims(w int, h int) []int {
+    if w * h >= 262144 {
+        << [(w + 1) / 2, (h + 1) / 2]
+    }
+    << [w, h]
+}
+
+fn pp_textures_bytes(w int, h int, ew int, eh int, bw &[]int, bh &[]int) int {
+    $total := ew * eh * 12 + w * h * 16 // ao_raw(2) + ao_blur(2) + ssr(8) at effect_res; taa0(8) + taa1(8) at full_res
     for i in 0:4 { total += bw[i] * bh[i] * 8 }
     for i in 0:3 { total += bw[i] * bh[i] * 8 }
     << total
 }
 
-fn pp_allocate_textures(dev &gpu.Device, w int, h int, bw &[]int, bh &[]int) []gpu.Texture {
+fn pp_allocate_textures(dev &gpu.Device, w int, h int, ew int, eh int, bw &[]int, bh &[]int) []gpu.Texture {
     usage_comp := gpu.TEXTURE_SAMPLED | gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    $ao_raw := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
-    $ao_blur := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
-    $ssr_tex := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
+    $ao_raw := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
+    $ao_blur := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
+    $ssr_tex := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
     $bd0 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[0], height: bh[0], levels: 1, usage: usage_comp}) >>>
     $bd1 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[1], height: bh[1], levels: 1, usage: usage_comp}) >>>
     $bd2 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[2], height: bh[2], levels: 1, usage: usage_comp}) >>>
@@ -743,15 +778,18 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
 
     w := device.target_width * device.render_scale
     h := device.target_height * device.render_scale
+    edims := pp_effect_dims(w, h)
+    ew := edims[0]
+    eh := edims[1]
     $bw := []int{}
     $bh := []int{}
     pp_fill_bloom_dims(w, h, $&bw, $&bh)
 
     stats := dev.stats() >>>
     internal_bytes := device_internal_texture_bytes(device)
-    needed := pp_textures_bytes(w, h, &bw, &bh) + 4
-    if stats.texture_count + 13 > 513 + device.targets.len || needed > 67108864 - (stats.texture_bytes - internal_bytes) {
-        >> errors.new("nexus postprocess: exceeds texture count or VRAM budget")
+    needed := pp_textures_bytes(w, h, ew, eh, &bw, &bh) + 4
+    if stats.texture_count + 13 > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes) {
+        >> errors.new("nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     $c_gtao := pp_compute_pipe(dev, program, 2, 144, &program.gtao) >>>
@@ -788,11 +826,14 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
     s_lin := gpu.sampler_defaults()
     $lin_samp := dev.sampler(s_lin) >>>
 
-    textures := pp_allocate_textures(dev, w, h, &bw, &bh) >>>
+    textures := pp_allocate_textures(dev, w, h, ew, eh, &bw, &bh) >>>
     $black_tex := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA8_UNORM, width: 1, height: 1, levels: 1, usage: gpu.TEXTURE_SAMPLED}) >>>
     black_px := [u8(0), u8(0), u8(0), u8(0)]
     $black_up := dev.upload_texture(&black_tex, 0, &black_px) >>>
     black_up.close() >>>
+    ab := sum_texture_bytes(&textures) + black_tex.size_bytes()
+    ac := textures.len + 1
+    rt_budget_add(device.rt_budget, ab, ac)
 
     << PostProcessPipeline3D{
         owner: device.reference(),
@@ -801,10 +842,15 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
         samplers: [near_samp, lin_samp],
         textures: textures,
         dummy_black: [black_tex],
+        rt_budget: [device.rt_budget],
+        rt_alloc_bytes: ab,
+        rt_alloc_count: ac,
         bloom_w: bw,
         bloom_h: bh,
         width: w,
         height: h,
+        effect_w: ew,
+        effect_h: eh,
         taa_idx: 0,
         taa_frame: 0,
         taa_valid: false,
@@ -824,26 +870,38 @@ pub fn (pp $&PostProcessPipeline3D) resize(device &Device3D, w int, h int) int {
     if pp.width == w && pp.height == h { << 0 }
 
     dev := device.gpu_device() >>>
+    edims := pp_effect_dims(w, h)
+    ew := edims[0]
+    eh := edims[1]
     $bw := []int{}
     $bh := []int{}
     pp_fill_bloom_dims(w, h, $&bw, $&bh)
     stats := dev.stats() >>>
     internal_bytes := device_internal_texture_bytes(device)
-    old_bytes := pp_textures_bytes(pp.width, pp.height, &pp.bloom_w, &pp.bloom_h)
-    needed := pp_textures_bytes(w, h, &bw, &bh)
-    if stats.texture_count > 513 + device.targets.len || needed > 67108864 - (stats.texture_bytes - internal_bytes - old_bytes) {
-        >> errors.new("nexus postprocess: exceeds texture count or VRAM budget")
+    old_bytes := pp_textures_bytes(pp.width, pp.height, pp.effect_w, pp.effect_h, &pp.bloom_w, &pp.bloom_h)
+    needed := pp_textures_bytes(w, h, ew, eh, &bw, &bh)
+    if stats.texture_count > 513 + device.targets.len || needed > RENDER_TARGET_VRAM_BUDGET - (stats.texture_bytes - internal_bytes - old_bytes) {
+        >> errors.new("nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget")
     }
 
     for i in 0:pp.textures.len {
         t := $&pp.textures[i]
         t.close() >>>
     }
-    pp.textures = pp_allocate_textures(dev, w, h, &bw, &bh) >>>
+    pp.textures = pp_allocate_textures(dev, w, h, ew, eh, &bw, &bh) >>>
+    nb := sum_texture_bytes(&pp.textures) + sum_texture_bytes(&pp.dummy_black)
+    nc := pp.textures.len + pp.dummy_black.len
+    if pp.rt_budget.len > 0 {
+        rt_budget_add(pp.rt_budget[0], nb - pp.rt_alloc_bytes, nc - pp.rt_alloc_count)
+    }
+    pp.rt_alloc_bytes = nb
+    pp.rt_alloc_count = nc
     pp.bloom_w = bw
     pp.bloom_h = bh
     pp.width = w
     pp.height = h
+    pp.effect_w = ew
+    pp.effect_h = eh
     pp.taa_idx = 0
     pp.taa_frame = 0
     pp.taa_valid = false
@@ -867,7 +925,8 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
     proj fm.Mat4,
     z_near f64,
     z_far f64,
-    cfg &PostProcessConfig3D
+    cfg &PostProcessConfig3D,
+    build_hiz bool
 ) int {
     need_ao := cfg.ao_enabled && cfg.ao_strength > 0.0
     need_ssr := cfg.ssr_enabled && cfg.ssr_strength > 0.0
@@ -881,17 +940,21 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
     bw_empty := []gpu.StorageBufferWrite{}
     gw := (pp.width + 7) / 8
     gh := (pp.height + 7) / 8
+    egw := (pp.effect_w + 7) / 8
+    egh := (pp.effect_h + 7) / 8
 
-    // 0. Rebuild Hi-Z min-depth pyramid from source depth target for next-frame occlusion culling.
-    hiz.record_build_from(depth_tex, enc) >>>
-    hiz.ready = true
+    // 0. Rebuild Hi-Z min-depth pyramid when occlusion culling needs it or on first frame.
+    if build_hiz || !hiz.ready {
+        hiz.record_build_from(depth_tex, enc) >>>
+        hiz.ready = true
+    }
 
-    // 1. GTAO + Bilateral Blur.
+    // 1. GTAO + Separable 2-Pass Bilateral Blur (half-res on >= 512x512 targets).
     if need_ao {
         $gtao_w := []int{}
         for w in matrix_words(inv_proj) >>> { gtao_w.push(w) }
         for w in matrix_words(view) >>> { gtao_w.push(w) }
-        for v in [f64(pp.width), f64(pp.height), cfg.ao_radius, cfg.ao_bias] { gtao_w.push(scalar_word(v) >>>) }
+        for v in [f64(pp.effect_w), f64(pp.effect_h), cfg.ao_radius, cfg.ao_bias] { gtao_w.push(scalar_word(v) >>>) }
         gtao_bytes := word_bytes(&gtao_w) >>>
 
         tw_ao0 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
@@ -900,31 +963,47 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         p_gtao.sampler(0, depth_tex, &pp.samplers[0]) >>>
         p_gtao.sampler(1, norm_rough, &pp.samplers[0]) >>>
         p_gtao.uniform(0, &gtao_bytes) >>>
-        p_gtao.dispatch(gw, gh, 1) >>>
+        p_gtao.dispatch(egw, egh, 1) >>>
         p_gtao.end() >>>
 
-        $blur_w := []int{}
-        for w in matrix_words(inv_proj) >>> { blur_w.push(w) }
-        for v in [f64(pp.width), f64(pp.height), z_near, z_far] { blur_w.push(scalar_word(v) >>>) }
-        blur_bytes := word_bytes(&blur_w) >>>
+        // Pass H: textures[0] -> textures[1]
+        $blur_h_w := []int{}
+        for w in matrix_words(inv_proj) >>> { blur_h_w.push(w) }
+        for v in [f64(pp.effect_w), f64(pp.effect_h), 1.0, 0.0] { blur_h_w.push(scalar_word(v) >>>) }
+        blur_h_bytes := word_bytes(&blur_h_w) >>>
         tw_ao1 := [gpu.write_texture(&pp.textures[1], 0, 0, true)]
-        $p_blur := enc.begin_compute_with_resources(&tw_ao1, &bw_empty) >>>
-        p_blur.pipeline(&pp.compute[1]) >>>
-        p_blur.sampler(0, &pp.textures[0], &pp.samplers[0]) >>>
-        p_blur.sampler(1, depth_tex, &pp.samplers[0]) >>>
-        p_blur.sampler(2, norm_rough, &pp.samplers[0]) >>>
-        p_blur.uniform(0, &blur_bytes) >>>
-        p_blur.dispatch(gw, gh, 1) >>>
-        p_blur.end() >>>
+        $p_blur_h := enc.begin_compute_with_resources(&tw_ao1, &bw_empty) >>>
+        p_blur_h.pipeline(&pp.compute[1]) >>>
+        p_blur_h.sampler(0, &pp.textures[0], &pp.samplers[0]) >>>
+        p_blur_h.sampler(1, depth_tex, &pp.samplers[0]) >>>
+        p_blur_h.sampler(2, norm_rough, &pp.samplers[0]) >>>
+        p_blur_h.uniform(0, &blur_h_bytes) >>>
+        p_blur_h.dispatch(egw, egh, 1) >>>
+        p_blur_h.end() >>>
+
+        // Pass V: textures[1] -> textures[0]
+        $blur_v_w := []int{}
+        for w in matrix_words(inv_proj) >>> { blur_v_w.push(w) }
+        for v in [f64(pp.effect_w), f64(pp.effect_h), 0.0, 1.0] { blur_v_w.push(scalar_word(v) >>>) }
+        blur_v_bytes := word_bytes(&blur_v_w) >>>
+        tw_ao2 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
+        $p_blur_v := enc.begin_compute_with_resources(&tw_ao2, &bw_empty) >>>
+        p_blur_v.pipeline(&pp.compute[1]) >>>
+        p_blur_v.sampler(0, &pp.textures[1], &pp.samplers[0]) >>>
+        p_blur_v.sampler(1, depth_tex, &pp.samplers[0]) >>>
+        p_blur_v.sampler(2, norm_rough, &pp.samplers[0]) >>>
+        p_blur_v.uniform(0, &blur_v_bytes) >>>
+        p_blur_v.dispatch(egw, egh, 1) >>>
+        p_blur_v.end() >>>
     }
 
-    // 2. Hi-Z Accelerated Screen-Space Reflections.
+    // 2. Hi-Z Accelerated Screen-Space Reflections (half-res on >= 512x512 targets).
     if need_ssr {
         $ssr_w := []int{}
         for w in matrix_words(view) >>> { ssr_w.push(w) }
         for w in matrix_words(proj) >>> { ssr_w.push(w) }
         for w in matrix_words(inv_proj) >>> { ssr_w.push(w) }
-        for v in [f64(pp.width), f64(pp.height), cfg.ssr_max_roughness, cfg.ssr_max_distance,
+        for v in [f64(pp.effect_w), f64(pp.effect_h), cfg.ssr_max_roughness, cfg.ssr_max_distance,
                   z_near, z_far, cfg.ssr_thickness, 1.0] {
             ssr_w.push(scalar_word(v) >>>)
         }
@@ -937,7 +1016,7 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         p_ssr.sampler(2, depth_tex, &pp.samplers[0]) >>>
         p_ssr.sampler(3, &hiz.mips[0], &pp.samplers[0]) >>>
         p_ssr.uniform(0, &ssr_bytes) >>>
-        p_ssr.dispatch(gw, gh, 1) >>>
+        p_ssr.dispatch(egw, egh, 1) >>>
         p_ssr.end() >>>
     }
 
@@ -1036,9 +1115,10 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
     proj fm.Mat4,
     z_near f64,
     z_far f64,
-    cfg &PostProcessConfig3D
+    cfg &PostProcessConfig3D,
+    build_hiz bool
 ) int {
-    device.drawing() >>>
+    device.validate_recording() >>>
     if !device.is_gpu() { >> errors.new("nexus postprocess: requires GPU backend") }
     if pp.closed || !pp.owner.matches(device) {
         >> errors.new("nexus postprocess: closed or foreign postprocess pipeline")
@@ -1054,13 +1134,20 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
         >> errors.new("nexus postprocess: invalid camera matrices or depth range")
     }
 
-    device.pause_render_pass() >>>
+    had_pass := device.passes.len > 0
+    if had_pass {
+        device.pause_render_pass() >>>
+    }
     enc := $&device.encoders[0]
-    curr_taa_tex := pp.run_compute_graph_textures(enc, hdr_col, norm_rough, depth_tex, hiz, view, proj, z_near, z_far, cfg) >>>(err){
+    curr_taa_tex := pp.run_compute_graph_textures(enc, hdr_col, norm_rough, depth_tex, hiz, view, proj, z_near, z_far, cfg, build_hiz) >>>(err){
         device.abandon_frame()
         >> err
     }
-    device.resume_render_pass() >>>
+    if had_pass || device.viewport_active {
+        device.resume_render_pass() >>>
+    } else {
+        device.begin_discard_render_pass() >>>
+    }
 
     $ao_str := 0.0
     if cfg.ao_enabled { ao_str = cfg.ao_strength }
@@ -1081,7 +1168,7 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
         pass.sampler(gpu.FRAGMENT, 0, hdr_col, &pp.samplers[1]) >>>
     }
     if cfg.ao_enabled && cfg.ao_strength > 0.0 {
-        pass.sampler(gpu.FRAGMENT, 1, &pp.textures[1], &pp.samplers[1]) >>>
+        pass.sampler(gpu.FRAGMENT, 1, &pp.textures[0], &pp.samplers[1]) >>>
     } else {
         pass.sampler(gpu.FRAGMENT, 1, &device.whites[0], &device.white_samplers[0]) >>>
     }
@@ -1107,6 +1194,28 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
     << 0
 }
 
+pub fn (pp $&PostProcessPipeline3D) apply_with_hiz(
+    device $&Device3D,
+    hdr &HdrTarget3D,
+    hiz $&HizPyramid3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    z_near f64,
+    z_far f64,
+    cfg &PostProcessConfig3D,
+    build_hiz bool
+) int {
+    if hdr.closed || !hdr.owner.matches(device) || !hdr.ready {
+        >> errors.new("nexus postprocess: closed, foreign or unrendered HDR target")
+    }
+    pp.apply_textures_internal(device, &hdr.textures[0], &hdr.textures[1], &hdr.textures[2], hdr.width, hdr.height, hiz, view, proj, z_near, z_far, cfg, build_hiz) >>>
+    device.draw_count += hdr.draw_count
+    device.lit_draws += hdr.lit_draws
+    device.light_candidates += hdr.light_candidates
+    device.selected_lights += hdr.selected_lights
+    << 0
+}
+
 // Applies full HDR Post-Processing (Hi-Z + GTAO + SSR + Bloom + TAA + ACES) into Device3D's active frame!
 pub fn (pp $&PostProcessPipeline3D) apply(
     device $&Device3D,
@@ -1118,15 +1227,7 @@ pub fn (pp $&PostProcessPipeline3D) apply(
     z_far f64,
     cfg &PostProcessConfig3D
 ) int {
-    if hdr.closed || !hdr.owner.matches(device) || !hdr.ready {
-        >> errors.new("nexus postprocess: closed, foreign or unrendered HDR target")
-    }
-    pp.apply_textures_internal(device, &hdr.textures[0], &hdr.textures[1], &hdr.textures[2], hdr.width, hdr.height, hiz, view, proj, z_near, z_far, cfg) >>>
-    device.draw_count += hdr.draw_count
-    device.lit_draws += hdr.lit_draws
-    device.light_candidates += hdr.light_candidates
-    device.selected_lights += hdr.selected_lights
-    << 0
+    << pp.apply_with_hiz(device, hdr, hiz, view, proj, z_near, z_far, cfg, true) >>>
 }
 
 pub fn (pp $&PostProcessPipeline3D) reset_taa() {
@@ -1161,6 +1262,11 @@ pub fn (pp $&PostProcessPipeline3D) close() int {
     pp.samplers = []gpu.Sampler{}
     pp.textures = []gpu.Texture{}
     pp.dummy_black = []gpu.Texture{}
+    if pp.rt_budget.len > 0 && (pp.rt_alloc_bytes > 0 || pp.rt_alloc_count > 0) {
+        rt_budget_add(pp.rt_budget[0], -pp.rt_alloc_bytes, -pp.rt_alloc_count)
+        pp.rt_alloc_bytes = 0
+        pp.rt_alloc_count = 0
+    }
     pp.closed = true
     << 0
 }
