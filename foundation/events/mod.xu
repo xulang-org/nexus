@@ -35,8 +35,13 @@ struct SubscriberSlot {
 pub struct EventBus {
     subs []SubscriberSlot
     free_ids []int
+    free_count int
+    exact_subs map[string][]int
+    prefix_subs []int
     pending []BusEvent
     history []BusEvent
+    history_head int
+    history_count int
     max_queue int
     history_cap int
     next_event_id int
@@ -64,8 +69,13 @@ pub fn new_event_bus(max_queue int, history_cap int) EventBus {
     << EventBus{
         subs: []SubscriberSlot{},
         free_ids: []int{},
+        free_count: 0,
+        exact_subs: map[string][]int{},
+        prefix_subs: []int{},
         pending: []BusEvent{},
         history: []BusEvent{},
+        history_head: 0,
+        history_count: 0,
         max_queue: max_queue,
         history_cap: history_cap,
         next_event_id: 1
@@ -93,12 +103,9 @@ fn add_subscription(bus $&EventBus, pattern string, prefix_match bool, tag_filte
     }
     $id := 0
     $gen := 1
-    if bus.free_ids.len > 0 {
-        last := bus.free_ids.len - 1
-        id = bus.free_ids[last]
-        $next_free := []int{}
-        for i in 0:last { next_free.push(bus.free_ids[i]) }
-        bus.free_ids = next_free
+    if bus.free_count > 0 {
+        bus.free_count -= 1
+        id = bus.free_ids[bus.free_count]
         gen = bus.subs[id].generation
         bus.subs[id] = SubscriberSlot{
             alive: true, generation: gen, pattern: pattern + "",
@@ -112,6 +119,13 @@ fn add_subscription(bus $&EventBus, pattern string, prefix_match bool, tag_filte
             prefix_match: prefix_match, tag_filter: tag_filter + "",
             min_priority: min_priority, inbox: []BusEvent{}
         })
+    }
+    if prefix_match {
+        bus.prefix_subs.push(id)
+    } else if bus.exact_subs.has(pattern) {
+        bus.exact_subs[pattern].push(id)
+    } else {
+        bus.exact_subs[pattern + ""] = [id]
     }
     << SubscriptionHandle{id: id, generation: gen}
 }
@@ -131,12 +145,43 @@ pub fn (bus &EventBus) is_subscribed(h SubscriptionHandle) bool {
     << s.alive && s.generation == h.generation
 }
 
+fn filter_out_id(list &[]int, target int) []int {
+    $out := []int{}
+    for i in 0:list.len {
+        if list[i] != target { out.push(list[i]) }
+    }
+    << out
+}
+
+fn prune_exact_sub(bus $&EventBus, pattern string, id int) {
+    if !bus.exact_subs.has(pattern) { << }
+    filtered := filter_out_id(&bus.exact_subs[pattern], id)
+    if filtered.len == 0 {
+        em := $&bus.exact_subs
+        em.delete(pattern)
+        <<
+    }
+    bus.exact_subs[pattern] = filtered
+}
+
 pub fn (bus $&EventBus) unsubscribe(h SubscriptionHandle) bool {
     if !bus.is_subscribed(h) { << false }
+    pattern := bus.subs[h.id].pattern + ""
+    was_prefix := bus.subs[h.id].prefix_match
     bus.subs[h.id].alive = false
     bus.subs[h.id].generation = bus.subs[h.id].generation + 1
     bus.subs[h.id].inbox = []BusEvent{}
-    bus.free_ids.push(h.id)
+    if was_prefix {
+        bus.prefix_subs = filter_out_id(&bus.prefix_subs, h.id)
+    } else {
+        prune_exact_sub(bus, pattern, h.id)
+    }
+    if bus.free_count < bus.free_ids.len {
+        bus.free_ids[bus.free_count] = h.id
+    } else {
+        bus.free_ids.push(h.id)
+    }
+    bus.free_count += 1
     << true
 }
 
@@ -170,18 +215,67 @@ fn slot_matches(sub &SubscriberSlot, ev &BusEvent) bool {
     << ev.topic == sub.pattern
 }
 
+fn event_comes_before(a &BusEvent, b &BusEvent) bool {
+    if a.priority != b.priority { << a.priority > b.priority }
+    << a.id < b.id
+}
+
 fn sort_events_desc(list $&[]BusEvent) {
-    if list.len < 2 { << }
-    for i in 0:(list.len - 1) {
-        for j in (i + 1):list.len {
-            swap := list[j].priority > list[i].priority ||
-                   (list[j].priority == list[i].priority && list[j].id < list[i].id)
-            if swap {
-                tmp := list[i]
-                list[i] = list[j]
-                list[j] = tmp
+    n := list.len
+    if n < 2 { << }
+    $scratch := []BusEvent{}
+    for i in 0:n { scratch.push(list[i]) }
+    $width := 1
+    while width < n {
+        $left := 0
+        while left < n {
+            $mid := left + width
+            if mid > n { mid = n }
+            $right := left + width * 2
+            if right > n { right = n }
+            $li := left
+            $ri := mid
+            $out := left
+            while li < mid && ri < right {
+                if event_comes_before(&list[li], &list[ri]) {
+                    scratch[out] = list[li]
+                    li += 1
+                } else {
+                    scratch[out] = list[ri]
+                    ri += 1
+                }
+                out += 1
             }
+            while li < mid {
+                scratch[out] = list[li]
+                li += 1
+                out += 1
+            }
+            while ri < right {
+                scratch[out] = list[ri]
+                ri += 1
+                out += 1
+            }
+            for k in left:right {
+                list[k] = scratch[k]
+            }
+            left += width * 2
         }
+        width = width * 2
+    }
+}
+
+fn push_event_history(bus $&EventBus, ev &BusEvent) {
+    if bus.history_cap <= 0 { << }
+    if bus.history.len < bus.history_cap {
+        bus.history.push(clone_event(ev))
+        bus.history_count = bus.history.len
+        <<
+    }
+    bus.history[bus.history_head] = clone_event(ev)
+    bus.history_head = (bus.history_head + 1) % bus.history_cap
+    if bus.history_count < bus.history_cap {
+        bus.history_count += 1
     }
 }
 
@@ -191,24 +285,23 @@ pub fn (bus $&EventBus) flush() int {
     $delivered := 0
     for ei in 0:bus.pending.len {
         ev := &bus.pending[ei]
-        for si in 0:bus.subs.len {
-            if !bus.subs[si].alive { -> }
-            if slot_matches(&bus.subs[si], ev) {
-                bus.subs[si].inbox.push(clone_event(ev))
+        if bus.exact_subs.has(ev.topic) {
+            for sid in bus.exact_subs[ev.topic] {
+                if !bus.subs[sid].alive { -> }
+                if slot_matches(&bus.subs[sid], ev) {
+                    bus.subs[sid].inbox.push(clone_event(ev))
+                    delivered += 1
+                }
+            }
+        }
+        for sid in bus.prefix_subs {
+            if !bus.subs[sid].alive { -> }
+            if slot_matches(&bus.subs[sid], ev) {
+                bus.subs[sid].inbox.push(clone_event(ev))
                 delivered += 1
             }
         }
-        if bus.history_cap > 0 {
-            bus.history.push(clone_event(ev))
-            if bus.history.len > bus.history_cap {
-                drop_n := bus.history.len - bus.history_cap
-                $trimmed := []BusEvent{}
-                for k in drop_n:bus.history.len {
-                    trimmed.push(bus.history[k])
-                }
-                bus.history = trimmed
-            }
-        }
+        push_event_history(bus, ev)
     }
     bus.pending = []BusEvent{}
     << delivered
@@ -220,10 +313,8 @@ pub fn (bus $&EventBus) poll(h SubscriptionHandle) []BusEvent {
     }
     sid := h.id
     $out := []BusEvent{}
-    sub := &bus.subs[sid]
-    for i in 0:sub.inbox.len {
-        ev := &sub.inbox[i]
-        out.push(clone_event(ev))
+    for i in 0:bus.subs[sid].inbox.len {
+        out.push(clone_event(&bus.subs[sid].inbox[i]))
     }
     bus.subs[sid].inbox = []BusEvent{}
     << out
@@ -231,13 +322,16 @@ pub fn (bus $&EventBus) poll(h SubscriptionHandle) []BusEvent {
 
 pub fn (bus &EventBus) recent_events(limit int) []BusEvent {
     $out := []BusEvent{}
-    if bus.history.len == 0 || limit == 0 { << out }
-    $start := 0
-    if limit > 0 && limit < bus.history.len {
-        start = bus.history.len - limit
+    hlen := bus.history.len
+    if bus.history_count == 0 || limit == 0 || hlen <= 0 { << out }
+    $take := bus.history_count
+    if limit > 0 && limit < bus.history_count {
+        take = limit
     }
-    for i in start:bus.history.len {
-        out.push(clone_event(&bus.history[i]))
+    start := (bus.history_head + (bus.history_count - take)) % hlen
+    for offset in 0:take {
+        idx := (start + offset) % hlen
+        out.push(clone_event(&bus.history[idx]))
     }
     << out
 }

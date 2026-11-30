@@ -56,13 +56,6 @@ struct DecodeResult {
     error_text string
 }
 
-struct PendingChunk {
-    seq int
-    frames int
-    finished bool
-    samples []int
-}
-
 struct AsyncStreamSlot {
     id int
     path string
@@ -81,7 +74,8 @@ struct AsyncStreamSlot {
     eof_fed bool
     errored bool
     closed bool
-    pending []PendingChunk
+    pending_slots []DecodeResult
+    pending_used []bool
 }
 
 pub struct AsyncAudioPool {
@@ -225,9 +219,33 @@ fn decode_chunk_job(worker_id int, job &DecodeJob, cache $&WorkerReaderCache) De
         }
     }
 
+    $pos := job.start_frame % job.total_frames
+    avail0 := job.total_frames - pos
+    if job.frames <= avail0 || !job.looping {
+        $take0 := job.frames
+        if avail0 < take0 { take0 = avail0 }
+        part0 := cache.entries[slot_idx].reader.read_frames(pos, take0) >>> (err) {
+            evict_cached_slot(cache, slot_idx)
+            << DecodeResult{
+                stream_id: job.stream_id, generation: job.generation, seq: job.seq,
+                frames: 0, worker_id: worker_id, finished: false, samples: []int{},
+                error_text: err.msg()
+            }
+        }
+        decoded_frames := part0.len / job.channels
+        << DecodeResult{
+            stream_id: job.stream_id,
+            generation: job.generation,
+            seq: job.seq,
+            frames: decoded_frames,
+            worker_id: worker_id,
+            finished: job.finished,
+            samples: part0,
+            error_text: ""
+        }
+    }
     $samples := []int{}
     $remaining := job.frames
-    $pos := job.start_frame % job.total_frames
     while remaining > 0 {
         $take := remaining
         avail := job.total_frames - pos
@@ -375,7 +393,8 @@ pub fn (pool $&AsyncAudioPool) open_stream(mixer $&mix.Mixer, path string, capac
         eof_fed: false,
         errored: false,
         closed: false,
-        pending: []PendingChunk{}
+        pending_slots: []DecodeResult{},
+        pending_used: []bool{}
     })
     pool.schedule_stream(mixer, id) >>>
     << id
@@ -441,32 +460,29 @@ fn (pool $&AsyncAudioPool) ingest_result(msg DecodeResult) int {
         slot.errored = true
         slot.eof_submitted = true
         slot.eof_fed = true
-        slot.pending = []PendingChunk{}
+        slot.pending_slots = []DecodeResult{}
+        slot.pending_used = []bool{}
         >> errors.new(msg.error_text)
     }
     pool.completed_chunks += 1
-    $samples_copy := []int{}
-    for s in msg.samples { samples_copy.push(s) }
-    slot.pending.push(PendingChunk{
-        seq: msg.seq,
-        frames: msg.frames,
-        finished: msg.finished,
-        samples: samples_copy
-    })
-    << 0
-}
-
-fn drop_pending_at(src &[]PendingChunk, remove_idx int) []PendingChunk {
-    $out := []PendingChunk{}
-    for i in 0:src.len {
-        if i != remove_idx {
-            c := &src[i]
-            $s := []int{}
-            for x in c.samples { s.push(x) }
-            out.push(PendingChunk{seq: c.seq, frames: c.frames, finished: c.finished, samples: s})
+    $dst_idx := -1
+    for k in 0:slot.pending_used.len {
+        if !slot.pending_used[k] {
+            dst_idx = k
+            <-
         }
     }
-    << out
+    if dst_idx < 0 {
+        dst_idx = slot.pending_slots.len
+        slot.pending_slots.push(DecodeResult{
+            stream_id: 0, generation: 0, seq: 0, frames: 0,
+            worker_id: 0, finished: false, samples: []int{}, error_text: ""
+        })
+        slot.pending_used.push(false)
+    }
+    slot.pending_used[dst_idx] = true
+    slot.pending_slots[dst_idx] = msg
+    << 0
 }
 
 fn (pool $&AsyncAudioPool) schedule_stream(mixer &mix.Mixer, handle int) int {
@@ -474,7 +490,9 @@ fn (pool $&AsyncAudioPool) schedule_stream(mixer &mix.Mixer, handle int) int {
     if slot.closed || slot.errored || slot.eof_submitted { << 0 }
     info := mixer.stream_info(slot.source) >>>
     $pending_frames := 0
-    for c in slot.pending { pending_frames += c.frames }
+    for k in 0:slot.pending_used.len {
+        if slot.pending_used[k] { pending_frames += slot.pending_slots[k].frames }
+    }
     queued_approx := info.buffered_frames + pending_frames + slot.inflight * pool.config.chunk_frames
     $room := info.capacity_frames - queued_approx
     while slot.inflight < pool.config.max_inflight_chunks && !slot.eof_submitted && room >= 1 {
@@ -553,20 +571,21 @@ pub fn (pool $&AsyncAudioPool) pump(mixer $&mix.Mixer) int {
             info := mixer.stream_info(pool.streams[i].source) >>>
             if info.eof { <- }
             $found := -1
-            for j in 0:pool.streams[i].pending.len {
-                if pool.streams[i].pending[j].seq == pool.streams[i].next_commit_seq {
+            for j in 0:pool.streams[i].pending_used.len {
+                if pool.streams[i].pending_used[j] && pool.streams[i].pending_slots[j].seq == pool.streams[i].next_commit_seq {
                     found = j
                     <-
                 }
             }
             if found < 0 { <- }
-            chunk := &pool.streams[i].pending[found]
+            chunk := &pool.streams[i].pending_slots[found]
             chunk_frames := chunk.frames
             if chunk_frames > info.room_frames { <- }
             chunk_finished := chunk.finished
             mixer.feed_stream(pool.streams[i].source, &chunk.samples, chunk_finished) >>>
             slot := $&pool.streams[i]
-            slot.pending = drop_pending_at(&slot.pending, found)
+            slot.pending_used[found] = false
+            slot.pending_slots[found].samples = []int{}
             slot.next_commit_seq += 1
             total_f := slot.total_frames
             if slot.looping && total_f > 0 {
@@ -639,7 +658,8 @@ pub fn (pool $&AsyncAudioPool) seek_frames(mixer $&mix.Mixer, handle int, frame 
     slot.errored = false
     slot.eof_submitted = at_eof
     slot.eof_fed = at_eof
-    slot.pending = []PendingChunk{}
+    slot.pending_slots = []DecodeResult{}
+    slot.pending_used = []bool{}
     if !at_eof {
         pool.schedule_stream(mixer, handle) >>>
     }
@@ -669,7 +689,8 @@ pub fn (pool $&AsyncAudioPool) close_stream(mixer $&mix.Mixer, handle int) int {
     slot := $&pool.streams[handle]
     slot.closed = true
     slot.inflight = 0
-    slot.pending = []PendingChunk{}
+    slot.pending_slots = []DecodeResult{}
+    slot.pending_used = []bool{}
     << 0
 }
 
