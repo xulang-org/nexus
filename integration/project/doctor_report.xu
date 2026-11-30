@@ -1,0 +1,775 @@
+@"github.com/xulang-org/nexus/integration/project"
+
+rp #"github.com/xulang-org/nexus/resources/project"
+rs #"github.com/xulang-org/nexus/resources/steam"
+rc #"github.com/xulang-org/nexus/resources/console"
+rt #"github.com/xulang-org/nexus/resources/taptap"
+#encoding/json
+#path/filepath
+#strings
+
+fn apply_safe_fixes(p &Project, dry_run bool, applied $&[]string) {
+    if p.has_paths {
+        ensure_dir_fix(&p.directory, &p.paths.src, dry_run, applied)
+        ensure_dir_fix(&p.directory, &p.paths.scenes, dry_run, applied)
+        ensure_dir_fix(&p.directory, &p.paths.prefabs, dry_run, applied)
+        ensure_dir_fix(&p.directory, &p.paths.assets, dry_run, applied)
+        ensure_dir_fix(&p.directory, &p.paths.scripts, dry_run, applied)
+
+        if p.paths.perf_budgets.len > 0 && try_resolve_rel(&p.directory, &p.paths.perf_budgets).len == 0 {
+            if dry_run {
+                applied.push("would generate default " + p.paths.perf_budgets)
+            } else {
+                dest := try_resolve_unverified(&p.directory, &p.paths.perf_budgets)
+                if dest.len > 0 {
+                    try_mkdir_all_ok(filepath.dir(&dest))
+                    $tmpl := rp.TEMPLATE_3D
+                    if p.has_meta { tmpl = p.meta.template + "" }
+                    raw := rp.generate_default_perf_budgets_json(&tmpl)
+                    if try_write_atomic_ok(&dest, &raw) {
+                        applied.push("generated default " + p.paths.perf_budgets)
+                    }
+                }
+            }
+        }
+        if p.paths.platform_mapping.len > 0 && try_resolve_rel(&p.directory, &p.paths.platform_mapping).len == 0 {
+            if dry_run {
+                applied.push("would generate default " + p.paths.platform_mapping)
+            } else {
+                dest := try_resolve_unverified(&p.directory, &p.paths.platform_mapping)
+                if dest.len > 0 {
+                    try_mkdir_all_ok(filepath.dir(&dest))
+                    raw := rp.generate_default_platform_mapping_json()
+                    if try_write_atomic_ok(&dest, &raw) {
+                        applied.push("generated default " + p.paths.platform_mapping)
+                    }
+                }
+            }
+        }
+        if p.paths.input_bindings.len > 0 && try_resolve_rel(&p.directory, &p.paths.input_bindings).len == 0 {
+            if dry_run {
+                applied.push("would generate default " + p.paths.input_bindings)
+            } else {
+                dest := try_resolve_unverified(&p.directory, &p.paths.input_bindings)
+                if dest.len > 0 {
+                    try_mkdir_all_ok(filepath.dir(&dest))
+                    $tmpl := rp.TEMPLATE_3D
+                    if p.has_meta { tmpl = p.meta.template + "" }
+                    raw := rp.generate_default_input_bindings_json(&tmpl)
+                    if try_write_atomic_ok(&dest, &raw) {
+                        applied.push("generated default " + p.paths.input_bindings)
+                    }
+                }
+            }
+        }
+    }
+
+    if p.has_meta {
+        gi_res := try_resolve_rel(&p.directory, &".gitignore")
+        if gi_res.len == 0 {
+            if dry_run {
+                applied.push("would create default .gitignore")
+            } else {
+                dest := filepath.join([p.directory + "", ".gitignore"])
+                raw := rp.generate_gitignore()
+                if try_write_atomic_ok(&dest, &raw) {
+                    applied.push("created default .gitignore")
+                }
+            }
+        } else {
+            body := try_read_snap_or_empty(&gi_res, 262144)
+            has_build := strings.contains(&body, "build/")
+            has_nexus := strings.contains(&body, ".nexus/")
+            if !has_build || !has_nexus {
+                if dry_run {
+                    applied.push("would add build/ and .nexus/ entries to .gitignore")
+                } else {
+                    $next := body + ""
+                    if next.len > 0 && (next[next.len - 1] & 255) != 10 {
+                        next = next + "\n"
+                    }
+                    if !has_build { next = next + "build/\n" }
+                    if !has_nexus { next = next + ".nexus/\n" }
+                    if try_write_atomic_ok(&gi_res, &next) {
+                        applied.push("added build/ and .nexus/ entries to .gitignore")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn diagnose_project(project_path string) DoctorReport {
+    opts := default_doctor_options()
+    << diagnose_project_with_options(project_path, &opts)
+}
+
+pub fn diagnose_project_with_options(project_path string, opts &DoctorOptions) DoctorReport {
+    $issues := []DoctorIssue{}
+    $fixes_applied := []string{}
+    $errors := 0
+    $warnings := 0
+    $checks := 1
+
+    p := load_project(project_path + "") >>> (err) {
+        $hint := "Fix project.json syntax/fields or missing scene/asset paths"
+        if try_stat_size(&project_path) < 0 {
+            hint = "File not found; run 'nexus-project init <dir> --name <Name>' or pass a project directory / project.json path"
+        }
+        push_issue($&issues, $&errors, $&warnings, "PROJ-001", "error", "manifest", project_path + "",
+            err.msg(), hint, false)
+        << DoctorReport{
+            project_path: project_path + "",
+            passed: false,
+            checks_run: checks,
+            error_count: errors,
+            warning_count: warnings,
+            fixed_count: 0,
+            dry_run: opts.dry_run,
+            fixes_applied: fixes_applied,
+            issues: issues
+        }
+    }
+
+    if opts.fix {
+        apply_safe_fixes(&p, opts.dry_run, $&fixes_applied)
+    }
+
+    // 1. Validate all declared scenes decode, reference registered UIDs, and collect stats.
+    checks += 1
+    $referenced_uids := map[string]bool{}
+    $uid_expected_kind := map[string]string{}
+    $scene_ref_hashes := []string{}
+    $scene_ref_uids := []string{}
+    $scene_ref_scenes := []string{}
+    $declared_scene_paths := map[string]bool{}
+    for i in 0:p.scenes.len {
+        s := &p.scenes[i]
+        declared_scene_paths[s.path + ""] = true
+        $scene_warns := []string{}
+        serr := try_check_scene(&p, s, $&referenced_uids, $&uid_expected_kind,
+            $&scene_ref_hashes, $&scene_ref_uids, $&scene_ref_scenes, $&scene_warns)
+        if serr.len > 0 {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-002", "error", "scene", s.path + "",
+                serr, "Inspect scene file and register missing assets via 'nexus-project register'", false)
+        }
+        for wi in 0:scene_warns.len {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-020", "warning", "budget", s.path + "",
+                scene_warns[wi] + "", "Split large scene into sub-scenes or reduce attachment count", false)
+        }
+    }
+
+    // 2. Entry scene consistency.
+    if p.has_meta && p.meta.entry_scene.len > 0 {
+        checks += 1
+        ek := p.meta.entry_scene + ""
+        if p.scene_index(&ek) < 0 {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-003", "error", "manifest", "project.json",
+                "entry_scene '" + ek + "' not in scenes",
+                "Set meta.entry_scene to a declared scene key in project.json", false)
+        }
+    }
+
+    // 3. Check xu.xun presence, nexus dependency, and local file: dependency path.
+    checks += 1
+    $xun_xu_ver := ""
+    $local_nexus_abs := ""
+    xun_res := try_resolve_rel(&p.directory, &"xu.xun")
+    if xun_res.len == 0 {
+        $sev := "warning"
+        if p.has_meta { sev = "error" }
+        push_issue($&issues, $&errors, $&warnings, "PROJ-004", sev, "manifest", "xu.xun",
+            "missing xu.xun module manifest in project root",
+            "Create xu.xun or re-initialize with 'nexus-project init'", false)
+    } else {
+        xun_raw := try_read_xun(&xun_res)
+        xun_xu_ver = extract_xun_xu_version(&xun_raw)
+        if !strings.contains(&xun_raw, "github.com/xulang-org/nexus") {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-004", "warning", "manifest", "xu.xun",
+                "xu.xun does not declare github.com/xulang-org/nexus dependency",
+                "Add \"github.com/xulang-org/nexus\" under require: in xu.xun", false)
+        } else {
+            dep_path := extract_nexus_file_dep(&xun_raw)
+            if dep_path.len > 0 {
+                checks += 1
+                $dep_abs := dep_path + ""
+                if !filepath.is_abs(&dep_abs) {
+                    dep_abs = filepath.join([p.directory + "", dep_path + ""])
+                }
+                if try_stat_size(&dep_abs) < 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-024", "warning", "toolchain", "xu.xun",
+                        "nexus file dependency path '" + dep_path + "' does not exist",
+                        "Update github.com/xulang-org/nexus path in xu.xun to a valid Nexus checkout", false)
+                } else {
+                    local_nexus_abs = dep_abs + ""
+                }
+            }
+        }
+    }
+
+    // 4. Standard source/asset directories when structured paths are configured.
+    if p.has_paths {
+        checks += 1
+        if p.paths.src.len > 0 {
+            if !try_dir_exists(&p.directory, &p.paths.src) {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", p.paths.src + "",
+                    "configured src directory does not exist",
+                    "Create directory '" + p.paths.src + "'", true)
+            } else {
+                main_rel := p.paths.src + "/main.xu"
+                if try_resolve_rel(&p.directory, &main_rel).len == 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", main_rel,
+                        "missing entrypoint main.xu in src directory",
+                        "Add a @main entrypoint at " + main_rel, false)
+                }
+            }
+        }
+        if p.paths.scenes.len > 0 && !try_dir_exists(&p.directory, &p.paths.scenes) {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", p.paths.scenes + "",
+                "configured scenes directory does not exist",
+                "Create directory '" + p.paths.scenes + "'", true)
+        }
+        if p.paths.prefabs.len > 0 && !try_dir_exists(&p.directory, &p.paths.prefabs) {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", p.paths.prefabs + "",
+                "configured prefabs directory does not exist",
+                "Create directory '" + p.paths.prefabs + "'", true)
+        }
+        if p.paths.assets.len > 0 && !try_dir_exists(&p.directory, &p.paths.assets) {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", p.paths.assets + "",
+                "configured assets directory does not exist",
+                "Create directory '" + p.paths.assets + "'", true)
+        }
+        if p.paths.scripts.len > 0 && !try_dir_exists(&p.directory, &p.paths.scripts) {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-005", "warning", "layout", p.paths.scripts + "",
+                "configured scripts directory does not exist",
+                "Create directory '" + p.paths.scripts + "'", true)
+        }
+
+        // 5. Localization catalog & key parity.
+        if p.paths.locales.len > 0 {
+            checks += 1
+            loc_res := try_resolve_rel(&p.directory, &p.paths.locales)
+            if loc_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-006", "error", "config", p.paths.locales + "",
+                    "configured localization catalog file not found",
+                    "Create " + p.paths.locales + " or update paths.locales in project.json", false)
+            } else {
+                $def_l := ""
+                if p.has_meta { def_l = p.meta.default_locale + "" }
+                lres := try_check_i18n(&loc_res, &def_l)
+                if lres.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-006", "error", "config", p.paths.locales + "",
+                        lres.err + "", "Fix JSON/CSV format errors in " + p.paths.locales, false)
+                } else {
+                    if lres.warn.len > 0 {
+                        push_issue($&issues, $&errors, $&warnings, "PROJ-006W", "warning", "config", p.paths.locales + "",
+                            lres.warn + "", "Add entries for default_locale in " + p.paths.locales, false)
+                    }
+                    for pi in 0:lres.parity_warns.len {
+                        push_issue($&issues, $&errors, $&warnings, "PROJ-022", "warning", "config", p.paths.locales + "",
+                            lres.parity_warns[pi] + "", "Translate missing keys in " + p.paths.locales, false)
+                    }
+                }
+            }
+        }
+
+        // 6. Input bindings.
+        if p.paths.input_bindings.len > 0 {
+            checks += 1
+            inp_res := try_resolve_rel(&p.directory, &p.paths.input_bindings)
+            if inp_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-007", "error", "config", p.paths.input_bindings + "",
+                    "configured input_bindings file not found",
+                    "Create " + p.paths.input_bindings + " (or run with --fix)", true)
+            } else {
+                ierr := try_check_input(&inp_res)
+                if ierr.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-007", "error", "config", p.paths.input_bindings + "",
+                        ierr, "Fix nexus.input JSON schema in " + p.paths.input_bindings, false)
+                }
+            }
+        }
+
+        // 7. Perf budgets.
+        if p.paths.perf_budgets.len > 0 {
+            checks += 1
+            pb_res := try_resolve_rel(&p.directory, &p.paths.perf_budgets)
+            if pb_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-008", "error", "budget", p.paths.perf_budgets + "",
+                    "configured perf_budgets file not found",
+                    "Create " + p.paths.perf_budgets + " (or run with --fix)", true)
+            } else {
+                $pb_warns := []string{}
+                has_sw := p.has_platforms && p.platforms.switch_cfg.len > 0
+                $tmpl := ""
+                if p.has_meta { tmpl = p.meta.template + "" }
+                perr := try_check_perf_budgets(&pb_res, has_sw, &tmpl, $&pb_warns)
+                if perr.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-008", "error", "budget", p.paths.perf_budgets + "",
+                        perr, "Fix nexus.perf_budgets JSON schema in " + p.paths.perf_budgets, false)
+                }
+                for pwi in 0:pb_warns.len {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-020", "warning", "budget", p.paths.perf_budgets + "",
+                        pb_warns[pwi] + "", "Add matching target profile to " + p.paths.perf_budgets, false)
+                }
+            }
+        }
+
+        // 8. Platform ID mapping syntax check (resolved path cached for step 9b).
+        if p.paths.platform_mapping.len > 0 {
+            checks += 1
+            pm_res := try_resolve_rel(&p.directory, &p.paths.platform_mapping)
+            if pm_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-009", "error", "platform", p.paths.platform_mapping + "",
+                    "configured platform_mapping file not found",
+                    "Create " + p.paths.platform_mapping + " (or run with --fix)", true)
+            } else {
+                merr := try_check_platform_mapping(&pm_res)
+                if merr.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-009", "error", "platform", p.paths.platform_mapping + "",
+                        merr, "Fix nexus.platform_mapping JSON schema in " + p.paths.platform_mapping, false)
+                }
+            }
+        }
+    }
+
+    // 9. Configured store/platform manifests (and retain valid configs for cross-check).
+    $has_steam_cfg := false
+    $steam_cfg := rs.default_config(480, 481)
+    $has_xbox_cfg := false
+    $xbox_cfg := rc.default_xbox_config()
+    $has_ps_cfg := false
+    $ps_cfg := rc.default_ps_config()
+    $has_switch_cfg := false
+    $switch_cfg := rc.default_switch_config()
+    $has_taptap_cfg := false
+    $taptap_cfg := rt.default_config("demo", "tok", rt.REGION_CN)
+
+    if p.has_platforms {
+        if p.platforms.steam.len > 0 {
+            checks += 1
+            s_res := try_resolve_rel(&p.directory, &p.platforms.steam)
+            if s_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-010", "error", "platform", p.platforms.steam + "",
+                    "Steam config file not found", "Create " + p.platforms.steam + " or remove platforms.steam", false)
+            } else {
+                schk := try_check_steam(&s_res)
+                if schk.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-010", "error", "platform", p.platforms.steam + "",
+                        schk.err, "Fix Steam config errors or validate via 'nexus-project steam-validate'", false)
+                } else {
+                    has_steam_cfg = true
+                    steam_cfg = schk.cfg.clone()
+                }
+            }
+        }
+        if p.platforms.xbox.len > 0 {
+            checks += 1
+            x_res := try_resolve_rel(&p.directory, &p.platforms.xbox)
+            if x_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-011", "error", "platform", p.platforms.xbox + "",
+                    "Xbox config file not found", "Create " + p.platforms.xbox + " or remove platforms.xbox", false)
+            } else {
+                xchk := try_check_xbox(&x_res)
+                if xchk.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-011", "error", "platform", p.platforms.xbox + "",
+                        xchk.err, "Fix Xbox config errors or validate via 'nexus-project xbox-validate'", false)
+                } else {
+                    has_xbox_cfg = true
+                    xbox_cfg = xchk.cfg.clone()
+                    for ii in 0:xchk.report.issues.len {
+                        iss := &xchk.report.issues[ii]
+                        push_issue($&issues, $&errors, $&warnings, iss.code + "", iss.severity + "", "platform",
+                            p.platforms.xbox + "", iss.message + "", "Fix Xbox XR certification issue", false)
+                    }
+                }
+            }
+        }
+        if p.platforms.playstation.len > 0 {
+            checks += 1
+            p_res := try_resolve_rel(&p.directory, &p.platforms.playstation)
+            if p_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-012", "error", "platform", p.platforms.playstation + "",
+                    "PlayStation config file not found", "Create " + p.platforms.playstation + " or remove platforms.playstation", false)
+            } else {
+                pchk := try_check_ps(&p_res)
+                if pchk.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-012", "error", "platform", p.platforms.playstation + "",
+                        pchk.err, "Fix PlayStation config errors or validate via 'nexus-project ps-validate'", false)
+                } else {
+                    has_ps_cfg = true
+                    ps_cfg = pchk.cfg.clone()
+                    for ii in 0:pchk.report.issues.len {
+                        iss := &pchk.report.issues[ii]
+                        push_issue($&issues, $&errors, $&warnings, iss.code + "", iss.severity + "", "platform",
+                            p.platforms.playstation + "", iss.message + "", "Fix PlayStation TRC certification issue", false)
+                    }
+                }
+            }
+        }
+        if p.platforms.switch_cfg.len > 0 {
+            checks += 1
+            n_res := try_resolve_rel(&p.directory, &p.platforms.switch_cfg)
+            if n_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-013", "error", "platform", p.platforms.switch_cfg + "",
+                    "Switch config file not found", "Create " + p.platforms.switch_cfg + " or remove platforms.switch", false)
+            } else {
+                nchk := try_check_switch(&n_res)
+                if nchk.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-013", "error", "platform", p.platforms.switch_cfg + "",
+                        nchk.err, "Fix Switch config errors or validate via 'nexus-project switch-validate'", false)
+                } else {
+                    has_switch_cfg = true
+                    switch_cfg = nchk.cfg.clone()
+                    for ii in 0:nchk.report.issues.len {
+                        iss := &nchk.report.issues[ii]
+                        push_issue($&issues, $&errors, $&warnings, iss.code + "", iss.severity + "", "platform",
+                            p.platforms.switch_cfg + "", iss.message + "", "Fix Switch Lotcheck certification issue", false)
+                    }
+                }
+            }
+        }
+        if p.platforms.taptap.len > 0 {
+            checks += 1
+            t_res := try_resolve_rel(&p.directory, &p.platforms.taptap)
+            if t_res.len == 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-014", "error", "platform", p.platforms.taptap + "",
+                    "TapTap config file not found", "Create " + p.platforms.taptap + " or remove platforms.taptap", false)
+            } else {
+                tchk := try_check_taptap(&t_res)
+                if tchk.err.len > 0 {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-014", "error", "platform", p.platforms.taptap + "",
+                        tchk.err, "Fix TapTap config errors or validate via 'nexus-project taptap-validate'", false)
+                } else {
+                    has_taptap_cfg = true
+                    taptap_cfg = tchk.cfg.clone()
+                    for ii in 0:tchk.report.issues.len {
+                        iss := &tchk.report.issues[ii]
+                        push_issue($&issues, $&errors, $&warnings, iss.code + "", iss.severity + "", "platform",
+                            p.platforms.taptap + "", iss.message + "", "Fix TapTap submission audit issue", false)
+                    }
+                }
+            }
+        }
+    }
+
+    // 9b. Cross-platform ID mapping consistency against configured store manifests.
+    if p.has_paths && p.paths.platform_mapping.len > 0 {
+        pm_res := try_resolve_rel(&p.directory, &p.paths.platform_mapping)
+        if pm_res.len > 0 {
+            checks += 1
+            check_platform_mapping_consistency(
+                &pm_res, &p.paths.platform_mapping,
+                has_steam_cfg, &steam_cfg,
+                has_xbox_cfg, &xbox_cfg,
+                has_ps_cfg, &ps_cfg,
+                has_switch_cfg, &switch_cfg,
+                has_taptap_cfg, &taptap_cfg,
+                $&issues, $&errors, $&warnings)
+        }
+    }
+
+    // 10. .gitignore advisory for structured projects.
+    if p.has_meta {
+        checks += 1
+        gi_res := try_resolve_rel(&p.directory, &".gitignore")
+        if gi_res.len == 0 {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-015", "warning", "layout", ".gitignore",
+                "missing .gitignore (recommended to ignore build/ and .nexus/)",
+                "Create .gitignore with build/ and .nexus/", true)
+        } else {
+            gi_body := try_read_snap_or_empty(&gi_res, 262144)
+            if !strings.contains(&gi_body, "build/") || !strings.contains(&gi_body, ".nexus/") {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-015W", "warning", "layout", ".gitignore",
+                    ".gitignore does not ignore build/ and .nexus/",
+                    "Add build/ and .nexus/ to .gitignore", true)
+            }
+        }
+    }
+
+    // 11. Deep Asset Integrity, Usage, Duplicates, Size Budgets & Scene Hash Drift.
+    checks += 1
+    $declared_asset_paths := map[string]bool{}
+    $seen_asset_path_uid := map[string]string{}
+    $seen_sha_uid := map[string]string{}
+    $uid_hashes := map[string]string{}
+    $total_asset_bytes := 0
+
+    for ai in 0:p.assets.len {
+        a := &p.assets[ai]
+        uid := a.key + ""
+        rel := a.path + ""
+        declared_asset_paths[rel + ""] = true
+
+        // Unused registered asset (PROJ-016).
+        if !referenced_uids.has(uid + "") {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-016", "warning", "asset", rel + "",
+                "registered asset UID '" + uid + "' is not referenced by any declared scene",
+                "Reference this asset in a scene or remove unused entry from project.json", false)
+        }
+
+        // Duplicate relative path (PROJ-019).
+        if seen_asset_path_uid.has(rel + "") {
+            other := seen_asset_path_uid[rel + ""] + ""
+            push_issue($&issues, $&errors, $&warnings, "PROJ-019", "warning", "asset", rel + "",
+                "asset UID '" + uid + "' shares path '" + rel + "' with UID '" + other + "'",
+                "Reuse a single asset UID instead of registering duplicate entries", false)
+        } else {
+            seen_asset_path_uid[rel + ""] = uid + ""
+        }
+
+        // Size, empty file, magic bytes, kind mismatch, SHA-256 dedup (PROJ-018 / PROJ-019 / PROJ-020).
+        ext := strings.to_lower(&filepath.ext(&rel))
+        fsize := try_stat_size(&a.resolved)
+        if fsize == 0 {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-018", "error", "asset", rel + "",
+                "registered asset file '" + rel + "' (UID '" + uid + "') is empty (0 bytes)",
+                "Replace with a valid asset file or remove from project.json", false)
+        } else if fsize > 0 {
+            total_asset_bytes += fsize
+            if fsize > MAX_SINGLE_ASSET_WARN_BYTES {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-020", "warning", "budget", rel + "",
+                    "asset '" + rel + "' is " + str(fsize / 1048576) + " MiB (> 64 MiB single-asset budget)",
+                    "Compress or split large asset for faster loading and bundle packaging", false)
+            }
+            hdr := read_header_16(&a.resolved)
+            merr := check_magic_bytes(&ext, fsize, &hdr)
+            if merr.len > 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-018", "error", "asset", rel + "",
+                    merr + " in '" + rel + "' (UID '" + uid + "')",
+                    "Re-export or replace corrupted asset file", false)
+            }
+            if uid_expected_kind.has(uid + "") {
+                ekind := uid_expected_kind[uid + ""] + ""
+                if !kind_matches_ext(&ekind, &ext) {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-018W", "warning", "asset", rel + "",
+                        "asset '" + rel + "' extension '" + ext + "' does not match scene resource kind '" + ekind + "'",
+                        "Align resource kind in scene with file format", false)
+                }
+            }
+            if fsize <= MAX_HASH_DEDUP_BYTES {
+                digest := try_sha256_or_empty(&a.resolved)
+                if digest.len > 0 {
+                    uid_hashes[uid + ""] = digest + ""
+                    if seen_sha_uid.has(digest + "") {
+                        other_uid := seen_sha_uid[digest + ""] + ""
+                        if other_uid != uid {
+                            push_issue($&issues, $&errors, $&warnings, "PROJ-019", "warning", "asset", rel + "",
+                                "asset UID '" + uid + "' has identical SHA-256 content to UID '" + other_uid + "'",
+                                "Deduplicate identical assets and share one UID across scenes", false)
+                        }
+                    } else {
+                        seen_sha_uid[digest + ""] = uid + ""
+                    }
+                }
+            }
+        }
+    }
+
+    if total_asset_bytes > MAX_TOTAL_ASSETS_WARN_BYTES {
+        push_issue($&issues, $&errors, $&warnings, "PROJ-020", "warning", "budget", "project.json",
+            "total registered assets size is " + str(total_asset_bytes / 1048576) + " MiB (> 512 MiB project budget)",
+            "Split optional content into downloadable bundles or optimize texture/mesh sizes", false)
+    }
+
+    // Scene resource content_hash drift (PROJ-023).
+    if scene_ref_uids.len > 0 {
+        checks += 1
+        for ri_idx in 0:scene_ref_uids.len {
+            ruid := scene_ref_uids[ri_idx] + ""
+            rhash := scene_ref_hashes[ri_idx] + ""
+            rscene := scene_ref_scenes[ri_idx] + ""
+            if uid_hashes.has(ruid + "") && uid_hashes[ruid + ""] != rhash {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-023", "warning", "scene", rscene,
+                    "scene resource '" + ruid + "' content_hash is stale vs current source asset",
+                    "Re-cook project with 'nexus-project build project.json --output build/published'", false)
+            }
+        }
+    }
+
+    // 12. Unregistered scenes / assets on disk (PROJ-017).
+    if p.has_paths {
+        if p.paths.scenes.len > 0 && try_dir_exists(&p.directory, &p.paths.scenes) {
+            checks += 1
+            scenes_abs := filepath.join([p.directory + "", p.paths.scenes + ""])
+            $disk_scenes := []string{}
+            walk_rel_files(&scenes_abs, &p.paths.scenes, 6, $&disk_scenes)
+            for i in 0:disk_scenes.len {
+                rel := disk_scenes[i] + ""
+                ext := strings.to_lower(&filepath.ext(&rel))
+                if ext == ".xuscene" && !declared_scene_paths.has(rel + "") {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-017", "warning", "asset", rel,
+                        "unregistered scene file '" + rel + "' is not declared in project.json",
+                        "Add scene entry to project.json 'scenes' or remove unused file", false)
+                }
+            }
+        }
+        if p.paths.assets.len > 0 && try_dir_exists(&p.directory, &p.paths.assets) {
+            checks += 1
+            assets_abs := filepath.join([p.directory + "", p.paths.assets + ""])
+            $disk_assets := []string{}
+            walk_rel_files(&assets_abs, &p.paths.assets, 6, $&disk_assets)
+            for i in 0:disk_assets.len {
+                rel := disk_assets[i] + ""
+                ext := strings.to_lower(&filepath.ext(&rel))
+                if is_tracked_asset_ext(&ext) && !declared_asset_paths.has(rel + "") {
+                    push_issue($&issues, $&errors, $&warnings, "PROJ-017", "warning", "asset", rel,
+                        "unregistered asset file '" + rel + "' in assets directory",
+                        "Register with 'nexus-project register project.json " + rel + "'", false)
+                }
+            }
+        }
+    }
+
+    // 13. Optional host toolchain probe (--toolchain).
+    if opts.check_toolchain {
+        checks += 1
+        if !look_path_ok("xu") {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-024", "warning", "toolchain", "PATH",
+                "xu compiler not found on PATH",
+                "Install Xu SDK and add bin/ to PATH", false)
+        } else if xun_xu_ver.len > 0 {
+            actual_ver := probe_xu_version_on_path()
+            if actual_ver.len > 0 && actual_ver != xun_xu_ver {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-024", "warning", "toolchain", "xu.xun",
+                    "xu.xun requires Xu " + xun_xu_ver + ", but PATH xu reports " + actual_ver,
+                    "Switch XU/PATH to Xu " + xun_xu_ver + " or update xu: !ver in xu.xun", false)
+            }
+        }
+        if !look_path_ok("xu-doctor") {
+            push_issue($&issues, $&errors, $&warnings, "PROJ-024", "warning", "toolchain", "PATH",
+                "xu-doctor not found on PATH",
+                "Add Xu SDK bin/ to PATH or run 'make xu-doctor' in xu repo", false)
+        }
+        if local_nexus_abs.len > 0 {
+            img_lib := filepath.join([local_nexus_abs + "", "native/nexus_image.xulib"])
+            if try_stat_size(&img_lib) < 0 {
+                push_issue($&issues, $&errors, $&warnings, "PROJ-024", "warning", "toolchain", "xu.xun",
+                    "local Nexus checkout is missing built native bridge (native/nexus_image.xulib)",
+                    "Run 'make native' in " + local_nexus_abs, false)
+            }
+        }
+    }
+
+    if opts.category_filter.len > 0 {
+        $filtered := []DoctorIssue{}
+        $f_errors := 0
+        $f_warnings := 0
+        for fi in 0:issues.len {
+            if issues[fi].category == opts.category_filter {
+                if issues[fi].severity == "error" { f_errors += 1 }
+                else if issues[fi].severity == "warning" { f_warnings += 1 }
+                filtered.push(DoctorIssue{
+                    code: issues[fi].code + "",
+                    severity: issues[fi].severity + "",
+                    category: issues[fi].category + "",
+                    path: issues[fi].path + "",
+                    message: issues[fi].message + "",
+                    hint: issues[fi].hint + "",
+                    fixable: issues[fi].fixable
+                })
+            }
+        }
+        issues = filtered
+        errors = f_errors
+        warnings = f_warnings
+    }
+
+    << DoctorReport{
+        project_path: p.path + "",
+        passed: errors == 0,
+        checks_run: checks,
+        error_count: errors,
+        warning_count: warnings,
+        fixed_count: fixes_applied.len,
+        dry_run: opts.dry_run,
+        fixes_applied: fixes_applied,
+        issues: issues
+    }
+}
+
+pub fn format_doctor_report(rep &DoctorReport) string {
+    $b := strings.new_byte_builder(512)
+    $status := "PASS"
+    if !rep.passed { status = "FAIL" }
+    b.write_str("DOCTOR " + status +
+        " checks=" + str(rep.checks_run) +
+        " errors=" + str(rep.error_count) +
+        " warnings=" + str(rep.warning_count))
+    if rep.fixed_count > 0 {
+        if rep.dry_run {
+            b.write_str(" planned_fixes=" + str(rep.fixed_count))
+        } else {
+            b.write_str(" fixed=" + str(rep.fixed_count))
+        }
+    }
+    b.write_str("\n")
+    $fix_tag := "  [fixed] "
+    if rep.dry_run { fix_tag = "  [would-fix] " }
+    for fi in 0:rep.fixes_applied.len {
+        b.write_str(fix_tag + rep.fixes_applied[fi] + "\n")
+    }
+    for pass in 0:2 {
+        want_err := pass == 0
+        for i in 0:rep.issues.len {
+            iss := &rep.issues[i]
+            is_err := iss.severity == "error"
+            if is_err != want_err { -> }
+            b.write_str("  [" + iss.severity + "] " + iss.code + " [" + iss.category + "] (" + iss.path + "): " + iss.message + "\n")
+            if iss.hint.len > 0 {
+                $fix_note := ""
+                if iss.fixable { fix_note = " (run with --fix)" }
+                b.write_str("    fix: " + iss.hint + fix_note + "\n")
+            }
+        }
+    }
+    b.write_str("  project=" + rep.project_path + "\n")
+    << b.to_string()
+}
+
+fn json_bool(v bool) string {
+    if v { << "true" }
+    << "false"
+}
+
+pub fn encode_doctor_report_json(rep &DoctorReport) string {
+    $b := strings.new_byte_builder(1024)
+    pp := rep.project_path + ""
+    b.write_str("{\n")
+    b.write_str("  \"schema_version\": 1,\n")
+    b.write_str("  \"project_path\": " + json.quote(&pp) + ",\n")
+    b.write_str("  \"passed\": " + json_bool(rep.passed) + ",\n")
+    b.write_str("  \"checks_run\": " + str(rep.checks_run) + ",\n")
+    b.write_str("  \"error_count\": " + str(rep.error_count) + ",\n")
+    b.write_str("  \"warning_count\": " + str(rep.warning_count) + ",\n")
+    b.write_str("  \"fixed_count\": " + str(rep.fixed_count) + ",\n")
+    b.write_str("  \"dry_run\": " + json_bool(rep.dry_run) + ",\n")
+    b.write_str("  \"fixes_applied\": [")
+    for fi in 0:rep.fixes_applied.len {
+        if fi > 0 { b.write_str(", ") }
+        fs := rep.fixes_applied[fi] + ""
+        b.write_str(json.quote(&fs))
+    }
+    b.write_str("],\n")
+    b.write_str("  \"issues\": [")
+    for i in 0:rep.issues.len {
+        if i > 0 { b.write_str(",") }
+        iss := &rep.issues[i]
+        c_s := iss.code + ""
+        s_s := iss.severity + ""
+        cat_s := iss.category + ""
+        p_s := iss.path + ""
+        m_s := iss.message + ""
+        h_s := iss.hint + ""
+        b.write_str("\n    {\"code\": " + json.quote(&c_s) +
+            ", \"severity\": " + json.quote(&s_s) +
+            ", \"category\": " + json.quote(&cat_s) +
+            ", \"path\": " + json.quote(&p_s) +
+            ", \"message\": " + json.quote(&m_s) +
+            ", \"hint\": " + json.quote(&h_s) +
+            ", \"fixable\": " + json_bool(iss.fixable) + "}")
+    }
+    if rep.issues.len > 0 { b.write_str("\n  ") }
+    b.write_str("]\n}\n")
+    << b.to_string()
+}
