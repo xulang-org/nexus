@@ -1,0 +1,177 @@
+@main
+
+app_run #"github.com/xulang-org/nexus/integration/application"
+assets #"github.com/xulang-org/nexus/integration/assets"
+bundle #"github.com/xulang-org/nexus/integration/bundle"
+rworld #"github.com/xulang-org/nexus/integration/world"
+rt #"github.com/xulang-org/nexus/integration/script_runtime"
+ev #"github.com/xulang-org/nexus/foundation/events"
+fm #"github.com/xulang-org/nexus/foundation/math"
+inp #"github.com/xulang-org/nexus/input"
+mixer #"github.com/xulang-org/nexus/audio/mixer"
+nav #"github.com/xulang-org/nexus/navigation"
+phys #"github.com/xulang-org/nexus/physics3d"
+vfx #"github.com/xulang-org/nexus/vfx"
+bc #"github.com/xulang-org/nexus/script/bytecode"
+host #"github.com/xulang-org/nexus/script/host"
+#crypto/sha256
+#errors
+#math
+#os
+#path/filepath
+
+const SIGNING_KEY = "phase3-consolidation-test-secret-key"
+
+fn check(cond bool, msg string) int {
+    if !cond { >> errors.new("phase3_consolidation_checks: " + msg) }
+    << 0
+}
+
+fn rejects_app_host(min_w int, min_h int) bool {
+    _ := app_run.new_app_host(60, 8, min_w, min_h) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn rejects_resource(rel string, root string) bool {
+    _ := app_run.resolve_resource(rel, root) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn check_app_host_guards() int {
+    check(rejects_app_host(0, 120), "zero width host must fail") >>>
+    rpath := app_run.resolve_resource("levels/stage_01.xuscene", "build/desktop-res") >>>
+    check(rpath == "build/desktop-res/levels/stage_01.xuscene", "resolve_resource mismatch") >>>
+    dpath := app_run.resolve_data("saves/slot_01.json", "build/desktop-data") >>>
+    check(dpath == "build/desktop-data/saves/slot_01.json", "resolve_data mismatch") >>>
+    check(rejects_resource("../escape.txt", "build/desktop-res"), "path traversal must fail") >>>
+    << 0
+}
+
+fn subscribe_world_prefix(w $&rworld.RuntimeWorld, prefix string) ev.SubscriptionHandle {
+    b := $&w.events
+    << b.subscribe_prefix(prefix, "", 0) >>>
+}
+
+fn poll_world_events(w $&rworld.RuntimeWorld, sub ev.SubscriptionHandle) []ev.BusEvent {
+    b := $&w.events
+    << b.poll(sub) >>>
+}
+
+fn check_runtime_world_and_script_convergence() int {
+    $world := rworld.new_runtime_world_3d("Phase3World", 32, 60, 8, 64, 16) >>>
+    actor := world.add_child_3d(world.root(), "Actor") >>>
+    world.set_transform_3d(actor, fm.translation_3d(fm.vec3(2.0, 0.5, -1.0))) >>>
+
+    sub_id := subscribe_world_prefix($&world, "world.") >>>
+    _ := world.enqueue_event(ev.make_event("world.spawned", actor, 0, 5, actor, 0.0, fm.vec3(0.0, 0.0, 0.0), "spawn", "")) >>>
+
+    // Hitstop freezes scaled delta while still advancing unscaled delta.
+    _ := world.trigger_hitstop(0.02) >>>
+    hs := world.step(1.0 / 60.0) >>>
+    check(hs.in_hitstop && hs.steps == 0 && math.abs(hs.scaled_delta) < 1e-9 && hs.unscaled_delta > 0.015, "hitstop freeze mismatch") >>>
+
+    // Next step exits hitstop and runs fixed steps + timer + script runtime.
+    _ := world.set_time_scale(1.0) >>>
+    th := world.after_timer(0.01, "respawn", 77, false) >>>
+    step_ok := world.step(0.03) >>>
+    check(!step_ok.in_hitstop && step_ok.steps >= 1, "post-hitstop step mismatch") >>>
+    fired := world.drain_fired_timers()
+    check(fired.len == 1 && fired[0].handle.id == th.id && fired[0].payload == 77, "RuntimeWorld timer fire mismatch") >>>
+
+    // Minimal verified XuScript bytecode attached to RuntimeWorld.tree.
+    src_hash := sha256.sum256("phase3_actor")
+    raw_bc := "XUNEXUS-SCRIPT-1\n{\"format\":1,\"api\":1,\"profile\":\"xu-scalar-v1\",\"module\":\"p3_mod\",\"class\":\"P3Actor\",\"source_hash\":\"" +
+        src_hash +
+        "\",\"fields\":[{\"id\":1,\"name\":\"ticks\",\"default\":0}],\"signals\":[],\"functions\":[{\"id\":0,\"name\":\"physics_process\",\"kind\":1,\"entry\":0,\"end\":2}],\"registers\":[1,1,1],\"constants\":[1],\"code\":[[1,2,0,0,1,1],[20,0,2,0,1,1]]}"
+    prog := bc.decode(&raw_bc) >>>
+    $scripts := host.new_scene_scripts(8) >>>
+    sid := scripts.attach(&world.tree, actor, prog) >>>
+
+    $sctx := rt.new_script_host_context()
+    $imap := inp.new_input_map()
+    $rigid := phys.new_rigid_world(fm.vec3(0.0, -9.81, 0.0), []phys.StaticBox3D{}, []phys.StaticRamp3D{}, []phys.StaticTriangle3D{}) >>>
+    $aud := mixer.new_mixer(48000, 2) >>>
+    verts := [fm.vec3(-2.0, 0.0, -2.0), fm.vec3(-2.0, 0.0, 2.0), fm.vec3(2.0, 0.0, 2.0), fm.vec3(2.0, 0.0, -2.0)]
+    idxs := [0, 1, 2, 0, 2, 3]
+    areas := [0, 0]
+    flags := [1, 1]
+    nmesh := nav.build_navmesh(&verts, &idxs, 0.78, &areas, &flags) >>>
+    $vfx2 := vfx.new_particle_system_2d(16, 3, vfx.default_emitter_2d(fm.vec2(0.0, 0.0))) >>>
+
+    wt := $&world.tree
+    _ := sctx.run_physics_process($&scripts, wt, sid, step_ok.fixed_delta, step_ok.alpha, &imap,
+        false, $&rigid, false, $&aud, false, &nmesh, false, $&vfx2) >>>
+
+    drained := poll_world_events($&world, sub_id) >>>
+    check(drained.len == 0, "events must remain queued prior to flush_frame") >>>
+    freed := world.flush_frame() >>>
+    check(freed.len == 0, "no nodes queued free") >>>
+    drained_after := poll_world_events($&world, sub_id) >>>
+    check(drained_after.len == 1 && drained_after[0].int_val == actor, "EventBus flush delivery mismatch") >>>
+    check(world.preorder().len == 2, "RuntimeWorld preorder count mismatch") >>>
+    << 0
+}
+
+fn check_manifest_vfs_and_bundle_override() int {
+    tmp := os.mkdir_temp("", "nexus-phase3-vfs-") >>>
+    assets_dir := filepath.join([tmp + "", "assets"])
+    b1_dir := filepath.join([tmp + "", "bundle_v1"])
+    os.mkdir_all(assets_dir + "") >>>
+
+    uid_cfg := "a1000000000000000000000000000042"
+    os.write(filepath.join([assets_dir + "", "config.txt"]), "loose-v1") >>>
+    proj_json := filepath.join([tmp + "", "project.json"])
+    manifest_raw := "{\"format\":\"nexus.project\",\"version\":1,\"assets\":{\"" + uid_cfg + "\":\"assets/config.txt\"},\"scenes\":{\"world.xuscene\":\"assets/world.xuscene\"}}"
+    os.write(proj_json + "", manifest_raw) >>>
+
+    vfs := assets.from_project_manifest(proj_json + "") >>>
+    $srv := assets.new_asset_server(vfs)
+
+    aid := srv.acquire(uid_cfg + "", assets.ASSET_KIND_GENERIC) >>>
+    srv.set_state(aid, assets.ASSET_STATE_READY, "") >>>
+    check(srv.vfs().read_bytes(uid_cfg + "", 1024) >>> == "loose-v1", "loose manifest VFS read mismatch") >>>
+
+    // Pack signed bundle overriding assets/config.txt and mount into AssetServer VFS.
+    key := SIGNING_KEY + ""
+    srcs := [bundle.BundleSource{key: "assets/config.txt", rel_path: "assets/config.txt", bytes: "signed-bundle-v2"}]
+    _ := bundle.pack_bundle(b1_dir + "", "patch-01", 1, &srcs, &key) >>>
+    vm := srv.vfs_mut()
+    slot := vm.mount_bundle(b1_dir + "", &key) >>>
+    check(slot == 0, "mounted bundle slot expected 0") >>>
+    check(srv.vfs().read_bytes(uid_cfg + "", 1024) >>> == "signed-bundle-v2", "mounted bundle override mismatch") >>>
+
+    changed := srv.poll_hot_reloads()
+    check(changed.len == 1 && changed[0].index == aid.index && srv.version(aid) >>> == 2, "hot-reload bump mismatch") >>>
+
+    rem := srv.release(aid) >>>
+    check(rem == 0, "release refcount expected 0") >>>
+    unloaded := srv.drain_unloads()
+    check(unloaded.len == 1 && !srv.is_valid(aid), "drain_unloads retirement mismatch") >>>
+
+    _ := os.remove_all(tmp + "") >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << 0
+}
+
+fn run() int {
+    _ := check_app_host_guards() >>>
+    _ := check_runtime_world_and_script_convergence() >>>
+    _ := check_manifest_vfs_and_bundle_override() >>>
+    println("PASS: phase3_consolidation_checks (AppHost guards + RuntimeWorld/ScriptHostContext + Project Manifest VFS/Bundle override)")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("FAIL: " + err.msg())
+        << 1
+    }
+}
