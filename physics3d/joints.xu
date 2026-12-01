@@ -45,6 +45,38 @@ struct JointConstraint3D {
     lambda_motor f64
 }
 
+struct JointSolverScratch {
+    pre_lin []fm.Vec3
+    pre_ang []fm.Vec3
+    bvh_stack []int
+    dyn_hits []int
+    dyn_pairs []int
+    dyn_pair_len int
+    box_offsets []int
+    box_indices []int
+    tri_offsets []int
+    tri_indices []int
+    contacts ContactList3D
+    init_contacts ContactList3D
+}
+
+fn new_joint_solver_scratch() JointSolverScratch {
+    << JointSolverScratch{
+        pre_lin: []fm.Vec3{},
+        pre_ang: []fm.Vec3{},
+        bvh_stack: []int{},
+        dyn_hits: []int{},
+        dyn_pairs: []int{},
+        dyn_pair_len: 0,
+        box_offsets: []int{},
+        box_indices: []int{},
+        tri_offsets: []int{},
+        tri_indices: []int{},
+        contacts: new_contact_list_3d(),
+        init_contacts: new_contact_list_3d()
+    }
+}
+
 // XPBD Articulated Rigid Body Simulator supporting:
 // - Full 6-DOF linear & quaternion rotational dynamics
 // - Ball-Socket joints with Cone-Swing limits (Ragdolls)
@@ -79,6 +111,7 @@ pub struct JointedWorld3D {
     joints []JointConstraint3D
     no_collide_pairs map[int]bool
     initial_depenetration_done bool
+    scratch JointSolverScratch
 }
 
 fn joint_pair_key(a int, b int) int {
@@ -193,7 +226,8 @@ pub fn new_jointed_world_3d(
         masks: []int{},
         joints: []JointConstraint3D{},
         no_collide_pairs: map[int]bool{},
-        initial_depenetration_done: false
+        initial_depenetration_done: false,
+        scratch: new_joint_solver_scratch()
     }
 }
 
@@ -673,7 +707,6 @@ fn (world $&JointedWorld3D) solve_joint(ji int, inv_h2 f64) {
                     has_ax = true
                 }
                 if has_ax {
-                    // Unilateral cone swing limit: 3D vector lambda_swing_v projected on current axis >= 0.
                     lam_swing_v = world.solve_angular_pair_vec(j.a, j.b, ax, -(ang - j.swing_limit), j.compliance * 0.1, inv_h2, true, lam_swing_v)
                 }
             }
@@ -685,7 +718,6 @@ fn (world $&JointedWorld3D) solve_joint(ji int, inv_h2 f64) {
         <<
     }
 
-    // Hinge axis alignment constraint: align world axis_a with axis_b (with 180-deg singularity fallback).
     ha := q_rotate(world.orientations[j.a], j.axis_a)
     hb := q_rotate(world.orientations[j.b], j.axis_b)
     align_cross := ha.cross(hb)
@@ -705,7 +737,6 @@ fn (world $&JointedWorld3D) solve_joint(ji int, inv_h2 f64) {
         }
     }
 
-    // Hinge angular limit and angular servo motor constraints around shared axis ha.
     has_limits := j.min_angle > -3.14 || j.max_angle < 3.14
     has_servo := j.motor_enabled && j.motor_has_target_angle
     if has_limits || has_servo {
@@ -780,59 +811,71 @@ fn (world $&JointedWorld3D) solve_hinge_motor_velocities(h f64) {
     }
 }
 
-struct StaticCandidates3D {
-    box_cands [][]int
-    tri_cands [][]int
-}
-
-fn (world &JointedWorld3D) collect_static_candidates(pad_margin f64) StaticCandidates3D {
+fn (world $&JointedWorld3D) collect_static_candidates_csr(pad_margin f64) int {
     has_boxes := world.static_boxes.len > 0
     has_tris := world.static_triangles.len > 0
-    $box_cands := [][]int{}
-    $tri_cands := [][]int{}
+    n := world.positions.len
+    while world.scratch.box_offsets.len <= n {
+        world.scratch.box_offsets.push(0)
+        world.scratch.tri_offsets.push(0)
+    }
+    $bvh_stack := ~world.scratch.bvh_stack
+    $box_indices := ~world.scratch.box_indices
+    $tri_indices := ~world.scratch.tri_indices
+    $bcur := 0
+    $tcur := 0
     pad := fm.vec3(pad_margin, pad_margin, pad_margin)
-    for i in 0:world.positions.len {
-        if (!has_boxes && !has_tris) || world.inv_mass[i] <= 0.0 {
-            box_cands.push([]int{})
-            tri_cands.push([]int{})
-            ->
+    for i in 0:n {
+        world.scratch.box_offsets[i] = bcur
+        world.scratch.tri_offsets[i] = tcur
+        if (!has_boxes && !has_tris) || world.inv_mass[i] <= 0.0 { -> }
+        bb := world.body_world_aabb(i) >>> (err) {
+            world.scratch.bvh_stack = ~bvh_stack
+            world.scratch.box_indices = ~box_indices
+            world.scratch.tri_indices = ~tri_indices
+            >> err
         }
-        bb := world.body_world_aabb(i) >>>
         qbox := fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)}
         if has_boxes {
-            box_cands.push(world.box_bvh.query_aabb(qbox, &world.static_boxes))
-        } else {
-            box_cands.push([]int{})
+            bnext := world.box_bvh.query_aabb_into(qbox, &world.static_boxes, $&bvh_stack, $&box_indices, bcur)
+            sort_int_range($&box_indices, bcur, bnext)
+            bcur = bnext
         }
         if has_tris {
-            tri_cands.push(world.tri_bvh.query_aabb(qbox, &world.tri_bounds))
-        } else {
-            tri_cands.push([]int{})
+            tnext := world.tri_bvh.query_aabb_into(qbox, &world.tri_bounds, $&bvh_stack, $&tri_indices, tcur)
+            sort_int_range($&tri_indices, tcur, tnext)
+            tcur = tnext
         }
     }
-    << StaticCandidates3D{box_cands: box_cands, tri_cands: tri_cands}
+    world.scratch.bvh_stack = ~bvh_stack
+    world.scratch.box_indices = ~box_indices
+    world.scratch.tri_indices = ~tri_indices
+    world.scratch.box_offsets[n] = bcur
+    world.scratch.tri_offsets[n] = tcur
+    << 0
 }
 
-fn (world $&JointedWorld3D) solve_all_static_geometry_cached(
-    cl $&ContactList3D,
-    cands &StaticCandidates3D
-) int {
+fn (world $&JointedWorld3D) solve_all_static_geometry_csr(cl $&ContactList3D) int {
     has_boxes := world.static_boxes.len > 0
     has_tris := world.static_triangles.len > 0
     if !has_boxes && !has_tris { << 0 }
     for i in 0:world.positions.len {
         if world.inv_mass[i] <= 0.0 { -> }
         if has_boxes {
-            bhits := &cands.box_cands[i]
-            for bi in bhits {
+            b0 := world.scratch.box_offsets[i]
+            b1 := world.scratch.box_offsets[i + 1]
+            for bk in b0:b1 {
+                bi := world.scratch.box_indices[bk]
                 if (world.masks[i] & world.static_box_layers[bi]) != 0 {
                     _ := world.solve_static_box(i, bi, world.static_boxes[bi], cl) >>>
                 }
             }
         }
         if has_tris {
-            thits := &cands.tri_cands[i]
-            for ti in thits {
+            t0 := world.scratch.tri_offsets[i]
+            t1 := world.scratch.tri_offsets[i + 1]
+            for tk in t0:t1 {
+                ti := world.scratch.tri_indices[tk]
                 tri := world.static_triangles[ti]
                 if (world.masks[i] & tri.layer) != 0 {
                     _ := world.solve_static_triangle(i, ti, tri, cl) >>>
@@ -857,7 +900,6 @@ fn (world $&JointedWorld3D) integrate_gyroscopic_torque(i int, h f64) {
     iw := fm.vec3(ix * wl.x, iy * wl.y, iz * wl.z)
     f0 := wl.cross(iw).scaled(h)
     if f0.dot(f0) <= 1e-24 { << }
-    // Catto GDC 2015 1-step implicit Newton: J = I + h * ([w0]_x * I - [I * w0]_x)
     j00 := ix
     j01 := h * wl.z * (iz - iy)
     j02 := h * wl.y * (iz - iy)
@@ -893,25 +935,44 @@ fn (world &JointedWorld3D) pair_connected_no_collide(a int, b int) bool {
     << world.no_collide_pairs.has(joint_pair_key(a, b))
 }
 
-fn (world &JointedWorld3D) collect_dynamic_candidates() []int {
-    $pairs := []int{}
+fn (world $&JointedWorld3D) collect_dynamic_candidates_pooled() int {
     n := world.positions.len
-    if n < 2 { << pairs }
+    world.scratch.dyn_pair_len = 0
+    if n < 2 { << 0 }
+    $bvh_stack := ~world.scratch.bvh_stack
+    $dyn_hits := ~world.scratch.dyn_hits
+    $dyn_pairs := ~world.scratch.dyn_pairs
     pad := fm.vec3(0.05, 0.05, 0.05)
+    $plen := 0
     for a in 0:n {
-        bb := world.body_world_aabb(a) >>>
+        bb := world.body_world_aabb(a) >>> (err) {
+            world.scratch.bvh_stack = ~bvh_stack
+            world.scratch.dyn_hits = ~dyn_hits
+            world.scratch.dyn_pairs = ~dyn_pairs
+            >> err
+        }
         qbox := fm.Aabb3{minimum: bb.minimum.sub(pad), maximum: bb.maximum.add(pad)}
-        hits := world.dyn_bvh.query_aabb(qbox) >>>
-        for b in hits {
+        hlen := world.dyn_bvh.query_aabb_into(qbox, $&bvh_stack, $&dyn_hits, 0) >>> (err) {
+            world.scratch.bvh_stack = ~bvh_stack
+            world.scratch.dyn_hits = ~dyn_hits
+            world.scratch.dyn_pairs = ~dyn_pairs
+            >> err
+        }
+        for hk in 0:hlen {
+            b := dyn_hits[hk]
             if b <= a { -> }
             if world.inv_mass[a] <= 0.0 && world.inv_mass[b] <= 0.0 { -> }
             if (world.layers[a] & world.masks[b]) == 0 || (world.layers[b] & world.masks[a]) == 0 { -> }
             if world.pair_connected_no_collide(a, b) { -> }
-            pairs.push(a)
-            pairs.push(b)
+            plen = push_at($&dyn_pairs, plen, a)
+            plen = push_at($&dyn_pairs, plen, b)
         }
     }
-    << pairs
+    world.scratch.bvh_stack = ~bvh_stack
+    world.scratch.dyn_hits = ~dyn_hits
+    world.scratch.dyn_pairs = ~dyn_pairs
+    world.scratch.dyn_pair_len = plen
+    << plen / 2
 }
 
 pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int {
@@ -925,29 +986,37 @@ pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int
     lin_damp := math.max(0.0, 1.0 - world.linear_damping * h)
     ang_damp := math.max(0.0, 1.0 - world.angular_damping * h)
 
-    // Pre-resolve initial/spawn static overlaps at most once before first step so normal frames are uncorrupted.
     if !world.initial_depenetration_done {
         world.initial_depenetration_done = true
         if world.static_boxes.len > 0 || world.static_triangles.len > 0 {
-            $dummy_cl := new_contact_list_3d()
-            pre_cands := world.collect_static_candidates(0.25) >>>
-            world.solve_all_static_geometry_cached($&dummy_cl, &pre_cands) >>>
-            if dummy_cl.a.len > 0 {
+            world.collect_static_candidates_csr(0.25) >>>
+            $init_cl := ~world.scratch.init_contacts
+            init_cl.reset()
+            world.solve_all_static_geometry_csr($&init_cl) >>> (err) {
+                world.scratch.init_contacts = ~init_cl
+                >> err
+            }
+            if init_cl.count > 0 {
                 world.reset_joint_lambdas()
                 for _ in 0:4 {
                     for ji in 0:world.joints.len {
                         world.solve_joint(ji, inv_h2)
                     }
-                    world.reproject_contact_list($&dummy_cl)
+                    world.reproject_contact_list($&init_cl)
                 }
             }
+            world.scratch.init_contacts = ~init_cl
         }
+    }
+
+    z_vec := fm.vec3(0.0, 0.0, 0.0)
+    while world.scratch.pre_lin.len < n {
+        world.scratch.pre_lin.push(z_vec)
+        world.scratch.pre_ang.push(z_vec)
     }
 
     for _ in 0:substeps {
         world.reset_joint_lambdas()
-        $pre_lin := []fm.Vec3{}
-        $pre_ang := []fm.Vec3{}
         for i in 0:n {
             world.prev_positions[i] = world.positions[i]
             world.prev_orientations[i] = world.orientations[i]
@@ -963,27 +1032,35 @@ pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int
             disp := world.positions[i].sub(world.prev_positions[i])
             bvh := $&world.dyn_bvh
             _ := bvh.move_proxy(pid, bb, disp) >>>
-            pre_lin.push(world.lin_vels[i])
-            pre_ang.push(world.ang_vels[i])
+            world.scratch.pre_lin[i] = world.lin_vels[i]
+            world.scratch.pre_ang[i] = world.ang_vels[i]
         }
 
-        dyn_pairs := world.collect_dynamic_candidates() >>>
-        static_cands := world.collect_static_candidates(0.25) >>>
-        pair_count := dyn_pairs.len / 2
-        $cl := new_contact_list_3d()
+        pair_count := world.collect_dynamic_candidates_pooled() >>>
+        world.collect_static_candidates_csr(0.25) >>>
+        $cl := ~world.scratch.contacts
+        cl.reset()
         for it in 0:solver_iters {
             for ji in 0:world.joints.len {
                 world.solve_joint(ji, inv_h2)
             }
             if it == 0 {
                 for pi in 0:pair_count {
-                    _ := world.solve_dynamic_obb_pair(dyn_pairs[pi * 2], dyn_pairs[pi * 2 + 1], inv_h2, $&cl) >>>
+                    a := world.scratch.dyn_pairs[pi * 2]
+                    b := world.scratch.dyn_pairs[pi * 2 + 1]
+                    _ := world.solve_dynamic_obb_pair(a, b, inv_h2, $&cl) >>> (err) {
+                        world.scratch.contacts = ~cl
+                        >> err
+                    }
                 }
-                world.solve_all_static_geometry_cached($&cl, &static_cands) >>>
-            } else if cl.a.len > 0 {
+                world.solve_all_static_geometry_csr($&cl) >>> (err) {
+                    world.scratch.contacts = ~cl
+                    >> err
+                }
+            } else if cl.count > 0 {
                 world.reproject_contact_list($&cl)
             }
-            if cl.a.len > 0 {
+            if cl.count > 0 {
                 world.solve_contact_static_friction($&cl)
             }
         }
@@ -996,16 +1073,27 @@ pub fn (world $&JointedWorld3D) step(dt f64, substeps int, solver_iters int) int
                 if dq.w < 0.0 { s = -s }
                 world.ang_vels[i] = fm.vec3(dq.x * s, dq.y * s, dq.z * s)
             }
-            bb := world.body_world_aabb(i) >>>
+            bb := world.body_world_aabb(i) >>> (err) {
+                world.scratch.contacts = ~cl
+                >> err
+            }
             pid := world.proxy_ids[i]
             disp := world.positions[i].sub(world.prev_positions[i])
             bvh := $&world.dyn_bvh
-            _ := bvh.move_proxy(pid, bb, disp) >>>
+            _ := bvh.move_proxy(pid, bb, disp) >>> (err) {
+                world.scratch.contacts = ~cl
+                >> err
+            }
         }
         world.solve_hinge_motor_velocities(h)
-        if cl.a.len > 0 {
-            world.solve_contact_velocities(&cl, &pre_lin, &pre_ang, h)
+        if cl.count > 0 {
+            $plin := ~world.scratch.pre_lin
+            $pang := ~world.scratch.pre_ang
+            world.solve_contact_velocities($&cl, &plin, &pang, h)
+            world.scratch.pre_lin = ~plin
+            world.scratch.pre_ang = ~pang
         }
+        world.scratch.contacts = ~cl
     }
     << n
 }
