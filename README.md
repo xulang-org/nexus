@@ -8,7 +8,7 @@
 
 # Nexus Engine
 
-Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.3`。
+Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.4`。
 场景树、可复用场景、变换、相机、图集动画、输入、时钟、碰撞、画布和精灵逻辑使用 Xu。
 3D 向量、矩阵、透视相机、网格构建、父子变换、材质参数和场景绘制同样使用 Xu。
 音频资源、重采样、声像、IMA ADPCM（`0x0011`）编解码、每总线 DSP 效果架（RBJ Biquad 低通/高通/带通滤波、回声延迟与 Schroeder/Moorer 立体声混响）、总线混音和节点播放状态也由 Xu 实现；设备提交使用独立音频 C ABI。
@@ -1878,27 +1878,31 @@ make benchmark-course benchmark-webgl
 
 | XACP 操作 | 对应能力 | 说明 |
 | --- | --- | --- |
-| `xacp.hello` | 握手与能力协商 | 校验 `XU_XACP_TOKEN` 与跨连接 Nonce 防重放，返回权限集与目标信息 |
-| `proc.status` | 运行健康探测 | 返回进程 PID 与 `OPEN` 状态 |
-| `proc.output` | 日志与输出分页 | 分页读取受控环形输出缓冲或 `foundation/diagnostics.Logger` 日志流 |
-| `ui.tree` | 场景与 UI 树序列化 | 支持 `scope`（`scene`/`ui`/`all`）、`node` 子树过滤、`focused_only`、`revision` 与路径脱敏 |
-| `ui.input` | 全量虚拟输入注入 | 支持键盘、`pointer_move`/`pointer_down`/`pointer_up`、`scroll` 与修饰键，返回消费动作列表 |
-| `ui.act` | 仿真与控件行为控制 | 支持 `pause`/`unpause` 及 UI 控件 `focus`/`click`/`set_checked`/`set_text`/`set_value` |
-| `nexus.step` | 逐帧步进控制 | 支持暂停状态下推进 `N` 物理帧，支持 `wait: !b true` 在步进完成后再回包 |
-| `nexus.state` | 引擎指标快照 | 查询帧号、`revision`、节点计数、鼠标坐标；接入 `poll_full` 后含 `FrameProfiler` FPS/耗时与日志数 |
-| `nexus.cvar` | 运行时调试控制台 | 接入 `poll_full` 后可直接执行 `CVarRegistry` 查询/赋值/命令 |
-| `ui.screenshot` | 渲染周期同步截图 | 在 `present()` 前捕获画面，支持 Base64 帧预算检查、文件路径回传及 `reject_screenshot` 错误反馈 |
+| `xacp.hello` | 握手与权限协商 | 强校验 `ver: !ver 1.0.0`、`XU_XACP_TOKEN`（无令牌默认仅 `PERM_INFO=1`；配令牌默认 `15`、`XU_XACP_ALLOW_RAW=1` 允许 `31`）与跨连接 SHA-256 Nonce 防重放 |
+| `proc.status` | 运行健康探测 | 返回进程 PID 与 `OPEN` 状态（`PERM_INFO`） |
+| `proc.output` | 日志与输出分页 | 分页读取受控环形输出缓冲或 `foundation/diagnostics.Logger` 日志流，严格 XUN v0.2.0-dev（`!b64` / 引号）编码并按帧上限自动缩页（`PERM_PROCESS`） |
+| `ui.tree` | 场景与 UI 树序列化 | 支持 `scope`（`scene`/`ui`/`all`）、`node` 子树过滤、`focused_only`、`revision`、合法 `!f` 浮点与路径脱敏（`PERM_UI_READ`） |
+| `ui.input` | 全量虚拟输入注入 | 支持键盘、`pointer_move`/`pointer_down`/`pointer_up`、`scroll` 与修饰键，返回消费动作列表并写入事件环（`PERM_UI_MUTATE`） |
+| `ui.act` | 仿真与控件行为控制 | 支持 `pause`/`unpause` 及 UI 控件 `focus`/`click`/`set_checked`/`set_text`/`set_value`（`PERM_UI_MUTATE`） |
+| `ui.record` | 有界 XAR1 录制 | 拉取式 XAR1 采样：`events` 排出 128 条交互/动作事件环（空环回退当前状态），`frames` 输出画布尺寸与帧号元数据（`PERM_UI_READ`） |
+| `nexus.step` | 逐帧步进控制 | 支持暂停状态下推进 `N` 物理帧，支持 `wait: !b true` 在步进完成后再回包（`PERM_UI_MUTATE`） |
+| `nexus.state` | 引擎指标快照 | 查询帧号、`revision`、节点计数、鼠标坐标；接入 `poll_full` 后含 `FrameProfiler` FPS/耗时与日志数（`PERM_INFO`） |
+| `nexus.cvar` | 运行时调试控制台 | 接入 `poll_full` 后可直接执行 `CVarRegistry` 查询/赋值/命令（`PERM_UI_MUTATE`） |
+| `ui.screenshot` | 渲染周期同步截图 | 在 `present()` 前捕获画面，支持 `inline_b64` 帧预算检查、脱敏 basename `file` 模式及 `reject_screenshot` 错误反馈（`PERM_UI_READ`） |
+
+> 响应体严格遵循 **XUN v0.2.0-dev**（含换行/制表符/二进制字节的标量使用 `!b64` 标签，客户端可用 `xacp.decode_scalar` 解码），未握手直接发送其他操作会返回 `hello_required` 并断开连接。
 
 ### 快速启用
 
-启动示例游戏并暴露 XACP 端口：
+启动示例游戏或编辑器并暴露 XACP 端口：
 ```sh
-# 启用默认 XACP 控制端口（127.0.0.1:19876）
+# 无令牌默认仅授予 PERM_INFO（可查 proc.status / nexus.state）
 ./build/arena --xacp-tcp
 
-# 或自定义端口，并使用 xu xacp call 一键探针查询
-./build/arena --xacp-port 20000
-xu xacp call 20000 nexus.state
+# 配置 XU_XACP_TOKEN 开启完整 UI/输入/截屏/录制控制，并使用 xu xacp call 联调
+XU_XACP_TOKEN=dev-secret ./build/arena --xacp-port 20000
+xu xacp call --token dev-secret 20000 ui.tree 'scope: "all"'
+xu xacp call --token dev-secret --save-png /tmp/frame.png 20000 ui.screenshot 'win: !i 1'
 ```
 
 在自定义游戏中接入：
@@ -1934,7 +1938,7 @@ while !quit {
 ### 运行 XACP 回归测试
 
 ```sh
-# 运行全部 8 项 XACP 协议端到端集成测试
+# 运行全部 18 组 XACP 协议端到端集成测试（含严格 XUN v0.2.0-dev 往返解析）
 make xacp-test
 ```
 

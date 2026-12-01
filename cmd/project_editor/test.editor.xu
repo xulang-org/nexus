@@ -3,6 +3,7 @@
 resource #"github.com/xulang-org/nexus/resources/scene"
 camera_data #"github.com/xulang-org/nexus/resources/camera"
 light_data #"github.com/xulang-org/nexus/resources/lighting"
+assets_pkg #"github.com/xulang-org/nexus/integration/assets"
 proj_pkg #"github.com/xulang-org/nexus/integration/project"
 files #"github.com/xulang-org/nexus/integration/scene"
 fm #"github.com/xulang-org/nexus/foundation/math"
@@ -1185,6 +1186,148 @@ fn test_batch_undo_at_max_history() {
     cleanup_dir(tmp + "")
 }
 
+fn run_project_asset_vfs_and_server(tmp string) int {
+    proj_json := filepath.join([tmp + "", "project.json"])
+    proj := load_project(proj_json + "") >>>
+    t_true(proj.assets.len >= 1, "fixture has registered glb asset")
+    uid := proj.assets[0].key + ""
+
+    vfs := open_project_vfs(&proj_json) >>>
+    rel := vfs.resolve_uid(uid + "") >>>
+    t_true(rel == "assets/panels.glb", "open_project_vfs maps UID to relative asset path")
+    t_true(vfs.exists(uid + ""), "open_project_vfs confirms UID exists on disk")
+    t_true(!vfs.exists("../outside.glb"), "open_project_vfs blocks path traversal")
+
+    $srv := open_project_asset_server(&proj_json) >>>
+    aid := srv.acquire(uid + "", assets_pkg.ASSET_KIND_GLB) >>>
+    srv.set_state(aid, assets_pkg.ASSET_STATE_READY, "") >>>
+    t_true(srv.ref_count(aid) >>> == 1 && srv.version(aid) >>> == 1, "asset server tracks refcount and version")
+    rem := srv.release(aid) >>>
+    t_true(rem == 0, "release drops refcount to zero")
+    unloaded := srv.drain_unloads()
+    t_true(unloaded.len == 1 && !srv.is_valid(aid), "drain_unloads retires unreferenced asset")
+    << 0
+}
+
+fn test_project_asset_vfs_and_server() {
+    tmp := setup_fixture_project()
+    _ := run_project_asset_vfs_and_server(tmp + "") >>> (err) {
+        cleanup_dir(tmp + "")
+        t_fail("project_asset_vfs_and_server: " + err.msg())
+        <<
+    }
+    cleanup_dir(tmp + "")
+}
+
+fn run_phase11_incremental_draft_and_parent_cache(tmp string) int {
+    proj_json := filepath.join([tmp + "", "project.json"])
+    proj := load_project(proj_json + "") >>>
+    scene_path := proj.scene_source(0) >>>
+    $d := open_draft(scene_path) >>>
+    c1 := d.add_node_under(0, resource.NODE_3D, "BoxA") >>>
+    c2 := d.add_node_under(0, resource.NODE_3D, "BoxB") >>>
+    c1_sub := d.add_node_under(c1, resource.NODE_3D, "ChildA") >>>
+
+    // Topology-preserving fast paths preserve attachments, hierarchy, cached document, and undo/redo parity.
+    raw_init := d.current + ""
+    d.move_nodes_delta(&[c1, c2], 1.5, 0.0, -2.0) >>>
+    d.transform_nodes_3d(&[c1], fm.vec3(0.0, 2.0, 0.0), fm.vec3(0.0, 45.0, 0.0), fm.vec3(1.5, 1.5, 1.5)) >>>
+    d.set_nodes_visible_only(&[c1_sub], false) >>>
+    doc1 := d.document() >>>
+    nd1 := doc1.describe_node(c1) >>>
+    nd_sub := doc1.describe_node(c1_sub) >>>
+    t_near(nd1.local_3d.c3.x, 1.5, 1e-6, "move_nodes_delta X preserved")
+    t_near(nd1.local_3d.c3.y, 2.0, 1e-6, "transform_nodes_3d Y preserved")
+    t_true(!nd_sub.visible && nd_sub.parent == c1, "visibility fast path preserves parent topology")
+
+    // Verify parent_choices_signature stability across TRS edits vs invalidation on rename.
+    sig_before := parent_choices_signature(&doc1, LANG_EN, 0, &[c1])
+    d.set_node_full_properties(c1, "BoxA", true, resource.PROCESS_INHERIT, fm.vec3(9.0, 2.0, -2.0), false, fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0)) >>>
+    doc2 := d.document() >>>
+    sig_same := parent_choices_signature(&doc2, LANG_EN, 0, &[c1])
+    t_true(sig_before == sig_same, "parent_choices_signature invariant across pure TRS edits")
+    d.set_node_full_properties(c2, "BoxB_Renamed", true, resource.PROCESS_INHERIT, fm.vec3(1.5, 0.0, -2.0), false, fm.vec3(0.0, 0.0, 0.0), fm.vec3(1.0, 1.0, 1.0)) >>>
+    doc3 := d.document() >>>
+    sig_renamed := parent_choices_signature(&doc3, LANG_EN, 0, &[c1])
+    t_true(sig_renamed != sig_same, "parent_choices_signature changes when candidate node is renamed")
+
+    // Full undo/redo chain parity
+    for _ in 0:5 { d.undo_edit() >>> }
+    t_true(d.current == raw_init, "5 undos restore exact pre-transform encoded scene")
+    for _ in 0:5 { d.redo_edit() >>> }
+    t_true(((d.document() >>>).describe_node(c2) >>>).name == "BoxB_Renamed", "5 redos restore exact renamed state")
+    << 0
+}
+
+fn test_phase11_incremental_draft_and_parent_cache() {
+    tmp := setup_fixture_project()
+    _ := run_phase11_incremental_draft_and_parent_cache(tmp + "") >>> (err) {
+        cleanup_dir(tmp + "")
+        t_fail("phase11_incremental_draft_and_parent_cache: " + err.msg())
+        <<
+    }
+    cleanup_dir(tmp + "")
+}
+
+fn run_phase12_embed_delta_classifier(tmp string) int {
+    proj_json := filepath.join([tmp + "", "project.json"])
+    proj := load_project(proj_json + "") >>>
+    scene_path := proj.scene_source(0) >>>
+    $d := open_draft(scene_path) >>>
+    box_idx := d.spawn_whitebox_node(0, "box", fm.vec3(1.0, 1.0, 1.0)) >>>
+    env_idx := d.add_node_under(0, resource.NODE_3D, "EnvHost") >>>
+    n2_idx := d.add_node_under(0, resource.NODE_2D, "Hud2D") >>>
+    base_doc := d.document() >>>
+
+    // 1. 3D transform edit emits fast set_transform delta without full reload.
+    d.move_nodes_delta(&[box_idx], 3.0, 1.0, -2.0) >>>
+    doc_xf := d.document() >>>
+    del_xf := compute_embed_delta(&base_doc, &doc_xf, &d.current, 10)
+    t_true(!del_xf.full_reload && strings.contains(&del_xf.cmds, "\"cmd\":\"set_transform\"") && del_xf.next_seq == 11, "3D transform uses delta IPC")
+
+    // 2. Visibility toggle emits fast set_visibility delta without full reload.
+    d.set_nodes_visible_only(&[box_idx], false) >>>
+    doc_vis := d.document() >>>
+    del_vis := compute_embed_delta(&doc_xf, &doc_vis, &d.current, 20)
+    t_true(!del_vis.full_reload && strings.contains(&del_vis.cmds, "\"cmd\":\"set_visibility\""), "visibility toggle uses delta IPC")
+
+    // 3. Environment attach, modify, and clear emit set_environment delta without full reload.
+    d.set_node_environment(env_idx, resource.SKY_ATMOSPHERE, 2.8, 1.2, 0.03, true, true, false, true, true) >>>
+    doc_env1 := d.document() >>>
+    del_env1 := compute_embed_delta(&doc_vis, &doc_env1, &d.current, 30)
+    t_true(!del_env1.full_reload && strings.contains(&del_env1.cmds, "\"cmd\":\"set_environment\"") && strings.contains(&del_env1.cmds, "\"present\":true"), "env attach uses delta IPC")
+
+    d.clear_node_environment(env_idx) >>>
+    doc_env0 := d.document() >>>
+    del_env0 := compute_embed_delta(&doc_env1, &doc_env0, &d.current, 40)
+    t_true(!del_env0.full_reload && strings.contains(&del_env0.cmds, "\"present\":false"), "env clear uses delta IPC")
+
+    // 4. Pure 2D / rename edits emit empty 3D delta with zero reload.
+    d.set_node_camera_2d(n2_idx, 1280.0, 720.0, 1.0) >>>
+    doc_2d := d.document() >>>
+    del_2d := compute_embed_delta(&doc_env0, &doc_2d, &d.current, 50)
+    t_true(!del_2d.full_reload && del_2d.cmds == "" && del_2d.next_seq == 50, "2D edit skips 3D reload and IPC")
+
+    // 5. Modeling / PBR material / topology mutations trigger conservative full_reload.
+    $mat := default_studio_material()
+    mat.base_color = fm.vec3(0.9, 0.2, 0.1)
+    d.set_material_override(box_idx, 0, mat) >>>
+    doc_mat := d.document() >>>
+    del_mat := compute_embed_delta(&doc_2d, &doc_mat, &d.current, 60)
+    t_true(del_mat.full_reload, "material override triggers conservative full_reload")
+    << 0
+}
+
+fn test_phase12_embed_delta_classifier() {
+    tmp := setup_fixture_project()
+    _ := run_phase12_embed_delta_classifier(tmp + "") >>> (err) {
+        cleanup_dir(tmp + "")
+        t_fail("phase12_embed_delta_classifier: " + err.msg())
+        <<
+    }
+    cleanup_dir(tmp + "")
+}
+
 fn main() int {
     test_theme_paper_tokens()
     println("PASS: test_theme_paper_tokens")
@@ -1214,5 +1357,11 @@ fn main() int {
     println("PASS: test_multi_selection_batch_draft_ops")
     test_batch_undo_at_max_history()
     println("PASS: test_batch_undo_at_max_history")
+    test_project_asset_vfs_and_server()
+    println("PASS: test_project_asset_vfs_and_server")
+    test_phase11_incremental_draft_and_parent_cache()
+    println("PASS: test_phase11_incremental_draft_and_parent_cache")
+    test_phase12_embed_delta_classifier()
+    println("PASS: test_phase12_embed_delta_classifier")
     << 0
 }

@@ -16,7 +16,7 @@
 #include <dlfcn.h>
 #endif
 #define API(name) XU_NATIVE_SYMBOL(xu_nexus_image_native_##name)
-#define FUNCTIONS(X) X(SDL_GetError) X(SDL_IOFromConstMem) X(SDL_LoadPNG_IO) X(SDL_ReadSurfacePixel) X(SDL_DestroySurface)
+#define FUNCTIONS(X) X(SDL_GetError) X(SDL_IOFromConstMem) X(SDL_LoadPNG_IO) X(SDL_ConvertSurface) X(SDL_LockSurface) X(SDL_UnlockSurface) X(SDL_DestroySurface)
 #define DECLARE(name) static __typeof__(name) *p_##name;
 FUNCTIONS(DECLARE)
 static atomic_flag loading=ATOMIC_FLAG_INIT;
@@ -79,10 +79,31 @@ xu_int API(decode_png)(const xu_u8_span *source,xu_int width,xu_int height,const
     SDL_Surface *surface=p_SDL_LoadPNG_IO(memory,true);
     if (!surface) return fail(p_SDL_GetError());
     if (surface->w!=(int)width || surface->h!=(int)height) {p_SDL_DestroySurface(surface);return fail("PNG decoded dimensions differ from IHDR");}
-    for (int y=0;y<(int)height;++y) for (int x=0;x<(int)width;++x) {
-        Uint8 r,g,b,a;
-        if (!p_SDL_ReadSurfacePixel(surface,x,y,&r,&g,&b,&a)) {fail(p_SDL_GetError());p_SDL_DestroySurface(surface);return -1;}
-        output->data[(size_t)y*(size_t)width+(size_t)x]=(xu_int)(((Uint32)r<<24)|((Uint32)g<<16)|((Uint32)b<<8)|a);
+    SDL_Surface *rgba=surface;
+    if (surface->format!=SDL_PIXELFORMAT_RGBA32) {
+        rgba=p_SDL_ConvertSurface(surface,SDL_PIXELFORMAT_RGBA32);
+        p_SDL_DestroySurface(surface);
+        if (!rgba) return fail(p_SDL_GetError());
     }
-    p_SDL_DestroySurface(surface);return 0;
+    bool locked=false;
+    if (SDL_MUSTLOCK(rgba)) {
+        if (!p_SDL_LockSurface(rgba)) {fail(p_SDL_GetError());p_SDL_DestroySurface(rgba);return -1;}
+        locked=true;
+    }
+    if (!rgba->pixels || rgba->pitch<width*4) {
+        if (locked) p_SDL_UnlockSurface(rgba);
+        p_SDL_DestroySurface(rgba);
+        return fail("PNG converted surface has invalid pixel storage");
+    }
+    const Uint8 *base=(const Uint8 *)rgba->pixels;
+    for (int y=0;y<(int)height;++y) {
+        const Uint8 *row=base+(size_t)y*(size_t)rgba->pitch;
+        xu_int *dst=output->data+(size_t)y*(size_t)width;
+        for (int x=0;x<(int)width;++x) {
+            const Uint8 *px=row+(size_t)x*4u;
+            dst[x]=(xu_int)(((Uint32)px[0]<<24)|((Uint32)px[1]<<16)|((Uint32)px[2]<<8)|(Uint32)px[3]);
+        }
+    }
+    if (locked) p_SDL_UnlockSurface(rgba);
+    p_SDL_DestroySurface(rgba);return 0;
 }

@@ -30,6 +30,7 @@ pub struct Instance {
     scratch_stamps []int
     reg_stamp int
     scratch_state []f64
+    sync_fibers []Fiber
 }
 fn init_scratch_regs(count int) []f64 {
     $out := []f64{}
@@ -52,7 +53,7 @@ pub fn instantiate(program bc.Module) Instance {
     << Instance{program: program, values: values, retired: []int{}, retired_signals: []int{}, retired_handlers: []int{}, retired_coroutines: []int{},
         signals: []SignalEvent{}, epoch: 1, calls: 0,
         scratch_regs: init_scratch_regs(reg_n), scratch_stamps: init_scratch_stamps(reg_n),
-        reg_stamp: 0, scratch_state: s_state}
+        reg_stamp: 0, scratch_state: s_state, sync_fibers: []Fiber{}}
 }
 pub fn (instance &Instance) epoch() int { << instance.epoch }
 pub fn (instance &Instance) calls() int { << instance.calls }
@@ -174,6 +175,70 @@ fn read_stamped(
     if stamps[index] != stamp { >> errors.new(failure(program, instruction, "read of uninitialized register")) }
     << registers[index]
 }
+fn validate_entry_args(epoch int, arg_a f64, arg_b f64, budget int, result_limit f64) int {
+    if epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if !bc.valid_scalar(arg_a) || !bc.valid_scalar(arg_b) || budget < 1 || budget > MAX_BUDGET ||
+        !bc.valid_scalar(result_limit) || result_limit <= 0.0 {
+        >> errors.new("XuScript: invalid callback arguments/budget/result bound")
+    }
+    << 0
+}
+fn eval_alu_op(
+    program &bc.Module,
+    instruction bc.Instruction,
+    regs &[]f64,
+    stamps &[]int,
+    stamp int,
+    state &[]f64
+) f64 {
+    op := instruction.op
+    $value := 0.0
+    if op == bc.CONSTANT {
+        value = program.constant(instruction.a) >>>
+    } else if op == bc.BOOLEAN {
+        value = f64(instruction.a)
+    } else if op == bc.LOAD_FIELD {
+        value = state[instruction.a]
+    } else if op == bc.MATH_UNARY {
+        x := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+        if instruction.a == bc.MATH_ABS { value = math.abs(x)
+        } else if instruction.a == bc.MATH_SQRT {
+            if x < 0.0 { >> errors.new(failure(program, instruction, "sqrt of negative scalar")) }
+            value = math.sqrt(x)
+        } else if instruction.a == bc.MATH_SIN { value = math.sin(x)
+        } else if instruction.a == bc.MATH_COS { value = math.cos(x)
+        } else if instruction.a == bc.MATH_FLOOR { value = math.floor(x)
+        } else if instruction.a == bc.MATH_CEIL { value = math.ceil(x) }
+    } else if op == bc.MIN || op == bc.MAX {
+        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
+        b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+        if op == bc.MIN { value = math.min(a, b) } else { value = math.max(a, b) }
+    } else if op >= bc.HOST_ARG {
+        >> errors.new(failure(program, instruction, "host calls and coroutines require fiber runtime"))
+    } else {
+        a := read_stamped(regs, stamps, stamp, instruction.a, program, instruction) >>>
+        if op == bc.MOVE { value = a
+        } else if op == bc.NEGATE { value = -a
+        } else if op == bc.NOT { if a == 0.0 { value = 1.0 }
+        } else {
+            b := read_stamped(regs, stamps, stamp, instruction.b, program, instruction) >>>
+            if op == bc.ADD { value = a + b
+            } else if op == bc.SUBTRACT { value = a - b
+            } else if op == bc.MULTIPLY { value = a * b
+            } else if op == bc.DIVIDE {
+                if b == 0.0 { >> errors.new(failure(program, instruction, "division by zero")) }
+                value = a / b
+            } else if op == bc.EQUAL { if a == b { value = 1.0 }
+            } else if op == bc.NOT_EQUAL { if a != b { value = 1.0 }
+            } else if op == bc.LESS { if a < b { value = 1.0 }
+            } else if op == bc.LESS_EQUAL { if a <= b { value = 1.0 }
+            } else if op == bc.GREATER { if a > b { value = 1.0 }
+            } else if op == bc.GREATER_EQUAL { if a >= b { value = 1.0 } }
+        }
+    }
+    if !bc.valid_scalar(value) { >> errors.new(failure(program, instruction, "non-finite or out-of-range scalar result")) }
+    << value
+}
 pub fn (instance $&Instance) execute(delta f64, axis f64, budget int, result_limit f64) f64 {
     if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
     index := instance.program.physics_index()
@@ -187,11 +252,7 @@ pub fn (instance $&Instance) invoke_handler(id int, value f64, budget int, resul
     << instance.execute_entry(index, value, 0.0, budget, result_limit) >>>
 }
 fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64, budget int, result_limit f64) f64 {
-    if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
-    if !bc.valid_scalar(argument_a) || !bc.valid_scalar(argument_b) || budget < 1 || budget > MAX_BUDGET ||
-        !bc.valid_scalar(result_limit) || result_limit <= 0.0 {
-        >> errors.new("XuScript: invalid callback arguments/budget/result bound")
-    }
+    validate_entry_args(instance.epoch, argument_a, argument_b, budget, result_limit) >>>
     req_regs := instance.program.register_count()
     while instance.scratch_regs.len < req_regs {
         instance.scratch_regs.push(0.0)
@@ -259,48 +320,7 @@ fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64
             instance.scratch_state[instruction.dst] = value
             ->
         }
-        $value := 0.0
-        if op == bc.CONSTANT { value = instance.program.constant(instruction.a) >>>
-        } else if op == bc.BOOLEAN { value = f64(instruction.a)
-        } else if op == bc.LOAD_FIELD { value = instance.scratch_state[instruction.a]
-        } else if op == bc.MATH_UNARY {
-            x := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.b, &instance.program, instruction) >>>
-            if instruction.a == bc.MATH_ABS { value = math.abs(x)
-            } else if instruction.a == bc.MATH_SQRT {
-                if x < 0.0 { >> errors.new(failure(&instance.program, instruction, "sqrt of negative scalar")) }
-                value = math.sqrt(x)
-            } else if instruction.a == bc.MATH_SIN { value = math.sin(x)
-            } else if instruction.a == bc.MATH_COS { value = math.cos(x)
-            } else if instruction.a == bc.MATH_FLOOR { value = math.floor(x)
-            } else if instruction.a == bc.MATH_CEIL { value = math.ceil(x) }
-        } else if op == bc.MIN || op == bc.MAX {
-            a := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            b := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.b, &instance.program, instruction) >>>
-            if op == bc.MIN { value = math.min(a, b) } else { value = math.max(a, b) }
-        } else if op >= bc.HOST_ARG {
-            >> errors.new(failure(&instance.program, instruction, "host calls and coroutines require fiber runtime"))
-        } else {
-            a := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            if op == bc.MOVE { value = a
-            } else if op == bc.NEGATE { value = -a
-            } else if op == bc.NOT { if a == 0.0 { value = 1.0 }
-            } else {
-                b := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.b, &instance.program, instruction) >>>
-                if op == bc.ADD { value = a + b
-                } else if op == bc.SUBTRACT { value = a - b
-                } else if op == bc.MULTIPLY { value = a * b
-                } else if op == bc.DIVIDE {
-                    if b == 0.0 { >> errors.new(failure(&instance.program, instruction, "division by zero")) }
-                    value = a / b
-                } else if op == bc.EQUAL { if a == b { value = 1.0 }
-                } else if op == bc.NOT_EQUAL { if a != b { value = 1.0 }
-                } else if op == bc.LESS { if a < b { value = 1.0 }
-                } else if op == bc.LESS_EQUAL { if a <= b { value = 1.0 }
-                } else if op == bc.GREATER { if a > b { value = 1.0 }
-                } else if op == bc.GREATER_EQUAL { if a >= b { value = 1.0 } }
-            }
-        }
-        if !bc.valid_scalar(value) { >> errors.new(failure(&instance.program, instruction, "non-finite or out-of-range scalar result")) }
+        value := eval_alu_op(&instance.program, instruction, &instance.scratch_regs, &instance.scratch_stamps, stamp, &instance.scratch_state) >>>
         instance.scratch_regs[instruction.dst] = value
         instance.scratch_stamps[instruction.dst] = stamp
     }

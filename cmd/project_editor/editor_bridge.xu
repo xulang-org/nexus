@@ -51,6 +51,8 @@ pub struct EmbedBridge {
     pub msg_ch chan EmbedMsg
     pub done_ch chan int
     pub last_error string
+    synced_doc []resource.Document
+    live_xf_tainted bool
 }
 
 pub fn inactive_embed_bridge() EmbedBridge {
@@ -60,7 +62,9 @@ pub fn inactive_embed_bridge() EmbedBridge {
         cmd_ch: chan string{cap: 1},
         msg_ch: chan EmbedMsg{cap: 1},
         done_ch: chan int{cap: 1},
-        last_error: ""
+        last_error: "",
+        synced_doc: []resource.Document{},
+        live_xf_tainted: false
     }
 }
 
@@ -71,7 +75,9 @@ fn inactive_embed_bridge_with_error(msg string) EmbedBridge {
         cmd_ch: chan string{cap: 1},
         msg_ch: chan EmbedMsg{cap: 1},
         done_ch: chan int{cap: 1},
-        last_error: msg
+        last_error: msg,
+        synced_doc: []resource.Document{},
+        live_xf_tainted: false
     }
 }
 
@@ -303,12 +309,30 @@ pub fn start_embed_bridge(
         try_remove_all(tmp_dir + "")
         << inactive_embed_bridge_with_error("listen failed: " + err.msg())
     }
+    $synced := []resource.Document{}
+    init_copy := clone_draft_document(doc) >>> (err) {
+        _ := err
+        try_remove_all(tmp_dir + "")
+        $l2 := ln
+        _ := l2.close()
+        << inactive_embed_bridge_with_error("clone_draft_document failed")
+    }
+    synced.push(init_copy)
     addr := ln.addr()
     cmd_ch := chan string{cap: 16}
     msg_ch := chan EmbedMsg{cap: 8}
     done_ch := chan int{cap: 1}
     xu embed_supervisor_entry(ln, cmd_ch, msg_ch, done_ch, viewport_bin + "", staged + "", addr + "")
-    << EmbedBridge{active: true, tmp_dir: tmp_dir + "", cmd_ch: cmd_ch, msg_ch: msg_ch, done_ch: done_ch, last_error: ""}
+    << EmbedBridge{
+        active: true,
+        tmp_dir: tmp_dir + "",
+        cmd_ch: cmd_ch,
+        msg_ch: msg_ch,
+        done_ch: done_ch,
+        last_error: "",
+        synced_doc: synced,
+        live_xf_tainted: false
+    }
 }
 
 fn wait_embed_supervisor_exit(br $&EmbedBridge, ms int) {
@@ -342,6 +366,8 @@ pub fn stop_embed_bridge(br $&EmbedBridge) {
         br.active = false
         wait_embed_supervisor_exit(br, 400)
     }
+    br.synced_doc = []resource.Document{}
+    br.live_xf_tainted = false
     if br.tmp_dir.len > 0 {
         try_remove_all(br.tmp_dir + "")
         br.tmp_dir = ""
@@ -459,17 +485,58 @@ pub fn dispatch_embed_requests(br $&EmbedBridge, ed $&Editor) {
             ed.vp3d.scene_rev_sent = ed.draft.revision
             <<
         }
-        staged := stage_scene(&ed.project, &doc, &ed.draft.source, &br.tmp_dir) >>> (err) {
-            ed.vp3d.last_error = "embed stage_scene failed: " + err.msg()
-            br.last_error = ed.vp3d.last_error + ""
-            ed.vp3d.scene_rev_sent = ed.draft.revision
-            eprintln(ed.vp3d.last_error)
-            <<
+        $did_delta := false
+        if br.synced_doc.len == 1 {
+            delta := compute_embed_delta(&br.synced_doc[0], &doc, &ed.draft.current, ed.vp3d.render_seq)
+            if !delta.full_reload {
+                doc_copy := clone_draft_document(&doc) >>> (err) {
+                    ed.vp3d.last_error = "embed clone document failed: " + err.msg()
+                    br.last_error = ed.vp3d.last_error + ""
+                    <<
+                }
+                buf = buf + delta.cmds
+                ed.vp3d.render_seq = delta.next_seq
+                if br.live_xf_tainted {
+                    for ni in 0:doc.node_count() {
+                        nd := doc.describe_node(ni) >>> (err) {
+                            _ := err
+                            ->
+                        }
+                        if nd.kind == resource.NODE_3D {
+                            ed.vp3d.render_seq += 1
+                            buf = buf + "{\"cmd\":\"set_transform\",\"seq\":" + str(ed.vp3d.render_seq) + ",\"node\":" + str(ni) +
+                                ",\"mat\":" + format_embed_mat4_json(&nd.local_3d) + "}\n"
+                        }
+                    }
+                    br.live_xf_tainted = false
+                }
+                br.synced_doc = [doc_copy]
+                ed.vp3d.scene_rev_sent = ed.draft.revision
+                ed.vp3d.live_gizmo_dirty = false
+                did_delta = true
+            }
         }
-        ed.vp3d.render_seq += 1
-        lseq := ed.vp3d.render_seq
-        buf = buf + "{\"cmd\":\"load\",\"seq\":" + str(lseq) + ",\"scene\":" + json.quote(&staged) + "}\n"
-        ed.vp3d.scene_rev_sent = ed.draft.revision
+        if !did_delta {
+            staged := stage_scene(&ed.project, &doc, &ed.draft.source, &br.tmp_dir) >>> (err) {
+                ed.vp3d.last_error = "embed stage_scene failed: " + err.msg()
+                br.last_error = ed.vp3d.last_error + ""
+                ed.vp3d.scene_rev_sent = ed.draft.revision
+                eprintln(ed.vp3d.last_error)
+                <<
+            }
+            doc_copy := clone_draft_document(&doc) >>> (err) {
+                ed.vp3d.last_error = "embed clone document failed: " + err.msg()
+                br.last_error = ed.vp3d.last_error + ""
+                <<
+            }
+            br.synced_doc = [doc_copy]
+            br.live_xf_tainted = false
+            ed.vp3d.render_seq += 1
+            lseq := ed.vp3d.render_seq
+            buf = buf + "{\"cmd\":\"load\",\"seq\":" + str(lseq) + ",\"scene\":" + json.quote(&staged) + "}\n"
+            ed.vp3d.scene_rev_sent = ed.draft.revision
+            ed.vp3d.live_gizmo_dirty = false
+        }
     } else if need_live_xf {
         ed.vp3d.live_gizmo_dirty = false
         doc := ed.draft.document() >>> (err) {
@@ -479,7 +546,11 @@ pub fn dispatch_embed_requests(br $&EmbedBridge, ed $&Editor) {
         }
         ed.vp3d.render_seq += 1
         xf_seq := ed.vp3d.render_seq
-        buf = buf + format_live_transform_cmd(ed, &doc, xf_seq)
+        xf_cmds := format_live_transform_cmd(ed, &doc, xf_seq)
+        if xf_cmds.len > 0 {
+            br.live_xf_tainted = true
+            buf = buf + xf_cmds
+        }
     }
 
     w_raw := int(math.floor(ed.top_view_local.width * 1.5))

@@ -1,5 +1,16 @@
 # Nexus Engine Releases
 
+## v0.1.4
+
+Architecture modularization Phases 2–10, CPU/GPU performance Waves P11–P12 across physics, rendering, runtime, audio, and editor IPC, plus XACP v0.2.0-dev protocol alignment on **Xu SDK v0.14.4**.
+
+### Highlights
+
+- **Architecture Modularization (`Phases 2–10`)**: Unifies the world loop, script runtime, and asset/VFS pipeline; modularizes `project_editor`, `project_viewport`, `project_doctor`, `physics3d` narrowphase/contacts, `rendering/three_d` DDGI/BVH/meshlet/post-process passes, `audio` mixer rendering, skeletal blend spaces, and `steam`/`console` service layers.
+- **Zero-Allocation Physics, Nav & Runtime (`Waves P11–P12`)**: Adds pooled rigid solver scratch, flat warm-start caches, `DynamicBvh3D` queries, spatial-grid broadphase and stamp-hashed contacts across `physics3d`/`nav`, plus pooled sync VM fibers, subtree `flush_free`, 32-slot LRU nav caching, and ECS epoch pruning.
+- **3D Render Graph, 2D Canvas & Mixer Hot Paths (`Waves P11–P12`)**: Adds single-submit frame-graph light binning, upload dedup, per-span meshlet backface culling, pose/particle/indirect graph passes, dirty-span sync, split meshlet shading, and zero-alloc `canvas2d`/audio-mixer scratch buffers.
+- **Editor Incremental Draft & XACP v0.2.0-dev Alignment**: Adds incremental draft updates, cached parent selectors, in-place pipeline resize, fast scene-delta IPC sync in `project_editor`/`project_viewport`, and XACP protocol security with XUN v0.2.0-dev wire encoding.
+
 ## v0.1.3
 
 Architecture modularization Phase 0–1, GPU 1080p–4K performance overhaul, major physics/rendering/AI algorithm upgrades, cross-subsystem CPU optimization & reliability waves, and WebGL host improvements, verified green across all 5 desktop CI platforms on **Xu SDK v0.14.4**.

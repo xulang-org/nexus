@@ -14,12 +14,22 @@ vm #"github.com/xulang-org/nexus/script/vm"
 host #"github.com/xulang-org/nexus/script/host"
 
 pub const MAX_HOST_CALLS_PER_TICK = 128
+const NAV_CACHE_CAPACITY = 32
 
 pub struct VfxBurstEvent {
     pub emitter_id int
     pub count int
     pub is_pos_update bool
     pub pos fm.Vec3
+}
+
+struct NavPathCacheEntry {
+    valid bool
+    sig int
+    start fm.Vec3
+    goal fm.Vec3
+    pts []fm.Vec3
+    last_used int
 }
 
 pub struct ScriptHostContext {
@@ -29,6 +39,10 @@ pub struct ScriptHostContext {
     elapsed f64
     last_dt f64
     host_calls int
+    nav_cache []NavPathCacheEntry
+    nav_clock int
+    nav_cache_hits int
+    nav_cache_misses int
 }
 
 pub fn new_script_host_context() ScriptHostContext {
@@ -38,7 +52,11 @@ pub fn new_script_host_context() ScriptHostContext {
         vfx_events: []VfxBurstEvent{},
         elapsed: 0.0,
         last_dt: 0.0,
-        host_calls: 0
+        host_calls: 0,
+        nav_cache: []NavPathCacheEntry{},
+        nav_clock: 0,
+        nav_cache_hits: 0,
+        nav_cache_misses: 0
     }
 }
 
@@ -68,6 +86,8 @@ pub fn (ctx $&ScriptHostContext) advance_time(dt f64) int {
 
 pub fn (ctx &ScriptHostContext) elapsed_time() f64 { << ctx.elapsed }
 pub fn (ctx &ScriptHostContext) host_call_count() int { << ctx.host_calls }
+pub fn (ctx &ScriptHostContext) nav_cache_hits() int { << ctx.nav_cache_hits }
+pub fn (ctx &ScriptHostContext) nav_cache_misses() int { << ctx.nav_cache_misses }
 
 pub fn (ctx $&ScriptHostContext) drain_vfx_events() []VfxBurstEvent {
     $out := []VfxBurstEvent{}
@@ -80,6 +100,59 @@ fn clamp_f(v f64, lo f64, hi f64) f64 {
     if v < lo { << lo }
     if v > hi { << hi }
     << v
+}
+
+fn (ctx $&ScriptHostContext) lookup_or_compute_nav_slot(
+    nav_mesh &nav.NavMesh3D,
+    start fm.Vec3,
+    goal fm.Vec3
+) int {
+    sig := nav_mesh.cache_signature()
+    ctx.nav_clock += 1
+    clock := ctx.nav_clock
+    for i in 0:ctx.nav_cache.len {
+        e := &ctx.nav_cache[i]
+        if e.valid && e.sig == sig &&
+           e.start.x == start.x && e.start.y == start.y && e.start.z == start.z &&
+           e.goal.x == goal.x && e.goal.y == goal.y && e.goal.z == goal.z {
+            ctx.nav_cache[i].last_used = clock
+            ctx.nav_cache_hits += 1
+            << i
+        }
+    }
+    ctx.nav_cache_misses += 1
+    empty_costs := []f64{}
+    pts := nav_mesh.find_path(start, goal, -1, &empty_costs) >>> (err) {
+        _ := err
+        << -1
+    }
+    entry := NavPathCacheEntry{
+        valid: true,
+        sig: sig,
+        start: start,
+        goal: goal,
+        pts: pts,
+        last_used: clock
+    }
+    if ctx.nav_cache.len < NAV_CACHE_CAPACITY {
+        slot := ctx.nav_cache.len
+        ctx.nav_cache.push(entry)
+        << slot
+    }
+    $evict := 0
+    $oldest := ctx.nav_cache[0].last_used
+    for i in 1:ctx.nav_cache.len {
+        if !ctx.nav_cache[i].valid {
+            evict = i
+            <-
+        }
+        if ctx.nav_cache[i].last_used < oldest {
+            oldest = ctx.nav_cache[i].last_used
+            evict = i
+        }
+    }
+    ctx.nav_cache[evict] = entry
+    << evict
 }
 
 pub fn (ctx $&ScriptHostContext) eval_host_call(
@@ -99,18 +172,18 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
 ) f64 {
     ctx.host_calls += 1
 
-    // Scene 3D / 2D bindings (101..111)
+    // Scene 3D / 2D bindings (101..111) using zero-alloc local position getters
     if fn_id == bc.HOST_NODE_POS_X {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.x
+        pos := tree.local_position_3d(node) >>>
+        << pos.x
     }
     if fn_id == bc.HOST_NODE_POS_Y {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.y
+        pos := tree.local_position_3d(node) >>>
+        << pos.y
     }
     if fn_id == bc.HOST_NODE_POS_Z {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.z
+        pos := tree.local_position_3d(node) >>>
+        << pos.z
     }
     if fn_id == bc.HOST_NODE_SET_POS {
         if args.len < 3 { >> errors.new("XuScript host: node_set_pos requires 3 args") }
@@ -119,8 +192,7 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
     }
     if fn_id == bc.HOST_NODE_TRANSLATE {
         if args.len < 3 { >> errors.new("XuScript host: node_translate requires 3 args") }
-        n := tree.node_3d(node) >>>
-        cur := fm.vec3(n.transform.c3.x, n.transform.c3.y, n.transform.c3.z)
+        cur := tree.local_position_3d(node) >>>
         tree.set_position_3d(node, cur.add(fm.vec3(args[0], args[1], args[2]))) >>>
         << 0.0
     }
@@ -138,12 +210,12 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
         << 0.0
     }
     if fn_id == bc.HOST_NODE_POS_2D_X {
-        n := tree.node(node) >>>
-        << n.transform.tx
+        pos := tree.local_position_2d(node) >>>
+        << pos.x
     }
     if fn_id == bc.HOST_NODE_POS_2D_Y {
-        n := tree.node(node) >>>
-        << n.transform.ty
+        pos := tree.local_position_2d(node) >>>
+        << pos.y
     }
     if fn_id == bc.HOST_NODE_SET_POS_2D {
         if args.len < 2 { >> errors.new("XuScript host: node_set_pos_2d requires 2 args") }
@@ -240,14 +312,19 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
         }
     }
 
-    // Navigation bindings (501..504)
+    // Navigation bindings (501..504) backed by 32-slot LRU path cache
     if fn_id >= bc.HOST_NAV_PATH_LENGTH && fn_id <= bc.HOST_NAV_NEXT_Z {
         if !has_nav { >> errors.new("XuScript host: navigation mesh unavailable") }
         if args.len < 6 { >> errors.new("XuScript host: navigation binding requires 6 args") }
         start := fm.vec3(args[0], args[1], args[2])
         goal := fm.vec3(args[3], args[4], args[5])
-        empty_costs := []f64{}
-        pts := nav_mesh.find_path(start, goal, -1, &empty_costs) >>> (err) {
+        slot := ctx.lookup_or_compute_nav_slot(nav_mesh, start, goal)
+        if slot < 0 {
+            if fn_id == bc.HOST_NAV_PATH_LENGTH { << -1.0 }
+            << 0.0
+        }
+        pts := &ctx.nav_cache[slot].pts
+        if pts.len == 0 {
             if fn_id == bc.HOST_NAV_PATH_LENGTH { << -1.0 }
             << 0.0
         }
@@ -311,6 +388,42 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
     >> errors.new("XuScript host: unsupported host function ID " + str(fn_id))
 }
 
+fn (ctx $&ScriptHostContext) run_sync_fiber_to_completion(
+    scripts $&host.SceneScripts,
+    tree $&nexus.SceneTree,
+    script_id int,
+    node int,
+    kind_label string,
+    input_map &inp.InputMap,
+    has_phys bool,
+    phys_world $&phys.RigidWorld3D,
+    has_audio bool,
+    audio_mixer $&mixer.Mixer,
+    has_nav bool,
+    nav_mesh &nav.NavMesh3D,
+    has_vfx2d bool,
+    vfx2d $&vfx.ParticleSystem2D
+) f64 {
+    $calls := 0
+    while true {
+        out := scripts.resume_sync_fiber(script_id) >>>
+        if out.status == vm.STEP_COMPLETED {
+            << out.value
+        }
+        if out.status != vm.STEP_HOST_CALL {
+            >> errors.new("XuScript host: " + kind_label + " cannot yield")
+        }
+        calls += 1
+        if calls > MAX_HOST_CALLS_PER_TICK {
+            >> errors.new("XuScript host: per-tick host call limit exceeded")
+        }
+        res := ctx.eval_host_call(node, out.host_fn, &out.host_args, tree, input_map,
+            has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
+        scripts.provide_sync_host_result(script_id, res) >>>
+    }
+    << 0.0
+}
+
 pub fn (ctx $&ScriptHostContext) run_physics_process(
     scripts $&host.SceneScripts,
     tree $&nexus.SceneTree,
@@ -329,25 +442,117 @@ pub fn (ctx $&ScriptHostContext) run_physics_process(
 ) f64 {
     node := scripts.node_of(script_id) >>>
     if !(tree.can_process(node) >>>) { << 0.0 }
-    $fiber := scripts.start_physics_fiber(tree, script_id, delta, axis) >>>
-    $calls := 0
-    while true {
-        out := scripts.resume_fiber(script_id, $&fiber) >>>
-        if out.status == vm.STEP_COMPLETED {
-            << out.value
-        }
-        if out.status != vm.STEP_HOST_CALL {
-            >> errors.new("XuScript host: physics_process cannot yield")
-        }
-        calls += 1
-        if calls > MAX_HOST_CALLS_PER_TICK {
-            >> errors.new("XuScript host: per-tick host call limit exceeded")
-        }
-        res := ctx.eval_host_call(node, out.host_fn, &out.host_args, tree, input_map,
-            has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
-        fiber.provide_host_result(res) >>>
+    scripts.begin_sync_physics(tree, script_id, delta, axis) >>>
+    << ctx.run_sync_fiber_to_completion(scripts, tree, script_id, node, "physics_process",
+        input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
+}
+
+pub fn (ctx $&ScriptHostContext) run_handler(
+    scripts $&host.SceneScripts,
+    tree $&nexus.SceneTree,
+    script_id int,
+    handler int,
+    value f64,
+    input_map &inp.InputMap,
+    has_phys bool,
+    phys_world $&phys.RigidWorld3D,
+    has_audio bool,
+    audio_mixer $&mixer.Mixer,
+    has_nav bool,
+    nav_mesh &nav.NavMesh3D,
+    has_vfx2d bool,
+    vfx2d $&vfx.ParticleSystem2D
+) f64 {
+    node := scripts.node_of(script_id) >>>
+    if !(tree.can_process(node) >>>) { << 0.0 }
+    scripts.begin_sync_handler(tree, script_id, handler, value) >>>
+    << ctx.run_sync_fiber_to_completion(scripts, tree, script_id, node, "handler",
+        input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
+}
+
+fn (ctx $&ScriptHostContext) try_run_handler(
+    scripts $&host.SceneScripts,
+    tree $&nexus.SceneTree,
+    script_id int,
+    handler int,
+    value f64,
+    input_map &inp.InputMap,
+    has_phys bool,
+    phys_world $&phys.RigidWorld3D,
+    has_audio bool,
+    audio_mixer $&mixer.Mixer,
+    has_nav bool,
+    nav_mesh &nav.NavMesh3D,
+    has_vfx2d bool,
+    vfx2d $&vfx.ParticleSystem2D
+) string {
+    _ := ctx.run_handler(scripts, tree, script_id, handler, value,
+        input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>> (err) {
+        << err.msg()
     }
-    << 0.0
+    << ""
+}
+
+fn try_notify_coro(coros $&host.CoroutineScheduler, sig_id int, val f64) int {
+    _ := coros.notify_signal(sig_id, val) >>> (err) {
+        _ := err
+        << 0
+    }
+    << 1
+}
+
+pub fn (ctx $&ScriptHostContext) dispatch_signals(
+    scripts $&host.SceneScripts,
+    has_coros bool,
+    coros $&host.CoroutineScheduler,
+    tree $&nexus.SceneTree,
+    limit int,
+    input_map &inp.InputMap,
+    has_phys bool,
+    phys_world $&phys.RigidWorld3D,
+    has_audio bool,
+    audio_mixer $&mixer.Mixer,
+    has_nav bool,
+    nav_mesh &nav.NavMesh3D,
+    has_vfx2d bool,
+    vfx2d $&vfx.ParticleSystem2D
+) host.DispatchReport {
+    $emitted := []host.EmittedSignalInfo{}
+    collected := scripts.begin_managed_dispatch(tree, limit, $&emitted) >>>
+    if has_coros {
+        for ev in emitted {
+            _ := try_notify_coro(coros, ev.signal_id, ev.value)
+        }
+    }
+    $report := host.DispatchReport{
+        collected: collected, attempted: 0, delivered: 0, rejected: 0, dropped: 0,
+        remaining: 0, deferred_events: 0, first_error: ""
+    }
+    while report.attempted < limit {
+        delivery := scripts.pop_managed_delivery()
+        if delivery.connection < 0 { <- }
+        report.attempted = report.attempted + 1
+        if !scripts.is_active(delivery.source) || !scripts.is_active(delivery.target) ||
+           !scripts.has_handler(delivery.target, delivery.handler) {
+            report.dropped = report.dropped + 1
+            ->
+        }
+        msg := ctx.try_run_handler(scripts, tree, delivery.target, delivery.handler, delivery.value,
+            input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d)
+        if msg.len > 0 {
+            report.rejected = report.rejected + 1
+            if report.first_error.len == 0 {
+                report.first_error = "XuScript route " + str(delivery.connection) + " from attachment " +
+                    str(delivery.source) + " epoch " + str(delivery.epoch) + " call " + str(delivery.call) +
+                    " to attachment " + str(delivery.target) + " handler " + str(delivery.handler) + ": " + msg
+            }
+        } else {
+            report.delivered = report.delivered + 1
+        }
+    }
+    report.remaining = scripts.finish_managed_dispatch()
+    report.deferred_events = scripts.pending_signals()
+    << report
 }
 
 struct HostCallAttempt {
@@ -383,22 +588,10 @@ fn (ctx $&ScriptHostContext) try_eval_host_call(
     << HostCallAttempt{ok: true, value: res, err_msg: ""}
 }
 
-fn empty_step_outcome() vm.StepOutcome {
-    << vm.StepOutcome{
-        status: vm.STEP_COMPLETED,
-        value: 0.0,
-        host_fn: 0,
-        host_arg_count: 0,
-        host_args: []f64{},
-        wait_signal: 0,
-        remaining_budget: 0
-    }
-}
-
 fn try_step_coro(scheduler $&host.CoroutineScheduler, scripts $&host.SceneScripts, handle int) CoroStepAttempt {
     out := scheduler.step_task(scripts, handle) >>> (err) {
         _ := err
-        << CoroStepAttempt{ok: false, outcome: empty_step_outcome()}
+        << CoroStepAttempt{ok: false, outcome: vm.empty_step_outcome()}
     }
     << CoroStepAttempt{ok: true, outcome: out}
 }
