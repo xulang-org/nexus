@@ -23,6 +23,8 @@ pub struct SkinnedMesh3D {
     owner DeviceRef3D
     buffers []gpu.Buffer
     soft_mesh []Mesh3D
+    joint_scratch []u8
+    unif_scratch []u8
     vertex_count int
     index_count int
     max_bones int
@@ -144,7 +146,10 @@ pub fn (device &Device3D) upload_skinned_mesh(
         << SkinnedMesh3D{
             owner: device.reference(),
             buffers: []gpu.Buffer{},
-            soft_mesh: [rest_cpu], vertex_count: mesh.vertices.len, index_count: mesh.indices.len,
+            soft_mesh: [rest_cpu],
+            joint_scratch: []u8{},
+            unif_scratch: []u8{},
+            vertex_count: mesh.vertices.len, index_count: mesh.indices.len,
             max_bones: max_bones, normals: soft_n, uvs: soft_u, tangents: soft_t,
             bone_boxes: clone_boxes(bone_boxes), bone_used: clone_used(bone_used), rest_bounds: rest_bounds, bounds: rest_bounds, closed: false
         }
@@ -188,7 +193,10 @@ pub fn (device &Device3D) upload_skinned_mesh(
     << SkinnedMesh3D{
         owner: device.reference(),
         buffers: [rest_vb, inf_buf, joint_buf, posed_vb, ib],
-        soft_mesh: []Mesh3D{}, vertex_count: mesh.vertices.len, index_count: mesh.indices.len,
+        soft_mesh: []Mesh3D{},
+        joint_scratch: zero_bytes(joint_bytes_len),
+        unif_scratch: zero_bytes(16),
+        vertex_count: mesh.vertices.len, index_count: mesh.indices.len,
         max_bones: max_bones, normals: normals, uvs: uvs, tangents: tangents,
         bone_boxes: clone_boxes(bone_boxes), bone_used: clone_used(bone_used), rest_bounds: rest_bounds, bounds: rest_bounds, closed: false
     }
@@ -245,7 +253,11 @@ pub fn (mesh &SkinnedMesh3D) reference() MeshRef3D {
         bounds: mesh.bounds, has_gpu: true, device_id: 0}
 }
 
-pub fn (mesh $&SkinnedMesh3D) pose(device &Device3D, pipeline &SkinPipeline3D, palette &[]fm.Mat4) MeshRef3D {
+fn (mesh $&SkinnedMesh3D) prepare_pose_upload(
+    device &Device3D,
+    pipeline &SkinPipeline3D,
+    palette &[]fm.Mat4
+) fm.Aabb3 {
     device.alive() >>>
     if device.active { >> errors.new("nexus 3D: skinning pose dispatch must run before device.begin") }
     if mesh.closed || pipeline.closed || !mesh.owner.matches(device) || !pipeline.owner.matches(device) {
@@ -262,41 +274,66 @@ pub fn (mesh $&SkinnedMesh3D) pose(device &Device3D, pipeline &SkinPipeline3D, p
         >> errors.new("nexus 3D: GPU skinning dispatch requires GPU device")
     }
     dev := device.gpu_device() >>>
-    // Pack compact 3x4 affine rows (48 bytes per bone: 25% smaller than full 4x4 matrices).
-    $joint_bytes := zero_bytes(palette.len * 48)
+    need_len := palette.len * 48
+    if mesh.joint_scratch.len != need_len {
+        mesh.joint_scratch = zero_bytes(need_len)
+    }
     for b in 0:palette.len {
         m := palette[b]
         base := b * 48
         rows := [m.c0.x, m.c1.x, m.c2.x, m.c3.x,
                  m.c0.y, m.c1.y, m.c2.y, m.c3.y,
                  m.c0.z, m.c1.z, m.c2.z, m.c3.z]
-        for k in 0:12 { put_scalar($&joint_bytes, base + k * 4, rows[k]) >>> }
+        for k in 0:12 { put_scalar($&mesh.joint_scratch, base + k * 4, rows[k]) >>> }
     }
-    $up := dev.upload(&mesh.buffers[2], 0, &joint_bytes) >>>
+    $up := dev.upload(&mesh.buffers[2], 0, &mesh.joint_scratch) >>>
     up.close() >>>
+
+    if mesh.unif_scratch.len != 16 {
+        mesh.unif_scratch = zero_bytes(16)
+    }
     order := binary.little_endian()
-    $unif := zero_bytes(16)
-    order.put_u32_bytes($&unif, 0, mesh.vertex_count) >>>
-    order.put_u32_bytes($&unif, 4, palette.len) >>>
+    order.put_u32_bytes($&mesh.unif_scratch, 0, mesh.vertex_count) >>>
+    order.put_u32_bytes($&mesh.unif_scratch, 4, palette.len) >>>
     $hn := 0
     if mesh.normals { hn = 1 }
     $ht := 0
     if mesh.tangents { ht = 1 }
-    order.put_u32_bytes($&unif, 8, hn) >>>
-    order.put_u32_bytes($&unif, 12, ht) >>>
-    $enc := dev.command_encoder() >>>
+    order.put_u32_bytes($&mesh.unif_scratch, 8, hn) >>>
+    order.put_u32_bytes($&mesh.unif_scratch, 12, ht) >>>
+    << new_bounds
+}
+
+fn (mesh &SkinnedMesh3D) record_pose_dispatch(enc $&gpu.CommandEncoder, pipeline &SkinPipeline3D) int {
     writes := [gpu.write_buffer(&mesh.buffers[3], false)]
     $pass := enc.begin_compute(&writes) >>>
     pass.pipeline(&pipeline.pipeline) >>>
     pass.read_buffer(0, &mesh.buffers[0]) >>>
     pass.read_buffer(1, &mesh.buffers[1]) >>>
     pass.read_buffer(2, &mesh.buffers[2]) >>>
-    pass.uniform(0, &unif) >>>
+    pass.uniform(0, &mesh.unif_scratch) >>>
     groups := (mesh.vertex_count + 63) / 64
     pass.dispatch(groups, 1, 1) >>>
     pass.end() >>>
+    << 0
+}
+
+pub fn (mesh $&SkinnedMesh3D) pose(device &Device3D, pipeline &SkinPipeline3D, palette &[]fm.Mat4) MeshRef3D {
+    new_bounds := mesh.prepare_pose_upload(device, pipeline, palette) >>>
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    mesh.record_pose_dispatch($&enc, pipeline) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
+    mesh.bounds = new_bounds
+    << mesh.reference()
+}
+
+pub fn (mesh $&SkinnedMesh3D) pose_graph(device $&Device3D, pipeline &SkinPipeline3D, palette &[]fm.Mat4) MeshRef3D {
+    new_bounds := mesh.prepare_pose_upload(device, pipeline, palette) >>>
+    enc := acquire_graph_encoder(device) >>>
+    mesh.record_pose_dispatch(enc, pipeline) >>>
+    device.graph_pass_count += 1
     mesh.bounds = new_bounds
     << mesh.reference()
 }
@@ -313,6 +350,8 @@ pub fn (mesh $&SkinnedMesh3D) close() int {
     }
     mesh.buffers = []gpu.Buffer{}
     mesh.soft_mesh = []Mesh3D{}
+    mesh.joint_scratch = []u8{}
+    mesh.unif_scratch = []u8{}
     mesh.closed = true
     << 0
 }
