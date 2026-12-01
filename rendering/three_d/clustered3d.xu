@@ -29,12 +29,22 @@ pub fn empty_clustered_program_3d() ClusteredProgram3D {
     }
 }
 
+struct ClusteredBinPrep {
+    light_bytes []u8
+    param_bytes []u8
+    sw int
+    sh int
+    log_ratio f64
+}
+
 pub struct ClusteredRenderer3D {
     owner DeviceRef3D
     compute []gpu.ComputePipeline
     pipelines []gpu.GraphicsPipeline
     buffers []gpu.Buffer
     light_bytes []u8
+    zero_shadow_bytes []u8
+    uploaded_light_bytes []u8
     ambient fm.Vec3
     eye fm.Vec3
     exposure f64
@@ -47,6 +57,14 @@ pub struct ClusteredRenderer3D {
     log_ratio f64
     ready bool
     closed bool
+}
+
+fn same_u8_slice(a &[]u8, b &[]u8) bool {
+    if a.len != b.len { << false }
+    for i in 0:a.len {
+        if a[i] != b[i] { << false }
+    }
+    << true
 }
 
 // General 4x4 matrix inverse for perspective and orthographic projections.
@@ -210,6 +228,8 @@ pub fn (device &Device3D) clustered_renderer(program &ClusteredProgram3D) Cluste
         pipelines: [p_none, p_back, p_front],
         buffers: [lights_buf, counts_buf, indices_buf],
         light_bytes: zero_bytes(80),
+        zero_shadow_bytes: zero_bytes(416),
+        uploaded_light_bytes: []u8{},
         ambient: fm.vec3(0.0, 0.0, 0.0),
         eye: fm.vec3(0.0, 0.0, 0.0),
         exposure: 1.0,
@@ -225,7 +245,7 @@ pub fn (device &Device3D) clustered_renderer(program &ClusteredProgram3D) Cluste
     }
 }
 
-pub fn (renderer $&ClusteredRenderer3D) bin_lights(
+fn (renderer &ClusteredRenderer3D) prepare_bin_lights(
     device &Device3D,
     ambient fm.Vec3,
     eye fm.Vec3,
@@ -236,9 +256,7 @@ pub fn (renderer $&ClusteredRenderer3D) bin_lights(
     z_near f64,
     z_far f64,
     slice_mode int
-) int {
-    device.alive() >>>
-    if device.active { >> errors.new("nexus 3D: bin_lights must run before device.begin") }
+) ClusteredBinPrep {
     if renderer.closed || !renderer.owner.matches(device) {
         >> errors.new("nexus 3D: closed or foreign clustered renderer")
     }
@@ -261,7 +279,7 @@ pub fn (renderer $&ClusteredRenderer3D) bin_lights(
 
     $light_words := []int{}
     if sources.len == 0 {
-        for j in 0:16 { light_words.push(0) }
+        for _ in 0:16 { light_words.push(0) }
     } else {
         for i in 0:sources.len {
             src := &sources[i]
@@ -291,28 +309,57 @@ pub fn (renderer $&ClusteredRenderer3D) bin_lights(
         param_words.push(scalar_word(v) >>>)
     }
     param_bytes := word_bytes(&param_words) >>>
+    << ClusteredBinPrep{
+        light_bytes: light_bytes,
+        param_bytes: param_bytes,
+        sw: sw,
+        sh: sh,
+        log_ratio: log_ratio
+    }
+}
 
-    dev := device.gpu_device() >>>
-    $up := dev.upload(&renderer.buffers[0], 0, &light_bytes) >>>
+fn (renderer $&ClusteredRenderer3D) ensure_light_buffer_uploaded(dev &gpu.Device, light_bytes &[]u8) int {
+    if same_u8_slice(light_bytes, &renderer.uploaded_light_bytes) {
+        << 0
+    }
+    $up := dev.upload(&renderer.buffers[0], 0, light_bytes) >>>
     up.close() >>>
+    $copy := []u8{}
+    for b in light_bytes { copy.push(b) }
+    renderer.uploaded_light_bytes = copy
+    << 0
+}
 
-    $enc := dev.command_encoder() >>>
+fn (renderer &ClusteredRenderer3D) record_bin_lights_pass(enc $&gpu.CommandEncoder, param_bytes &[]u8) int {
     writes := [gpu.write_buffer(&renderer.buffers[1], false),
         gpu.write_buffer(&renderer.buffers[2], false)]
     $pass := enc.begin_compute(&writes) >>>
     pass.pipeline(&renderer.compute[0]) >>>
     pass.read_buffer(0, &renderer.buffers[0]) >>>
-    pass.uniform(0, &param_bytes) >>>
+    pass.uniform(0, param_bytes) >>>
     groups := (CLUSTER_TOTAL + 1 + 63) / 64
     pass.dispatch(groups, 1, 1) >>>
     pass.end() >>>
-    $fence := enc.submit() >>>
-    fence.close() >>>
+    << 0
+}
 
+fn (renderer $&ClusteredRenderer3D) commit_binned_state(
+    ambient fm.Vec3,
+    eye fm.Vec3,
+    exposure f64,
+    light_count int,
+    sw int,
+    sh int,
+    z_near f64,
+    z_far f64,
+    slice_mode int,
+    log_ratio f64
+) int {
+    if sw <= 0 || sh <= 0 { >> errors.new("nexus 3D: invalid clustered screen dimensions") }
     renderer.ambient = ambient
     renderer.eye = eye
     renderer.exposure = exposure
-    renderer.light_count = sources.len
+    renderer.light_count = light_count
     renderer.screen_width = sw
     renderer.screen_height = sh
     renderer.z_near = z_near
@@ -322,6 +369,57 @@ pub fn (renderer $&ClusteredRenderer3D) bin_lights(
     renderer.light_bytes = renderer.lighting_uniform_bytes() >>>
     renderer.ready = true
     << 0
+}
+
+pub fn (renderer $&ClusteredRenderer3D) bin_lights(
+    device &Device3D,
+    ambient fm.Vec3,
+    eye fm.Vec3,
+    exposure f64,
+    sources &[]light_data.Light3D,
+    view fm.Mat4,
+    projection fm.Mat4,
+    z_near f64,
+    z_far f64,
+    slice_mode int
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D: bin_lights must run before device.begin") }
+    prep := renderer.prepare_bin_lights(device, ambient, eye, exposure, sources, view, projection, z_near, z_far, slice_mode) >>>
+    dev := device.gpu_device() >>>
+    renderer.ensure_light_buffer_uploaded(dev, &prep.light_bytes) >>>
+
+    $enc := dev.command_encoder() >>>
+    renderer.record_bin_lights_pass($&enc, &prep.param_bytes) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+
+    << renderer.commit_binned_state(ambient, eye, exposure, sources.len, prep.sw, prep.sh, z_near, z_far, slice_mode, prep.log_ratio) >>>
+}
+
+// Records clustered light binning directly onto Device3D's shared frame-graph CommandEncoder.
+pub fn (renderer $&ClusteredRenderer3D) bin_lights_graph(
+    device $&Device3D,
+    ambient fm.Vec3,
+    eye fm.Vec3,
+    exposure f64,
+    sources &[]light_data.Light3D,
+    view fm.Mat4,
+    projection fm.Mat4,
+    z_near f64,
+    z_far f64,
+    slice_mode int
+) int {
+    device.alive() >>>
+    prep := renderer.prepare_bin_lights(device, ambient, eye, exposure, sources, view, projection, z_near, z_far, slice_mode) >>>
+    dev := device.gpu_device() >>>
+    renderer.ensure_light_buffer_uploaded(dev, &prep.light_bytes) >>>
+
+    enc := acquire_graph_encoder(device) >>>
+    renderer.record_bin_lights_pass(enc, &prep.param_bytes) >>>
+    device.graph_pass_count += 1
+
+    << renderer.commit_binned_state(ambient, eye, exposure, sources.len, prep.sw, prep.sh, z_near, z_far, slice_mode, prep.log_ratio) >>>
 }
 
 pub fn (renderer $&ClusteredRenderer3D) bin_environment(
@@ -339,6 +437,23 @@ pub fn (renderer $&ClusteredRenderer3D) bin_environment(
         srcs.push(env.source(i) >>>)
     }
     << renderer.bin_lights(device, env.ambient(), env.eye(), env.exposure(), &srcs, view, projection, z_near, z_far, slice_mode) >>>
+}
+
+pub fn (renderer $&ClusteredRenderer3D) bin_environment_graph(
+    device $&Device3D,
+    env &light_data.Environment3D,
+    view fm.Mat4,
+    projection fm.Mat4,
+    z_near f64,
+    z_far f64,
+    slice_mode int
+) int {
+    env.validate() >>>
+    $srcs := []light_data.Light3D{}
+    for i in 0:env.source_count() {
+        srcs.push(env.source(i) >>>)
+    }
+    << renderer.bin_lights_graph(device, env.ambient(), env.eye(), env.exposure(), &srcs, view, projection, z_near, z_far, slice_mode) >>>
 }
 
 fn (renderer &ClusteredRenderer3D) build_lighting_uniform_bytes(w int, h int, flag_y f64) []u8 {
@@ -390,9 +505,8 @@ pub fn (renderer &ClusteredRenderer3D) draw_material_reference(
     view_projection fm.Mat4,
     material &Material3D
 ) int {
-    shadow_bytes := zero_bytes(416)
     $no_shadow_img := []gpu.TextureRef{}
-    << renderer.draw_clustered_internal(device, mesh, world, view, view_projection, material, &shadow_bytes, &no_shadow_img) >>>
+    << renderer.draw_clustered_internal(device, mesh, world, view, view_projection, material, &renderer.zero_shadow_bytes, &no_shadow_img) >>>
 }
 
 pub fn (renderer &ClusteredRenderer3D) draw_material_reference_shadowed(
@@ -406,9 +520,8 @@ pub fn (renderer &ClusteredRenderer3D) draw_material_reference_shadowed(
     shadow_light_index int
 ) int {
     if !shadow.present {
-        shadow_bytes := zero_bytes(416)
         $no_shadow_img := []gpu.TextureRef{}
-        << renderer.draw_clustered_internal(device, mesh, world, view, view_projection, material, &shadow_bytes, &no_shadow_img) >>>
+        << renderer.draw_clustered_internal(device, mesh, world, view, view_projection, material, &renderer.zero_shadow_bytes, &no_shadow_img) >>>
     }
     if !shadow.has_gpu { >> errors.new("nexus 3D: clustered shadow binding requires GPU texture") }
     if shadow_light_index < 0 || shadow_light_index >= renderer.light_count {
@@ -537,6 +650,7 @@ pub fn (renderer $&ClusteredRenderer3D) close() int {
     renderer.compute = []gpu.ComputePipeline{}
     renderer.pipelines = []gpu.GraphicsPipeline{}
     renderer.buffers = []gpu.Buffer{}
+    renderer.uploaded_light_bytes = []u8{}
     renderer.ready = false
     renderer.closed = true
     << 0
