@@ -57,12 +57,66 @@ pub struct RigidRayHit3D {
     pub started_inside bool
 }
 
+struct RigidSolverScratch {
+    wake_queue []int
+    body_aabbs []fm.Aabb3
+    contacts []SolverContact
+    contact_count int
+    warm_used []bool
+    warm_next []int
+    warm_buckets []int
+    warm_keys []int
+    warm_stamps []int
+    warm_gen int
+    inv_i_world []SymMat3
+    v_bias []fm.Vec3
+    w_bias []fm.Vec3
+    c_inv_a []f64
+    c_inv_b []f64
+    c_ra []fm.Vec3
+    c_rb []fm.Vec3
+    c_inv_kn []f64
+    c_irna []fm.Vec3
+    c_irnb []fm.Vec3
+    was_sleeping []bool
+    next_cache []CachedContactImpulse
+}
+
+fn new_rigid_solver_scratch() RigidSolverScratch {
+    << RigidSolverScratch{
+        wake_queue: []int{},
+        body_aabbs: []fm.Aabb3{},
+        contacts: []SolverContact{},
+        contact_count: 0,
+        warm_used: []bool{},
+        warm_next: []int{},
+        warm_buckets: []int{},
+        warm_keys: []int{},
+        warm_stamps: []int{},
+        warm_gen: 0,
+        inv_i_world: []SymMat3{},
+        v_bias: []fm.Vec3{},
+        w_bias: []fm.Vec3{},
+        c_inv_a: []f64{},
+        c_inv_b: []f64{},
+        c_ra: []fm.Vec3{},
+        c_rb: []fm.Vec3{},
+        c_inv_kn: []f64{},
+        c_irna: []fm.Vec3{},
+        c_irnb: []fm.Vec3{},
+        was_sleeping: []bool{},
+        next_cache: []CachedContactImpulse{}
+    }
+}
+
 pub struct RigidWorld3D {
     gravity fm.Vec3
     boxes []StaticBox3D
     ramps []StaticRamp3D
     triangles []StaticTriangle3D
     bodies []RigidBody3D
+    body_proxies []int
+    body_bvh DynamicBvh3D
     box_bounds []fm.Aabb3
     ramp_bounds []fm.Aabb3
     triangle_bounds []fm.Aabb3
@@ -71,6 +125,8 @@ pub struct RigidWorld3D {
     triangle_bvh StaticBvh3D
     sap_state SapBroadphaseState
     contact_cache []CachedContactImpulse
+    contact_cache_len int
+    scratch RigidSolverScratch
 }
 
 struct NarrowContact {
@@ -139,6 +195,11 @@ fn body_world_inv_inertia_mat(body &RigidBody3D) SymMat3 {
 
 fn contact_cache_key(a int, b int, kind int, cidx int) int {
     << (((a * 512 + (b + 1)) * 8 + kind) * 65536) + cidx
+}
+
+fn warm_hash_slot(key int, mask int) int {
+    h := key ^ (key >> 16) ^ (key >> 7)
+    << ((h * 40503) ^ (h >> 11)) & mask
 }
 
 struct SolverContact {
@@ -428,10 +489,25 @@ pub fn new_rigid_world(gravity fm.Vec3, boxes []StaticBox3D, ramps []StaticRamp3
     box_bvh := build_static_bvh(&box_bounds)
     ramp_bvh := build_static_bvh(&ramp_bounds)
     triangle_bvh := build_static_bvh(&triangle_bounds)
-    << RigidWorld3D{gravity: gravity, boxes: boxes, ramps: ramps, triangles: triangles,
-        bodies: []RigidBody3D{}, box_bounds: box_bounds, ramp_bounds: ramp_bounds,
-        triangle_bounds: triangle_bounds, box_bvh: box_bvh, ramp_bvh: ramp_bvh, triangle_bvh: triangle_bvh,
-        sap_state: new_sap_state(), contact_cache: []CachedContactImpulse{}}
+    << RigidWorld3D{
+        gravity: gravity,
+        boxes: boxes,
+        ramps: ramps,
+        triangles: triangles,
+        bodies: []RigidBody3D{},
+        body_proxies: []int{},
+        body_bvh: new_dynamic_bvh_3d(),
+        box_bounds: box_bounds,
+        ramp_bounds: ramp_bounds,
+        triangle_bounds: triangle_bounds,
+        box_bvh: box_bvh,
+        ramp_bvh: ramp_bvh,
+        triangle_bvh: triangle_bvh,
+        sap_state: new_sap_state(),
+        contact_cache: []CachedContactImpulse{},
+        contact_cache_len: 0,
+        scratch: new_rigid_solver_scratch()
+    }
 }
 
 fn (world &RigidWorld3D) check_body_index(index int) int {
@@ -447,7 +523,10 @@ pub fn (world $&RigidWorld3D) add_body(body RigidBody3D) int {
         >> errors.new("nexus physics3d: rigid body budget exceeded")
     }
     id := world.bodies.len
+    bvh := $&world.body_bvh
+    proxy := bvh.create_proxy(body_bounds_unchecked(body), id) >>>
     world.bodies.push(body)
+    world.body_proxies.push(proxy)
     << id
 }
 
@@ -459,22 +538,36 @@ pub fn (world &RigidWorld3D) body(index int) RigidBody3D {
 }
 
 fn (world $&RigidWorld3D) wake_island(seed int) {
-    $queue := [seed]
+    if world.scratch.wake_queue.len == 0 {
+        world.scratch.wake_queue.push(seed)
+    } else {
+        world.scratch.wake_queue[0] = seed
+    }
+    $qlen := 1
     $cursor := 0
     pad := fm.vec3(0.05, 0.05, 0.05)
-    while cursor < queue.len {
-        current := queue[cursor]
+    while cursor < qlen {
+        current := world.scratch.wake_queue[cursor]
         cursor += 1
         world.bodies[current].sleeping = false
         world.bodies[current].sleep_timer = 0.0
         b := body_bounds_unchecked(world.bodies[current])
         expanded := fm.Aabb3{minimum: b.minimum.sub(pad), maximum: b.maximum.add(pad)}
-        for i in 0:world.bodies.len {
+        cand_ids := world.body_bvh.query_aabb(expanded) >>> (err) {
+            _ := err
+            <-
+        }
+        for i in cand_ids {
             if !world.bodies[i].sleeping || !world.bodies[i].is_dynamic() { -> }
             if aabb_overlap(expanded, body_bounds_unchecked(world.bodies[i])) {
                 world.bodies[i].sleeping = false
                 world.bodies[i].sleep_timer = 0.0
-                queue.push(i)
+                if qlen < world.scratch.wake_queue.len {
+                    world.scratch.wake_queue[qlen] = i
+                } else {
+                    world.scratch.wake_queue.push(i)
+                }
+                qlen += 1
             }
         }
     }
@@ -499,8 +592,13 @@ pub fn (world $&RigidWorld3D) set_position(index int, position fm.Vec3) int {
     $candidate := world.bodies[index]
     candidate.position = position
     candidate.validate() >>>
+    old_pos := world.bodies[index].position
     world.wake_island(index)
     world.bodies[index].position = position
+    new_bounds := body_bounds_unchecked(world.bodies[index])
+    pid := world.body_proxies[index]
+    bvh := $&world.body_bvh
+    _ := bvh.move_proxy(pid, new_bounds, position.sub(old_pos)) >>>
     world.wake_island(index)
     << 0
 }
@@ -558,273 +656,6 @@ pub fn (world $&RigidWorld3D) apply_impulse_at_point(index int, impulse fm.Vec3,
     world.bodies[index].angular_velocity = next_w
     if impulse.dot(impulse) > 0.0 { world.wake_island(index) }
     << 0
-}
-
-// --- CCD Anti-Tunneling Sweeps for Fast Dynamic Bodies ---
-
-fn padded_box_bounds(pos fm.Vec3, orient fm.Vec4, half fm.Vec3, ang_vel fm.Vec3, rem_dt f64) fm.Aabb3 {
-    ax := quat_rotate_3d(orient, fm.vec3(1.0, 0.0, 0.0))
-    ay := quat_rotate_3d(orient, fm.vec3(0.0, 1.0, 0.0))
-    az := quat_rotate_3d(orient, fm.vec3(0.0, 0.0, 1.0))
-    ext := fm.vec3(
-        math.abs(ax.x) * half.x + math.abs(ay.x) * half.y + math.abs(az.x) * half.z,
-        math.abs(ax.y) * half.x + math.abs(ay.y) * half.y + math.abs(az.y) * half.z,
-        math.abs(ax.z) * half.x + math.abs(ay.z) * half.y + math.abs(az.z) * half.z
-    )
-    r_max := half.length()
-    ang_pad := math.min(r_max, ang_vel.length() * r_max * rem_dt)
-    pad := fm.vec3(ext.x + ang_pad, ext.y + ang_pad, ext.z + ang_pad)
-    << fm.Aabb3{minimum: pos.sub(pad), maximum: pos.add(pad)}
-}
-
-fn aabb_sweep_window(box_world fm.Aabb3, motion fm.Vec3, target fm.Aabb3) fm.Vec2 {
-    x := slab(box_world.minimum.x, box_world.maximum.x, target.minimum.x, target.maximum.x, motion.x, true)
-    y := slab(box_world.minimum.y, box_world.maximum.y, target.minimum.y, target.maximum.y, motion.y, true)
-    z := slab(box_world.minimum.z, box_world.maximum.z, target.minimum.z, target.maximum.z, motion.z, true)
-    if x.separated || y.separated || z.separated { << fm.vec2(1.0, 0.0) }
-    t_low := math.max(0.0, math.max(x.entry, math.max(y.entry, z.entry)))
-    t_high := math.min(1.0, math.min(x.exit, math.min(y.exit, z.exit)))
-    << fm.vec2(t_low, t_high)
-}
-
-fn adaptive_ccd_samples(motion fm.Vec3, ang_vel fm.Vec3, rem_dt f64, half fm.Vec3, t_low f64, t_high f64) int {
-    min_ext := math.min(half.x, math.min(half.y, half.z))
-    step_len := math.max(min_ext * 0.4, 0.002)
-    span := (motion.length() + ang_vel.length() * half.length() * rem_dt) * math.max(0.0, t_high - t_low)
-    n := int(math.ceil(span / step_len))
-    if n < 16 { << 16 }
-    if n > 128 { << 128 }
-    << n
-}
-
-fn sweep_box_aabb_ccd(
-    pos fm.Vec3,
-    orient fm.Vec4,
-    half fm.Vec3,
-    motion fm.Vec3,
-    ang_vel fm.Vec3,
-    rem_dt f64,
-    target fm.Aabb3
-) SweepHit3D {
-    box_world := padded_box_bounds(pos, orient, half, ang_vel, rem_dt)
-    swept := swept_aabb(box_world, motion)
-    if !aabb_overlap(swept, target) { << capsule_miss() }
-    bc := target.minimum.scaled(0.5).add(target.maximum.scaled(0.5))
-    bh := target.maximum.sub(target.minimum).scaled(0.5)
-    if obb_vs_obb_sat_hit(pos, orient, half, bc, quat_identity_3d(), bh).hit {
-        << SweepHit3D{hit: true, time: 0.0, normal: zero(), started_overlapping: true}
-    }
-    win := aabb_sweep_window(box_world, motion, target)
-    t_low := win.x
-    t_high := win.y
-    if t_low > t_high { << capsule_miss() }
-    $hit_t := -1.0
-    $hit_n := zero()
-    samples := adaptive_ccd_samples(motion, ang_vel, rem_dt, half, t_low, t_high)
-    for s in 0:samples + 1 {
-        t := t_low + (t_high - t_low) * (f64(s) / f64(samples))
-        ot := quat_integrate_3d(orient, ang_vel, t * rem_dt)
-        c := obb_vs_obb_sat_hit(pos.add(motion.scaled(t)), ot, half, bc, quat_identity_3d(), bh)
-        if c.hit {
-            hit_t = t
-            hit_n = c.normal
-            <-
-        }
-    }
-    if hit_t < 0.0 { << capsule_miss() }
-    $lo := math.max(0.0, hit_t - (t_high - t_low) / f64(samples))
-    if obb_vs_obb_sat_hit(pos.add(motion.scaled(lo)), quat_integrate_3d(orient, ang_vel, lo * rem_dt), half, bc, quat_identity_3d(), bh).hit {
-        lo = 0.0
-    }
-    $hi := hit_t
-    for i in 0:24 {
-        mid := lo + (hi - lo) * 0.5
-        ot := quat_integrate_3d(orient, ang_vel, mid * rem_dt)
-        c := obb_vs_obb_sat_hit(pos.add(motion.scaled(mid)), ot, half, bc, quat_identity_3d(), bh)
-        if c.hit {
-            hi = mid
-            hit_n = c.normal
-        } else {
-            lo = mid
-        }
-    }
-    << SweepHit3D{hit: true, time: lo, normal: hit_n, started_overlapping: false}
-}
-
-fn sweep_box_triangle_ccd(
-    pos fm.Vec3,
-    orient fm.Vec4,
-    half fm.Vec3,
-    motion fm.Vec3,
-    ang_vel fm.Vec3,
-    rem_dt f64,
-    tri StaticTriangle3D,
-    bounds fm.Aabb3
-) SweepHit3D {
-    box_world := padded_box_bounds(pos, orient, half, ang_vel, rem_dt)
-    swept := swept_aabb(box_world, motion)
-    if !aabb_overlap(swept, bounds) { << capsule_miss() }
-    if box_vs_triangle_sat_hit(pos, orient, half, tri).hit {
-        << SweepHit3D{hit: true, time: 0.0, normal: zero(), started_overlapping: true}
-    }
-    win := aabb_sweep_window(box_world, motion, bounds)
-    $t_low := win.x
-    $t_high := win.y
-    if t_low > t_high { << capsule_miss() }
-    if ang_vel.length_sq() <= 1e-12 {
-        n := tri.b.sub(tri.a).cross(tri.c.sub(tri.a)).normalized() >>> (err) { << capsule_miss() }
-        ax := quat_rotate_3d(orient, fm.vec3(1.0, 0.0, 0.0))
-        ay := quat_rotate_3d(orient, fm.vec3(0.0, 1.0, 0.0))
-        az := quat_rotate_3d(orient, fm.vec3(0.0, 0.0, 1.0))
-        r_box := half.x * math.abs(ax.dot(n)) + half.y * math.abs(ay.dot(n)) + half.z * math.abs(az.dot(n))
-        d0 := n.dot(pos.sub(tri.a))
-        dm := n.dot(motion)
-        if math.abs(dm) <= 0.000000000001 {
-            if math.abs(d0) > r_box { << capsule_miss() }
-        } else {
-            ta := (-r_box - d0) / dm
-            tb := (r_box - d0) / dm
-            t_low = math.max(t_low, math.min(ta, tb))
-            t_high = math.min(t_high, math.max(ta, tb))
-            if t_low > t_high { << capsule_miss() }
-        }
-    }
-    // Locate first overlapping sample in [t_low, t_high], then bisect to impact.
-    $hit_t := -1.0
-    $hit_n := zero()
-    samples := adaptive_ccd_samples(motion, ang_vel, rem_dt, half, t_low, t_high)
-    for s in 0:samples + 1 {
-        t := t_low + (t_high - t_low) * (f64(s) / f64(samples))
-        ot := quat_integrate_3d(orient, ang_vel, t * rem_dt)
-        c := box_vs_triangle_sat_hit(pos.add(motion.scaled(t)), ot, half, tri)
-        if c.hit {
-            hit_t = t
-            hit_n = c.normal
-            <-
-        }
-    }
-    if hit_t < 0.0 { << capsule_miss() }
-    $lo := math.max(0.0, hit_t - (t_high - t_low) / f64(samples))
-    if box_vs_triangle_sat_hit(pos.add(motion.scaled(lo)), quat_integrate_3d(orient, ang_vel, lo * rem_dt), half, tri).hit {
-        lo = 0.0
-    }
-    $hi := hit_t
-    for i in 0:24 {
-        mid := lo + (hi - lo) * 0.5
-        ot := quat_integrate_3d(orient, ang_vel, mid * rem_dt)
-        c := box_vs_triangle_sat_hit(pos.add(motion.scaled(mid)), ot, half, tri)
-        if c.hit {
-            hi = mid
-            hit_n = c.normal
-        } else {
-            lo = mid
-        }
-    }
-    << SweepHit3D{hit: true, time: lo, normal: hit_n, started_overlapping: false}
-}
-
-fn sweep_box_ramp_ccd(
-    pos fm.Vec3,
-    orient fm.Vec4,
-    half fm.Vec3,
-    motion fm.Vec3,
-    ang_vel fm.Vec3,
-    rem_dt f64,
-    ramp StaticRamp3D
-) SweepHit3D {
-    box_world := padded_box_bounds(pos, orient, half, ang_vel, rem_dt)
-    swept := swept_aabb(box_world, motion)
-    if !aabb_overlap(swept, ramp.bounds) { << capsule_miss() }
-    if box_vs_ramp(pos, orient, half, ramp).hit {
-        << SweepHit3D{hit: true, time: 0.0, normal: zero(), started_overlapping: true}
-    }
-    win := aabb_sweep_window(box_world, motion, ramp.bounds)
-    t_low := win.x
-    t_high := win.y
-    if t_low > t_high { << capsule_miss() }
-    $hit_t := -1.0
-    $hit_n := zero()
-    samples := adaptive_ccd_samples(motion, ang_vel, rem_dt, half, t_low, t_high)
-    for s in 0:samples + 1 {
-        t := t_low + (t_high - t_low) * (f64(s) / f64(samples))
-        ot := quat_integrate_3d(orient, ang_vel, t * rem_dt)
-        c := box_vs_ramp(pos.add(motion.scaled(t)), ot, half, ramp)
-        if c.hit {
-            hit_t = t
-            hit_n = c.normal
-            <-
-        }
-    }
-    if hit_t < 0.0 { << capsule_miss() }
-    $lo := math.max(0.0, hit_t - (t_high - t_low) / f64(samples))
-    if box_vs_ramp(pos.add(motion.scaled(lo)), quat_integrate_3d(orient, ang_vel, lo * rem_dt), half, ramp).hit {
-        lo = 0.0
-    }
-    $hi := hit_t
-    for i in 0:24 {
-        mid := lo + (hi - lo) * 0.5
-        ot := quat_integrate_3d(orient, ang_vel, mid * rem_dt)
-        c := box_vs_ramp(pos.add(motion.scaled(mid)), ot, half, ramp)
-        if c.hit {
-            hi = mid
-            hit_n = c.normal
-        } else {
-            lo = mid
-        }
-    }
-    << SweepHit3D{hit: true, time: lo, normal: hit_n, started_overlapping: false}
-}
-
-fn ccd_sweep_static(world &RigidWorld3D, body RigidBody3D, motion fm.Vec3, ang_vel fm.Vec3, rem_dt f64) SweepHit3D {
-    $swept := swept_aabb(body_bounds_unchecked(body), motion)
-    if body.kind == SHAPE_BOX && ang_vel.length_sq() > 1e-12 {
-        swept = swept_aabb(padded_box_bounds(body.position, body.orientation, body.half_extents, ang_vel, rem_dt), motion)
-    }
-    box_cands := world.box_bvh.query_aabb(swept, &world.box_bounds)
-    ramp_cands := world.ramp_bvh.query_aabb(swept, &world.ramp_bounds)
-    tri_cands := world.triangle_bvh.query_aabb(swept, &world.triangle_bounds)
-    $best := capsule_miss()
-    if body.kind == SHAPE_SPHERE {
-        sphere := Capsule3D{center: body.position, radius: body.radius, half_segment: 0.0}
-        for i in box_cands {
-            box := world.boxes[i]
-            if box.trigger || (box.layer & body.mask) == 0 { -> }
-            hit := sweep_hull(sphere, motion, capsule_hull(box.bounds, 0, 0.0)) >>> (err) { -> }
-            if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-        }
-        for i in ramp_cands {
-            ramp := world.ramps[i]
-            if (ramp.layer & body.mask) == 0 { -> }
-            hit := sweep_hull(sphere, motion, capsule_hull(ramp.bounds, ramp.direction, 0.0)) >>> (err) { -> }
-            if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-        }
-        for i in tri_cands {
-            tri := world.triangles[i]
-            if (tri.layer & body.mask) == 0 { -> }
-            hit := sweep_capsule_triangle_unchecked(sphere, motion, tri) >>> (err) { -> }
-            if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-        }
-        << best
-    }
-    for i in box_cands {
-        box := world.boxes[i]
-        if box.trigger || (box.layer & body.mask) == 0 { -> }
-        hit := sweep_box_aabb_ccd(body.position, body.orientation, body.half_extents, motion, ang_vel, rem_dt, box.bounds)
-        if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-    }
-    for i in ramp_cands {
-        ramp := world.ramps[i]
-        if (ramp.layer & body.mask) == 0 { -> }
-        hit := sweep_box_ramp_ccd(body.position, body.orientation, body.half_extents, motion, ang_vel, rem_dt, ramp)
-        if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-    }
-    for i in tri_cands {
-        tri := world.triangles[i]
-        if (tri.layer & body.mask) == 0 { -> }
-        hit := sweep_box_triangle_ccd(body.position, body.orientation, body.half_extents, motion, ang_vel, rem_dt, tri, world.triangle_bounds[i])
-        if hit.hit && !hit.started_overlapping && (!best.hit || hit.time < best.time) { best = hit }
-    }
-    << best
 }
 
 fn apply_implicit_gyroscopic_torque(body $&RigidBody3D, h f64) {
@@ -923,8 +754,8 @@ fn make_solver_contact_pt(
     }
 }
 
-fn append_manifold_contacts(
-    contacts $&[]SolverContact,
+fn append_manifold_contacts_pooled(
+    scratch $&RigidSolverScratch,
     a int,
     b int,
     collider_kind int,
@@ -940,42 +771,89 @@ fn append_manifold_contacts(
 ) {
     if !m.hit { << }
     for cp in m.points {
-        contacts.push(make_solver_contact_pt(
+        sc := make_solver_contact_pt(
             a, b, collider_kind, collider_idx, m.normal, cp.point, cp.penetration,
             body_a, body_b_restitution, body_b_friction, orient_b, pos_b, vel_b, ang_vel_b
-        ))
+        )
+        idx := scratch.contact_count
+        if idx < scratch.contacts.len {
+            scratch.contacts[idx] = sc
+        } else {
+            scratch.contacts.push(sc)
+        }
+        scratch.contact_count = idx + 1
     }
 }
 
-fn warm_start_contacts(world $&RigidWorld3D, contacts $&[]SolverContact) {
-    if world.contact_cache.len == 0 || contacts.len == 0 { << }
-    cn := world.contact_cache.len
-    $used := []bool{}
-    $head := map[int]int{}
-    $next := []int{}
+fn warm_start_contacts(world $&RigidWorld3D) {
+    cn := world.contact_cache_len
+    cc := world.scratch.contact_count
+    if cn == 0 || cc == 0 { << }
+
+    while world.scratch.warm_used.len < cn {
+        world.scratch.warm_used.push(false)
+        world.scratch.warm_next.push(-1)
+    }
+    $cap := world.scratch.warm_buckets.len
+    if cap < 256 { cap = 256 }
+    while cap < cn * 4 { cap = cap * 2 }
+    while world.scratch.warm_buckets.len < cap {
+        world.scratch.warm_buckets.push(-1)
+        world.scratch.warm_keys.push(0)
+        world.scratch.warm_stamps.push(0)
+    }
+    if world.scratch.warm_gen >= 2000000000 {
+        for i in 0:world.scratch.warm_stamps.len {
+            world.scratch.warm_stamps[i] = 0
+        }
+        world.scratch.warm_gen = 0
+    }
+    world.scratch.warm_gen += 1
+    gen := world.scratch.warm_gen
+    mask := cap - 1
+
     for ki in 0:cn {
-        used.push(false)
+        world.scratch.warm_used[ki] = false
         ce := &world.contact_cache[ki]
         key := contact_cache_key(ce.key_a, ce.key_b, ce.collider_kind, ce.collider_idx)
+        $slot := warm_hash_slot(key, mask)
+        while world.scratch.warm_stamps[slot] == gen && world.scratch.warm_keys[slot] != key {
+            slot = (slot + 1) & mask
+        }
         $prev_h := -1
-        if head.has(key) { prev_h = head[key] }
-        next.push(prev_h)
-        head[key] = ki
+        if world.scratch.warm_stamps[slot] == gen {
+            prev_h = world.scratch.warm_buckets[slot]
+        } else {
+            world.scratch.warm_stamps[slot] = gen
+            world.scratch.warm_keys[slot] = key
+        }
+        world.scratch.warm_next[ki] = prev_h
+        world.scratch.warm_buckets[slot] = ki
     }
+
     tol2 := warm_match_dist_sq()
     wf := warm_start_factor()
 
-    for ci in 0:contacts.len {
-        $c := contacts[ci]
+    for ci in 0:cc {
+        $c := world.scratch.contacts[ci]
         ia := c.a
         ib := c.b
         key := contact_cache_key(ia, ib, c.collider_kind, c.collider_idx)
-        if !head.has(key) { -> }
+        $slot := warm_hash_slot(key, mask)
+        $head_ki := -1
+        while world.scratch.warm_stamps[slot] == gen {
+            if world.scratch.warm_keys[slot] == key {
+                head_ki = world.scratch.warm_buckets[slot]
+                <-
+            }
+            slot = (slot + 1) & mask
+        }
+        if head_ki < 0 { -> }
         $best_idx := -1
         $best_d2 := tol2
-        $ki := head[key]
+        $ki := head_ki
         while ki >= 0 {
-            if !used[ki] {
+            if !world.scratch.warm_used[ki] {
                 ce := &world.contact_cache[ki]
                 if ce.key_a == ia && ce.key_b == ib && ce.collider_kind == c.collider_kind &&
                    ce.collider_idx == c.collider_idx && ce.normal.dot(c.normal) >= 0.8 {
@@ -990,10 +868,10 @@ fn warm_start_contacts(world $&RigidWorld3D, contacts $&[]SolverContact) {
                     }
                 }
             }
-            ki = next[ki]
+            ki = world.scratch.warm_next[ki]
         }
         if best_idx < 0 { -> }
-        used[best_idx] = true
+        world.scratch.warm_used[best_idx] = true
         ce := &world.contact_cache[best_idx]
         c.persisted = true
         c.bounce_bias = 0.0
@@ -1007,7 +885,7 @@ fn warm_start_contacts(world $&RigidWorld3D, contacts $&[]SolverContact) {
             t_proj = t_proj.scaled(max_f / t_len)
         }
         c.tangent_impulse = t_proj
-        contacts[ci] = c
+        world.scratch.contacts[ci] = c
 
         $inv_a := world.bodies[ia].inverse_mass
         if world.bodies[ia].sleeping { inv_a = 0.0 }
@@ -1045,10 +923,24 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
     $total_pairs := 0
     $total_contacts := 0
     $total_ccd := 0
+    nb := world.bodies.len
+    zero_sym := SymMat3{m00: 0.0, m01: 0.0, m02: 0.0, m11: 0.0, m12: 0.0, m22: 0.0}
+
+    if world.scratch.body_aabbs.len != nb {
+        $aabbs := []fm.Aabb3{}
+        for _ in 0:nb { aabbs.push(fm.Aabb3{minimum: zero(), maximum: zero()}) }
+        world.scratch.body_aabbs = aabbs
+    }
+    while world.scratch.inv_i_world.len < nb {
+        world.scratch.inv_i_world.push(zero_sym)
+        world.scratch.v_bias.push(zero())
+        world.scratch.w_bias.push(zero())
+        world.scratch.was_sleeping.push(false)
+    }
 
     for sub in 0:substeps {
         // 1. Integrate forces, linear/angular damping, and implicit gyroscopic torque.
-        for i in 0:world.bodies.len {
+        for i in 0:nb {
             $body := world.bodies[i]
             if !body.is_dynamic() { -> }
             if body.sleeping {
@@ -1068,11 +960,10 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
         }
 
         // 2. SAP & BVH Broadphase culling, pre-contact island waking, and narrowphase contact generation at current pose.
-        $body_aabbs := []fm.Aabb3{}
-        for i in 0:world.bodies.len {
-            body_aabbs.push(body_bounds_unchecked(world.bodies[i]))
+        for i in 0:nb {
+            world.scratch.body_aabbs[i] = body_bounds_unchecked(world.bodies[i])
         }
-        sap_pairs := sap_broadphase_pairs_cached($&world.sap_state, &body_aabbs)
+        sap_pairs := sap_broadphase_pairs_cached($&world.sap_state, &world.scratch.body_aabbs)
         $pidx := 0
         while pidx < sap_pairs.len {
             i := sap_pairs[pidx]
@@ -1100,13 +991,13 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 if b.sleeping { world.wake_island(j) }
             }
         }
-        $contacts := []SolverContact{}
+        world.scratch.contact_count = 0
 
         // 2a. Body vs static colliders via BVH broadphase.
-        for i in 0:world.bodies.len {
+        for i in 0:nb {
             body := world.bodies[i]
             if !body.is_dynamic() || body.sleeping { -> }
-            bb := body_aabbs[i]
+            bb := world.scratch.body_aabbs[i]
             for j in world.box_bvh.query_aabb(bb, &world.box_bounds) {
                 box := world.boxes[j]
                 if box.trigger || (box.layer & body.mask) == 0 { -> }
@@ -1119,7 +1010,7 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     bh := box.bounds.maximum.sub(box.bounds.minimum).scaled(0.5)
                     m = obb_vs_obb_manifold(body.position, body.orientation, body.half_extents, bc, quat_identity_3d(), bh)
                 }
-                append_manifold_contacts($&contacts, i, -1, HIT_STATIC_BOX, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
+                append_manifold_contacts_pooled($&world.scratch, i, -1, HIT_STATIC_BOX, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
             }
             for j in world.ramp_bvh.query_aabb(bb, &world.ramp_bounds) {
                 ramp := world.ramps[j]
@@ -1131,7 +1022,7 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 } else {
                     m = box_vs_ramp_manifold(body.position, body.orientation, body.half_extents, ramp)
                 }
-                append_manifold_contacts($&contacts, i, -1, HIT_STATIC_RAMP, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
+                append_manifold_contacts_pooled($&world.scratch, i, -1, HIT_STATIC_RAMP, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
             }
             for j in world.triangle_bvh.query_aabb(bb, &world.triangle_bounds) {
                 tri := world.triangles[j]
@@ -1143,7 +1034,7 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 } else {
                     m = box_vs_triangle_manifold(body.position, body.orientation, body.half_extents, tri)
                 }
-                append_manifold_contacts($&contacts, i, -1, HIT_STATIC_TRIANGLE, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
+                append_manifold_contacts_pooled($&world.scratch, i, -1, HIT_STATIC_TRIANGLE, j, &m, body, body.restitution, body.friction, quat_identity_3d(), zero(), zero(), zero())
             }
         }
 
@@ -1161,14 +1052,16 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
             total_pairs += 1
             m := body_vs_body_manifold(a, b)
             if !m.hit { -> }
-            append_manifold_contacts($&contacts, i, j, HIT_RIGID_BODY, 0, &m, world.bodies[i], b.restitution, b.friction, b.orientation, b.position, b.velocity, b.angular_velocity)
+            append_manifold_contacts_pooled($&world.scratch, i, j, HIT_RIGID_BODY, 0, &m, world.bodies[i], b.restitution, b.friction, b.orientation, b.position, b.velocity, b.angular_velocity)
         }
 
-        total_contacts += contacts.len
-        warm_start_contacts(world, $&contacts)
+        cc := world.scratch.contact_count
+        total_contacts += cc
+        warm_start_contacts(world)
 
         // Record contact counters and floor support flags.
-        for c in contacts {
+        for ci in 0:cc {
+            c := &world.scratch.contacts[ci]
             world.bodies[c.a].contacts += 1
             world.bodies[c.a].last_normal = c.normal
             if c.normal.y >= floor_normal_y() { world.bodies[c.a].grounded = true }
@@ -1181,29 +1074,28 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
 
         // 3. Precompute world inverse-inertia tensors & substep-invariant contact constants,
         // then run sequential impulse velocity + Catto split-impulse pseudo-velocity solver.
-        $inv_i_world := []SymMat3{}
-        $v_bias := []fm.Vec3{}
-        $w_bias := []fm.Vec3{}
-        for bi in 0:world.bodies.len {
+        for bi in 0:nb {
             b := &world.bodies[bi]
             if b.inverse_mass > 0.0 && !b.sleeping {
-                inv_i_world.push(body_world_inv_inertia_mat(b))
+                world.scratch.inv_i_world[bi] = body_world_inv_inertia_mat(b)
             } else {
-                inv_i_world.push(SymMat3{m00: 0.0, m01: 0.0, m02: 0.0, m11: 0.0, m12: 0.0, m22: 0.0})
+                world.scratch.inv_i_world[bi] = zero_sym
             }
-            v_bias.push(zero())
-            w_bias.push(zero())
+            world.scratch.v_bias[bi] = zero()
+            world.scratch.w_bias[bi] = zero()
         }
 
-        $c_inv_a := []f64{}
-        $c_inv_b := []f64{}
-        $c_ra := []fm.Vec3{}
-        $c_rb := []fm.Vec3{}
-        $c_inv_kn := []f64{}
-        $c_irna := []fm.Vec3{}
-        $c_irnb := []fm.Vec3{}
-        for ci in 0:contacts.len {
-            c := &contacts[ci]
+        while world.scratch.c_inv_a.len < cc {
+            world.scratch.c_inv_a.push(0.0)
+            world.scratch.c_inv_b.push(0.0)
+            world.scratch.c_ra.push(zero())
+            world.scratch.c_rb.push(zero())
+            world.scratch.c_inv_kn.push(0.0)
+            world.scratch.c_irna.push(zero())
+            world.scratch.c_irnb.push(zero())
+        }
+        for ci in 0:cc {
+            c := &world.scratch.contacts[ci]
             ia := c.a
             ib := c.b
             $inva := world.bodies[ia].inverse_mass
@@ -1220,38 +1112,38 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
             $irnb := zero()
             if inva > 0.0 {
                 rn_a := ra.cross(c.normal)
-                irna = sym3_mul(inv_i_world[ia], rn_a)
+                irna = sym3_mul(world.scratch.inv_i_world[ia], rn_a)
                 kn += rn_a.dot(irna)
             }
             if invb > 0.0 {
                 rn_b := rb.cross(c.normal)
-                irnb = sym3_mul(inv_i_world[ib], rn_b)
+                irnb = sym3_mul(world.scratch.inv_i_world[ib], rn_b)
                 kn += rn_b.dot(irnb)
             }
             $ikn := 0.0
             if kn > 0.0 { ikn = 1.0 / math.max(kn, 1e-12) }
-            c_inv_a.push(inva)
-            c_inv_b.push(invb)
-            c_ra.push(ra)
-            c_rb.push(rb)
-            c_inv_kn.push(ikn)
-            c_irna.push(irna)
-            c_irnb.push(irnb)
+            world.scratch.c_inv_a[ci] = inva
+            world.scratch.c_inv_b[ci] = invb
+            world.scratch.c_ra[ci] = ra
+            world.scratch.c_rb[ci] = rb
+            world.scratch.c_inv_kn[ci] = ikn
+            world.scratch.c_irna[ci] = irna
+            world.scratch.c_irnb[ci] = irnb
         }
 
         pos_slop := position_slop()
         pos_rate := position_percent() / sub_dt
         for iter in 0:iterations {
-            for ci in 0:contacts.len {
-                inv_a := c_inv_a[ci]
-                inv_b := c_inv_b[ci]
-                inv_kn := c_inv_kn[ci]
+            for ci in 0:cc {
+                inv_a := world.scratch.c_inv_a[ci]
+                inv_b := world.scratch.c_inv_b[ci]
+                inv_kn := world.scratch.c_inv_kn[ci]
                 if inv_a + inv_b <= 0.0 || inv_kn <= 0.0 { -> }
-                $c := contacts[ci]
+                $c := world.scratch.contacts[ci]
                 ia := c.a
                 ib := c.b
-                ra := c_ra[ci]
-                rb := c_rb[ci]
+                ra := world.scratch.c_ra[ci]
+                rb := world.scratch.c_rb[ci]
                 has_rot_a := inv_a > 0.0
                 has_rot_b := ib >= 0 && inv_b > 0.0
 
@@ -1269,13 +1161,13 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 n_imp := c.normal.scaled(applied_j)
                 world.bodies[ia].velocity = world.bodies[ia].velocity.add(n_imp.scaled(inv_a))
                 if has_rot_a {
-                    world.bodies[ia].angular_velocity = world.bodies[ia].angular_velocity.add(c_irna[ci].scaled(applied_j))
+                    world.bodies[ia].angular_velocity = world.bodies[ia].angular_velocity.add(world.scratch.c_irna[ci].scaled(applied_j))
                 }
                 $vel_b := zero()
                 if ib >= 0 {
                     world.bodies[ib].velocity = world.bodies[ib].velocity.sub(n_imp.scaled(inv_b))
                     if has_rot_b {
-                        world.bodies[ib].angular_velocity = world.bodies[ib].angular_velocity.sub(c_irnb[ci].scaled(applied_j))
+                        world.bodies[ib].angular_velocity = world.bodies[ib].angular_velocity.sub(world.scratch.c_irnb[ci].scaled(applied_j))
                     }
                     vel_b = world.bodies[ib].velocity
                 }
@@ -1294,10 +1186,10 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     rt_b := rb.cross(t_dir)
                     $k_t := inv_a + inv_b
                     if has_rot_a {
-                        k_t += rt_a.dot(sym3_mul(inv_i_world[ia], rt_a))
+                        k_t += rt_a.dot(sym3_mul(world.scratch.inv_i_world[ia], rt_a))
                     }
                     if has_rot_b {
-                        k_t += rt_b.dot(sym3_mul(inv_i_world[ib], rt_b))
+                        k_t += rt_b.dot(sym3_mul(world.scratch.inv_i_world[ib], rt_b))
                     }
                     djt := -vt_len / math.max(k_t, 1e-12)
                     $new_ti := c.tangent_impulse.add(t_dir.scaled(djt))
@@ -1310,13 +1202,13 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     world.bodies[ia].velocity = world.bodies[ia].velocity.add(delta_ti.scaled(inv_a))
                     if has_rot_a {
                         world.bodies[ia].angular_velocity = world.bodies[ia].angular_velocity.add(
-                            sym3_mul(inv_i_world[ia], ra.cross(delta_ti)))
+                            sym3_mul(world.scratch.inv_i_world[ia], ra.cross(delta_ti)))
                     }
                     if ib >= 0 {
                         world.bodies[ib].velocity = world.bodies[ib].velocity.sub(delta_ti.scaled(inv_b))
                         if has_rot_b {
                             world.bodies[ib].angular_velocity = world.bodies[ib].angular_velocity.sub(
-                                sym3_mul(inv_i_world[ib], rb.cross(delta_ti)))
+                                sym3_mul(world.scratch.inv_i_world[ib], rb.cross(delta_ti)))
                         }
                     }
                 } else {
@@ -1331,13 +1223,13 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                         world.bodies[ia].velocity = world.bodies[ia].velocity.add(delta_ti.scaled(inv_a))
                         if has_rot_a {
                             world.bodies[ia].angular_velocity = world.bodies[ia].angular_velocity.add(
-                                sym3_mul(inv_i_world[ia], ra.cross(delta_ti)))
+                                sym3_mul(world.scratch.inv_i_world[ia], ra.cross(delta_ti)))
                         }
                         if ib >= 0 {
                             world.bodies[ib].velocity = world.bodies[ib].velocity.sub(delta_ti.scaled(inv_b))
                             if has_rot_b {
                                 world.bodies[ib].angular_velocity = world.bodies[ib].angular_velocity.sub(
-                                    sym3_mul(inv_i_world[ib], rb.cross(delta_ti)))
+                                    sym3_mul(world.scratch.inv_i_world[ib], rb.cross(delta_ti)))
                             }
                         }
                     }
@@ -1347,38 +1239,38 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 depth := c.penetration - pos_slop
                 if depth > 0.0 {
                     pen_vel := depth * pos_rate
-                    $va_p := v_bias[ia].add(w_bias[ia].cross(ra))
+                    $va_p := world.scratch.v_bias[ia].add(world.scratch.w_bias[ia].cross(ra))
                     $vb_p := zero()
-                    if ib >= 0 { vb_p = v_bias[ib].add(w_bias[ib].cross(rb)) }
+                    if ib >= 0 { vb_p = world.scratch.v_bias[ib].add(world.scratch.w_bias[ib].cross(rb)) }
                     vn_p := va_p.sub(vb_p).dot(c.normal)
                     dpj := (pen_vel - vn_p) * inv_kn
                     old_pj := c.pseudo_impulse
                     c.pseudo_impulse = math.max(0.0, old_pj + dpj)
                     applied_pj := c.pseudo_impulse - old_pj
                     p_imp := c.normal.scaled(applied_pj)
-                    v_bias[ia] = v_bias[ia].add(p_imp.scaled(inv_a))
+                    world.scratch.v_bias[ia] = world.scratch.v_bias[ia].add(p_imp.scaled(inv_a))
                     if has_rot_a {
-                        w_bias[ia] = w_bias[ia].add(c_irna[ci].scaled(applied_pj))
+                        world.scratch.w_bias[ia] = world.scratch.w_bias[ia].add(world.scratch.c_irna[ci].scaled(applied_pj))
                     }
                     if ib >= 0 {
-                        v_bias[ib] = v_bias[ib].sub(p_imp.scaled(inv_b))
+                        world.scratch.v_bias[ib] = world.scratch.v_bias[ib].sub(p_imp.scaled(inv_b))
                         if has_rot_b {
-                            w_bias[ib] = w_bias[ib].sub(c_irnb[ci].scaled(applied_pj))
+                            world.scratch.w_bias[ib] = world.scratch.w_bias[ib].sub(world.scratch.c_irnb[ci].scaled(applied_pj))
                         }
                     }
                 }
-                contacts[ci] = c
+                world.scratch.contacts[ci] = c
             }
         }
 
         // Snapshot sleeping flags BEFORE wake_island so newly woken stacks keep their cached impulses.
-        $was_sleeping := []bool{}
-        for bi in 0:world.bodies.len {
-            was_sleeping.push(world.bodies[bi].sleeping)
+        for bi in 0:nb {
+            world.scratch.was_sleeping[bi] = world.bodies[bi].sleeping
         }
 
         // Wake sleeping bodies gently touched by an active body when penetration or impulse occurs.
-        for c in contacts {
+        for ci in 0:cc {
+            c := &world.scratch.contacts[ci]
             if c.b < 0 { -> }
             a := world.bodies[c.a]
             b := world.bodies[c.b]
@@ -1392,18 +1284,25 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
             }
         }
 
-        // Persist solved contact impulses for warm-starting the next substep.
-        $next_cache := []CachedContactImpulse{}
-        for ce in world.contact_cache {
-            a_sleeping := ce.key_a >= 0 && ce.key_a < was_sleeping.len && was_sleeping[ce.key_a]
-            b_sleeping := ce.key_b < 0 || (ce.key_b < was_sleeping.len && was_sleeping[ce.key_b])
+        // Persist solved contact impulses in pooled scratch buffer without per-substep slice allocation.
+        $nc_len := 0
+        for ki in 0:world.contact_cache_len {
+            ce := world.contact_cache[ki]
+            a_sleeping := ce.key_a >= 0 && ce.key_a < nb && world.scratch.was_sleeping[ce.key_a]
+            b_sleeping := ce.key_b < 0 || (ce.key_b < nb && world.scratch.was_sleeping[ce.key_b])
             if a_sleeping && b_sleeping {
-                next_cache.push(ce)
+                if nc_len < world.scratch.next_cache.len {
+                    world.scratch.next_cache[nc_len] = ce
+                } else {
+                    world.scratch.next_cache.push(ce)
+                }
+                nc_len += 1
             }
         }
-        for c in contacts {
+        for ci in 0:cc {
+            c := &world.scratch.contacts[ci]
             if c.normal_impulse > 0.0 || c.tangent_impulse.length_sq() > 0.0 {
-                next_cache.push(CachedContactImpulse{
+                entry := CachedContactImpulse{
                     key_a: c.a,
                     key_b: c.b,
                     collider_kind: c.collider_kind,
@@ -1413,18 +1312,35 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     normal: c.normal,
                     normal_impulse: c.normal_impulse,
                     tangent_impulse: c.tangent_impulse
-                })
+                }
+                if nc_len < world.scratch.next_cache.len {
+                    world.scratch.next_cache[nc_len] = entry
+                } else {
+                    world.scratch.next_cache.push(entry)
+                }
+                nc_len += 1
             }
         }
-        world.contact_cache = next_cache
+        while world.contact_cache.len < nc_len {
+            world.contact_cache.push(CachedContactImpulse{
+                key_a: 0, key_b: 0, collider_kind: 0, collider_idx: 0,
+                local_a: zero(), local_b: zero(), normal: zero(),
+                normal_impulse: 0.0, tangent_impulse: zero()
+            })
+        }
+        for ki in 0:nc_len {
+            world.contact_cache[ki] = world.scratch.next_cache[ki]
+        }
+        world.contact_cache_len = nc_len
 
         // 4. Integrate positions and orientations from (v + v_bias, w + w_bias) with CCD & kinematic rotation.
-        for i in 0:world.bodies.len {
+        for i in 0:nb {
             $body := world.bodies[i]
             if !body.is_dynamic() {
                 moved_lin := body.velocity.dot(body.velocity) > 0.0
                 moved_ang := body.angular_velocity.dot(body.angular_velocity) > 0.0
                 if moved_lin || moved_ang {
+                    prev_pos := body.position
                     if moved_lin {
                         body.position = body.position.add(body.velocity.scaled(sub_dt))
                     }
@@ -1433,12 +1349,16 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     }
                     body.validate() >>>
                     world.bodies[i] = body
+                    pid := world.body_proxies[i]
+                    bvh := $&world.body_bvh
+                    _ := bvh.move_proxy(pid, body_bounds_unchecked(body), body.position.sub(prev_pos)) >>>
                 }
                 ->
             }
             if !body.sleeping {
-                eff_v := body.velocity.add(v_bias[i])
-                eff_w := body.angular_velocity.add(w_bias[i])
+                prev_pos := body.position
+                eff_v := body.velocity.add(world.scratch.v_bias[i])
+                eff_w := body.angular_velocity.add(world.scratch.w_bias[i])
                 min_ext := body_min_extent(body)
                 $r_max := body.radius
                 if body.kind == SHAPE_BOX { r_max = body.half_extents.length() }
@@ -1448,8 +1368,8 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                     body.orientation = quat_integrate_3d(body.orientation, eff_w, sub_dt)
                 } else {
                     $rem_dt := sub_dt
-                    $cur_v_bias := v_bias[i]
-                    $cur_w_bias := w_bias[i]
+                    $cur_v_bias := world.scratch.v_bias[i]
+                    $cur_w_bias := world.scratch.w_bias[i]
                     for ccd_pass in 0:2 {
                         if rem_dt <= 0.0 { <- }
                         pass_v := body.velocity.add(cur_v_bias)
@@ -1512,9 +1432,15 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
                 } else {
                     body.sleep_timer = 0.0
                 }
+                body.validate() >>>
+                world.bodies[i] = body
+                pid := world.body_proxies[i]
+                bvh := $&world.body_bvh
+                _ := bvh.move_proxy(pid, body_bounds_unchecked(body), body.position.sub(prev_pos)) >>>
+            } else {
+                body.validate() >>>
+                world.bodies[i] = body
             }
-            body.validate() >>>
-            world.bodies[i] = body
         }
     }
 
@@ -1527,138 +1453,4 @@ pub fn (world $&RigidWorld3D) step(dt f64, substeps int, iterations int) RigidSt
     }
     << RigidStepReport3D{substeps: substeps, broadphase_pairs: total_pairs, contacts: total_contacts,
         ccd_hits: total_ccd, awake_bodies: awake, sleeping_bodies: sleeping}
-}
-
-pub fn (world &RigidWorld3D) body_triggers(index int) []int {
-    world.check_body_index(index) >>>
-    body := world.bodies[index]
-    bb := body_bounds_unchecked(body)
-    $hits := []int{}
-    for i in world.box_bvh.query_aabb(bb, &world.box_bounds) {
-        box := world.boxes[i]
-        if !box.trigger || (box.layer & body.mask) == 0 { -> }
-        if body.kind == SHAPE_SPHERE {
-            if sphere_vs_aabb(body.position, body.radius, box.bounds).hit { hits.push(i) }
-        } else {
-            bc := box.bounds.minimum.scaled(0.5).add(box.bounds.maximum.scaled(0.5))
-            bh := box.bounds.maximum.sub(box.bounds.minimum).scaled(0.5)
-            if obb_vs_obb(body.position, body.orientation, body.half_extents, bc, quat_identity_3d(), bh).hit { hits.push(i) }
-        }
-    }
-    << hits
-}
-
-fn ray_sphere_cast(origin fm.Vec3, dir_unit fm.Vec3, distance f64, center fm.Vec3, radius f64) RayCastHit {
-    oc := origin.sub(center)
-    r2 := radius * radius
-    if oc.dot(oc) <= r2 {
-        << RayCastHit{hit: true, started_inside: true, time: 0.0, normal: zero()}
-    }
-    b := oc.dot(dir_unit)
-    c := oc.dot(oc) - r2
-    disc := b * b - c
-    if disc < 0.0 { << ray_miss() }
-    t := -b - math.sqrt(disc)
-    if t < 0.0 || t > distance { << ray_miss() }
-    hit_point := origin.add(dir_unit.scaled(t))
-    n := hit_point.sub(center).normalized() >>> (err) { << ray_miss() }
-    << RayCastHit{hit: true, started_inside: false, time: t / distance, normal: n}
-}
-
-// Unified raycast against static boxes, static ramps, static triangles and rigid bodies.
-pub fn (world &RigidWorld3D) raycast_all(origin fm.Vec3, direction fm.Vec3, distance f64, mask int) RigidRayHit3D {
-    if !fm.finite(distance) || distance <= 0.0 || !valid_point(origin) {
-        >> errors.new("nexus physics3d: invalid ray origin or distance")
-    }
-    check_mask(mask) >>>
-    unit := direction.normalized() >>>
-    motion := unit.scaled(distance)
-    end := origin.add(motion)
-    if !valid_point(end) { >> errors.new("nexus physics3d: ray endpoint outside world bounds") }
-
-    point := fm.Aabb3{minimum: origin, maximum: origin}
-    $best_kind := HIT_NONE
-    $best_index := -1
-    $best_time := 1.0
-    $best_normal := zero()
-
-    for i in world.box_bvh.query_ray(origin, motion) {
-        box := world.boxes[i]
-        if box.trigger || (box.layer & mask) == 0 { -> }
-        if box.bounds.contains(origin) >>> {
-            << RigidRayHit3D{kind: HIT_STATIC_BOX, index: i, distance: 0.0, point: origin,
-                normal: zero(), started_inside: true}
-        }
-        cand := cast_box(point, motion, box.bounds, true)
-        if cand.hit && (best_kind == HIT_NONE || cand.time < best_time) {
-            best_kind = HIT_STATIC_BOX
-            best_index = i
-            best_time = cand.time
-            best_normal = cand.normal
-        }
-    }
-    for i in world.ramp_bvh.query_ray(origin, motion) {
-        ramp := world.ramps[i]
-        if (ramp.layer & mask) == 0 { -> }
-        cand := ray_ramp_cast(origin, unit, distance, ramp)
-        if cand.started_inside {
-            << RigidRayHit3D{kind: HIT_STATIC_RAMP, index: i, distance: 0.0, point: origin,
-                normal: zero(), started_inside: true}
-        }
-        if cand.hit && (best_kind == HIT_NONE || cand.time < best_time) {
-            best_kind = HIT_STATIC_RAMP
-            best_index = i
-            best_time = cand.time
-            best_normal = cand.normal
-        }
-    }
-    for i in world.triangle_bvh.query_ray(origin, motion) {
-        tri := world.triangles[i]
-        if (tri.layer & mask) == 0 { -> }
-        cand := ray_triangle_cast(origin, unit, distance, tri, world.triangle_bounds[i])
-        if cand.started_inside {
-            << RigidRayHit3D{kind: HIT_STATIC_TRIANGLE, index: i, distance: 0.0, point: origin,
-                normal: zero(), started_inside: true}
-        }
-        if cand.hit && (best_kind == HIT_NONE || cand.time < best_time) {
-            best_kind = HIT_STATIC_TRIANGLE
-            best_index = i
-            best_time = cand.time
-            best_normal = cand.normal
-        }
-    }
-    for i in 0:world.bodies.len {
-        body := world.bodies[i]
-        if (body.layer & mask) == 0 { -> }
-        if body.kind == SHAPE_SPHERE {
-            cand := ray_sphere_cast(origin, unit, distance, body.position, body.radius)
-            if cand.started_inside {
-                << RigidRayHit3D{kind: HIT_RIGID_BODY, index: i, distance: 0.0, point: origin,
-                    normal: zero(), started_inside: true}
-            }
-            if cand.hit && (best_kind == HIT_NONE || cand.time < best_time) {
-                best_kind = HIT_RIGID_BODY
-                best_index = i
-                best_time = cand.time
-                best_normal = cand.normal
-            }
-        } else {
-            lo := quat_inv_rotate_3d(body.orientation, origin.sub(body.position))
-            lm := quat_inv_rotate_3d(body.orientation, motion)
-            local_box := fm.Aabb3{minimum: body.half_extents.scaled(-1.0), maximum: body.half_extents}
-            if local_box.contains(lo) >>> {
-                << RigidRayHit3D{kind: HIT_RIGID_BODY, index: i, distance: 0.0, point: origin,
-                    normal: zero(), started_inside: true}
-            }
-            cand := cast_box(fm.Aabb3{minimum: lo, maximum: lo}, lm, local_box, true)
-            if cand.hit && (best_kind == HIT_NONE || cand.time < best_time) {
-                best_kind = HIT_RIGID_BODY
-                best_index = i
-                best_time = cand.time
-                best_normal = quat_rotate_3d(body.orientation, cand.normal)
-            }
-        }
-    }
-    << RigidRayHit3D{kind: best_kind, index: best_index, distance: best_time * distance,
-        point: origin.add(motion.scaled(best_time)), normal: best_normal, started_inside: false}
 }
