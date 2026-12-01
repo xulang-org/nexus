@@ -71,10 +71,17 @@ def main() -> int:
         errors.append(f"README.md missing current Nexus version badge `{root_ver}`")
     if f"Xu **{root_xu}**" not in readme:
         errors.append(f"README.md missing pinned Xu SDK `Xu **{root_xu}**`")
+    if f"**Xu {root_xu}**" not in readme:
+        errors.append(f"README.md missing prerequisite `**Xu {root_xu}**`")
     for m_sdk in re.finditer(r"PASS: Xu SDK ([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?)", readme):
         if m_sdk.group(1) != root_xu:
             errors.append(
                 f"README.md has stale SDK output 'PASS: Xu SDK {m_sdk.group(1)}' != root xu.xun ({root_xu})"
+            )
+    for m_xun in re.finditer(r"^xu:\s*!ver\s+([^\s]+)$", readme, re.MULTILINE):
+        if m_xun.group(1) != root_xu:
+            errors.append(
+                f"README.md has stale example manifest 'xu: !ver {m_xun.group(1)}' != root xu.xun ({root_xu})"
             )
 
     if args.check_release:

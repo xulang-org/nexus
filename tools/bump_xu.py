@@ -58,15 +58,32 @@ def bump_xu_version(version: str, dry_run: bool) -> list[str]:
 
     readme_path = ROOT / "README.md"
     readme_text = readme_path.read_text(encoding="utf-8")
+    ver_pat = r"[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?"
     readme_updated = re.sub(
-        r"Xu \*\*[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?\*\*",
+        rf"Xu \*\*{ver_pat}\*\*",
         f"Xu **{version}**",
         readme_text,
     )
     readme_updated = re.sub(
-        r"PASS: Xu SDK [0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?",
+        rf"\*\*Xu {ver_pat}\*\*",
+        f"**Xu {version}**",
+        readme_updated,
+    )
+    readme_updated = re.sub(
+        rf"Xu {ver_pat} SDK",
+        f"Xu {version} SDK",
+        readme_updated,
+    )
+    readme_updated = re.sub(
+        rf"PASS: Xu SDK {ver_pat}",
         f"PASS: Xu SDK {version}",
         readme_updated,
+    )
+    readme_updated = re.sub(
+        rf"^(xu:\s*!ver\s+){ver_pat}$",
+        rf"\g<1>{version}",
+        readme_updated,
+        flags=re.MULTILINE,
     )
     apply_update(readme_path, readme_updated, dry_run, changed)
 
@@ -75,7 +92,7 @@ def bump_xu_version(version: str, dry_run: bool) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="Target Xu SDK version (e.g. 0.14.4)")
+    parser.add_argument("version", help="Target Xu SDK version (e.g. 0.16.3)")
     parser.add_argument("--dry-run", action="store_true", help="Print files that would change without modifying them")
     args = parser.parse_args()
 
