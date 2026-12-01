@@ -13,17 +13,21 @@ xacp #"github.com/xulang-org/nexus/xacp"
 #time
 #errors
 
-fn send_request(fd int, body &string) int {
-    frame := "XACP/1\n" + str(body.len) + "\n" + *body
+fn send_raw(fd int, raw &string) int {
     $offset := 0
-    while offset < frame.len {
+    while offset < raw.len {
         $end := offset + 512
-        if end > frame.len { end = frame.len }
-        n := os.socket_write(fd, frame[offset:end]) >>>
-        if n <= 0 { >> errors.new("send_request: socket write error") }
+        if end > raw.len { end = raw.len }
+        n := os.socket_write(fd, (*raw)[offset:end]) >>>
+        if n <= 0 { >> errors.new("send_raw: socket write error") }
         offset += n
     }
     << 0
+}
+
+fn send_request(fd int, body &string) int {
+    frame := "XACP/1\n" + str(body.len) + "\n" + *body
+    << send_raw(fd, &frame) >>>
 }
 
 struct TestReader {
@@ -46,9 +50,6 @@ fn (r $&TestReader) read_line() string {
         if idx >= 0 {
             line := r.remainder[0:idx]
             r.remainder = r.remainder[idx + 1:r.remainder.len]
-            if line.len > 0 && line[line.len - 1] == 13 {
-                << line[0:line.len - 1]
-            }
             << line
         }
         r.wait_readable() >>>
@@ -76,6 +77,11 @@ fn (r $&TestReader) read_frame() string {
     len_line := r.read_line() >>>
     length := strconv.atoi(&len_line) >>>
     body := r.read_bytes(length) >>>
+    // Every XACP response must parse as strict XUN v0.2.0-dev.
+    doc := xun.parse(&body)
+    if !doc.ok() {
+        >> errors.new("response is not valid XUN v0.2.0-dev: " + doc.error() + " line " + str(doc.error_line()) + " body=" + body)
+    }
     << body
 }
 
@@ -115,8 +121,9 @@ fn run_tests() int {
     input.bind("left", xacp.KEY_A) >>>
     input.bind_mouse("fire", controls.MOUSE_BUTTON_LEFT) >>>
 
+    tok := "nexus-test-token"
     port := 19876
-    $ctrl := xacp.attach_tcp(port)
+    $ctrl := xacp.attach_tcp_with_token(port, tok + "")
     assert(ctrl.is_open())
     ctrl.set_canvas_size(1280, 720)
     ctrl.set_frame(42)
@@ -125,37 +132,45 @@ fn run_tests() int {
     os.connect4(client, 127, 0, 0, 1, port) >>>
     $reader := TestReader{fd: client, remainder: ""}
 
-    // Test 1: xacp.hello
-    hello_req := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"test-nexus-nonce\"\n"
+    // Test 1: xacp.hello (negotiates 15 by default with token; strict XUN response)
+    hello_req := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"test-nexus-nonce\"\n  token: \"" + tok + "\"\n"
     send_request(client, &hello_req) >>>
     hello_res := reader.read_frame() >>>
     assert(strings.contains(&hello_res, "ok: !b true"))
     assert(strings.contains(&hello_res, "test-nexus-nonce"))
+    assert(strings.contains(&hello_res, "permissions: !i 15"))
     assert(strings.contains(&hello_res, "target: \"nexus\""))
     println("  [OK] xacp.hello capability handshake and target negotiation")
 
-    // Test 2: proc.status
+    // Test 2: second xacp.hello in OPEN returns permission_denied without closing or consuming id
+    dup_hello := "id: !i 2\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"dup-hello\"\n  token: \"" + tok + "\"\n"
+    send_request(client, &dup_hello) >>>
+    dup_res := reader.read_frame() >>>
+    assert(strings.contains(&dup_res, "code: permission_denied"))
+
+    // Test 3: proc.status still uses id 2
     status_req := "id: !i 2\nop: proc.status\nargs: {}\n"
     send_request(client, &status_req) >>>
     status_res := reader.read_frame() >>>
     assert(strings.contains(&status_res, "ok: !b true"))
     assert(strings.contains(&status_res, "state: \"OPEN\""))
-    println("  [OK] proc.status process status query")
+    println("  [OK] proc.status and second-hello permission_denied recovery")
 
-    // Test 3: ui.tree
+    // Test 4: ui.tree (including strict !f float format with .0)
     tree_req := "id: !i 3\nop: ui.tree\nargs:\n  win: !i 1\n"
     send_request(client, &tree_req) >>>
     wait_poll($&ctrl, $&tree, $&input) >>>
     tree_res := reader.read_frame() >>>
     assert(strings.contains(&tree_res, "ok: !b true"))
     assert(strings.contains(&tree_res, "revision: !i "))
+    assert(strings.contains(&tree_res, "width: !f 1280.0"))
     assert(strings.contains(&tree_res, "World"))
     assert(strings.contains(&tree_res, "Player"))
     assert(strings.contains(&tree_res, "Gem0"))
     assert(strings.contains(&tree_res, "total: !i 4"))
-    println("  [OK] ui.tree scene hierarchy inspection and serialization")
+    println("  [OK] ui.tree scene hierarchy inspection and strict XUN float serialization")
 
-    // Test 4: ui.input (keyboard)
+    // Test 5: ui.input (keyboard)
     is_up := input.pressed("up") >>>
     assert(!is_up)
     input_req := "id: !i 4\nop: ui.input\nargs:\n  win: !i 1\n  steps: [{ev: key_down, key: !i 119}]\n"
@@ -168,7 +183,7 @@ fn run_tests() int {
     assert(is_up_now)
     println("  [OK] ui.input virtual keyboard injection into nexus input map")
 
-    // Test 5: ui.act (pause & unpause with structured action feedback)
+    // Test 6: ui.act (pause & unpause with structured action feedback)
     assert(!tree.paused)
     act_req := "id: !i 5\nop: ui.act\nargs:\n  win: !i 1\n  node: !i 1\n  act: pause\n"
     send_request(client, &act_req) >>>
@@ -193,7 +208,7 @@ fn run_tests() int {
     assert(tree.paused)
     println("  [OK] ui.act pause and unpause control actions")
 
-    // Test 6: nexus.step
+    // Test 7: nexus.step
     step_req := "id: !i 8\nop: nexus.step\nargs:\n  frames: !i 5\n"
     send_request(client, &step_req) >>>
     wait_poll($&ctrl, $&tree, $&input) >>>
@@ -205,7 +220,7 @@ fn run_tests() int {
     assert(ctrl.steps_remaining == 4)
     println("  [OK] nexus.step frame-by-frame advance control")
 
-    // Test 7: nexus.state (reflects configured canvas dimensions and frame)
+    // Test 8: nexus.state (reflects configured canvas dimensions and frame)
     state_req := "id: !i 9\nop: nexus.state\nargs: {}\n"
     send_request(client, &state_req) >>>
     wait_poll($&ctrl, $&tree, $&input) >>>
@@ -217,36 +232,70 @@ fn run_tests() int {
     assert(strings.contains(&state_res, "canvas_height: !i 720"))
     println("  [OK] nexus.state internal metrics query")
 
-    // Test 8: ui.screenshot
+    // Test 9: ui.screenshot (strict XUN parse + basename path redaction)
     shot_req := "id: !i 10\nop: ui.screenshot\nargs:\n  win: !i 1\n  mode: file\n"
     send_request(client, &shot_req) >>>
     wait_poll($&ctrl, $&tree, $&input) >>>
     assert(ctrl.screenshot_requested())
     ctrl.fulfill_screenshot(1280, 720, "tests/xu.xun")
     shot_res := reader.read_frame() >>>
-    assert(xun.parse(&shot_res).ok())
     assert(strings.contains(&shot_res, "ok: !b true"))
+    assert(strings.contains(&shot_res, "width: !f 1280.0"))
     assert(strings.contains(&shot_res, "pixel_width: !i 1280"))
-    println("  [OK] ui.screenshot rendering lifecycle synchronization")
+    assert(strings.contains(&shot_res, "path: \"xu.xun\""))
+    println("  [OK] ui.screenshot rendering lifecycle synchronization and strict XUN")
 
-    // Test 9: invalid_request_id recovery (0, -1, duplicate, skipped)
+    // Test 10: ui.record (events ring drain + state fallback + frames) with strict XUN !b64 round-trip
+    rec_ev_req := "id: !i 11\nop: ui.record\nargs:\n  win: !i 1\n  mode: events\n"
+    send_request(client, &rec_ev_req) >>>
+    wait_poll($&ctrl, $&tree, $&input) >>>
+    rec_ev_res := reader.read_frame() >>>
+    rec_doc := xun.parse(&rec_ev_res)
+    assert(rec_doc.ok())
+    rec_data := rec_doc.get(rec_doc.root(), "data")
+    rec_payload := xacp.decode_scalar(&rec_doc, rec_doc.get(rec_data, "payload")) >>>
+    assert(strings.contains(&rec_payload, "XAR1\t1\tevent\t"))
+    assert(strings.contains(&rec_payload, "ev=key_down"))
+
+    rec_state_req := "id: !i 12\nop: ui.record\nargs:\n  win: !i 1\n  mode: events\n"
+    send_request(client, &rec_state_req) >>>
+    wait_poll($&ctrl, $&tree, $&input) >>>
+    rec_state_res := reader.read_frame() >>>
+    rs_doc := xun.parse(&rec_state_res)
+    rs_payload := xacp.decode_scalar(&rs_doc, rs_doc.get(rs_doc.get(rs_doc.root(), "data"), "payload")) >>>
+    assert(strings.contains(&rs_payload, "state=true"))
+
+    rec_fr_req := "id: !i 13\nop: ui.record\nargs:\n  win: !i 1\n  mode: frames\n"
+    send_request(client, &rec_fr_req) >>>
+    wait_poll($&ctrl, $&tree, $&input) >>>
+    rec_fr_res := reader.read_frame() >>>
+    rf_doc := xun.parse(&rec_fr_res)
+    rf_payload := xacp.decode_scalar(&rf_doc, rf_doc.get(rf_doc.get(rf_doc.root(), "data"), "payload")) >>>
+    assert(strings.contains(&rf_payload, "XAR1\t1\tframe\t"))
+    assert(strings.contains(&rf_payload, "pixel_width=1280"))
+    println("  [OK] ui.record XAR1 events/state/frames segments with strict XUN !b64 round-trip")
+
+    // Test 11: invalid_request_id recovery (0, duplicate, skipped) + RAW permission_denied without consuming id
     bad_zero := "id: !i 0\nop: proc.status\nargs: {}\n"
     send_request(client, &bad_zero) >>>
     assert(strings.contains(&reader.read_frame() >>>, "code: invalid_request_id"))
-    bad_dup := "id: !i 10\nop: proc.status\nargs: {}\n"
+    bad_dup := "id: !i 13\nop: proc.status\nargs: {}\n"
     send_request(client, &bad_dup) >>>
     assert(strings.contains(&reader.read_frame() >>>, "code: invalid_request_id"))
-    bad_skip := "id: !i 12\nop: proc.status\nargs: {}\n"
+    bad_skip := "id: !i 15\nop: proc.status\nargs: {}\n"
     send_request(client, &bad_skip) >>>
     assert(strings.contains(&reader.read_frame() >>>, "code: invalid_request_id"))
-    ok_next := "id: !i 11\nop: proc.status\nargs: {}\n"
+    raw_denied := "id: !i 14\nop: ui.tree\nargs:\n  raw: !b true\n"
+    send_request(client, &raw_denied) >>>
+    assert(strings.contains(&reader.read_frame() >>>, "code: permission_denied"))
+    ok_next := "id: !i 14\nop: proc.status\nargs: {}\n"
     send_request(client, &ok_next) >>>
-    assert(strings.contains(&reader.read_frame() >>>, "id: !i 11\nok: !b true"))
-    println("  [OK] strict monotonic request_id enforcement and recovery")
+    assert(strings.contains(&reader.read_frame() >>>, "id: !i 14\nok: !b true"))
+    println("  [OK] strict monotonic request_id and RAW permission_denied recovery")
 
     os.socket_close(client) >>>
 
-    // Test 10: Cross-connection nonce replay rejection on same listener
+    // Test 12: Cross-connection nonce replay rejection (SHA-256 registry)
     c_replay := os.socket(2, 1, 0) >>>
     os.connect4(c_replay, 127, 0, 0, 1, port) >>>
     $r_replay := TestReader{fd: c_replay, remainder: ""}
@@ -255,9 +304,72 @@ fn run_tests() int {
     assert(strings.contains(&replay_res, "code: nonce_replay"))
     os.socket_close(c_replay) >>>
     ctrl.close()
-    println("  [OK] cross-connection nonce replay rejection")
+    println("  [OK] cross-connection SHA-256 nonce replay rejection")
 
-    // Test 11: close() unbinds listener & mixed 3D/Group nodes + XUN escaping
+    // Test 13: Framing hardening (CRLF magic, >16B header line, frame_too_large, truncated_frame)
+    $ctrl_frame := xacp.attach_tcp_with_token(0, tok + "")
+    assert(ctrl_frame.is_open())
+
+    c_crlf := os.socket(2, 1, 0) >>>
+    os.connect4(c_crlf, 127, 0, 0, 1, ctrl_frame.port) >>>
+    $r_crlf := TestReader{fd: c_crlf, remainder: ""}
+    crlf_wire := "XACP/1\r\n5\nhello"
+    send_raw(c_crlf, &crlf_wire) >>>
+    assert(strings.contains(&r_crlf.read_frame() >>>, "code: frame_error"))
+    os.socket_close(c_crlf) >>>
+
+    c_long := os.socket(2, 1, 0) >>>
+    os.connect4(c_long, 127, 0, 0, 1, ctrl_frame.port) >>>
+    $r_long := TestReader{fd: c_long, remainder: ""}
+    long_wire := "AAAAAAAAAAAAAAAAAAAA\n"
+    send_raw(c_long, &long_wire) >>>
+    assert(strings.contains(&r_long.read_frame() >>>, "code: frame_error"))
+    os.socket_close(c_long) >>>
+
+    c_big := os.socket(2, 1, 0) >>>
+    os.connect4(c_big, 127, 0, 0, 1, ctrl_frame.port) >>>
+    $r_big := TestReader{fd: c_big, remainder: ""}
+    big_wire := "XACP/1\n1048577\n"
+    send_raw(c_big, &big_wire) >>>
+    assert(strings.contains(&r_big.read_frame() >>>, "code: frame_too_large"))
+    os.socket_close(c_big) >>>
+
+    ctrl_frame.close()
+    println("  [OK] strict framing error replies (CRLF, >16B header, frame_too_large)")
+
+    // Test 14: No-token default INFO-only policy + hello_required enforcement
+    $ctrl_info := xacp.attach_tcp_with_token(0, "")
+    assert(ctrl_info.is_open())
+
+    // Skipping hello closes with hello_required even when no token is configured.
+    c_nohello := os.socket(2, 1, 0) >>>
+    os.connect4(c_nohello, 127, 0, 0, 1, ctrl_info.port) >>>
+    $r_nohello := TestReader{fd: c_nohello, remainder: ""}
+    nohello_req := "id: !i 1\nop: proc.status\nargs: {}\n"
+    send_request(c_nohello, &nohello_req) >>>
+    assert(strings.contains(&r_nohello.read_frame() >>>, "code: hello_required"))
+    os.socket_close(c_nohello) >>>
+
+    c_info := os.socket(2, 1, 0) >>>
+    os.connect4(c_info, 127, 0, 0, 1, ctrl_info.port) >>>
+    $r_info := TestReader{fd: c_info, remainder: ""}
+    info_hello := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"info-only\"\n  permissions: !i 31\n"
+    send_request(c_info, &info_hello) >>>
+    info_res := r_info.read_frame() >>>
+    assert(strings.contains(&info_res, "permissions: !i 1"))
+    assert(strings.contains(&info_res, "permission_label: \"info\""))
+    info_denied := "id: !i 2\nop: ui.tree\nargs: {}\n"
+    send_request(c_info, &info_denied) >>>
+    assert(strings.contains(&r_info.read_frame() >>>, "code: permission_denied"))
+    // Permission denial did not consume id 2; proc.status succeeds on id 2.
+    info_status := "id: !i 2\nop: proc.status\nargs: {}\n"
+    send_request(c_info, &info_status) >>>
+    assert(strings.contains(&r_info.read_frame() >>>, "id: !i 2\nok: !b true"))
+    os.socket_close(c_info) >>>
+    ctrl_info.close()
+    println("  [OK] no-token INFO-only policy and hello_required enforcement")
+
+    // Test 15: close() unbinds listener & mixed 3D/Group nodes + XUN escaping
     $tree3d := scene.new_scene_tree_3d("Stage3D", 64) >>>
     grp := tree3d.add_group(tree3d.root(), "Entities") >>>
     hero3d := tree3d.add_child_3d(grp, "Hero \"Alpha\" \\v1") >>>
@@ -265,12 +377,12 @@ fn run_tests() int {
     sub2d := tree3d.add_child(grp, "HudItem") >>>
     tree3d.set_position(sub2d, fm.vec2(42.0, 84.0)) >>>
 
-    $ctrl2 := xacp.attach_tcp(port)
+    $ctrl2 := xacp.attach_tcp_with_token(port, tok + "")
     assert(ctrl2.is_open())
     c2 := os.socket(2, 1, 0) >>>
     os.connect4(c2, 127, 0, 0, 1, port) >>>
     $r2 := TestReader{fd: c2, remainder: ""}
-    hello_req2 := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"test-3d-nonce\"\n"
+    hello_req2 := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"test-3d-nonce\"\n  token: \"" + tok + "\"\n"
     send_request(c2, &hello_req2) >>>
     _ := r2.read_frame() >>>
     tree_req2 := "id: !i 2\nop: ui.tree\nargs:\n  win: !i 1\n"
@@ -288,7 +400,7 @@ fn run_tests() int {
     ctrl2.close()
     println("  [OK] close() port reuse, 3D/Group scene tree and XUN string escaping")
 
-    // Test 12: Token auth enforcement before handshake and bad token rejection
+    // Test 16: Token auth enforcement before handshake and bad token rejection
     $ctrl_auth := xacp.attach_tcp_with_token(0, "nexus-secret-token")
     assert(ctrl_auth.is_open())
     assert(ctrl_auth.port > 0)
@@ -299,13 +411,17 @@ fn run_tests() int {
     unauth_s_req := "id: !i 1\nop: proc.status\nargs: {}\n"
     send_request(c_bad, &unauth_s_req) >>>
     unauth_status := r_bad.read_frame() >>>
-    assert(strings.contains(&unauth_status, "code: auth_required"))
-
-    bad_hello := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"n1\"\n  token: \"wrong\"\n"
-    send_request(c_bad, &bad_hello) >>>
-    bad_hello_res := r_bad.read_frame() >>>
-    assert(strings.contains(&bad_hello_res, "code: auth_failed"))
+    assert(strings.contains(&unauth_status, "code: hello_required"))
     os.socket_close(c_bad) >>>
+
+    c_bad2 := os.socket(2, 1, 0) >>>
+    os.connect4(c_bad2, 127, 0, 0, 1, ctrl_auth.port) >>>
+    $r_bad2 := TestReader{fd: c_bad2, remainder: ""}
+    bad_hello := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"n1\"\n  token: \"wrong\"\n"
+    send_request(c_bad2, &bad_hello) >>>
+    bad_hello_res := r_bad2.read_frame() >>>
+    assert(strings.contains(&bad_hello_res, "code: auth_failed"))
+    os.socket_close(c_bad2) >>>
 
     c_ok := os.socket(2, 1, 0) >>>
     os.connect4(c_ok, 127, 0, 0, 1, ctrl_auth.port) >>>
@@ -322,9 +438,9 @@ fn run_tests() int {
     assert(strings.contains(&auth_tree_res, "Stage3D"))
     os.socket_close(c_ok) >>>
     ctrl_auth.close()
-    println("  [OK] token authentication enforcement and rejection before handshake")
+    println("  [OK] token authentication enforcement and hello_required disconnect")
 
-    // Test 13: request_timeout when poll() is not called, then recovery
+    // Test 17: request_timeout when poll() is not called, then recovery
     short_limits := xacp.ServerLimits{
         request_timeout_ms: 150,
         write_timeout_ms: 2000,
@@ -333,7 +449,7 @@ fn run_tests() int {
         nonce_cache: 128,
         nonce_replay: true
     }
-    $ctrl_to := xacp.attach_tcp_with_limits(0, "", short_limits)
+    $ctrl_to := xacp.attach_tcp_with_limits(0, tok + "", short_limits)
     assert(ctrl_to.is_open())
     c_to := os.socket(2, 1, 0) >>>
     os.connect4(c_to, 127, 0, 0, 1, ctrl_to.port) >>>
@@ -344,7 +460,6 @@ fn run_tests() int {
     send_request(c_to, &to_tree_req) >>>
     to_res := r_to.read_frame() >>>
     assert(strings.contains(&to_res, "code: request_timeout"))
-    // Session remains open and next id works when polled
     to_state_req := "id: !i 3\nop: nexus.state\nargs: {}\n"
     send_request(c_to, &to_state_req) >>>
     wait_poll($&ctrl_to, $&tree, $&input) >>>
@@ -353,8 +468,8 @@ fn run_tests() int {
     ctrl_to.close()
     println("  [OK] request_timeout delivery and post-timeout session recovery")
 
-    // Test 14: Pointer/scroll/modifiers ui.input + UI node mirror + ui.tree filters + ui.act
-    $ctrl_ui := xacp.attach_tcp(0)
+    // Test 18: Pointer/scroll/modifiers ui.input + UI node mirror + ui.tree filters + ui.act
+    $ctrl_ui := xacp.attach_tcp_with_token(0, tok + "")
     assert(ctrl_ui.is_open())
     ctrl_ui.register_ui_node(xacp.UiNodeSnapshot{
         id: 100, parent: -1, kind: "UiPanel", label: "HUD",
@@ -383,7 +498,7 @@ fn run_tests() int {
     wait_poll($&ctrl_ui, $&tree, $&input) >>>
     ptr_res := r_ui.read_frame() >>>
     assert(strings.contains(&ptr_res, "applied: !i 3"))
-    assert(strings.contains(&ptr_res, "mouse_x: !f 150"))
+    assert(strings.contains(&ptr_res, "mouse_x: !f 150.0"))
     assert(input.pressed("fire") >>>)
     assert(input.has_modifier(controls.MOD_SHIFT))
 
@@ -424,7 +539,7 @@ fn run_tests() int {
     ctrl_ui.close()
     println("  [OK] pointer/scroll ui.input, UI mirror ui.tree, and widget ui.act feedback")
 
-    // Test 15: poll_full (Logger -> proc.output, CVarRegistry -> nexus.cvar, FrameProfiler -> nexus.state, deferred step)
+    // Test 19: poll_full (Logger -> proc.output !b64 round-trip, CVarRegistry -> nexus.cvar, FrameProfiler -> nexus.state, deferred step, path redaction)
     $logger := diag.new_logger(64) >>>
     _ := logger.info("boot", "nexus xacp ready", 10) >>>
     _ := logger.warn("render", "frame spike", 20) >>>
@@ -434,7 +549,7 @@ fn run_tests() int {
     profiler.record_frame_ms(16.0)
     profiler.record_frame_ms(16.0)
 
-    $ctrl_full := xacp.attach_tcp(0)
+    $ctrl_full := xacp.attach_tcp_with_token(0, tok + "")
     assert(ctrl_full.is_open())
     ctrl_full.set_frame(100)
     c_full := os.socket(2, 1, 0) >>>
@@ -443,12 +558,19 @@ fn run_tests() int {
     send_request(c_full, &hello_req) >>>
     _ := r_full.read_frame() >>>
 
+    // Invalid proc.output args in OPEN returns schema_error without closing or consuming id 2.
+    bad_out_req := "id: !i 2\nop: proc.output\nargs:\n  stream: \"bad\"\n"
+    send_request(c_full, &bad_out_req) >>>
+    assert(strings.contains(&r_full.read_frame() >>>, "code: schema_error"))
+
     out_req := "id: !i 2\nop: proc.output\nargs:\n  stream: \"log\"\n  since: !i 0\n  max_bytes: !i 4096\n"
     send_request(c_full, &out_req) >>>
     wait_poll_full($&ctrl_full, $&tree, $&input, $&logger, $&cvars, $&profiler) >>>
     out_res := r_full.read_frame() >>>
-    assert(strings.contains(&out_res, "nexus xacp ready"))
-    assert(strings.contains(&out_res, "frame spike"))
+    out_doc := xun.parse(&out_res)
+    out_text := xacp.decode_scalar(&out_doc, out_doc.get(out_doc.get(out_doc.root(), "data"), "data")) >>>
+    assert(strings.contains(&out_text, "nexus xacp ready"))
+    assert(strings.contains(&out_text, "frame spike"))
 
     cvar_req := "id: !i 3\nop: nexus.cvar\nargs:\n  cmd: \"r.fov 90\"\n"
     send_request(c_full, &cvar_req) >>>
@@ -476,20 +598,22 @@ fn run_tests() int {
     assert(strings.contains(&wait_step_res, "completed: !b true"))
     assert(strings.contains(&wait_step_res, "frame_number: !i 102"))
 
-    // Test 16: reject_screenshot path redaction
+    // Test 20: reject_screenshot path redaction (including ~/ and file://)
     shot_fail_req := "id: !i 6\nop: ui.screenshot\nargs:\n  win: !i 1\n"
     send_request(c_full, &shot_fail_req) >>>
     wait_poll_full($&ctrl_full, $&tree, $&input, $&logger, $&cvars, $&profiler) >>>
     assert(ctrl_full.screenshot_requested())
-    ctrl_full.reject_screenshot("failed writing /Users/secret/dump.png")
+    ctrl_full.reject_screenshot("failed writing /Users/secret/dump.png ~/priv.png file:///etc/passwd")
     shot_fail_res := r_full.read_frame() >>>
     assert(strings.contains(&shot_fail_res, "code: adapter_error"))
     assert(!strings.contains(&shot_fail_res, "/Users/secret"))
+    assert(!strings.contains(&shot_fail_res, "~/priv"))
+    assert(!strings.contains(&shot_fail_res, "file:///etc"))
     assert(strings.contains(&shot_fail_res, "<path>"))
 
     os.socket_close(c_full) >>>
     ctrl_full.close()
-    println("  [OK] poll_full (proc.output, nexus.cvar, profiler, deferred nexus.step, error redaction)")
+    println("  [OK] poll_full (proc.output !b64, nexus.cvar, profiler, deferred nexus.step, error redaction)")
 
     println("=== ALL XACP NEXUS TESTS PASSED! ===")
     << 0

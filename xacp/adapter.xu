@@ -6,10 +6,19 @@ controls #"github.com/xulang-org/nexus/input"
 timing #"github.com/xulang-org/nexus/timing"
 #encoding/xun
 #encoding/base64
+#math
 #os
 #strconv
 #strings
+#time
+#unicode/utf8
 #errors
+
+pub const MAX_TABLE_ROWS = 10000
+pub const MAX_SCREENSHOT_BYTES = 33554432
+pub const DEFAULT_RECORD_BYTES = 65536
+pub const DEFAULT_RECORD_COUNT = 64
+pub const MAX_RECORD_COUNT = 4096
 
 pub const KEY_A = 4
 pub const KEY_D = 7
@@ -20,45 +29,76 @@ pub const KEY_ESCAPE = 41
 pub const KEY_BACKSPACE = 42
 pub const KEY_TAB = 43
 pub const KEY_SPACE = 44
+pub const KEY_HOME = 74
+pub const KEY_PAGE_UP = 75
+pub const KEY_DELETE = 76
+pub const KEY_END = 77
+pub const KEY_PAGE_DOWN = 78
 pub const KEY_RIGHT = 79
 pub const KEY_LEFT = 80
 pub const KEY_DOWN = 81
 pub const KEY_UP = 82
 
+fn scalar_utf8_width(value &string, i int) int {
+    << utf8.decode_width(value, i) >>> (err) { << 0 }
+}
+
+fn scalar_needs_b64(value &string) bool {
+    $i := 0
+    while i < value.len {
+        c := value[i] & 255
+        if c < 32 || c == 127 { << true }
+        if c >= 128 {
+            width := scalar_utf8_width(value, i)
+            if width <= 0 { << true }
+            i += width
+            ->
+        }
+        i += 1
+    }
+    << false
+}
+
 fn quote_xun_string(value &string) string {
-    hex := "0123456789ABCDEF"
+    if value.len == 0 { << "\"\"" }
+    if scalar_needs_b64(value) {
+        << "!b64 " + base64.encode_to_string(*value + "")
+    }
     $out := strings.builder()
     out.write_byte(34)
     for i in 0:value.len {
         c := value[i] & 255
         if c == 34 || c == 92 {
             out.write_byte(92)
-            out.write_byte(c)
-        } else if c == 10 {
-            out.write_byte(92)
-            out.write_byte(110)
-        } else if c == 13 {
-            out.write_byte(92)
-            out.write_byte(114)
-        } else if c == 9 {
-            out.write_byte(92)
-            out.write_byte(116)
-        } else if c < 32 || c == 127 {
-            out.write_byte(92)
-            out.write_byte(120)
-            out.write_byte(hex[c >> 4])
-            out.write_byte(hex[c & 15])
-        } else {
-            out.write_byte(c)
         }
+        out.write_byte(c)
     }
     out.write_byte(34)
     << out.text()
 }
 
-fn serialize_float(v f64) string {
-    text := strconv.format_float(v, 103, -1) >>> (err) { << "0.0" }
+pub fn decode_scalar(d &xun.Doc, node int) string {
+    if node < 0 || d.kind(node) != xun.KIND_SCALAR {
+        >> errors.new("xacp: scalar node required")
+    }
+    text := d.text(node)
+    if d.tag(node) == "b64" {
+        raw := base64.decode_string(text) >>> (err) {
+            >> errors.new("xacp: invalid !b64 scalar: " + err.msg())
+        }
+        << raw
+    }
     << text
+}
+
+fn serialize_float(v f64) string {
+    if math.is_nan(v) || math.is_inf(v) { << "0.0" }
+    text := strconv.format_float(v, 103, -1) >>> (err) { << "0.0" }
+    for i in 0:text.len {
+        c := text[i] & 255
+        if c == 46 || c == 101 || c == 69 { << text }
+    }
+    << text + ".0"
 }
 
 fn read_num_f64(d &xun.Doc, node int, fallback f64) f64 {
@@ -100,15 +140,26 @@ fn append_str(out $&strings.Builder, s string) {
     out.write_string(&s)
 }
 
+fn split_err_code(msg &string) GameReply {
+    if has_prefix(msg, "schema_error: ") {
+        << GameReply{ok: false, err_code: "schema_error", err_msg: (*msg)[14:msg.len], data: ""}
+    }
+    << GameReply{ok: false, err_code: "adapter_error", err_msg: *msg + "", data: ""}
+}
+
 fn dispatch_core(ctrl $&GameControl, job &GameJob, doc &xun.Doc, args int, tree $&scene.SceneTree, input $&controls.InputMap) GameReply {
     if job.op == "ui.tree" {
         $tree_data := ctrl.handle_tree(&*tree, doc, args) >>> (err) {
-            << GameReply{ok: false, err_code: "adapter_error", err_msg: err.msg(), data: ""}
+            msg := err.msg()
+            << split_err_code(&msg)
         }
         << GameReply{ok: true, err_code: "", err_msg: "", data: tree_data}
     }
 
     if job.op == "ui.screenshot" {
+        if ctrl.has_screenshot_job {
+            << GameReply{ok: false, err_code: "request_in_flight", err_msg: "screenshot request already pending", data: ""}
+        }
         ctrl.has_screenshot_job = true
         ctrl.screenshot_job = GameJob{
             id: job.id,
@@ -122,14 +173,24 @@ fn dispatch_core(ctrl $&GameControl, job &GameJob, doc &xun.Doc, args int, tree 
 
     if job.op == "ui.input" {
         res := ctrl.handle_input(input, doc, args) >>> (err) {
-            << GameReply{ok: false, err_code: "adapter_error", err_msg: err.msg(), data: ""}
+            msg := err.msg()
+            << split_err_code(&msg)
         }
         << GameReply{ok: true, err_code: "", err_msg: "", data: res}
     }
 
     if job.op == "ui.act" {
         res := ctrl.handle_act(tree, doc, args) >>> (err) {
-            << GameReply{ok: false, err_code: "adapter_error", err_msg: err.msg(), data: ""}
+            msg := err.msg()
+            << split_err_code(&msg)
+        }
+        << GameReply{ok: true, err_code: "", err_msg: "", data: res}
+    }
+
+    if job.op == "ui.record" {
+        res := ctrl.handle_record(&*tree, doc, args) >>> (err) {
+            msg := err.msg()
+            << split_err_code(&msg)
         }
         << GameReply{ok: true, err_code: "", err_msg: "", data: res}
     }
@@ -147,6 +208,9 @@ fn dispatch_core(ctrl $&GameControl, job &GameJob, doc &xun.Doc, args int, tree 
             if wait_node >= 0 {
                 wait = doc.as_bool(wait_node)
             }
+        }
+        if wait && ctrl.has_step_job {
+            << GameReply{ok: false, err_code: "request_in_flight", err_msg: "deferred step request already active", data: ""}
         }
         ctrl.steps_remaining = frames
         ctrl.bump_revision()
@@ -307,18 +371,20 @@ fn (ctrl &GameControl) handle_tree(tree &scene.SceneTree, doc &xun.Doc, args int
         start_node := doc.get(args, "start")
         if start_node >= 0 {
             start = doc.as_int(start_node)
-            if start < 0 { >> errors.new("xacp: start must be non-negative") }
+            if start < 0 { >> errors.new("schema_error: start must be non-negative") }
         }
         max_node := doc.get(args, "max_table_rows")
         if max_node >= 0 {
             max_rows = doc.as_int(max_node)
-            if max_rows <= 0 || max_rows > 1024 { max_rows = 512 }
+            if max_rows <= 0 || max_rows > MAX_TABLE_ROWS {
+                >> errors.new("schema_error: max_table_rows out of range")
+            }
         }
         scope_node := doc.get(args, "scope")
         if scope_node >= 0 {
             scope = doc.text(scope_node)
             if scope != "scene" && scope != "ui" && scope != "all" {
-                >> errors.new("xacp: invalid ui.tree scope: " + scope)
+                >> errors.new("schema_error: invalid ui.tree scope: " + scope)
             }
         }
         node_arg := doc.get(args, "node")
@@ -474,6 +540,14 @@ fn (ctrl &GameControl) handle_tree(tree &scene.SceneTree, doc &xun.Doc, args int
     << out.text()
 }
 
+fn path_basename(p &string) string {
+    $sep := strings.last_index_byte(p, 47)
+    bsep := strings.last_index_byte(p, 92)
+    if bsep > sep { sep = bsep }
+    if sep >= 0 && sep + 1 < p.len { << (*p)[sep + 1:p.len] }
+    << *p + ""
+}
+
 pub fn (ctrl $&GameControl) fulfill_screenshot(w int, h int, path string) int {
     if !ctrl.has_screenshot_job { << 0 }
     ctrl.has_screenshot_job = false
@@ -497,6 +571,11 @@ pub fn (ctrl $&GameControl) fulfill_screenshot(w int, h int, path string) int {
             ctrl.screenshot_job.reply <- GameReply{ok: false, err_code: "file_unavailable", err_msg: redact_paths(&err.msg()), data: ""}
             << 0
         }
+        if content.len > MAX_SCREENSHOT_BYTES {
+            ctrl.screenshot_job.reply <- GameReply{ok: false, err_code: "screenshot_too_large", err_msg: "screenshot exceeds 32 MiB file limit", data: ""}
+            << 0
+        }
+        base_name := path_basename(&path)
         res := "  redacted: !b false\n" +
             "  width: !f " + serialize_float(f64(w)) + "\n" +
             "  height: !f " + serialize_float(f64(h)) + "\n" +
@@ -505,7 +584,7 @@ pub fn (ctrl $&GameControl) fulfill_screenshot(w int, h int, path string) int {
             "  mime: \"image/png\"\n" +
             "  bytes: !i " + str(content.len) + "\n" +
             "  mode: \"file\"\n" +
-            "  path: " + quote_xun_string(&path) + "\n" +
+            "  path: " + quote_xun_string(&base_name) + "\n" +
             "  dir_hint: \"build\"\n"
         ctrl.screenshot_job.reply <- GameReply{ok: true, err_code: "", err_msg: "", data: res}
         << 0
@@ -623,6 +702,7 @@ fn (ctrl $&GameControl) handle_input(input $&controls.InputMap, doc &xun.Doc, ar
         }
         if step_ok {
             applied += 1
+            ctrl.record_event("ev=" + ev + "\tkind=" + str(kind_code) + "\tval=" + serialize_float(val) + "\tframe=" + str(ctrl.frame_number))
             append_str($&actions_out, "    - id: !i " + str(applied) +
                 "\n      kind: !i " + str(kind_code) +
                 "\n      ev: " + quote_xun_string(&ev) +
@@ -726,6 +806,7 @@ fn (ctrl $&GameControl) handle_act(tree $&scene.SceneTree, doc &xun.Doc, args in
     }
 
     ctrl.pending_ui_actions.push(req)
+    ctrl.record_event("act=" + act + "\tnode=" + str(node_id) + "\tchecked=" + bool_text(ctrl.ui_nodes[idx].checked) + "\tframe=" + str(ctrl.frame_number))
     ctrl.bump_revision()
     << "  actions:\n" +
         "    - id: !i " + str(node_id) + "\n" +
@@ -736,9 +817,94 @@ fn (ctrl $&GameControl) handle_act(tree $&scene.SceneTree, doc &xun.Doc, args in
         "      value: !f " + serialize_float(ctrl.ui_nodes[idx].value) + "\n"
 }
 
+fn (ctrl $&GameControl) handle_record(tree &scene.SceneTree, doc &xun.Doc, args int) string {
+    if args < 0 { >> errors.new("schema_error: ui.record requires args") }
+    mode_node := doc.get(args, "mode")
+    if mode_node < 0 { >> errors.new("schema_error: ui.record requires mode") }
+    mode := doc.text(mode_node)
+    if mode != "events" && mode != "frames" {
+        >> errors.new("schema_error: invalid ui.record mode")
+    }
+    $max_bytes := DEFAULT_RECORD_BYTES
+    mb_node := doc.get(args, "max_bytes")
+    if mb_node >= 0 {
+        if doc.tag(mb_node) != "i" { >> errors.new("schema_error: max_bytes requires !i") }
+        max_bytes = doc.as_int(mb_node)
+        if max_bytes <= 0 || max_bytes > MAX_FRAME_BYTES {
+            >> errors.new("schema_error: ui.record max_bytes exceeds limit")
+        }
+    }
+    frame_budget := (MAX_FRAME_BYTES - 512) / 2
+    if max_bytes > frame_budget { max_bytes = frame_budget }
+    $max_records := DEFAULT_RECORD_COUNT
+    mr_node := doc.get(args, "max_records")
+    if mr_node >= 0 {
+        if doc.tag(mr_node) != "i" { >> errors.new("schema_error: max_records requires !i") }
+        max_records = doc.as_int(mr_node)
+        if max_records < 1 { >> errors.new("schema_error: max_records must be positive") }
+        if max_records > MAX_RECORD_COUNT { max_records = MAX_RECORD_COUNT }
+    }
+    $kind := "event"
+    if mode == "frames" { kind = "frame" }
+    $payload := strings.builder()
+    $seq := 1
+    $used_bytes := 0
+    $truncated := false
+    if mode == "frames" {
+        w := ctrl.resolved_width()
+        h := ctrl.resolved_height()
+        rec := "redacted=true\twidth=" + serialize_float(f64(w)) + "\theight=" + serialize_float(f64(h)) +
+            "\tpixel_width=" + str(w) + "\tpixel_height=" + str(h) + "\tframe=" + str(ctrl.frame_number)
+        hdr := "XAR1\t1\tframe\t" + str(rec.len) + "\n"
+        need := hdr.len + rec.len + 1
+        if need > max_bytes { >> errors.new("xacp: first record exceeds byte budget") }
+        append_str($&payload, hdr + rec + "\n")
+        used_bytes = need
+        seq = 2
+        if used_bytes == max_bytes || max_records == 1 { truncated = true }
+    } else {
+        queued := ctrl.take_events(max_records)
+        if queued.len == 0 {
+            rec := "state=true\tframe=" + str(ctrl.frame_number) + "\trevision=" + str(ctrl.revision) +
+                "\tpaused=" + bool_text(tree.paused) + "\topen=" + bool_text(ctrl.active)
+            hdr := "XAR1\t1\tevent\t" + str(rec.len) + "\n"
+            need := hdr.len + rec.len + 1
+            if need > max_bytes { >> errors.new("xacp: first record exceeds byte budget") }
+            append_str($&payload, hdr + rec + "\n")
+            used_bytes = need
+            seq = 2
+            if used_bytes == max_bytes || max_records == 1 { truncated = true }
+        } else {
+            for i in 0:queued.len {
+                rec := queued[i] + ""
+                hdr := "XAR1\t" + str(seq) + "\tevent\t" + str(rec.len) + "\n"
+                need := hdr.len + rec.len + 1
+                if need > max_bytes - used_bytes {
+                    if seq == 1 { >> errors.new("xacp: first record exceeds byte budget") }
+                    truncated = true
+                    <-
+                }
+                append_str($&payload, hdr + rec + "\n")
+                used_bytes += need
+                seq += 1
+                if used_bytes == max_bytes || seq - 1 >= max_records {
+                    truncated = true
+                    <-
+                }
+            }
+        }
+    }
+    raw_payload := payload.text()
+    << "  mode: " + mode +
+        "\n  records: !i " + str(seq - 1) +
+        "\n  bytes: !i " + str(used_bytes) +
+        "\n  truncated: !b " + bool_text(truncated) +
+        "\n  payload: " + quote_xun_string(&raw_payload) + "\n"
+}
+
 fn format_output_page(stream &string, buf &string, base int, requested int, max_bytes int) string {
     total := base + buf.len
-    if requested < 0 { >> errors.new("xacp: since must be non-negative") }
+    if requested < 0 { >> errors.new("schema_error: since must be non-negative") }
     if requested > total { >> errors.new("xacp: since beyond end of stream") }
     $since := requested
     if since < base { since = base }
@@ -748,8 +914,18 @@ fn format_output_page(stream &string, buf &string, base int, requested int, max_
     if avail < 0 { avail = 0 }
     $count := avail
     if count > max_bytes { count = max_bytes }
+    // Ensure encoded response (quoted UTF-8 or !b64) fits inside MAX_FRAME_BYTES.
+    max_raw := ((MAX_FRAME_BYTES - 512) / 4) * 3
+    if count > max_raw { count = max_raw }
     $chunk := ""
     if count > 0 { chunk = buf[start_off:start_off + count] }
+    $encoded := quote_xun_string(&chunk)
+    while count > 0 && encoded.len + 320 > MAX_FRAME_BYTES {
+        count = count / 2
+        if count == 0 { >> errors.new("xacp: output page exceeds frame limit") }
+        chunk = buf[start_off:start_off + count]
+        encoded = quote_xun_string(&chunk)
+    }
     next_since := since + count
     truncated := next_since < total
     << "  stream: " + *stream +
@@ -760,7 +936,7 @@ fn format_output_page(stream &string, buf &string, base int, requested int, max_
         "\n  dropped: !i " + str(dropped) +
         "\n  truncated: !b " + bool_text(truncated) +
         "\n  next_since: !i " + str(next_since) +
-        "\n  data: " + quote_xun_string(&chunk) + "\n"
+        "\n  data: " + encoded + "\n"
 }
 
 struct OutputArgs {
@@ -770,12 +946,12 @@ struct OutputArgs {
 }
 
 fn parse_output_args(doc &xun.Doc, args int) OutputArgs {
-    if args < 0 { >> errors.new("xacp: proc.output requires args") }
+    if args < 0 { >> errors.new("schema_error: proc.output requires args") }
     stream_node := doc.get(args, "stream")
-    if stream_node < 0 { >> errors.new("xacp: proc.output requires stream") }
+    if stream_node < 0 { >> errors.new("schema_error: proc.output requires stream") }
     stream := doc.text(stream_node)
     if stream != "stdout" && stream != "stderr" && stream != "log" {
-        >> errors.new("xacp: invalid proc.output stream: " + stream)
+        >> errors.new("schema_error: invalid proc.output stream: " + stream)
     }
     $since := 0
     since_node := doc.get(args, "since")
@@ -784,7 +960,9 @@ fn parse_output_args(doc &xun.Doc, args int) OutputArgs {
     max_node := doc.get(args, "max_bytes")
     if max_node >= 0 {
         max_bytes = doc.as_int(max_node)
-        if max_bytes <= 0 || max_bytes > 524288 { max_bytes = 4096 }
+        if max_bytes <= 0 || max_bytes > MAX_FRAME_BYTES {
+            >> errors.new("schema_error: proc.output max_bytes out of range")
+        }
     }
     << OutputArgs{stream: stream + "", since: since, max_bytes: max_bytes}
 }
