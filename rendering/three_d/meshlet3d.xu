@@ -21,6 +21,13 @@ struct MeshletInstanceEntry {
     material Material3D
     world fm.Mat4
     tex_slot int
+    no_cull bool
+}
+
+struct MeshletCullSpan {
+    first_cluster int
+    cluster_count int
+    no_cull bool
 }
 
 pub struct MeshletVisRenderer3D {
@@ -35,6 +42,8 @@ pub struct MeshletVisRenderer3D {
     meshes []MeshletProtoEntry
     instances []MeshletInstanceEntry
     instance_dirty []bool
+    cull_spans []MeshletCullSpan
+    spans_dirty bool
     albedo_refs []TextureRef3D
     total_vertices int
     total_indices int
@@ -160,6 +169,8 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         meshes: []MeshletProtoEntry{},
         instances: []MeshletInstanceEntry{},
         instance_dirty: []bool{},
+        cull_spans: []MeshletCullSpan{},
+        spans_dirty: false,
         albedo_refs: []TextureRef3D{},
         total_vertices: 0,
         total_indices: 0,
@@ -218,6 +229,32 @@ pub fn (mv $&MeshletVisRenderer3D) add_mesh_clustered(data &meshes.MeshData3D, m
     << id
 }
 
+fn instance_requires_no_cull(material &Material3D, world fm.Mat4) int {
+    if !world.is_affine() { >> errors.new("nexus meshlet: instance transform must be finite affine") }
+    if material.surface_mode == 1 { << 1 }
+    if (world.determinant_sign() >>>) < 0 { << 1 }
+    << 0
+}
+
+fn (mv $&MeshletVisRenderer3D) rebuild_cull_spans() {
+    $spans := []MeshletCullSpan{}
+    $cursor := 0
+    for ii in 0:mv.instances.len {
+        inst := &mv.instances[ii]
+        cnt := mv.meshes[inst.mesh_id].build.meshlets.len
+        if cnt <= 0 { -> }
+        if spans.len > 0 && spans[spans.len - 1].no_cull == inst.no_cull {
+            last := spans.len - 1
+            spans[last].cluster_count += cnt
+        } else {
+            spans.push(MeshletCullSpan{first_cluster: cursor, cluster_count: cnt, no_cull: inst.no_cull})
+        }
+        cursor += cnt
+    }
+    mv.cull_spans = spans
+    mv.spans_dirty = false
+}
+
 pub fn (mv $&MeshletVisRenderer3D) add_instance(mesh_id int, world fm.Mat4, material &Material3D) int {
     if mv.closed || mv.committed {
         >> errors.new("nexus meshlet: add instances before commit")
@@ -257,12 +294,14 @@ pub fn (mv $&MeshletVisRenderer3D) add_instance(mesh_id int, world fm.Mat4, mate
             tex_slot = mv.albedo_refs.len
         }
     }
+    no_cull := (instance_requires_no_cull(material, world) >>>) != 0
     id := mv.instances.len
     mv.instances.push(MeshletInstanceEntry{
         mesh_id: mesh_id,
         material: material.clone_material(),
         world: world,
-        tex_slot: tex_slot
+        tex_slot: tex_slot,
+        no_cull: no_cull
     })
     mv.instance_dirty.push(false)
     mv.total_meshlets += m.build.meshlets.len
@@ -286,7 +325,12 @@ pub fn (mv $&MeshletVisRenderer3D) set_instance_transform(instance_id int, world
     }
     if mat4_equals(mv.instances[instance_id].world, world) { << 0 }
     _ := world.affine_inverse() >>>
+    next_no_cull := (instance_requires_no_cull(&mv.instances[instance_id].material, world) >>>) != 0
     inst := $&mv.instances[instance_id]
+    if inst.no_cull != next_no_cull {
+        inst.no_cull = next_no_cull
+        mv.spans_dirty = true
+    }
     inst.world = world
     mv.instance_dirty[instance_id] = true
     mv.instances_dirty = true
@@ -517,6 +561,7 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     u5.close() >>>
 
     mv.buffers = [vb, ib, ml_buf, inst_buf, cmd_buf, res_buf, dummy_p, id_buf]
+    mv.rebuild_cull_spans()
     mv.committed = true
     mv.instances_dirty = false
     mv.culled = false
@@ -528,6 +573,9 @@ pub fn (mv $&MeshletVisRenderer3D) sync_instances(device &Device3D) int {
     if device.active { >> errors.new("nexus meshlet: sync_instances outside an active frame") }
     if mv.closed || !mv.committed || !mv.owner.matches(device) {
         >> errors.new("nexus meshlet: closed, uncommitted or foreign renderer")
+    }
+    if mv.spans_dirty {
+        mv.rebuild_cull_spans()
     }
     if !mv.instances_dirty { << 0 }
 
@@ -648,7 +696,7 @@ pub fn (mv $&MeshletVisRenderer3D) cull(
     if !eye.is_finite() || !view_projection.is_finite() {
         >> errors.new("nexus meshlet: invalid camera parameters")
     }
-    if mv.instances_dirty { mv.sync_instances(device) >>> }
+    if mv.instances_dirty || mv.spans_dirty { mv.sync_instances(device) >>> }
     empty_dims := []int{}
     pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0) >>>
     dev := device.gpu_device() >>>
@@ -688,7 +736,7 @@ pub fn (mv $&MeshletVisRenderer3D) cull_graph(
     if !eye.is_finite() || !view_projection.is_finite() {
         >> errors.new("nexus meshlet: invalid camera parameters")
     }
-    if mv.instances_dirty {
+    if mv.instances_dirty || mv.spans_dirty {
         >> errors.new("nexus meshlet: call sync_instances before cull_graph")
     }
     enc := acquire_graph_encoder(device) >>>
@@ -734,7 +782,7 @@ pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz(
     if !eye.is_finite() || !view_projection.is_finite() || !fm.finite(depth_epsilon) || depth_epsilon < 0.0 || depth_epsilon > 0.1 {
         >> errors.new("nexus meshlet: invalid camera or depth epsilon")
     }
-    if mv.instances_dirty { mv.sync_instances(device) >>> }
+    if mv.instances_dirty || mv.spans_dirty { mv.sync_instances(device) >>> }
     pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon) >>>
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
@@ -763,7 +811,7 @@ pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz_graph(
     if !eye.is_finite() || !view_projection.is_finite() || !fm.finite(depth_epsilon) || depth_epsilon < 0.0 || depth_epsilon > 0.1 {
         >> errors.new("nexus meshlet: invalid camera or depth epsilon")
     }
-    if mv.instances_dirty {
+    if mv.instances_dirty || mv.spans_dirty {
         >> errors.new("nexus meshlet: call sync_instances before cull_graph")
     }
     enc := acquire_graph_encoder(device) >>>
@@ -867,6 +915,28 @@ fn (mv &MeshletVisRenderer3D) validate_render_and_shade(
     << 0
 }
 
+fn (mv &MeshletVisRenderer3D) bind_and_draw_vis_span(
+    rpass $&gpu.RenderPass,
+    v_ubytes &[]u8,
+    no_cull bool,
+    first_cluster int,
+    cluster_count int
+) int {
+    if no_cull {
+        rpass.pipeline(&mv.pipelines[1]) >>>
+    } else {
+        rpass.pipeline(&mv.pipelines[0]) >>>
+    }
+    rpass.vertex_buffer(0, &mv.buffers[0], 0) >>>
+    rpass.vertex_buffer(1, &mv.buffers[7], 0) >>>
+    rpass.index_buffer(&mv.buffers[1], 0, gpu.INDEX32) >>>
+    rpass.uniform(gpu.VERTEX, 0, v_ubytes) >>>
+    rpass.storage_buffer(gpu.VERTEX, 0, &mv.buffers[2]) >>>
+    rpass.storage_buffer(gpu.VERTEX, 1, &mv.buffers[3]) >>>
+    rpass.draw_indexed_indirect(&mv.buffers[4], first_cluster * 20, cluster_count) >>>
+    << 0
+}
+
 fn (mv &MeshletVisRenderer3D) record_render_and_shade_passes(
     device &Device3D,
     enc $&gpu.CommandEncoder,
@@ -894,20 +964,6 @@ fn (mv &MeshletVisRenderer3D) record_render_and_shade_passes(
     cols := [c_vis]
     dep := gpu.depth_attachment(&hdr.textures[2], gpu.CLEAR, gpu.STORE, 0.0)
     $rpass := enc.begin_render_targets(&cols, dep) >>>
-    $use_cull_none := two_sided
-    if !use_cull_none {
-        for i in 0:mv.instances.len {
-            if mv.instances[i].material.surface_mode == 1 || (mv.instances[i].world.determinant_sign() >>>) < 0 {
-                use_cull_none = true
-                <-
-            }
-        }
-    }
-    if use_cull_none {
-        rpass.pipeline(&mv.pipelines[1]) >>>
-    } else {
-        rpass.pipeline(&mv.pipelines[0]) >>>
-    }
     $vw := []int{}
     for w in matrix_words(view_projection) >>> { vw.push(w) }
     for w in matrix_words(view) >>> { vw.push(w) }
@@ -916,13 +972,16 @@ fn (mv &MeshletVisRenderer3D) record_render_and_shade_passes(
     for v in [two_sided_f, 0.0, 0.0, 0.0] { vw.push(scalar_word(v) >>>) }
     v_ubytes := word_bytes(&vw) >>>
 
-    rpass.vertex_buffer(0, &mv.buffers[0], 0) >>>
-    rpass.vertex_buffer(1, &mv.buffers[7], 0) >>>
-    rpass.index_buffer(&mv.buffers[1], 0, gpu.INDEX32) >>>
-    rpass.uniform(gpu.VERTEX, 0, &v_ubytes) >>>
-    rpass.storage_buffer(gpu.VERTEX, 0, &mv.buffers[2]) >>>
-    rpass.storage_buffer(gpu.VERTEX, 1, &mv.buffers[3]) >>>
-    rpass.draw_indexed_indirect(&mv.buffers[4], 0, mv.total_meshlets) >>>
+    if two_sided {
+        mv.bind_and_draw_vis_span($&rpass, &v_ubytes, true, 0, mv.total_meshlets) >>>
+    } else if mv.cull_spans.len == 0 {
+        mv.bind_and_draw_vis_span($&rpass, &v_ubytes, false, 0, mv.total_meshlets) >>>
+    } else {
+        for si in 0:mv.cull_spans.len {
+            span := &mv.cull_spans[si]
+            mv.bind_and_draw_vis_span($&rpass, &v_ubytes, span.no_cull, span.first_cluster, span.cluster_count) >>>
+        }
+    }
     rpass.end() >>>
 
     // Pass 2: Decoupled Compute Visibility Buffer Shading (barycentric + analytic UV grad + Shadows + Clustered + GI + Split-Sum IBL).
@@ -1165,6 +1224,7 @@ pub fn (mv &MeshletVisRenderer3D) readback_cull_stats(device &Device3D) MeshletC
 
 pub fn (mv &MeshletVisRenderer3D) meshlet_count() int { << mv.total_meshlets }
 pub fn (mv &MeshletVisRenderer3D) instance_count() int { << mv.instances.len }
+pub fn (mv &MeshletVisRenderer3D) cull_span_count() int { << mv.cull_spans.len }
 
 pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
     device.alive() >>>
@@ -1224,6 +1284,7 @@ pub fn (mv $&MeshletVisRenderer3D) close() int {
     mv.pipelines = []gpu.GraphicsPipeline{}
     mv.textures = []gpu.Texture{}
     mv.buffers = []gpu.Buffer{}
+    mv.cull_spans = []MeshletCullSpan{}
     if mv.rt_budget.len > 0 && (mv.rt_alloc_bytes > 0 || mv.rt_alloc_count > 0) {
         rt_budget_add(mv.rt_budget[0], -mv.rt_alloc_bytes, -mv.rt_alloc_count)
         mv.rt_alloc_bytes = 0
