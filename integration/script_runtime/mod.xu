@@ -14,12 +14,22 @@ vm #"github.com/xulang-org/nexus/script/vm"
 host #"github.com/xulang-org/nexus/script/host"
 
 pub const MAX_HOST_CALLS_PER_TICK = 128
+const NAV_CACHE_CAPACITY = 32
 
 pub struct VfxBurstEvent {
     pub emitter_id int
     pub count int
     pub is_pos_update bool
     pub pos fm.Vec3
+}
+
+struct NavPathCacheEntry {
+    valid bool
+    sig int
+    start fm.Vec3
+    goal fm.Vec3
+    pts []fm.Vec3
+    last_used int
 }
 
 pub struct ScriptHostContext {
@@ -29,11 +39,8 @@ pub struct ScriptHostContext {
     elapsed f64
     last_dt f64
     host_calls int
-    nav_cache_valid bool
-    nav_cache_sig int
-    nav_cache_start fm.Vec3
-    nav_cache_goal fm.Vec3
-    nav_cache_pts []fm.Vec3
+    nav_cache []NavPathCacheEntry
+    nav_clock int
     nav_cache_hits int
     nav_cache_misses int
 }
@@ -46,11 +53,8 @@ pub fn new_script_host_context() ScriptHostContext {
         elapsed: 0.0,
         last_dt: 0.0,
         host_calls: 0,
-        nav_cache_valid: false,
-        nav_cache_sig: 0,
-        nav_cache_start: fm.vec3(0.0, 0.0, 0.0),
-        nav_cache_goal: fm.vec3(0.0, 0.0, 0.0),
-        nav_cache_pts: []fm.Vec3{},
+        nav_cache: []NavPathCacheEntry{},
+        nav_clock: 0,
         nav_cache_hits: 0,
         nav_cache_misses: 0
     }
@@ -98,6 +102,59 @@ fn clamp_f(v f64, lo f64, hi f64) f64 {
     << v
 }
 
+fn (ctx $&ScriptHostContext) lookup_or_compute_nav_slot(
+    nav_mesh &nav.NavMesh3D,
+    start fm.Vec3,
+    goal fm.Vec3
+) int {
+    sig := nav_mesh.cache_signature()
+    ctx.nav_clock += 1
+    clock := ctx.nav_clock
+    for i in 0:ctx.nav_cache.len {
+        e := &ctx.nav_cache[i]
+        if e.valid && e.sig == sig &&
+           e.start.x == start.x && e.start.y == start.y && e.start.z == start.z &&
+           e.goal.x == goal.x && e.goal.y == goal.y && e.goal.z == goal.z {
+            ctx.nav_cache[i].last_used = clock
+            ctx.nav_cache_hits += 1
+            << i
+        }
+    }
+    ctx.nav_cache_misses += 1
+    empty_costs := []f64{}
+    pts := nav_mesh.find_path(start, goal, -1, &empty_costs) >>> (err) {
+        _ := err
+        << -1
+    }
+    entry := NavPathCacheEntry{
+        valid: true,
+        sig: sig,
+        start: start,
+        goal: goal,
+        pts: pts,
+        last_used: clock
+    }
+    if ctx.nav_cache.len < NAV_CACHE_CAPACITY {
+        slot := ctx.nav_cache.len
+        ctx.nav_cache.push(entry)
+        << slot
+    }
+    $evict := 0
+    $oldest := ctx.nav_cache[0].last_used
+    for i in 1:ctx.nav_cache.len {
+        if !ctx.nav_cache[i].valid {
+            evict = i
+            <-
+        }
+        if ctx.nav_cache[i].last_used < oldest {
+            oldest = ctx.nav_cache[i].last_used
+            evict = i
+        }
+    }
+    ctx.nav_cache[evict] = entry
+    << evict
+}
+
 pub fn (ctx $&ScriptHostContext) eval_host_call(
     node int,
     fn_id int,
@@ -115,18 +172,18 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
 ) f64 {
     ctx.host_calls += 1
 
-    // Scene 3D / 2D bindings (101..111)
+    // Scene 3D / 2D bindings (101..111) using zero-alloc local position getters
     if fn_id == bc.HOST_NODE_POS_X {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.x
+        pos := tree.local_position_3d(node) >>>
+        << pos.x
     }
     if fn_id == bc.HOST_NODE_POS_Y {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.y
+        pos := tree.local_position_3d(node) >>>
+        << pos.y
     }
     if fn_id == bc.HOST_NODE_POS_Z {
-        n := tree.node_3d(node) >>>
-        << n.transform.c3.z
+        pos := tree.local_position_3d(node) >>>
+        << pos.z
     }
     if fn_id == bc.HOST_NODE_SET_POS {
         if args.len < 3 { >> errors.new("XuScript host: node_set_pos requires 3 args") }
@@ -135,8 +192,7 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
     }
     if fn_id == bc.HOST_NODE_TRANSLATE {
         if args.len < 3 { >> errors.new("XuScript host: node_translate requires 3 args") }
-        n := tree.node_3d(node) >>>
-        cur := fm.vec3(n.transform.c3.x, n.transform.c3.y, n.transform.c3.z)
+        cur := tree.local_position_3d(node) >>>
         tree.set_position_3d(node, cur.add(fm.vec3(args[0], args[1], args[2]))) >>>
         << 0.0
     }
@@ -154,12 +210,12 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
         << 0.0
     }
     if fn_id == bc.HOST_NODE_POS_2D_X {
-        n := tree.node(node) >>>
-        << n.transform.tx
+        pos := tree.local_position_2d(node) >>>
+        << pos.x
     }
     if fn_id == bc.HOST_NODE_POS_2D_Y {
-        n := tree.node(node) >>>
-        << n.transform.ty
+        pos := tree.local_position_2d(node) >>>
+        << pos.y
     }
     if fn_id == bc.HOST_NODE_SET_POS_2D {
         if args.len < 2 { >> errors.new("XuScript host: node_set_pos_2d requires 2 args") }
@@ -256,34 +312,18 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
         }
     }
 
-    // Navigation bindings (501..504)
+    // Navigation bindings (501..504) backed by 32-slot LRU path cache
     if fn_id >= bc.HOST_NAV_PATH_LENGTH && fn_id <= bc.HOST_NAV_NEXT_Z {
         if !has_nav { >> errors.new("XuScript host: navigation mesh unavailable") }
         if args.len < 6 { >> errors.new("XuScript host: navigation binding requires 6 args") }
         start := fm.vec3(args[0], args[1], args[2])
         goal := fm.vec3(args[3], args[4], args[5])
-        sig := nav_mesh.cache_signature()
-        hit := ctx.nav_cache_valid && ctx.nav_cache_sig == sig &&
-            ctx.nav_cache_start.x == start.x && ctx.nav_cache_start.y == start.y && ctx.nav_cache_start.z == start.z &&
-            ctx.nav_cache_goal.x == goal.x && ctx.nav_cache_goal.y == goal.y && ctx.nav_cache_goal.z == goal.z
-        if hit {
-            ctx.nav_cache_hits += 1
-        } else {
-            ctx.nav_cache_misses += 1
-            empty_costs := []f64{}
-            pts := nav_mesh.find_path(start, goal, -1, &empty_costs) >>> (err) {
-                _ := err
-                ctx.nav_cache_valid = false
-                if fn_id == bc.HOST_NAV_PATH_LENGTH { << -1.0 }
-                << 0.0
-            }
-            ctx.nav_cache_sig = sig
-            ctx.nav_cache_start = start
-            ctx.nav_cache_goal = goal
-            ctx.nav_cache_pts = pts
-            ctx.nav_cache_valid = true
+        slot := ctx.lookup_or_compute_nav_slot(nav_mesh, start, goal)
+        if slot < 0 {
+            if fn_id == bc.HOST_NAV_PATH_LENGTH { << -1.0 }
+            << 0.0
         }
-        pts := &ctx.nav_cache_pts
+        pts := &ctx.nav_cache[slot].pts
         if pts.len == 0 {
             if fn_id == bc.HOST_NAV_PATH_LENGTH { << -1.0 }
             << 0.0
@@ -348,12 +388,11 @@ pub fn (ctx $&ScriptHostContext) eval_host_call(
     >> errors.new("XuScript host: unsupported host function ID " + str(fn_id))
 }
 
-fn (ctx $&ScriptHostContext) run_fiber_to_completion(
+fn (ctx $&ScriptHostContext) run_sync_fiber_to_completion(
     scripts $&host.SceneScripts,
     tree $&nexus.SceneTree,
     script_id int,
     node int,
-    fiber $&vm.Fiber,
     kind_label string,
     input_map &inp.InputMap,
     has_phys bool,
@@ -367,7 +406,7 @@ fn (ctx $&ScriptHostContext) run_fiber_to_completion(
 ) f64 {
     $calls := 0
     while true {
-        out := scripts.resume_fiber(script_id, fiber) >>>
+        out := scripts.resume_sync_fiber(script_id) >>>
         if out.status == vm.STEP_COMPLETED {
             << out.value
         }
@@ -380,7 +419,7 @@ fn (ctx $&ScriptHostContext) run_fiber_to_completion(
         }
         res := ctx.eval_host_call(node, out.host_fn, &out.host_args, tree, input_map,
             has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
-        fiber.provide_host_result(res) >>>
+        scripts.provide_sync_host_result(script_id, res) >>>
     }
     << 0.0
 }
@@ -403,8 +442,8 @@ pub fn (ctx $&ScriptHostContext) run_physics_process(
 ) f64 {
     node := scripts.node_of(script_id) >>>
     if !(tree.can_process(node) >>>) { << 0.0 }
-    $fiber := scripts.start_physics_fiber(tree, script_id, delta, axis) >>>
-    << ctx.run_fiber_to_completion(scripts, tree, script_id, node, $&fiber, "physics_process",
+    scripts.begin_sync_physics(tree, script_id, delta, axis) >>>
+    << ctx.run_sync_fiber_to_completion(scripts, tree, script_id, node, "physics_process",
         input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
 }
 
@@ -426,8 +465,8 @@ pub fn (ctx $&ScriptHostContext) run_handler(
 ) f64 {
     node := scripts.node_of(script_id) >>>
     if !(tree.can_process(node) >>>) { << 0.0 }
-    $fiber := scripts.start_handler_fiber(tree, script_id, handler, value) >>>
-    << ctx.run_fiber_to_completion(scripts, tree, script_id, node, $&fiber, "handler",
+    scripts.begin_sync_handler(tree, script_id, handler, value) >>>
+    << ctx.run_sync_fiber_to_completion(scripts, tree, script_id, node, "handler",
         input_map, has_phys, phys_world, has_audio, audio_mixer, has_nav, nav_mesh, has_vfx2d, vfx2d) >>>
 }
 

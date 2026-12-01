@@ -31,6 +31,55 @@ pub fn (world &EcsWorld) query(required_mask int, excluded_mask int) []EntityHan
     << out
 }
 
+// Updates multiple entity transforms in chunk-coalesced batches, acquiring each chunk's
+// TransformCol channel at most once per contiguous (archetype, chunk) run.
+pub fn (world $&EcsWorld) set_transforms_batch(
+    handles &[]EntityHandle,
+    positions &[]fm.Vec3,
+    scales &[]fm.Vec3
+) int {
+    n := handles.len
+    if positions.len != n || scales.len != n {
+        >> errors.new("nexus ecs: set_transforms_batch length mismatch")
+    }
+    if n == 0 { << 0 }
+    for i in 0:n {
+        if !positions[i].is_finite() || !scales[i].is_finite() {
+            >> errors.new("nexus ecs: non-finite transform in batch")
+        }
+        s := world.resolve_slot(handles[i]) >>>
+        if (world.archetypes[s.archetype_idx].mask & COMP_TRANSFORM) == 0 {
+            >> errors.new("nexus ecs: entity lacks COMP_TRANSFORM")
+        }
+    }
+    $i := 0
+    while i < n {
+        s0 := world.slots[handles[i].id]
+        ai := s0.archetype_idx
+        ci := s0.chunk_idx
+        chk := &world.archetypes[ai].chunks[ci]
+        $tc := <-chk.transforms
+        while i < n {
+            si := world.slots[handles[i].id]
+            if si.archetype_idx != ai || si.chunk_idx != ci { <- }
+            pos := positions[i]
+            scl := scales[i]
+            r := si.row
+            tc.positions[r] = pos
+            tc.scales[r] = scl
+            tc.world_mats[r] = fm.Mat4{
+                c0: fm.vec4(scl.x, 0.0, 0.0, 0.0),
+                c1: fm.vec4(0.0, scl.y, 0.0, 0.0),
+                c2: fm.vec4(0.0, 0.0, scl.z, 0.0),
+                c3: fm.vec4(pos.x, pos.y, pos.z, 1.0)
+            }
+            i += 1
+        }
+        chk.transforms <- tc
+    }
+    << n
+}
+
 fn valid_single_component_bit(bit int) bool {
     << bit == COMP_TRANSFORM || bit == COMP_VELOCITY || bit == COMP_BOUNDS ||
        bit == COMP_HEALTH || bit == COMP_PARTICLE || bit == COMP_AUDIO
@@ -191,6 +240,7 @@ fn migrate_entity(world $&EcsWorld, h EntityHandle, new_mask int) int {
     world.slots[h.id].archetype_idx = new_ai
     world.slots[h.id].chunk_idx = dst_ci
     world.slots[h.id].row = dst_row
+    world.structure_epoch += 1
     << 0
 }
 
@@ -226,10 +276,11 @@ pub struct EcsTagSet {
     entries []EntityTagEntry
     count int
     id_to_idx map[int]int
+    last_pruned_epoch int
 }
 
 pub fn new_tag_set() EcsTagSet {
-    << EcsTagSet{entries: []EntityTagEntry{}, count: 0, id_to_idx: map[int]int{}}
+    << EcsTagSet{entries: []EntityTagEntry{}, count: 0, id_to_idx: map[int]int{}, last_pruned_epoch: -1}
 }
 
 fn valid_handle_shape(h EntityHandle) bool {
@@ -263,6 +314,7 @@ fn (ts $&EcsTagSet) swap_remove_at(idx int, id int) {
 pub fn (ts $&EcsTagSet) add(h EntityHandle, tag string) int {
     if !valid_handle_shape(h) { >> errors.new("nexus ecs: invalid entity handle") }
     if tag.len == 0 { >> errors.new("nexus ecs: tag cannot be empty") }
+    ts.last_pruned_epoch = -1
     if ts.id_to_idx.has(h.id) {
         idx := ts.id_to_idx[h.id]
         if h.generation < ts.entries[idx].handle.generation {
@@ -351,6 +403,23 @@ pub fn (ts $&EcsTagSet) remove_entity(h EntityHandle) bool {
 }
 
 pub fn (ts $&EcsTagSet) prune_dead(world &EcsWorld) int {
+    epoch := world.structure_epoch()
+    if ts.count == 0 || ts.last_pruned_epoch == epoch {
+        ts.last_pruned_epoch = epoch
+        << 0
+    }
+    $any_dead := false
+    for i in 0:ts.count {
+        e := &ts.entries[i]
+        if e.tags.len > 0 && !world.is_alive(e.handle) {
+            any_dead = true
+            <-
+        }
+    }
+    if !any_dead {
+        ts.last_pruned_epoch = epoch
+        << 0
+    }
     $kept := []EntityTagEntry{}
     $next_map := map[int]int{}
     $pruned := 0
@@ -369,6 +438,7 @@ pub fn (ts $&EcsTagSet) prune_dead(world &EcsWorld) int {
     ts.entries = kept
     ts.count = ts.entries.len
     ts.id_to_idx = next_map
+    ts.last_pruned_epoch = epoch
     << pruned
 }
 
@@ -377,14 +447,16 @@ pub struct EcsIntStore {
     values []int
     count int
     id_to_idx map[int]int
+    last_pruned_epoch int
 }
 
 pub fn new_int_store() EcsIntStore {
-    << EcsIntStore{handles: []EntityHandle{}, values: []int{}, count: 0, id_to_idx: map[int]int{}}
+    << EcsIntStore{handles: []EntityHandle{}, values: []int{}, count: 0, id_to_idx: map[int]int{}, last_pruned_epoch: -1}
 }
 
 pub fn (s $&EcsIntStore) set(h EntityHandle, value int) {
     if !valid_handle_shape(h) { << }
+    s.last_pruned_epoch = -1
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
         if h.generation < s.handles[idx].generation { << }
@@ -434,6 +506,23 @@ pub fn (s $&EcsIntStore) remove(h EntityHandle) bool {
 }
 
 pub fn (s $&EcsIntStore) prune_dead(world &EcsWorld) int {
+    epoch := world.structure_epoch()
+    if s.count == 0 || s.last_pruned_epoch == epoch {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
+    $any_dead := false
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 && !world.is_alive(h) {
+            any_dead = true
+            <-
+        }
+    }
+    if !any_dead {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
     $nh := []EntityHandle{}
     $nv := []int{}
     $nm := map[int]int{}
@@ -454,6 +543,7 @@ pub fn (s $&EcsIntStore) prune_dead(world &EcsWorld) int {
     s.values = nv
     s.count = kept_count
     s.id_to_idx = nm
+    s.last_pruned_epoch = epoch
     << pruned
 }
 
@@ -475,14 +565,16 @@ pub struct EcsFloatStore {
     values []f64
     count int
     id_to_idx map[int]int
+    last_pruned_epoch int
 }
 
 pub fn new_float_store() EcsFloatStore {
-    << EcsFloatStore{handles: []EntityHandle{}, values: []f64{}, count: 0, id_to_idx: map[int]int{}}
+    << EcsFloatStore{handles: []EntityHandle{}, values: []f64{}, count: 0, id_to_idx: map[int]int{}, last_pruned_epoch: -1}
 }
 
 pub fn (s $&EcsFloatStore) set(h EntityHandle, value f64) {
     if !valid_handle_shape(h) { << }
+    s.last_pruned_epoch = -1
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
         if h.generation < s.handles[idx].generation { << }
@@ -532,6 +624,23 @@ pub fn (s $&EcsFloatStore) remove(h EntityHandle) bool {
 }
 
 pub fn (s $&EcsFloatStore) prune_dead(world &EcsWorld) int {
+    epoch := world.structure_epoch()
+    if s.count == 0 || s.last_pruned_epoch == epoch {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
+    $any_dead := false
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 && !world.is_alive(h) {
+            any_dead = true
+            <-
+        }
+    }
+    if !any_dead {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
     $nh := []EntityHandle{}
     $nv := []f64{}
     $nm := map[int]int{}
@@ -552,6 +661,7 @@ pub fn (s $&EcsFloatStore) prune_dead(world &EcsWorld) int {
     s.values = nv
     s.count = kept_count
     s.id_to_idx = nm
+    s.last_pruned_epoch = epoch
     << pruned
 }
 
@@ -573,14 +683,16 @@ pub struct EcsStringStore {
     values []string
     count int
     id_to_idx map[int]int
+    last_pruned_epoch int
 }
 
 pub fn new_string_store() EcsStringStore {
-    << EcsStringStore{handles: []EntityHandle{}, values: []string{}, count: 0, id_to_idx: map[int]int{}}
+    << EcsStringStore{handles: []EntityHandle{}, values: []string{}, count: 0, id_to_idx: map[int]int{}, last_pruned_epoch: -1}
 }
 
 pub fn (s $&EcsStringStore) set(h EntityHandle, value string) {
     if !valid_handle_shape(h) { << }
+    s.last_pruned_epoch = -1
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
         if h.generation < s.handles[idx].generation { << }
@@ -631,6 +743,23 @@ pub fn (s $&EcsStringStore) remove(h EntityHandle) bool {
 }
 
 pub fn (s $&EcsStringStore) prune_dead(world &EcsWorld) int {
+    epoch := world.structure_epoch()
+    if s.count == 0 || s.last_pruned_epoch == epoch {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
+    $any_dead := false
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 && !world.is_alive(h) {
+            any_dead = true
+            <-
+        }
+    }
+    if !any_dead {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
     $nh := []EntityHandle{}
     $nv := []string{}
     $nm := map[int]int{}
@@ -651,6 +780,7 @@ pub fn (s $&EcsStringStore) prune_dead(world &EcsWorld) int {
     s.values = nv
     s.count = kept_count
     s.id_to_idx = nm
+    s.last_pruned_epoch = epoch
     << pruned
 }
 
@@ -672,14 +802,16 @@ pub struct EcsVec3Store {
     values []fm.Vec3
     count int
     id_to_idx map[int]int
+    last_pruned_epoch int
 }
 
 pub fn new_vec3_store() EcsVec3Store {
-    << EcsVec3Store{handles: []EntityHandle{}, values: []fm.Vec3{}, count: 0, id_to_idx: map[int]int{}}
+    << EcsVec3Store{handles: []EntityHandle{}, values: []fm.Vec3{}, count: 0, id_to_idx: map[int]int{}, last_pruned_epoch: -1}
 }
 
 pub fn (s $&EcsVec3Store) set(h EntityHandle, value fm.Vec3) {
     if !valid_handle_shape(h) { << }
+    s.last_pruned_epoch = -1
     if s.id_to_idx.has(h.id) {
         idx := s.id_to_idx[h.id]
         if h.generation < s.handles[idx].generation { << }
@@ -729,6 +861,23 @@ pub fn (s $&EcsVec3Store) remove(h EntityHandle) bool {
 }
 
 pub fn (s $&EcsVec3Store) prune_dead(world &EcsWorld) int {
+    epoch := world.structure_epoch()
+    if s.count == 0 || s.last_pruned_epoch == epoch {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
+    $any_dead := false
+    for i in 0:s.count {
+        h := s.handles[i]
+        if h.id >= 0 && !world.is_alive(h) {
+            any_dead = true
+            <-
+        }
+    }
+    if !any_dead {
+        s.last_pruned_epoch = epoch
+        << 0
+    }
     $nh := []EntityHandle{}
     $nv := []fm.Vec3{}
     $nm := map[int]int{}
@@ -749,6 +898,7 @@ pub fn (s $&EcsVec3Store) prune_dead(world &EcsWorld) int {
     s.values = nv
     s.count = kept_count
     s.id_to_idx = nm
+    s.last_pruned_epoch = epoch
     << pruned
 }
 
