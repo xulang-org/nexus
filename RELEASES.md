@@ -1,5 +1,14 @@
 # Nexus Engine Releases
 
+## v0.1.5
+
+Typed read-only `const` lookup-table refactor, new `tetris_3d` and `face_sculpt_3d` examples, 2D/3D rendering updates, and alignment with **Xu SDK v0.16.7**.
+
+### Highlights
+
+- **Typed Read-Only `const` Lookup Tables**: Hoist ADPCM, diagnostic log, software bloom, 3D decal geometry, 2D shadow, and editor lookup tables to top-of-file typed `const` declarations (`formats/wav/adpcm.xu`, `foundation/diagnostics/log.xu`, `rendering/`, `resources/lighting2d/`, `cmd/project_editor/`).
+- **New 3D Examples & Rendering Polish**: Add `examples/tetris_3d` and `examples/face_sculpt_3d` with verification suites (`tests/tetris_3d_checks.xu`, `tests/face_sculpt_3d_checks.xu`), updated `overlay.xu`/`present.xu` rendering paths, and semver-compatible `tools/check_sdk.py` matching on **Xu SDK v0.16.7**.
+
 ## v0.1.4
 
 Architecture modularization Phases 2–10, CPU/GPU performance Waves P11–P12 across physics, rendering, runtime, audio, and editor IPC, plus XACP v0.2.0-dev protocol alignment on **Xu SDK v0.14.4**.

@@ -96,6 +96,8 @@ check: layers native canvas-shaders mesh-shaders
 	$(XU) check examples/audio/main.xu
 	$(XU) check examples/audio_stream/main.xu
 	$(XU) check examples/ui_hud/main.xu
+	$(XU) check examples/tetris_3d
+	$(XU) check examples/face_sculpt_3d
 
 script-tool: sdk
 	mkdir -p build
@@ -1214,3 +1216,29 @@ studio-ui-test: layers sdk project-editor project-viewport project-validator pro
 	mkdir -p build
 	$(XU) build tests/studio_ui_checks.xu -o build/studio-ui-checks
 	./build/studio-ui-checks build/nexus-project-editor build/nexus-project-viewport build/nexus-project-validate build/nexus-project
+
+.PHONY: tetris-3d demo-tetris-3d tetris-3d-test
+tetris-3d: mesh-shaders canvas-shaders native-audio
+	mkdir -p build
+	$(XU) build examples/tetris_3d -o build/nexus-tetris-3d
+
+demo-tetris-3d: tetris-3d
+	./build/nexus-tetris-3d
+
+tetris-3d-test: tetris-3d
+	$(XU) build tests/tetris_3d_checks.xu -o build/tetris-3d-checks
+	./build/tetris-3d-checks build/nexus-tetris-3d
+
+.PHONY: face-sculpt-3d demo-face-sculpt-3d face-sculpt-3d-test
+face-sculpt-3d: mesh-shaders canvas-shaders
+	mkdir -p build
+	$(PYTHON) tools/build_face_studio_assets.py
+	$(XU) build examples/face_sculpt_3d -o build/nexus-face-sculpt-3d
+	$(PYTHON) tools/package_face_studio_app.py
+
+demo-face-sculpt-3d: face-sculpt-3d
+	./build/nexus-face-sculpt-3d
+
+face-sculpt-3d-test: face-sculpt-3d
+	$(XU) build tests/face_sculpt_3d_checks.xu -o build/face-sculpt-3d-checks
+	./build/face-sculpt-3d-checks build/nexus-face-sculpt-3d
