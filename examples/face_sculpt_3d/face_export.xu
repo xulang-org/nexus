@@ -1,0 +1,724 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+obj #"github.com/xulang-org/nexus/formats/obj"
+stl #"github.com/xulang-org/nexus/formats/stl"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+#errors
+#math
+#os
+#path/filepath
+#strings
+
+struct ExportReport {
+    format int
+    path string
+    bytes int
+    vertices int
+    triangles int
+}
+
+fn load_scan_head_template() ScanHeadTemplate {
+    scan_p := resolve_studio_asset_path("scan_head_base.obj")
+    if scan_p.len == 0 {
+        << empty_scan_head_template()
+    }
+    raw := snapshot.read(scan_p, 16777216) >>> (err) {
+        _ := err
+        << empty_scan_head_template()
+    }
+    decoded := obj.decode(&raw) >>> (err) {
+        _ := err
+        << empty_scan_head_template()
+    }
+    << build_scan_head_template_from_mesh(&decoded)
+}
+
+// Measures a smooth (theta, y) outer cranial envelope directly from the deformed 3D scan mesh
+// so all 6 hairstyles & front curtain locks hug the real skull without intersection or floating gaps.
+fn build_skull_envelope_grid(skin &meshes.MeshData3D) []f64 {
+    y_min := -0.24
+    y_span := 1.18
+    $raw := []f64{}
+    raw.reserve(SKULL_ENV_NU * SKULL_ENV_NV)
+    for iv in 0:SKULL_ENV_NV {
+        fy := y_min + (f64(iv) / f64(SKULL_ENV_NV - 1)) * y_span
+        t_top := smoothstep_f(0.56, 0.92, fy)
+        def_r := 0.59 * (1.0 - 0.62 * t_top * t_top)
+        for _iu in 0:SKULL_ENV_NU {
+            raw.push(def_r)
+        }
+    }
+
+    vcount := skin.vertex_count()
+    for i in 0:vcount {
+        p := skin.vertices[i].position
+        if p.y < y_min || p.y > (y_min + y_span) { -> }
+        // Skip outer ear pinna tips so temple hair drapes cleanly past the ear root
+        if math.abs(p.x) > 0.495 && p.y < 0.24 && p.z < 0.06 { -> }
+        dx := p.x
+        dz := p.z + 0.05
+        rad := math.sqrt(dx * dx + dz * dz)
+        th := math.atan2(dx, dz)
+        tu := clamp_f((th + math.pi()) / (2.0 * math.pi()), 0.0, 0.999999)
+        tv := clamp_f((p.y - y_min) / y_span, 0.0, 0.999999)
+        iu := clamp_int(int(math.floor(tu * f64(SKULL_ENV_NU))), 0, SKULL_ENV_NU - 1)
+        iv := clamp_int(int(math.floor(tv * f64(SKULL_ENV_NV))), 0, SKULL_ENV_NV - 1)
+        idx := iv * SKULL_ENV_NU + iu
+        if rad > raw[idx] {
+            raw[idx] = rad
+        }
+    }
+
+    $smoothed := []f64{}
+    smoothed.reserve(SKULL_ENV_NU * SKULL_ENV_NV)
+    for iv in 0:SKULL_ENV_NV {
+        v0 := max_int(0, iv - 1)
+        v1 := min_int(SKULL_ENV_NV - 1, iv + 1)
+        for iu in 0:SKULL_ENV_NU {
+            $rmax := raw[iv * SKULL_ENV_NU + iu]
+            $rsum := 0.0
+            $rcnt := 0
+            for dv in v0:(v1 + 1) {
+                for du in -1:2 {
+                    wu := (iu + du + SKULL_ENV_NU) % SKULL_ENV_NU
+                    rv := raw[dv * SKULL_ENV_NU + wu]
+                    if rv > rmax { rmax = rv }
+                    rsum = rsum + rv
+                    rcnt = rcnt + 1
+                }
+            }
+            ravg := rsum / f64(max_int(1, rcnt))
+            smoothed.push(rmax * 0.68 + ravg * 0.32)
+        }
+    }
+    << smoothed
+}
+
+fn sample_skull_radius(env &[]f64, theta f64, y f64) f64 {
+    y_min := -0.24
+    y_span := 1.18
+    $unwrapped := theta + math.pi()
+    two_pi := 2.0 * math.pi()
+    while unwrapped < 0.0 { unwrapped = unwrapped + two_pi }
+    while unwrapped >= two_pi { unwrapped = unwrapped - two_pi }
+
+    fu := (unwrapped / two_pi) * f64(SKULL_ENV_NU)
+    fv := clamp_f((y - y_min) / y_span, 0.0, 1.0) * f64(SKULL_ENV_NV - 1)
+
+    u0 := int(math.floor(fu)) % SKULL_ENV_NU
+    u1 := (u0 + 1) % SKULL_ENV_NU
+    v0 := clamp_int(int(math.floor(fv)), 0, SKULL_ENV_NV - 1)
+    v1 := clamp_int(v0 + 1, 0, SKULL_ENV_NV - 1)
+
+    tu := fu - math.floor(fu)
+    tv := fv - f64(v0)
+
+    r00 := env[v0 * SKULL_ENV_NU + u0]
+    r10 := env[v0 * SKULL_ENV_NU + u1]
+    r01 := env[v1 * SKULL_ENV_NU + u0]
+    r11 := env[v1 * SKULL_ENV_NU + u1]
+
+    rt := r00 * (1.0 - tu) + r10 * tu
+    rb := r01 * (1.0 - tu) + r11 * tu
+    << rt * (1.0 - tv) + rb * tv
+}
+
+fn append_hair_bun_ellipsoid(dst $&meshes.MeshData3D, center fm.Vec3, rx f64, ry f64, rz f64) int {
+    bun_nu := 28
+    bun_nv := 16
+    cols := bun_nu + 1
+    rows := bun_nv + 1
+    $pts := []fm.Vec3{}
+    $vcols := []int{}
+    $uvs := []fm.Vec2{}
+
+    for iv in 0:rows {
+        tv := f64(iv) / f64(bun_nv)
+        phi := 0.04 + tv * (math.pi() - 0.08)
+        sp := math.sin(phi)
+        cp := math.cos(phi)
+        for iu in 0:cols {
+            tu_uv := f64(iu) / f64(bun_nu)
+            $tu := tu_uv
+            if iu == bun_nu { tu = 0.0 }
+            th := (tu - 0.5) * 2.0 * math.pi()
+            twist := 1.0 + 0.055 * math.sin(th * 8.0 + tv * 6.0) + 0.025 * math.sin(th * 19.0)
+            bx := center.x + rx * twist * sp * math.sin(th)
+            by := center.y + ry * cp
+            bz := center.z + rz * twist * sp * math.cos(th)
+            pts.push(fm.vec3(bx, by, bz))
+            vcols.push(pack_shade_white(0.86 + 0.14 * cp))
+            uvs.push(fm.vec2(tu_uv, tv))
+        }
+    }
+    << append_welded_grid(dst, &pts, &vcols, &uvs, bun_nu, bun_nv, true, true) >>>
+}
+
+fn append_sculpted_hair_lock(
+    dst $&meshes.MeshData3D,
+    skull_env &[]f64,
+    theta_start f64,
+    theta_end f64,
+    y_end f64,
+    width_rad f64,
+    loft_z f64
+) int {
+    lock_nu := 8
+    lock_nv := 14
+    $pts := []fm.Vec3{}
+    $vcols := []int{}
+    $uvs := []fm.Vec2{}
+
+    for iv in 0:(lock_nv + 1) {
+        tv := f64(iv) / f64(lock_nv)
+        ease_v := tv * tv * (3.0 - 2.0 * tv)
+        th_c := theta_start * (1.0 - ease_v) + theta_end * ease_v
+        y_c := 0.80 * (1.0 - tv) + y_end * tv + 0.055 * math.sin(tv * math.pi())
+        taper_w := math.sin(clamp_f(0.10 + tv * 0.88, 0.0, 1.0) * math.pi()) * (1.0 - 0.54 * tv * tv)
+        half_w := width_rad * math.max(0.06, taper_w)
+        arch_loft := loft_z * math.sin(clamp_f(0.08 + tv * 0.86, 0.0, 1.0) * math.pi())
+
+        for iu in 0:(lock_nu + 1) {
+            tu := f64(iu) / f64(lock_nu)
+            off := tu * 2.0 - 1.0
+            cross_dome := math.sqrt(math.max(0.0, 1.0 - off * off))
+            th := th_c + off * half_w
+
+            r_skull := sample_skull_radius(skull_env, th, y_c)
+            r_lock := r_skull + 0.016 + arch_loft + 0.016 * cross_dome
+            lx := r_lock * math.sin(th)
+            ly := y_c + 0.006 * cross_dome
+            lz := r_lock * math.cos(th) - 0.05
+
+            pts.push(fm.vec3(lx, ly, lz))
+            vcols.push(pack_shade_white(0.84 + 0.16 * cross_dome))
+            uvs.push(fm.vec2(tu * 0.35, tv))
+        }
+    }
+    << append_welded_grid(dst, &pts, &vcols, &uvs, lock_nu, lock_nv, false, false) >>>
+}
+
+fn build_hair_mesh(p &FaceParams, _lm &FaceLandmarks, skin &meshes.MeshData3D) meshes.MeshData3D {
+    style := p.shape_of(PART_HAIR)
+    $m := meshes.new_mesh_data_3d()
+    if style == HAIR_SHAPE_BALD {
+        << m
+    }
+
+    skull_env := build_skull_envelope_grid(skin)
+    vol_ft := p.get(FT_HAIR_VOLUME)
+    len_ft := p.get(FT_HAIR_LENGTH)
+    bangs_ft := p.get(FT_HAIR_BANGS)
+
+    cols := HAIR_NU + 1
+    rows := HAIR_NV + 1
+    $pts := []fm.Vec3{}
+    $vcols := []int{}
+    $uvs := []fm.Vec2{}
+
+    for iv in 0:rows {
+        tv := f64(iv) / f64(HAIR_NV)
+        for iu in 0:cols {
+            tu_uv := f64(iu) / f64(HAIR_NU)
+            $tu := tu_uv
+            if iu == HAIR_NU { tu = 0.0 }
+            theta := (tu - 0.5) * 2.0 * math.pi()
+            st := math.sin(theta)
+            ct := math.cos(theta)
+            ath := math.abs(theta)
+
+            temple_curve := smoothstep_f(0.48, 1.44, ath)
+            nape_curve := smoothstep_f(1.22, 2.52, ath)
+
+            clump_wave := (0.006 * math.sin(theta * 14.0 + tv * 1.4) + 0.003 * math.sin(theta * 28.0 - tv * 1.8)) *
+                smoothstep_f(0.18, 0.60, tv) * (1.0 - smoothstep_f(0.84, 1.0, tv) * 0.6)
+            part_groove := gauss1(theta - 0.18, 0.09) * smoothstep_f(0.42, 0.05, tv) * math.max(0.0, ct + 0.2) * 0.015
+
+            $front_reach := 0.255 + 0.045 * bangs_ft
+            $temple_reach := 0.60 + 0.10 * len_ft
+            $back_reach := 0.90 + 0.15 * len_ft
+            $loft := 0.042 + 0.020 * vol_ft + clump_wave - part_groove
+
+            if style == HAIR_SHAPE_SWEPT {
+                sweep := 0.045 * smoothstep_f(-0.55, 0.55, st)
+                front_reach = 0.245 + sweep + 0.045 * bangs_ft
+                temple_reach = 0.60 + 0.10 * len_ft
+                back_reach = 0.92 + 0.15 * len_ft
+            } else if style == HAIR_SHAPE_BOB {
+                front_reach = 0.255 + 0.045 * bangs_ft
+                temple_reach = 0.95 + 0.14 * len_ft
+                back_reach = 1.04 + 0.16 * len_ft
+                loft = loft + 0.022 + 0.032 * smoothstep_f(0.38, 0.92, tv) * temple_curve
+            } else if style == HAIR_SHAPE_CROWN_BUN {
+                front_reach = 0.240 + 0.035 * bangs_ft
+                temple_reach = 0.56
+                back_reach = 0.82
+                loft = 0.038 + 0.016 * vol_ft + clump_wave * 0.6
+            } else if style == HAIR_SHAPE_TWIN_BUNS {
+                front_reach = 0.250 + 0.040 * bangs_ft
+                temple_reach = 0.68 + 0.08 * len_ft
+                back_reach = 0.88 + 0.12 * len_ft
+                loft = 0.042 + 0.018 * vol_ft + clump_wave * 0.8
+            } else {
+                sweep := 0.040 * smoothstep_f(-0.50, 0.50, st)
+                front_reach = 0.245 + sweep + 0.040 * bangs_ft
+                temple_reach = 0.58
+                back_reach = 0.86
+                loft = 0.040 + 0.018 * vol_ft + clump_wave * 0.75
+            }
+
+            mid_reach := front_reach * (1.0 - temple_curve) + temple_reach * temple_curve
+            reach := clamp_f(mid_reach * (1.0 - nape_curve) + back_reach * nape_curve, 0.20, 1.25)
+            t_v := tv * reach
+
+            crown_apex_y := 0.945 + loft * 0.50
+            $hy := crown_apex_y - t_v * 1.44
+            if t_v < 0.24 {
+                k := t_v / 0.24
+                hy = crown_apex_y - (1.0 - math.cos(k * math.pi() * 0.5)) * 0.34
+            }
+            crown_cap := math.sin(clamp_f(t_v / 0.24, 0.0, 1.0) * math.pi() * 0.5)
+            $cap_s := 1.0
+            if t_v < 0.24 { cap_s = 0.03 + 0.97 * crown_cap }
+
+            front_tuck := smoothstep_f(0.74, 1.0, tv) * (1.0 - temple_curve * 0.65)
+            eff_loft := loft * (1.0 - front_tuck * 0.76) + 0.008
+
+            r_skull := sample_skull_radius(&skull_env, theta, math.min(0.68, hy))
+            r_hair := (r_skull + eff_loft) * cap_s
+            hx := r_hair * st
+            hz := r_hair * ct - 0.05
+
+            sh := clamp_f(0.88 + 0.12 * gauss1(tv - 0.34, 0.22) - part_groove * 5.0 - front_tuck * 0.10, 0.58, 1.0)
+            pts.push(fm.vec3(hx, hy, hz))
+            vcols.push(pack_shade_white(sh))
+            uvs.push(fm.vec2(tu_uv * 2.0, tv))
+        }
+    }
+    append_welded_grid($&m, &pts, &vcols, &uvs, HAIR_NU, HAIR_NV, true, true) >>>
+
+    bang_drop := 0.065 * bangs_ft
+    if style == HAIR_SHAPE_SWEPT || style == HAIR_SHAPE_PONYTAIL {
+        append_sculpted_hair_lock($&m, &skull_env, -0.14, 0.62, 0.24 - bang_drop, 0.24, 0.020) >>>
+        append_sculpted_hair_lock($&m, &skull_env, 0.22, 0.86, 0.12 - bang_drop, 0.20, 0.018) >>>
+        append_sculpted_hair_lock($&m, &skull_env, -0.22, -0.78, 0.18 - bang_drop * 0.7, 0.19, 0.016) >>>
+    } else if style == HAIR_SHAPE_BOB {
+        append_sculpted_hair_lock($&m, &skull_env, 0.10, 0.78, -0.10 - bang_drop, 0.24, 0.022) >>>
+        append_sculpted_hair_lock($&m, &skull_env, -0.10, -0.78, -0.10 - bang_drop, 0.24, 0.022) >>>
+    } else if style == HAIR_SHAPE_TWIN_BUNS {
+        append_sculpted_hair_lock($&m, &skull_env, 0.12, 0.82, -0.18 - bang_drop, 0.19, 0.020) >>>
+        append_sculpted_hair_lock($&m, &skull_env, -0.12, -0.82, -0.18 - bang_drop, 0.19, 0.020) >>>
+    } else if style == HAIR_SHAPE_CROWN_BUN {
+        append_sculpted_hair_lock($&m, &skull_env, 0.18, 0.76, 0.16 - bang_drop * 0.6, 0.16, 0.015) >>>
+        append_sculpted_hair_lock($&m, &skull_env, -0.18, -0.76, 0.16 - bang_drop * 0.6, 0.16, 0.015) >>>
+    }
+
+    if style == HAIR_SHAPE_CROWN_BUN {
+        r_bun := 0.215 + 0.028 * vol_ft
+        append_hair_bun_ellipsoid($&m, fm.vec3(0.0, 0.98, -0.36), r_bun, r_bun * 0.86, r_bun * 0.95) >>>
+    } else if style == HAIR_SHAPE_TWIN_BUNS {
+        r_bun := 0.180 + 0.024 * vol_ft
+        append_hair_bun_ellipsoid($&m, fm.vec3(0.45, 0.84, -0.20), r_bun, r_bun * 0.92, r_bun * 0.92) >>>
+        append_hair_bun_ellipsoid($&m, fm.vec3(-0.45, 0.84, -0.20), r_bun, r_bun * 0.92, r_bun * 0.92) >>>
+    } else if style == HAIR_SHAPE_PONYTAIL {
+        pt_nu := 24
+        pt_nv := 18
+        p_cols := pt_nu + 1
+        p_rows := pt_nv + 1
+        $p_pts := []fm.Vec3{}
+        $p_vcols := []int{}
+        $p_uvs := []fm.Vec2{}
+        tail_len := 0.84 + 0.22 * len_ft
+        for iv in 0:p_rows {
+            tv := f64(iv) / f64(pt_nv)
+            cy := 0.70 + 0.12 * math.sin(tv * 1.4) - tv * tv * tail_len
+            cz := -0.58 - 0.26 * math.sin(tv * 2.1)
+            rad := (0.042 + 0.135 * math.sin(clamp_f(tv * 1.05, 0.04, 3.08))) * (1.0 + 0.18 * vol_ft)
+            for iu in 0:p_cols {
+                tu_uv := f64(iu) / f64(pt_nu)
+                $tu := tu_uv
+                if iu == pt_nu { tu = 0.0 }
+                ang := (tu - 0.5) * 2.0 * math.pi()
+                wave := 1.0 + 0.08 * math.sin(ang * 6.0 + tv * 4.5)
+                px := math.sin(ang) * rad * wave
+                py := cy + math.cos(ang) * rad * 0.35
+                pz := cz + math.cos(ang) * rad * 0.85 * wave
+                p_pts.push(fm.vec3(px, py, pz))
+                p_vcols.push(pack_shade_white(0.88 + 0.12 * gauss1(tv - 0.32, 0.20)))
+                p_uvs.push(fm.vec2(tu_uv, tv))
+            }
+        }
+        append_welded_grid($&m, &p_pts, &p_vcols, &p_uvs, pt_nu, pt_nv, true, true) >>>
+    }
+
+    m.validate() >>>
+    << m
+}
+
+fn build_bust_pedestal_mesh(p &FaceParams) meshes.MeshData3D {
+    $m := meshes.new_mesh_data_3d()
+    head_w := p.get(FT_FACE_WIDTH)
+    cols := BUST_NU + 1
+    rows := BUST_NV + 1
+    $pts := []fm.Vec3{}
+    $vcols := []int{}
+    $uvs := []fm.Vec2{}
+
+    collar_col := fm.vec3(0.15, 0.18, 0.24)
+    plinth_col := fm.vec3(0.09, 0.11, 0.15)
+
+    for iv in 0:rows {
+        tv := f64(iv) / f64(BUST_NV)
+        for iu in 0:cols {
+            tu_uv := f64(iu) / f64(BUST_NU)
+            $tu := tu_uv
+            if iu == BUST_NU { tu = 0.0 }
+            th := (tu - 0.5) * 2.0 * math.pi()
+            st := math.sin(th)
+            ct := math.cos(th)
+
+            $rx := 0.54
+            $rz := 0.44
+            $y := -1.14
+            $c := collar_col
+            if tv < 0.46 {
+                s := tv / 0.46
+                rx = (0.54 + 0.024 * head_w) + s * 0.44
+                rz = 0.44 + s * 0.18
+                y = -1.14 - s * 0.30 - 0.04 * s * math.abs(st)
+            } else if tv < 0.74 {
+                s := (tv - 0.46) / 0.28
+                rx = (0.98 + 0.024 * head_w) * (1.0 - 0.30 * s)
+                rz = 0.62 * (1.0 - 0.19 * s)
+                y = -1.44 - s * 0.17 - 0.03 * (1.0 - s) * math.abs(st)
+                c = mix_vec3(collar_col, plinth_col, s * 0.55)
+            } else {
+                s := (tv - 0.74) / 0.26
+                rx = 0.70 + 0.05 * smoothstep_f(0.2, 0.9, s)
+                rz = 0.51 + 0.04 * smoothstep_f(0.2, 0.9, s)
+                y = -1.61 - s * 0.13
+                c = plinth_col
+            }
+
+            pts.push(fm.vec3(rx * st, y, rz * ct - 0.10))
+            vcols.push(pack_rgba_linear(c))
+            uvs.push(fm.vec2(tu_uv, tv))
+        }
+    }
+
+    top_center := m.vertex_count()
+    m.vertex_tangent(fm.vec3(0.0, -1.14, -0.10), pack_rgba_linear(collar_col.scaled(0.8)), fm.vec3(0.0, 1.0, 0.0), fm.vec2(0.5, 0.0), fm.vec4(1.0, 0.0, 0.0, 1.0)) >>>
+    append_welded_grid($&m, &pts, &vcols, &uvs, BUST_NU, BUST_NV, true, false) >>>
+
+    first_ring := top_center + 1
+    for iu in 0:BUST_NU {
+        m.triangle(top_center, first_ring + iu, first_ring + iu + 1) >>>
+    }
+
+    bot_center := m.vertex_count()
+    m.vertex_tangent(fm.vec3(0.0, -1.74, -0.10), pack_rgba_linear(plinth_col.scaled(0.8)), fm.vec3(0.0, -1.0, 0.0), fm.vec2(0.5, 1.0), fm.vec4(1.0, 0.0, 0.0, 1.0)) >>>
+    last_ring := first_ring + BUST_NV * cols
+    for iu in 0:BUST_NU {
+        m.triangle(bot_center, last_ring + iu + 1, last_ring + iu) >>>
+    }
+
+    m.validate() >>>
+    << m
+}
+
+fn synthesize_face_rig_cached(p &FaceParams, scan_tpl &ScanHeadTemplate) FaceRigMeshes {
+    lm := compute_landmarks(p)
+    skin := build_skin_mesh_from_scan(p, &lm, scan_tpl) >>>
+    eyeballs := build_eyeballs_mesh(&lm) >>>
+    brows := build_brows_lashes_mesh(p, &lm, &skin) >>>
+    hair := build_hair_mesh(p, &lm, &skin) >>>
+    has_hair := hair.vertex_count() >= 3
+    $bust := meshes.new_mesh_data_3d()
+    $has_bust := false
+    if p.include_bust {
+        bust = build_bust_pedestal_mesh(p) >>>
+        has_bust = true
+    }
+
+    $verts := skin.vertex_count() + eyeballs.vertex_count() + brows.vertex_count()
+    $tris := skin.triangle_count() + eyeballs.triangle_count() + brows.triangle_count()
+    if has_hair {
+        verts = verts + hair.vertex_count()
+        tris = tris + hair.triangle_count()
+    }
+    if has_bust {
+        verts = verts + bust.vertex_count()
+        tris = tris + bust.triangle_count()
+    }
+
+    << FaceRigMeshes{
+        skin: skin,
+        eyeballs: eyeballs,
+        brows: brows,
+        hair: hair,
+        has_hair: has_hair,
+        bust: bust,
+        has_bust: has_bust,
+        landmarks: lm,
+        total_vertices: verts,
+        total_triangles: tris
+    }
+}
+
+fn synthesize_face_rig(p &FaceParams) FaceRigMeshes {
+    scan_tpl := load_scan_head_template()
+    << synthesize_face_rig_cached(p, &scan_tpl) >>>
+}
+
+fn append_mesh_into(dst $&meshes.MeshData3D, src &meshes.MeshData3D) int {
+    base := dst.vertex_count()
+    for i in 0:src.vertices.len {
+        v := &src.vertices[i]
+        if v.has_uv && v.normal.dot(v.normal) > 0.5 {
+            dst.vertex_lit_uv(v.position, v.color, v.normal, v.uv) >>>
+        } else if v.normal.dot(v.normal) > 0.5 {
+            dst.vertex_lit(v.position, v.color, v.normal) >>>
+        } else {
+            dst.vertex(v.position, v.color) >>>
+        }
+    }
+    for ti in 0:src.triangle_count() {
+        a := base + src.indices[ti * 3]
+        b := base + src.indices[ti * 3 + 1]
+        c := base + src.indices[ti * 3 + 2]
+        dst.triangle(a, b, c) >>>
+    }
+    << 0
+}
+
+fn merge_rig_single_mesh(rig &FaceRigMeshes) meshes.MeshData3D {
+    $merged := meshes.new_mesh_data_3d()
+    append_mesh_into($&merged, &rig.skin) >>>
+    append_mesh_into($&merged, &rig.eyeballs) >>>
+    append_mesh_into($&merged, &rig.brows) >>>
+    if rig.has_hair {
+        append_mesh_into($&merged, &rig.hair) >>>
+    }
+    if rig.has_bust {
+        append_mesh_into($&merged, &rig.bust) >>>
+    }
+    merged.validate() >>>
+    << merged
+}
+
+fn encode_rig_glb(rig &FaceRigMeshes, tex &FaceTextureBundle) string {
+    glb_skin_alb := downsample_image_box(&tex.skin_albedo, 128)
+    glb_skin_orm := downsample_image_box(&tex.skin_orm, 128)
+    glb_skin_nrm := downsample_image_box(&tex.skin_normal, 128)
+    glb_eye_alb := downsample_image_box(&tex.eye_albedo, 128)
+    glb_hair_alb := downsample_image_box(&tex.hair_albedo, 128)
+    glb_hair_nrm := downsample_image_box(&tex.hair_normal, 128)
+    b_skin_alb := encode_image_png_u8(&glb_skin_alb) >>>
+    b_skin_orm := encode_image_png_u8(&glb_skin_orm) >>>
+    b_skin_nrm := encode_image_png_u8(&glb_skin_nrm) >>>
+    b_eye_alb := encode_image_png_u8(&glb_eye_alb) >>>
+    b_hair_alb := encode_image_png_u8(&glb_hair_alb) >>>
+    b_hair_nrm := encode_image_png_u8(&glb_hair_nrm) >>>
+    $images := []gltf.GlbExportImage{}
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_skin_alb})
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_skin_orm})
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_skin_nrm})
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_eye_alb})
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_hair_alb})
+    images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_hair_nrm})
+
+    clamp_sampler := gltf.SamplerDescription{min_filter: 9729, mag_filter: 9729, wrap_u: 33071, wrap_v: 33071}
+    repeat_sampler := gltf.SamplerDescription{min_filter: 9729, mag_filter: 9729, wrap_u: 10497, wrap_v: 33071}
+    samplers := [clamp_sampler, repeat_sampler]
+
+    textures := [
+        gltf.TextureDescription{image: 0, sampler: 0},
+        gltf.TextureDescription{image: 1, sampler: 0},
+        gltf.TextureDescription{image: 2, sampler: 0},
+        gltf.TextureDescription{image: 3, sampler: 0},
+        gltf.TextureDescription{image: 4, sampler: 1},
+        gltf.TextureDescription{image: 5, sampler: 1}
+    ]
+
+    $skin_m := gltf.default_material()
+    skin_m.metallic = 0.0
+    skin_m.roughness = 1.0
+    skin_m.base_texture = 0
+    skin_m.metallic_roughness_texture = 1
+    skin_m.normal_texture = 2
+    skin_m.normal_scale = 0.55
+    skin_m.occlusion_texture = 1
+    skin_m.occlusion_strength = 0.88
+
+    $eye_m := gltf.default_material()
+    eye_m.metallic = 0.0
+    eye_m.roughness = 0.045
+    eye_m.base_texture = 3
+
+    $brows_m := gltf.default_material()
+    brows_m.metallic = 0.02
+    brows_m.roughness = 0.62
+    brows_m.base_texture = 4
+    brows_m.double_sided = true
+
+    $hair_m := gltf.default_material()
+    hair_m.metallic = 0.03
+    hair_m.roughness = 0.46
+    hair_m.base_texture = 4
+    hair_m.normal_texture = 5
+    hair_m.normal_scale = 0.45
+
+    $bust_m := gltf.default_material()
+    bust_m.metallic = 0.18
+    bust_m.roughness = 0.42
+
+    mats := [skin_m, eye_m, brows_m, hair_m, bust_m]
+
+    $prims := []gltf.GlbExportPrimitive{}
+    prims.push(gltf.GlbExportPrimitive{mesh: ~rig.skin, material: 0})
+    prims.push(gltf.GlbExportPrimitive{mesh: ~rig.eyeballs, material: 1})
+    prims.push(gltf.GlbExportPrimitive{mesh: ~rig.brows, material: 2})
+    if rig.has_hair {
+        prims.push(gltf.GlbExportPrimitive{mesh: ~rig.hair, material: 3})
+    }
+    if rig.has_bust {
+        prims.push(gltf.GlbExportPrimitive{mesh: ~rig.bust, material: 4})
+    }
+
+    spec := gltf.GlbExportSpec{
+        generator: "Nexus 3D Character Face Studio v2.3 (Scanned Head PBR)",
+        meshes: [gltf.GlbExportMesh{name: "NexusHumanFace", primitives: prims}],
+        nodes: [gltf.default_export_node("NexusHumanFace", -1, 0)],
+        materials: mats,
+        images: images,
+        textures: textures,
+        samplers: samplers
+    }
+    << gltf.encode_glb(&spec) >>>
+}
+
+fn infer_format_from_path(path &string) int {
+    ext := filepath.ext(path)
+    low := strings.to_lower(&ext)
+    if low == ".glb" { << FMT_GLB }
+    if low == ".obj" { << FMT_OBJ }
+    if low == ".stl" { << FMT_STL }
+    >> errors.new("face_sculpt_3d: unsupported model extension '" + ext + "' (expected .glb, .obj, or .stl)")
+}
+
+fn export_face_to_path(rig &FaceRigMeshes, tex &FaceTextureBundle, path string, fmt int) ExportReport {
+    dir := filepath.dir(&path)
+    if dir.len > 0 && dir != "." {
+        os.mkdir_all(dir + "") >>>
+    }
+
+    if fmt == FMT_GLB {
+        raw := encode_rig_glb(rig, tex) >>>
+        nbytes := raw.len
+        snapshot.write_atomic(path + "", &raw) >>>
+        << ExportReport{format: fmt, path: path + "", bytes: nbytes, vertices: rig.total_vertices, triangles: rig.total_triangles}
+    } else if fmt == FMT_OBJ {
+        merged := merge_rig_single_mesh(rig) >>>
+        raw := obj.encode(&merged) >>>
+        nbytes := raw.len
+        snapshot.write_atomic(path + "", &raw) >>>
+        << ExportReport{format: fmt, path: path + "", bytes: nbytes, vertices: rig.total_vertices, triangles: rig.total_triangles}
+    } else if fmt == FMT_STL {
+        merged := merge_rig_single_mesh(rig) >>>
+        raw := stl.encode_binary(&merged, "Nexus 3D Human Face Bust") >>>
+        nbytes := raw.len
+        snapshot.write_atomic(path + "", &raw) >>>
+        << ExportReport{format: fmt, path: path + "", bytes: nbytes, vertices: rig.total_vertices, triangles: rig.total_triangles}
+    }
+    >> errors.new("face_sculpt_3d: invalid export format enum")
+}
+
+fn remove_temp_file(path string) {
+    _ := os.remove(path) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn verify_single_shape_rig(part int, sh int, expected_skin_verts int, scan_tpl &ScanHeadTemplate) int {
+    $fp_s := new_neutral_face_params()
+    fp_s.include_bust = false
+    fp_s.set_shape(part, sh)
+    rig_s := synthesize_face_rig_cached(&fp_s, scan_tpl) >>>
+    if rig_s.skin.vertex_count() != expected_skin_verts {
+        >> errors.new("self-test: skin vertex count must remain invariant across shapes")
+    }
+    << 0
+}
+
+fn run_face_self_tests(tmp_dir string) int {
+    os.mkdir_all(tmp_dir + "") >>>
+    scan_tpl := load_scan_head_template()
+    if !scan_tpl.loaded {
+        >> errors.new("self-test: scan_head_base.obj asset missing or failed to decode")
+    }
+    studio_detail := load_studio_detail_assets()
+    if !studio_detail.loaded || !studio_detail.has_scan_albedo {
+        >> errors.new("self-test: 512x512 scanned skin albedo/normal assets missing")
+    }
+
+    neutral := new_neutral_face_params()
+    rig0 := synthesize_face_rig_cached(&neutral, &scan_tpl) >>>
+    if rig0.total_vertices < 10000 || rig0.total_triangles < 19000 {
+        >> errors.new("self-test: scanned 3D face rig resolution unexpectedly low")
+    }
+
+    expected_sv := rig0.skin.vertex_count()
+    for part in 0:PART_COUNT {
+        for sh in 0:SHAPES_PER_PART {
+            verify_single_shape_rig(part, sh, expected_sv, &scan_tpl) >>>
+        }
+    }
+
+    $vline := new_neutral_face_params()
+    vline.set_shape(PART_FACE, 1)
+    $square := new_neutral_face_params()
+    square.set_shape(PART_FACE, 2)
+    rig_v := synthesize_face_rig_cached(&vline, &scan_tpl) >>>
+    rig_sq := synthesize_face_rig_cached(&square, &scan_tpl) >>>
+    if math.abs(rig_v.landmarks.jaw_sx - rig_sq.landmarks.jaw_sx) < 0.08 {
+        >> errors.new("self-test: V-Line vs Square face shapes failed to deform mandible")
+    }
+
+    fallback_png := filepath.join([tmp_dir + "", "self_test_portrait.png"])
+    sample_png := resolve_demo_portrait_path(0, fallback_png + "") >>>
+    $fit_fp := new_neutral_face_params()
+    $fit_proj := empty_photo_projection()
+    _ := reconstruct_from_photo_path(sample_png + "", true, $&fit_fp, $&fit_proj) >>>
+    dna_path := filepath.join([tmp_dir + "", "self_test_dna.json"])
+    _ := save_face_dna_file(dna_path + "", &fit_fp, &sample_png) >>>
+    reloaded_fp := load_face_dna_file(dna_path + "") >>>
+    if reloaded_fp.shape_of(PART_FACE) != fit_fp.shape_of(PART_FACE) || !reloaded_fp.custom_skin {
+        >> errors.new("self-test: FaceDNA JSON round-trip mismatch")
+    }
+
+    rig_fit := synthesize_face_rig_cached(&reloaded_fp, &scan_tpl) >>>
+    tex_fit := build_face_texture_bundle_cached(&reloaded_fp, &fit_proj, &studio_detail)
+
+    glb_path := filepath.join([tmp_dir + "", "self_test_face.glb"])
+    obj_path := filepath.join([tmp_dir + "", "self_test_face.obj"])
+    stl_path := filepath.join([tmp_dir + "", "self_test_face.stl"])
+
+    rep_glb := export_face_to_path(&rig_fit, &tex_fit, glb_path + "", FMT_GLB) >>>
+    rep_obj := export_face_to_path(&rig_fit, &tex_fit, obj_path + "", FMT_OBJ) >>>
+    rep_stl := export_face_to_path(&rig_fit, &tex_fit, stl_path + "", FMT_STL) >>>
+
+    if rep_glb.bytes < 250000 || rep_obj.bytes < 250000 || rep_stl.bytes < 250000 {
+        >> errors.new("self-test: exported textured model byte size unexpectedly small")
+    }
+
+    remove_temp_file(fallback_png + "")
+    remove_temp_file(dna_path + "")
+    remove_temp_file(glb_path + "")
+    remove_temp_file(obj_path + "")
+    remove_temp_file(stl_path + "")
+    << rig_fit.total_triangles
+}

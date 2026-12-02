@@ -50,6 +50,10 @@ pub struct Overlay2D {
     color_format int
     text_enabled bool
     pool GpuVertexPool
+    prepared []PreparedOverlayCmd
+    prepared_w int
+    prepared_h int
+    prepared_ready bool
     gpu_mode bool
     has_clip bool
     clip_x int
@@ -67,6 +71,8 @@ fn white_texture_2d(device &gpu.Device) gpu.Texture {
         levels: 1, usage: gpu.TEXTURE_SAMPLED}) >>>
     $bytes := [u8(255), u8(255), u8(255), u8(255)]
     $up := device.upload_texture(&tex, 0, &bytes) >>>
+    up.wait() >>>(err){ _ := up.close()
+        >> err }
     up.close() >>>
     << tex
 }
@@ -94,6 +100,7 @@ pub fn open_overlay_software() Overlay2D {
         text_mask_w: 0, text_mask_h: 0, text_mask_linear: true, text_mask_rev: 0,
         color_format: 0, text_enabled: true,
         pool: new_vertex_pool(),
+        prepared: []PreparedOverlayCmd{}, prepared_w: 0, prepared_h: 0, prepared_ready: false,
         gpu_mode: false,
         has_clip: false,
         clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0,
@@ -129,6 +136,7 @@ pub fn open_overlay(session &present.Session, canvas_program &ShaderProgram2D, s
         text_mask_w: 0, text_mask_h: 0, text_mask_linear: true, text_mask_rev: 0,
         color_format: color_format, text_enabled: false,
         pool: new_vertex_pool(),
+        prepared: []PreparedOverlayCmd{}, prepared_w: 0, prepared_h: 0, prepared_ready: false,
         gpu_mode: true,
         has_clip: false,
         clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0,
@@ -160,6 +168,10 @@ pub fn (overlay $&Overlay2D) clear() int {
     overlay.cmds = []OverlayCmd{}
     overlay.batches = []canvas.Batch2D{}
     overlay.sdfs = []canvas.SdfBatch{}
+    overlay.prepared = []PreparedOverlayCmd{}
+    overlay.prepared_w = 0
+    overlay.prepared_h = 0
+    overlay.prepared_ready = false
     overlay.has_clip = false
     << 0
 }
@@ -268,6 +280,8 @@ pub fn (overlay $&Overlay2D) sync_text_mask_device(device &gpu.Device, width int
     validate_mask_bytes(width, height, bytes) >>>
     if width == overlay.text_mask_w && height == overlay.text_mask_h && overlay.text_mask.len > 0 {
         $up := device.upload_texture(&overlay.text_mask[0], 0, bytes) >>>
+        up.wait() >>>(err){ _ := up.close()
+            >> err }
         up.close() >>>
     } else {
         replacement := create_r8_gpu_texture(device, width, height, bytes) >>>
@@ -383,25 +397,23 @@ fn record_overlay_text_pass(pass &gpu.RenderPass, overlay &Overlay2D,
         true, &overlay.nearest[0], mask_tex, item.slice.vertex_count) >>>
 }
 
-fn (overlay $&Overlay2D) flush_gpu_frame_impl(device &gpu.Device, frame $&gpu.Frame,
-    width int, height int, initial_load int, background int,
-    ext_masks &[]gpu.Texture, ext_linear bool) int {
+fn (overlay $&Overlay2D) stage_gpu_vertices(device &gpu.Device, width int, height int, has_ext_mask bool) int {
     overlay.alive() >>>
-    if !overlay.gpu_mode { >> errors.new("nexus canvas: flush_gpu_frame requires GPU overlay") }
+    if !overlay.gpu_mode { >> errors.new("nexus canvas: stage_gpu_vertices requires GPU overlay") }
     if !overlay.dev_refs[0].same(device.reference()) {
         >> errors.new("nexus canvas: overlay belongs to a different GPU device")
     }
     if width <= 0 || height <= 0 {
         >> errors.new("nexus canvas: invalid overlay target dimensions")
     }
-    if initial_load == gpu.LOAD && overlay.cmds.len == 0 {
-        overlay.clear() >>>
+    if overlay.prepared_ready && overlay.prepared_w == width && overlay.prepared_h == height {
         << 0
     }
-    has_ext_mask := ext_masks.len > 0
-    $raw_bytes := [][]u8{}
+    $combined := []u8{}
+    $offsets := []int{}
     $vcounts := []int{}
-    $total_bytes := 0
+    $clips := [][]int{}
+    $kinds := []int{}
     for i in 0:overlay.cmds.len {
         cmd := overlay.cmds[i]
         idx := cmd.index
@@ -422,26 +434,101 @@ fn (overlay $&Overlay2D) flush_gpu_frame_impl(device &gpu.Device, frame $&gpu.Fr
                 >> errors.new("nexus canvas: overlay text mask is not synced")
             }
         }
-        if vb.len > 0 && vc > 0 {
-            total_bytes += align_transfer_offset(vb.len)
+        if vb.len == 0 || vc <= 0 { -> }
+        clip := resolve_clip(&cmd, width, height)
+        if clip[2] <= 0 || clip[3] <= 0 { -> }
+        aligned_start := align_transfer_offset(combined.len)
+        while combined.len < aligned_start {
+            combined.push(u8(0))
         }
-        raw_bytes.push(vb)
+        offsets.push(aligned_start)
         vcounts.push(vc)
+        clips.push(clip)
+        kinds.push(cmd.kind)
+        for bi in 0:vb.len {
+            combined.push(vb[bi])
+        }
     }
     pool_next_frame($&overlay.pool) >>>
-    if total_bytes > 0 {
-        pool_ensure_slot_capacity($&overlay.pool, device, total_bytes) >>>
-    }
     $prepared := []PreparedOverlayCmd{}
-    for i in 0:overlay.cmds.len {
-        vc := vcounts[i]
-        if vc <= 0 || raw_bytes[i].len == 0 { -> }
-        clip := resolve_clip(&overlay.cmds[i], width, height)
-        if clip[2] <= 0 || clip[3] <= 0 { -> }
-        sl := pool_upload($&overlay.pool, device, &raw_bytes[i], vc) >>>
-        prepared.push(PreparedOverlayCmd{kind: overlay.cmds[i].kind, slice: sl,
-            clip_x: clip[0], clip_y: clip[1], clip_w: clip[2], clip_h: clip[3]})
+    if combined.len > 0 {
+        pool_ensure_slot_capacity($&overlay.pool, device, combined.len) >>>
+        base_sl := pool_upload($&overlay.pool, device, &combined, 1) >>>
+        for k in 0:offsets.len {
+            clip := &clips[k]
+            sl := PooledSlice{slot: base_sl.slot, offset: base_sl.offset + offsets[k], vertex_count: vcounts[k]}
+            prepared.push(PreparedOverlayCmd{kind: kinds[k], slice: sl,
+                clip_x: clip[0], clip_y: clip[1], clip_w: clip[2], clip_h: clip[3]})
+        }
     }
+    overlay.prepared = prepared
+    overlay.prepared_w = width
+    overlay.prepared_h = height
+    overlay.prepared_ready = true
+    << 0
+}
+
+pub fn (overlay $&Overlay2D) prepare_gpu_frame(device &gpu.Device, width int, height int) int {
+    << overlay.stage_gpu_vertices(device, width, height, false) >>>
+}
+
+pub fn (overlay $&Overlay2D) record_into_pass(device &gpu.Device, pass &gpu.RenderPass,
+    width int, height int) int {
+    overlay.alive() >>>
+    if !overlay.gpu_mode { >> errors.new("nexus canvas: record_into_pass requires GPU overlay") }
+    if !overlay.dev_refs[0].same(device.reference()) {
+        >> errors.new("nexus canvas: overlay belongs to a different GPU device")
+    }
+    if width <= 0 || height <= 0 {
+        >> errors.new("nexus canvas: invalid overlay target dimensions")
+    }
+    if overlay.cmds.len == 0 {
+        overlay.clear() >>>
+        << 0
+    }
+    overlay.stage_gpu_vertices(device, width, height, false) >>>
+    prepared := &overlay.prepared
+    for i in 0:prepared.len {
+        item := prepared[i]
+        sidx := item.slice.slot
+        if item.kind == OVERLAY_CMD_BATCH {
+            record_draw_pass(pass, &overlay.drawing[0],
+                &overlay.pool.slots[sidx].buffer[0], item.slice.offset,
+                width, height, item.clip_x, item.clip_y, item.clip_w, item.clip_h,
+                true, &overlay.nearest[0], &overlay.white[0], item.slice.vertex_count) >>>
+        } else if item.kind == OVERLAY_CMD_TEXT {
+            record_overlay_text_pass(pass, overlay, &overlay.pool.slots[sidx].buffer[0],
+                item.slice.offset, width, height, &item, &overlay.text_mask[0], overlay.text_mask_linear) >>>
+        } else {
+            record_draw_pass(pass, &overlay.sdf_pipe[0],
+                &overlay.pool.slots[sidx].buffer[0], item.slice.offset,
+                width, height, item.clip_x, item.clip_y, item.clip_w, item.clip_h,
+                false, &overlay.nearest[0], &overlay.white[0], item.slice.vertex_count) >>>
+        }
+    }
+    pass.scissor(0, 0, width, height) >>>
+    overlay.clear() >>>
+    << 0
+}
+
+fn (overlay $&Overlay2D) flush_gpu_frame_impl(device &gpu.Device, frame $&gpu.Frame,
+    width int, height int, initial_load int, background int,
+    ext_masks &[]gpu.Texture, ext_linear bool) int {
+    overlay.alive() >>>
+    if !overlay.gpu_mode { >> errors.new("nexus canvas: flush_gpu_frame requires GPU overlay") }
+    if !overlay.dev_refs[0].same(device.reference()) {
+        >> errors.new("nexus canvas: overlay belongs to a different GPU device")
+    }
+    if width <= 0 || height <= 0 {
+        >> errors.new("nexus canvas: invalid overlay target dimensions")
+    }
+    if initial_load == gpu.LOAD && overlay.cmds.len == 0 {
+        overlay.clear() >>>
+        << 0
+    }
+    has_ext_mask := ext_masks.len > 0
+    overlay.stage_gpu_vertices(device, width, height, has_ext_mask) >>>
+    prepared := &overlay.prepared
     if initial_load != gpu.LOAD || prepared.len > 0 {
         clear_col := color_value(background) >>>
         $pass := frame.begin_render(initial_load, clear_col, gpu.no_depth()) >>>

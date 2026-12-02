@@ -1,0 +1,1263 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+#errors
+#math
+
+const HEAD_NU = 48
+const HEAD_NV = 52
+const EYE_SEGS = 32
+const EYE_RINGS = 16
+const HAIR_NU = 48
+const HAIR_NV = 26
+const BUST_NU = 36
+const BUST_NV = 12
+const BROW_Z_GRID_W = 44
+const BROW_Z_GRID_H = 30
+const SKULL_ENV_NU = 36
+const SKULL_ENV_NV = 20
+
+const SCAN_EYE_CX = 0.218
+const SCAN_EYE_CY = 0.076
+const SCAN_EYE_CZ = 0.426
+const SCAN_EYE_R = 0.095
+const SCAN_BROW_Y = 0.178
+const SCAN_NOSE_Y = -0.126
+const SCAN_NOSE_Z = 0.752
+const SCAN_MOUTH_Y = -0.346
+const SCAN_MOUTH_HW = 0.162
+const SCAN_CHIN_Y = -0.750
+const SCAN_HEAD_SX = 0.562
+const SCAN_CHEEK_SX = 0.585
+const SCAN_JAW_SX = 0.486
+
+struct FaceLandmarks {
+    eye_cx f64
+    eye_cy f64
+    eye_cz f64
+    eye_radius f64
+    eye_tilt f64
+    eye_open_scale f64
+    brow_y f64
+    nose_tip_y f64
+    nose_tip_z f64
+    mouth_y f64
+    mouth_hw f64
+    chin_y f64
+    head_sx f64
+    cheek_sx f64
+    jaw_sx f64
+}
+
+struct ScanHeadTemplate {
+    loaded bool
+    positions []fm.Vec3
+    uvs []fm.Vec2
+    indices []int
+    weld_rep []int
+    welded_count int
+    welded_pos []fm.Vec3
+    welded_front_vf []f64
+    welded_rear_socket []bool
+    du_hints []fm.Vec3
+}
+
+struct FaceRigMeshes {
+    skin meshes.MeshData3D
+    eyeballs meshes.MeshData3D
+    brows meshes.MeshData3D
+    hair meshes.MeshData3D
+    has_hair bool
+    bust meshes.MeshData3D
+    has_bust bool
+    landmarks FaceLandmarks
+    total_vertices int
+    total_triangles int
+}
+
+struct SculptSample {
+    pos fm.Vec3
+    shade f64
+}
+
+fn empty_scan_head_template() ScanHeadTemplate {
+    << ScanHeadTemplate{
+        loaded: false,
+        positions: []fm.Vec3{},
+        uvs: []fm.Vec2{},
+        indices: []int{},
+        weld_rep: []int{},
+        welded_count: 0,
+        welded_pos: []fm.Vec3{},
+        welded_front_vf: []f64{},
+        welded_rear_socket: []bool{},
+        du_hints: []fm.Vec3{}
+    }
+}
+
+fn pack_rgba_linear(col fm.Vec3) int {
+    r := int(math.round(clamp_f(col.x, 0.0, 1.0) * 255.0))
+    g := int(math.round(clamp_f(col.y, 0.0, 1.0) * 255.0))
+    b := int(math.round(clamp_f(col.z, 0.0, 1.0) * 255.0))
+    << ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | 255
+}
+
+fn pack_shade_white(shade f64) int {
+    s := int(math.round(clamp_f(shade, 0.30, 1.0) * 255.0)) & 255
+    << (s << 24) | (s << 16) | (s << 8) | 255
+}
+
+fn smoothstep_f(e0 f64, e1 f64, x f64) f64 {
+    span := e1 - e0
+    if math.abs(span) < 1e-9 {
+        if x >= e1 { << 1.0 }
+        << 0.0
+    }
+    t := clamp_f((x - e0) / span, 0.0, 1.0)
+    << t * t * (3.0 - 2.0 * t)
+}
+
+fn gauss2(dx f64, dy f64, sx f64, sy f64) f64 {
+    qx := dx / math.max(1e-6, sx)
+    qy := dy / math.max(1e-6, sy)
+    d2 := qx * qx + qy * qy
+    if d2 > 18.0 { << 0.0 }
+    << math.exp(-0.5 * d2)
+}
+
+fn gauss1(d f64, s f64) f64 {
+    q := d / math.max(1e-6, s)
+    q2 := q * q
+    if q2 > 18.0 { << 0.0 }
+    << math.exp(-0.5 * q2)
+}
+
+fn safe_unit_normal(v fm.Vec3) fm.Vec3 {
+    if v.dot(v) > 1e-18 {
+        << v.normalized() >>> (err) {
+            _ := err
+            << fm.vec3(0.0, 1.0, 0.0)
+        }
+    }
+    << fm.vec3(0.0, 1.0, 0.0)
+}
+
+fn orthonormal_tangent_for_normal(n fm.Vec3, hint fm.Vec3) fm.Vec4 {
+    un := safe_unit_normal(n)
+    $proj := hint.sub(un.scaled(un.dot(hint)))
+    if proj.dot(proj) < 1e-8 {
+        $alt := fm.vec3(1.0, 0.0, 0.0)
+        if math.abs(un.x) > 0.85 { alt = fm.vec3(0.0, 0.0, 1.0) }
+        proj = alt.sub(un.scaled(alt.dot(un)))
+    }
+    ut := safe_unit_normal(proj)
+    ut2 := safe_unit_normal(ut.sub(un.scaled(un.dot(ut))))
+    << fm.vec4(ut2.x, ut2.y, ut2.z, 1.0)
+}
+
+// Builds welded seam tables & UV tangent hints from the real 3D head scan mesh (scan_head_base.obj).
+fn build_scan_head_template_from_mesh(decoded &meshes.MeshData3D) ScanHeadTemplate {
+    vcount := decoded.vertex_count()
+    tcount := decoded.triangle_count()
+    if vcount < 3000 || tcount < 5000 {
+        << empty_scan_head_template()
+    }
+
+    $positions := []fm.Vec3{}
+    $uvs := []fm.Vec2{}
+    $weld_rep := []int{}
+    $welded_pos := []fm.Vec3{}
+    $welded_vf_sum := []f64{}
+    $welded_vf_cnt := []int{}
+    $welded_fallback_vf := []f64{}
+    $welded_rear := []bool{}
+    $pos_map := map[string]int{}
+
+    positions.reserve(vcount)
+    uvs.reserve(vcount)
+    weld_rep.reserve(vcount)
+
+    for i in 0:vcount {
+        v := &decoded.vertices[i]
+        p := v.position
+        uv := v.uv
+        positions.push(p)
+        uvs.push(uv)
+
+        kx := int(math.round(p.x * 100000.0))
+        ky := int(math.round(p.y * 100000.0))
+        kz := int(math.round(p.z * 100000.0))
+        key := str(kx) + ":" + str(ky) + ":" + str(kz)
+
+        $widx := 0
+        if pos_map.has(key) {
+            widx = pos_map[key]
+        } else {
+            widx = welded_pos.len
+            pos_map[key] = widx
+            welded_pos.push(p)
+            welded_vf_sum.push(0.0)
+            welded_vf_cnt.push(0)
+            welded_fallback_vf.push(uv.y)
+            ax := math.abs(p.x)
+            in_orb := ax > 0.115 && ax < 0.365 && p.y > -0.04 && p.y < 0.20
+            welded_rear.push(in_orb && p.z < (SCAN_EYE_CZ - 0.018))
+        }
+        if uv.y < 0.08 && (uv.x < 0.12 || uv.x > 0.88) {
+            welded_rear[widx] = true
+        }
+        if uv.x > 0.34 && uv.x < 0.66 && uv.y > 0.20 && uv.y < 0.60 {
+            welded_vf_sum[widx] = welded_vf_sum[widx] + uv.y
+            welded_vf_cnt[widx] = welded_vf_cnt[widx] + 1
+        }
+        weld_rep.push(widx)
+    }
+
+    wcount := welded_pos.len
+    $welded_front_vf := []f64{}
+    welded_front_vf.reserve(wcount)
+    for w in 0:wcount {
+        if welded_vf_cnt[w] > 0 {
+            welded_front_vf.push(welded_vf_sum[w] / f64(welded_vf_cnt[w]))
+        } else {
+            welded_front_vf.push(welded_fallback_vf[w])
+        }
+    }
+
+    $du_hints := []fm.Vec3{}
+    du_hints.reserve(vcount)
+    for _ in 0:vcount {
+        du_hints.push(fm.vec3(0.0, 0.0, 0.0))
+    }
+
+    $indices := []int{}
+    indices.reserve(decoded.indices.len)
+    for idx in decoded.indices {
+        indices.push(idx)
+    }
+
+    for ti in 0:tcount {
+        i0 := indices[ti * 3]
+        i1 := indices[ti * 3 + 1]
+        i2 := indices[ti * 3 + 2]
+        p0 := positions[i0]
+        p1 := positions[i1]
+        p2 := positions[i2]
+        uv0 := uvs[i0]
+        uv1 := uvs[i1]
+        uv2 := uvs[i2]
+
+        du1 := uv1.x - uv0.x
+        dv1 := uv1.y - uv0.y
+        du2 := uv2.x - uv0.x
+        dv2 := uv2.y - uv0.y
+        det := du1 * dv2 - du2 * dv1
+        if math.abs(det) > 1e-8 {
+            inv_det := 1.0 / det
+            dp1 := p1.sub(p0)
+            dp2 := p2.sub(p0)
+            tdir := dp1.scaled(dv2 * inv_det).sub(dp2.scaled(dv1 * inv_det))
+            ut := safe_unit_normal(tdir)
+            du_hints[i0] = du_hints[i0].add(ut)
+            du_hints[i1] = du_hints[i1].add(ut)
+            du_hints[i2] = du_hints[i2].add(ut)
+        }
+    }
+
+    for i in 0:vcount {
+        if du_hints[i].dot(du_hints[i]) < 1e-8 {
+            du_hints[i] = fm.vec3(1.0, 0.0, 0.0)
+        } else {
+            du_hints[i] = safe_unit_normal(du_hints[i])
+        }
+    }
+
+    << ScanHeadTemplate{
+        loaded: true,
+        positions: positions,
+        uvs: uvs,
+        indices: indices,
+        weld_rep: weld_rep,
+        welded_count: wcount,
+        welded_pos: welded_pos,
+        welded_front_vf: welded_front_vf,
+        welded_rear_socket: welded_rear,
+        du_hints: du_hints
+    }
+}
+
+// Resolves anthropometric facial landmarks calibrated 1:1 to the studio-aligned Lee Perry-Smith 3D scan.
+fn compute_landmarks(p &FaceParams) FaceLandmarks {
+    face_sh := p.shape_of(PART_FACE)
+    chin_sh := p.shape_of(PART_CHIN)
+    brow_sh := p.shape_of(PART_BROWS)
+    eye_sh := p.shape_of(PART_EYES)
+    nose_sh := p.shape_of(PART_NOSE)
+    lip_sh := p.shape_of(PART_LIPS)
+
+    $base_head_sx := SCAN_HEAD_SX
+    $base_cheek_sx := SCAN_CHEEK_SX
+    $base_jaw_sx := SCAN_JAW_SX
+    if face_sh == 1 {
+        base_head_sx = 0.552
+        base_cheek_sx = 0.570
+        base_jaw_sx = 0.422
+    } else if face_sh == 2 {
+        base_head_sx = 0.576
+        base_cheek_sx = 0.602
+        base_jaw_sx = 0.546
+    } else if face_sh == 3 {
+        base_head_sx = 0.574
+        base_cheek_sx = 0.614
+        base_jaw_sx = 0.520
+    } else if face_sh == 4 {
+        base_head_sx = 0.538
+        base_cheek_sx = 0.616
+        base_jaw_sx = 0.440
+    } else if face_sh == 5 {
+        base_head_sx = 0.578
+        base_cheek_sx = 0.594
+        base_jaw_sx = 0.432
+    }
+
+    $base_chin_y := SCAN_CHIN_Y
+    if chin_sh == 1 { base_chin_y = -0.782 }
+    if chin_sh == 2 { base_chin_y = -0.760 }
+    if chin_sh == 4 { base_chin_y = -0.718 }
+    if chin_sh == 5 { base_chin_y = -0.770 }
+
+    $base_eye_tilt := 0.045
+    $base_eye_r := SCAN_EYE_R
+    $base_eye_open := 1.00
+    if eye_sh == 1 {
+        base_eye_tilt = 0.16
+        base_eye_open = 0.94
+    } else if eye_sh == 2 {
+        base_eye_tilt = 0.03
+        base_eye_r = 0.099
+        base_eye_open = 1.18
+    } else if eye_sh == 3 {
+        base_eye_tilt = -0.11
+        base_eye_open = 1.04
+    } else if eye_sh == 4 {
+        base_eye_tilt = 0.05
+        base_eye_open = 0.86
+    } else if eye_sh == 5 {
+        base_eye_tilt = 0.20
+        base_eye_r = 0.094
+        base_eye_open = 0.89
+    }
+
+    $base_brow_y := SCAN_BROW_Y
+    if brow_sh == 1 { base_brow_y = 0.172 }
+    if brow_sh == 3 { base_brow_y = 0.192 }
+    if brow_sh == 4 { base_brow_y = 0.168 }
+
+    $base_nose_y := SCAN_NOSE_Y
+    $base_nose_z := SCAN_NOSE_Z
+    if nose_sh == 0 {
+        base_nose_y = -0.128
+        base_nose_z = 0.764
+    } else if nose_sh == 1 {
+        base_nose_y = -0.106
+        base_nose_z = 0.758
+    } else if nose_sh == 2 {
+        base_nose_y = -0.144
+        base_nose_z = 0.776
+    } else if nose_sh == 3 {
+        base_nose_y = -0.128
+        base_nose_z = 0.736
+    } else if nose_sh == 4 {
+        base_nose_y = -0.126
+        base_nose_z = 0.760
+    } else {
+        base_nose_y = -0.104
+        base_nose_z = 0.734
+    }
+
+    $base_mouth_hw := SCAN_MOUTH_HW
+    if lip_sh == 1 { base_mouth_hw = 0.172 }
+    if lip_sh == 2 { base_mouth_hw = 0.175 }
+    if lip_sh == 3 { base_mouth_hw = 0.142 }
+    if lip_sh == 4 { base_mouth_hw = 0.186 }
+
+    expr := wrap_index(p.expr_mode, EXPR_COUNT)
+    $expr_jaw := 0.0
+    $expr_brow := 0.0
+    $expr_eye_open := 0.0
+    if expr == EXPR_SURPRISED {
+        expr_jaw = 0.34
+        expr_brow = 0.38
+        expr_eye_open = 0.18
+    } else if expr == EXPR_STERN {
+        expr_brow = -0.32
+        expr_eye_open = -0.10
+    } else if expr == EXPR_SMILE {
+        expr_eye_open = -0.05
+    }
+
+    jaw_part := math.max(0.0, p.get(FT_LIP_PARTING) * 0.50 + expr_jaw)
+    head_sx := base_head_sx + 0.046 * p.get(FT_FACE_WIDTH)
+    cheek_sx := base_cheek_sx + 0.046 * p.get(FT_FACE_WIDTH) + 0.030 * p.get(FT_FACE_CHEEKBONE)
+    jaw_sx := base_jaw_sx + 0.062 * p.get(FT_FACE_JAW_WIDTH)
+    eye_cx := SCAN_EYE_CX + 0.024 * p.get(FT_EYE_SPACING) + 0.010 * p.get(FT_FACE_WIDTH)
+    eye_cy := SCAN_EYE_CY
+    eye_r := base_eye_r * (1.0 + 0.12 * p.get(FT_EYE_SCALE))
+    eye_cz := SCAN_EYE_CZ - 0.022 * p.get(FT_EYE_DEPTH) + 0.010 * p.get(FT_FACE_FOREHEAD)
+
+    << FaceLandmarks{
+        eye_cx: eye_cx,
+        eye_cy: eye_cy,
+        eye_cz: eye_cz,
+        eye_radius: eye_r,
+        eye_tilt: base_eye_tilt + 0.20 * p.get(FT_EYE_TILT),
+        eye_open_scale: clamp_f(base_eye_open + 0.26 * p.get(FT_EYE_OPEN) + expr_eye_open, 0.58, 1.44),
+        brow_y: base_brow_y + 0.034 * p.get(FT_BROW_HEIGHT) + 0.026 * expr_brow,
+        nose_tip_y: base_nose_y - 0.042 * p.get(FT_NOSE_LENGTH),
+        nose_tip_z: base_nose_z + 0.038 * p.get(FT_NOSE_BRIDGE) + 0.034 * p.get(FT_NOSE_TIP),
+        mouth_y: SCAN_MOUTH_Y - 0.012 * p.get(FT_NOSE_LENGTH) - 0.012 * jaw_part,
+        mouth_hw: base_mouth_hw + 0.036 * p.get(FT_LIP_WIDTH),
+        chin_y: base_chin_y - 0.052 * p.get(FT_CHIN_LENGTH) - 0.048 * jaw_part,
+        head_sx: head_sx,
+        cheek_sx: cheek_sx,
+        jaw_sx: jaw_sx
+    }
+}
+
+fn eval_palpebral_bounds(p &FaceParams, lm &FaceLandmarks, edx f64) []f64 {
+    eye_sh := p.shape_of(PART_EYES)
+    ew_in := 0.088 * (1.0 + 0.12 * p.get(FT_EYE_SCALE))
+    ew_out := 0.114 * (1.0 + 0.13 * p.get(FT_EYE_SCALE))
+    $u_eye := 0.5 + 0.5 * (edx / ew_out)
+    if edx < 0.0 {
+        u_eye = 0.5 + 0.5 * (edx / ew_in)
+    }
+    uc := clamp_f(u_eye, 0.0, 1.0)
+    arch_sin := math.sin(uc * math.pi())
+    $up_skew := 0.0
+    if eye_sh == 1 { up_skew = 0.009 * uc }
+    if eye_sh == 3 { up_skew = -0.009 * uc }
+    if eye_sh == 5 { up_skew = 0.012 * (uc - 0.3) }
+
+    canthal_y := lm.eye_cy + edx * lm.eye_tilt
+    open_h := 0.033 * lm.eye_open_scale * (1.0 + 0.12 * p.get(FT_EYE_SCALE))
+    y_up := canthal_y + open_h * (0.08 + 0.92 * math.sqrt(math.max(0.0, arch_sin))) + up_skew
+    y_lo := canthal_y - open_h * (0.08 + 0.68 * arch_sin)
+    << [y_lo, y_up, ew_in, ew_out, u_eye]
+}
+
+// Sculpting deformation field applied directly to the welded real 3D human head scan.
+fn deform_scan_welded_vertex(
+    p &FaceParams,
+    lm &FaceLandmarks,
+    p0 fm.Vec3,
+    vf f64,
+    is_rear_socket bool
+) SculptSample {
+    face_sh := p.shape_of(PART_FACE)
+    chin_sh := p.shape_of(PART_CHIN)
+    eye_sh := p.shape_of(PART_EYES)
+    nose_sh := p.shape_of(PART_NOSE)
+    lip_sh := p.shape_of(PART_LIPS)
+    ear_sh := p.shape_of(PART_EARS)
+
+    expr := wrap_index(p.expr_mode, EXPR_COUNT)
+    $smile_l := 0.0
+    $smile_r := 0.0
+    $brow_expr := 0.0
+    $jaw_expr := 0.0
+    if expr == EXPR_SMILE {
+        smile_l = 0.50
+        smile_r = 0.50
+    } else if expr == EXPR_COOL_SMIRK {
+        smile_l = 0.08
+        smile_r = 0.56
+        brow_expr = 0.16
+    } else if expr == EXPR_SURPRISED {
+        brow_expr = 0.38
+        jaw_expr = 0.34
+    } else if expr == EXPR_STERN {
+        smile_l = -0.16
+        smile_r = -0.16
+        brow_expr = -0.32
+    }
+    jaw_part := math.max(0.0, p.get(FT_LIP_PARTING) * 0.50 + jaw_expr)
+
+    $px := p0.x
+    $py := p0.y
+    $pz := p0.z
+    $shade := 1.0
+
+    ax0 := math.abs(p0.x)
+    $sign_x := 1.0
+    if p0.x < 0.0 { sign_x = -1.0 }
+
+    // Isolate real scanned ears (|x0| > 0.455, y0 in [-0.24..0.28], z0 < 0.08) from cheek/jaw width scaling
+    ear_zone := smoothstep_f(0.450, 0.500, ax0) *
+        smoothstep_f(-0.26, -0.18, p0.y) *
+        (1.0 - smoothstep_f(0.22, 0.32, p0.y)) *
+        (1.0 - smoothstep_f(0.03, 0.12, p0.z))
+
+    // 1. Craniofacial silhouette (Forehead / Zygomatic Cheek / Mandibular Gonion)
+    above_neck := smoothstep_f(-0.88, -0.60, p0.y)
+    sx_head := lm.head_sx / SCAN_HEAD_SX
+    sx_cheek := lm.cheek_sx / SCAN_CHEEK_SX
+    sx_jaw := lm.jaw_sx / SCAN_JAW_SX
+
+    w_cheek_y := smoothstep_f(0.26, 0.08, p0.y) * (1.0 - smoothstep_f(-0.10, -0.28, p0.y))
+    w_jaw_y := smoothstep_f(-0.12, -0.38, p0.y) * (1.0 - smoothstep_f(-0.66, -0.86, p0.y)) * smoothstep_f(-0.16, 0.18, p0.z)
+
+    $sx_profile := sx_head * (1.0 - w_cheek_y) + sx_cheek * w_cheek_y
+    sx_profile = sx_profile * (1.0 - w_jaw_y) + sx_jaw * w_jaw_y
+    eff_sx := 1.0 + (sx_profile - 1.0) * above_neck * (1.0 - ear_zone * 0.65)
+    px = px * eff_sx
+
+    // Forehead slope, malar cheekbone & buccal cheek fullness
+    front_face := smoothstep_f(0.05, 0.38, p0.z) * above_neck
+    if front_face > 0.001 {
+        forehead_w := gauss2(ax0 * 0.7, p0.y - 0.36, 0.28, 0.16) * smoothstep_f(0.22, 0.48, p0.z)
+        pz = pz + 0.038 * p.get(FT_FACE_FOREHEAD) * forehead_w
+
+        zyg_w := gauss2(ax0 - 0.38, p0.y - 0.01, 0.12, 0.095)
+        $shape_buccal := 0.0
+        if face_sh == 3 { shape_buccal = 0.26 }
+        if face_sh == 1 || face_sh == 4 { shape_buccal = -0.18 }
+        buccal_amt := p.get(FT_FACE_FULLNESS) + shape_buccal
+        buccal_w := gauss2(ax0 - 0.32, p0.y + 0.26, 0.13, 0.14)
+
+        pz = pz + (0.026 * p.get(FT_FACE_CHEEKBONE) * zyg_w + 0.026 * buccal_amt * buccal_w) * front_face
+        px = px + sign_x * (0.018 * p.get(FT_FACE_CHEEKBONE) * zyg_w + 0.022 * buccal_amt * buccal_w) * front_face
+    }
+
+    // 2. Chin length, width, projection & cleft dimple
+    chin_band := smoothstep_f(-0.42, -0.68, p0.y) * (1.0 - smoothstep_f(-0.80, -0.98, p0.y)) * smoothstep_f(0.08, 0.38, p0.z)
+    if chin_band > 0.001 {
+        dy_chin := lm.chin_y - SCAN_CHIN_Y
+        py = py + dy_chin * chin_band
+
+        $chin_w_delta := 0.048 * p.get(FT_CHIN_WIDTH)
+        if chin_sh == 1 { chin_w_delta = chin_w_delta - 0.042 }
+        if chin_sh == 2 { chin_w_delta = chin_w_delta + 0.048 }
+        if chin_sh == 4 { chin_w_delta = chin_w_delta - 0.022 }
+        symphysis_w := gauss2(ax0, p0.y + 0.66, 0.22, 0.11) * smoothstep_f(0.28, 0.50, p0.z)
+        px = px * (1.0 + chin_w_delta * 2.2 * symphysis_w)
+
+        $jut_delta := 0.042 * p.get(FT_CHIN_JUT)
+        if chin_sh == 1 { jut_delta = jut_delta + 0.010 }
+        if chin_sh == 4 { jut_delta = jut_delta - 0.014 }
+        if chin_sh == 5 { jut_delta = jut_delta + 0.022 }
+        chin_pad := gauss2(ax0, p0.y + 0.66, 0.14, 0.085) * smoothstep_f(0.35, 0.54, p0.z)
+
+        $cleft_amt := math.max(0.0, p.get(FT_CHIN_CLEFT)) * 0.022
+        if chin_sh == 3 { cleft_amt = cleft_amt + 0.022 }
+        cleft_g := gauss2(ax0, p0.y + 0.66, 0.020, 0.055) * smoothstep_f(0.42, 0.56, p0.z)
+
+        pz = pz + jut_delta * chin_pad - cleft_amt * cleft_g
+        shade = shade - cleft_amt * 3.8 * cleft_g
+    }
+
+    // 3. Supraorbital brow ridge & brow skin glide
+    if p0.y > 0.11 && p0.y < 0.34 && ax0 < 0.44 && p0.z > 0.32 {
+        brow_u := clamp_f((ax0 - 0.06) / 0.28, 0.0, 1.0)
+        brow_env := gauss2(ax0 - 0.21, p0.y - SCAN_BROW_Y, 0.14, 0.046) * smoothstep_f(0.115, 0.145, p0.y) * smoothstep_f(0.32, 0.45, p0.z)
+        dy_brow := (lm.brow_y - SCAN_BROW_Y) + (brow_u - 0.35) * 0.028 * p.get(FT_BROW_TILT) + 0.010 * brow_expr * math.sin(brow_u * math.pi())
+        py = py + dy_brow * brow_env
+        pz = pz + 0.026 * p.get(FT_BROW_RIDGE) * brow_env
+    }
+
+    // 4. Orbital eye socket, palpebral eyelid shaping & 100% eyeball sclera containment
+    if ax0 > 0.095 && ax0 < 0.385 && p0.y > -0.06 && p0.y < 0.21 && p0.z > 0.30 {
+        edx0 := ax0 - SCAN_EYE_CX
+        edy0 := p0.y - SCAN_EYE_CY
+        dx_eye := lm.eye_cx - SCAN_EYE_CX
+        dz_eye := lm.eye_cz - SCAN_EYE_CZ
+        scale_eye := lm.eye_radius / SCAN_EYE_R
+
+        if is_rear_socket {
+            px = sign_x * (SCAN_EYE_CX + dx_eye + edx0 * scale_eye)
+            pz = math.min(pz + dz_eye, lm.eye_cz - 0.030)
+        } else {
+            orb_w := gauss2(edx0, edy0, 0.125, 0.072) * smoothstep_f(0.30, 0.40, p0.z)
+            px = px + sign_x * (dx_eye + edx0 * (scale_eye - 1.0) * 0.85) * orb_w
+            pz = pz + dz_eye * orb_w
+
+            u_lat := clamp_f((ax0 - 0.132) / (0.336 - 0.132), 0.0, 1.0)
+            lat_env := smoothstep_f(0.0, 0.08, u_lat) * (1.0 - smoothstep_f(0.92, 1.0, u_lat))
+            arch := math.sin(u_lat * math.pi())
+            tilt_dy := (ax0 - SCAN_EYE_CX) * (lm.eye_tilt - 0.045) * orb_w
+            open_delta := lm.eye_open_scale * scale_eye - 1.0
+
+            $up_lid_dy := 0.0
+            $lo_lid_dy := 0.0
+            $hood_dz := 0.0
+            if vf > 0.264 && vf <= 0.2962 {
+                w_up := gauss1(vf - 0.2895, 0.0078) * lat_env
+                $skew := 0.0
+                if eye_sh == 1 { skew = 0.006 * u_lat }
+                if eye_sh == 3 { skew = -0.006 * u_lat }
+                if eye_sh == 5 { skew = 0.009 * (u_lat - 0.3) }
+                up_lid_dy = (0.026 * open_delta * math.sqrt(math.max(0.0, arch)) + skew) * w_up
+                if eye_sh == 4 {
+                    w_hood := gauss1(vf - 0.2805, 0.0075) * lat_env
+                    hood_dz = 0.011 * w_hood
+                    up_lid_dy = up_lid_dy - 0.004 * w_hood
+                }
+            } else if vf > 0.2962 && vf < 0.326 {
+                w_lo := gauss1(vf - 0.3045, 0.0078) * lat_env
+                lo_lid_dy = -0.019 * open_delta * arch * w_lo
+            }
+
+            py = py + tilt_dy + up_lid_dy + lo_lid_dy
+            pz = pz + hood_dz
+
+            // Strictly wrap outer eyelid skin outside the 3D eyeball sphere so sclera never pokes through!
+            dx_b := math.abs(px) - lm.eye_cx
+            dy_b := py - lm.eye_cy
+            r_wrap := lm.eye_radius + 0.0072
+            d2_b := dx_b * dx_b + dy_b * dy_b
+            if d2_b < r_wrap * r_wrap {
+                z_min_lid := lm.eye_cz + math.sqrt(r_wrap * r_wrap - d2_b)
+                if pz < z_min_lid {
+                    pz = z_min_lid
+                }
+            }
+        }
+    }
+
+    // 5. Nose bridge, dorsal profile, tip projection/length & alar wing width
+    if ax0 < 0.16 && p0.y > -0.24 && p0.y < 0.15 && p0.z > 0.50 {
+        nose_front := smoothstep_f(0.50, 0.58, p0.z)
+        nt := clamp_f((0.125 - p0.y) / math.max(0.16, 0.125 - SCAN_NOSE_Y), 0.0, 1.25)
+
+        $dorsal_arc := 0.0
+        $wing_delta := 0.026 * p.get(FT_NOSE_WING)
+        if nose_sh == 1 {
+            dorsal_arc = -0.016 * math.sin(clamp_f(nt, 0.0, 1.0) * math.pi())
+            wing_delta = wing_delta - 0.006
+        } else if nose_sh == 2 {
+            dorsal_arc = 0.024 * gauss1(nt - 0.44, 0.20)
+        } else if nose_sh == 3 {
+            dorsal_arc = -0.008
+            wing_delta = wing_delta + 0.020
+        } else if nose_sh == 4 {
+            wing_delta = wing_delta - 0.014
+        } else if nose_sh == 5 {
+            dorsal_arc = -0.012 * math.sin(clamp_f(nt, 0.0, 1.0) * math.pi())
+        }
+        dorsal_arc = dorsal_arc + 0.022 * p.get(FT_NOSE_CURVE) * gauss1(nt - 0.46, 0.22)
+
+        bridge_w := gauss1(ax0, 0.048) * smoothstep_f(0.14, 0.08, p0.y) * smoothstep_f(-0.17, -0.08, p0.y) * nose_front
+        tip_w := gauss2(ax0, p0.y - SCAN_NOSE_Y, 0.068, 0.056) * smoothstep_f(0.58, 0.66, p0.z)
+        alar_w := gauss2(ax0 - 0.086, p0.y - (SCAN_NOSE_Y - 0.020), 0.045, 0.042) * nose_front
+
+        dz_nose := lm.nose_tip_z - SCAN_NOSE_Z
+        dy_nose := lm.nose_tip_y - SCAN_NOSE_Y
+
+        pz = pz + (dz_nose * 0.65 + dorsal_arc) * bridge_w + dz_nose * tip_w
+        py = py + dy_nose * (tip_w + 0.55 * alar_w)
+        px = px + sign_x * wing_delta * alar_w
+    }
+
+    // 6. Vermilion lips, Cupid's bow, corner smile/smirk & jaw parting
+    $side_smile := smile_l
+    if p0.x >= 0.0 { side_smile = smile_r }
+    corner_lift := p.get(FT_LIP_CORNER) * 0.50 + side_smile
+
+    if ax0 < 0.26 && p0.y > -0.48 && p0.y < -0.23 && p0.z > 0.48 {
+        m_front := smoothstep_f(0.50, 0.59, p0.z)
+        mw_scale := lm.mouth_hw / SCAN_MOUTH_HW
+        mw_env := gauss2(ax0, p0.y - SCAN_MOUTH_Y, 0.18, 0.065) * m_front
+        px = px * (1.0 + (mw_scale - 1.0) * mw_env)
+
+        $up_gain := p.get(FT_LIP_UPPER) * 0.34
+        $lo_gain := p.get(FT_LIP_LOWER) * 0.34
+        $pearl := 0.0
+        if lip_sh == 1 {
+            up_gain = up_gain + 0.26
+            lo_gain = lo_gain + 0.28
+        } else if lip_sh == 2 {
+            up_gain = up_gain - 0.26
+            lo_gain = lo_gain - 0.24
+        } else if lip_sh == 3 {
+            up_gain = up_gain + 0.16
+            lo_gain = lo_gain + 0.20
+        } else if lip_sh == 5 {
+            pearl = 0.014 * gauss2(ax0, p0.y - (SCAN_MOUTH_Y + 0.012), 0.026, 0.015) * smoothstep_f(0.58, 0.63, p0.z)
+        }
+
+        horiz_m := clamp_f(1.0 - (ax0 / 0.175) * (ax0 / 0.175), 0.0, 1.0)
+        if vf > 0.440 && vf <= 0.4685 {
+            up_w := gauss1(vf - 0.456, 0.0085) * horiz_m * smoothstep_f(0.57, 0.62, p0.z)
+            py = py + (0.010 * up_gain + 0.008 * jaw_part) * up_w
+            pz = pz + 0.020 * up_gain * up_w + pearl
+        } else if vf > 0.4685 && vf < 0.498 {
+            lo_w := gauss1(vf - 0.480, 0.0095) * horiz_m * smoothstep_f(0.56, 0.61, p0.z)
+            py = py - (0.012 * lo_gain + 0.028 * jaw_part) * lo_w
+            pz = pz + 0.024 * lo_gain * lo_w
+        }
+
+        comm_w := gauss2(ax0 - 0.148, p0.y - SCAN_MOUTH_Y, 0.055, 0.042) * m_front
+        apple_w := gauss2(ax0 - 0.22, p0.y + 0.08, 0.10, 0.09) * smoothstep_f(0.35, 0.52, p0.z)
+        py = py + 0.026 * corner_lift * comm_w
+        px = px + sign_x * 0.012 * math.max(0.0, corner_lift) * comm_w
+        pz = pz + 0.016 * math.max(0.0, corner_lift) * apple_w
+    }
+
+    if jaw_part > 0.001 && p0.y < SCAN_MOUTH_Y - 0.01 && p0.z > 0.20 {
+        mand_w := smoothstep_f(SCAN_MOUTH_Y - 0.01, SCAN_MOUTH_Y - 0.14, p0.y) *
+            (1.0 - smoothstep_f(-0.74, -0.88, p0.y)) *
+            smoothstep_f(0.20, 0.45, p0.z)
+        py = py - 0.044 * jaw_part * mand_w
+        pz = pz - 0.016 * jaw_part * mand_w
+    }
+
+    // 7. Real 3D scanned ears (Size, Flare, High-Elf / Fae Point & Lobule)
+    if ear_zone > 0.001 {
+        ear_scale := 1.0 + 0.20 * p.get(FT_EAR_SIZE)
+        $flare := p.get(FT_EAR_FLARE) * 0.36
+        $elf_up := math.max(0.0, p.get(FT_EAR_POINT)) * 0.78
+        $elf_back := math.max(0.0, p.get(FT_EAR_POINT)) * 0.48
+        $lobe_ext := p.get(FT_EAR_LOBE) * 0.026
+
+        if ear_sh == 1 { flare = flare - 0.36 }
+        if ear_sh == 2 { flare = flare + 0.38 }
+        if ear_sh == 3 {
+            elf_up = elf_up + 0.80
+            elf_back = elf_back + 0.40
+            flare = flare + 0.12
+        }
+        if ear_sh == 4 {
+            elf_up = elf_up + 0.26
+            elf_back = elf_back + 0.88
+            flare = flare + 0.24
+        }
+        if ear_sh == 5 { lobe_ext = lobe_ext + 0.038 }
+
+        root_x := sign_x * 0.472 * eff_sx
+        root_y := 0.020
+        root_z := -0.115
+        dx_e := px - root_x
+        dy_e := py - root_y
+        dz_e := pz - root_z
+
+        out_span := math.max(0.0, ax0 - 0.472)
+        upper_tip := smoothstep_f(0.05, 0.19, p0.y) * smoothstep_f(0.49, 0.56, ax0)
+        lower_lobe := smoothstep_f(-0.05, -0.17, p0.y)
+
+        px = root_x + dx_e * (1.0 + (ear_scale - 1.0) * ear_zone) +
+            sign_x * (0.048 * flare * (out_span / 0.10) + 0.068 * (elf_up + elf_back * 0.5) * upper_tip) * ear_zone
+        py = root_y + dy_e * (1.0 + (ear_scale - 1.0) * ear_zone) +
+            (0.145 * elf_up * upper_tip - lobe_ext * lower_lobe) * ear_zone
+        pz = root_z + dz_e * (1.0 + (ear_scale - 1.0) * ear_zone) +
+            (0.028 * flare * (out_span / 0.10) - 0.105 * elf_back * upper_tip) * ear_zone
+    }
+
+    << SculptSample{pos: fm.vec3(px, py, pz), shade: clamp_f(shade, 0.55, 1.0)}
+}
+
+fn build_skin_mesh_from_scan(p &FaceParams, lm &FaceLandmarks, tpl &ScanHeadTemplate) meshes.MeshData3D {
+    if !tpl.loaded {
+        << build_skin_mesh_fallback(p, lm) >>>
+    }
+
+    wcount := tpl.welded_count
+    $w_pos := []fm.Vec3{}
+    $w_col := []int{}
+    $w_nrm := []fm.Vec3{}
+    w_pos.reserve(wcount)
+    w_col.reserve(wcount)
+    w_nrm.reserve(wcount)
+
+    for w in 0:wcount {
+        samp := deform_scan_welded_vertex(p, lm, tpl.welded_pos[w], tpl.welded_front_vf[w], tpl.welded_rear_socket[w])
+        w_pos.push(samp.pos)
+        w_col.push(pack_shade_white(samp.shade))
+        w_nrm.push(fm.vec3(0.0, 0.0, 0.0))
+    }
+
+    tcount := tpl.indices.len / 3
+    for ti in 0:tcount {
+        ia := tpl.indices[ti * 3]
+        ib := tpl.indices[ti * 3 + 1]
+        ic := tpl.indices[ti * 3 + 2]
+        wa := tpl.weld_rep[ia]
+        wb := tpl.weld_rep[ib]
+        wc := tpl.weld_rep[ic]
+        pa := w_pos[wa]
+        pb := w_pos[wb]
+        pc := w_pos[wc]
+        fnrm := pb.sub(pa).cross(pc.sub(pa))
+        w_nrm[wa] = w_nrm[wa].add(fnrm)
+        w_nrm[wb] = w_nrm[wb].add(fnrm)
+        w_nrm[wc] = w_nrm[wc].add(fnrm)
+    }
+
+    for w in 0:wcount {
+        w_nrm[w] = safe_unit_normal(w_nrm[w])
+    }
+
+    $m := meshes.new_mesh_data_3d()
+    vcount := tpl.positions.len
+    for i in 0:vcount {
+        w := tpl.weld_rep[i]
+        n := w_nrm[w]
+        tan := orthonormal_tangent_for_normal(n, tpl.du_hints[i])
+        m.vertex_tangent(w_pos[w], w_col[w], n, tpl.uvs[i], tan) >>>
+    }
+    for ti in 0:tcount {
+        ia := tpl.indices[ti * 3]
+        ib := tpl.indices[ti * 3 + 1]
+        ic := tpl.indices[ti * 3 + 2]
+        wa := tpl.weld_rep[ia]
+        wb := tpl.weld_rep[ib]
+        wc := tpl.weld_rep[ic]
+        cr := w_pos[wb].sub(w_pos[wa]).cross(w_pos[wc].sub(w_pos[wa]))
+        if cr.dot(cr) > 1e-14 {
+            m.triangle(ia, ib, ic) >>>
+        }
+    }
+    m.validate() >>>
+    << m
+}
+
+fn append_welded_grid_masked(
+    dst $&meshes.MeshData3D,
+    positions &[]fm.Vec3,
+    colors &[]int,
+    uvs &[]fm.Vec2,
+    quad_active &[]bool,
+    nu int,
+    nv int,
+    weld_u_seam bool,
+    average_top_pole bool,
+    emit_tangents bool
+) int {
+    cols := nu + 1
+    rows := nv + 1
+    count := cols * rows
+    has_mask := quad_active.len == nu * nv
+    if positions.len != count || colors.len != count || uvs.len != count {
+        >> errors.new("face_sculpt_3d: grid buffer dimension mismatch")
+    }
+
+    $norms := []fm.Vec3{}
+    norms.reserve(count)
+    for _ in 0:count {
+        norms.push(fm.vec3(0.0, 0.0, 0.0))
+    }
+
+    for iv in 0:nv {
+        for iu in 0:nu {
+            if has_mask && !quad_active[iv * nu + iu] { -> }
+            i00 := iv * cols + iu
+            i10 := i00 + 1
+            i01 := (iv + 1) * cols + iu
+            i11 := i01 + 1
+
+            p00 := positions[i00]
+            p10 := positions[i10]
+            p01 := positions[i01]
+            p11 := positions[i11]
+
+            fn1 := p01.sub(p00).cross(p11.sub(p00))
+            norms[i00] = norms[i00].add(fn1)
+            norms[i01] = norms[i01].add(fn1)
+            norms[i11] = norms[i11].add(fn1)
+
+            fn2 := p11.sub(p00).cross(p10.sub(p00))
+            norms[i00] = norms[i00].add(fn2)
+            norms[i11] = norms[i11].add(fn2)
+            norms[i10] = norms[i10].add(fn2)
+        }
+    }
+
+    if weld_u_seam {
+        for iv in 0:rows {
+            i_left := iv * cols
+            i_right := iv * cols + nu
+            merged := norms[i_left].add(norms[i_right])
+            norms[i_left] = merged
+            norms[i_right] = merged
+        }
+    }
+
+    if average_top_pole {
+        $pole_sum := fm.vec3(0.0, 0.0, 0.0)
+        for iu in 0:cols {
+            pole_sum = pole_sum.add(norms[iu])
+        }
+        for iu in 0:cols {
+            norms[iu] = pole_sum
+        }
+    }
+
+    base_v := dst.vertex_count()
+    for iv in 0:rows {
+        for iu in 0:cols {
+            idx := iv * cols + iu
+            n := safe_unit_normal(norms[idx])
+            if emit_tangents {
+                iu_prev := max_int(0, iu - 1)
+                iu_next := min_int(nu, iu + 1)
+                du_vec := positions[iv * cols + iu_next].sub(positions[iv * cols + iu_prev])
+                tan := orthonormal_tangent_for_normal(n, du_vec)
+                dst.vertex_tangent(positions[idx], colors[idx], n, uvs[idx], tan) >>>
+            } else {
+                dst.vertex_lit_uv(positions[idx], colors[idx], n, uvs[idx]) >>>
+            }
+        }
+    }
+
+    for iv in 0:nv {
+        for iu in 0:nu {
+            if has_mask && !quad_active[iv * nu + iu] { -> }
+            l00 := iv * cols + iu
+            l10 := l00 + 1
+            l01 := (iv + 1) * cols + iu
+            l11 := l01 + 1
+            i00 := base_v + l00
+            i10 := base_v + l10
+            i01 := base_v + l01
+            i11 := base_v + l11
+            c1 := positions[l01].sub(positions[l00]).cross(positions[l11].sub(positions[l00]))
+            if c1.dot(c1) > 1e-12 {
+                dst.triangle(i00, i01, i11) >>>
+            }
+            c2 := positions[l11].sub(positions[l00]).cross(positions[l10].sub(positions[l00]))
+            if c2.dot(c2) > 1e-12 {
+                dst.triangle(i00, i11, i10) >>>
+            }
+        }
+    }
+    << 0
+}
+
+fn append_welded_grid(
+    dst $&meshes.MeshData3D,
+    positions &[]fm.Vec3,
+    colors &[]int,
+    uvs &[]fm.Vec2,
+    nu int,
+    nv int,
+    weld_u_seam bool,
+    average_top_pole bool
+) int {
+    empty_mask := []bool{}
+    << append_welded_grid_masked(dst, positions, colors, uvs, &empty_mask, nu, nv, weld_u_seam, average_top_pole, true) >>>
+}
+
+fn build_skin_mesh_fallback(_p &FaceParams, lm &FaceLandmarks) meshes.MeshData3D {
+    $m := meshes.new_mesh_data_3d()
+    $pts := []fm.Vec3{}
+    $cols := []int{}
+    $uvs := []fm.Vec2{}
+    for iv in 0:(HEAD_NV + 1) {
+        tv := f64(iv) / f64(HEAD_NV)
+        phi := 0.04 + tv * (math.pi() - 0.08)
+        sp := math.sin(phi)
+        cp := math.cos(phi)
+        for iu in 0:(HEAD_NU + 1) {
+            tu := f64(iu) / f64(HEAD_NU)
+            $tu_a := tu
+            if iu == HEAD_NU { tu_a = 0.0 }
+            th := (tu_a - 0.5) * 2.0 * math.pi()
+            px := lm.head_sx * sp * math.sin(th)
+            py := 0.08 + 0.84 * cp
+            pz := 0.62 * sp * math.cos(th)
+            pts.push(fm.vec3(px, py, pz))
+            cols.push(0xffffffff)
+            uvs.push(fm.vec2(tu, clamp_f(0.328 - py * 0.405, 0.02, 0.88)))
+        }
+    }
+    append_welded_grid($&m, &pts, &cols, &uvs, HEAD_NU, HEAD_NV, true, true) >>>
+    m.validate() >>>
+    << m
+}
+
+// Appends a unified polar-grid eyeball (anterior +Z pupil pole, corneal clearcoat bulge, zero Z-fighting).
+fn append_unified_eyeball(dst $&meshes.MeshData3D, center fm.Vec3, radius f64, side f64) int {
+    cols := EYE_SEGS + 1
+    rows := EYE_RINGS + 1
+    $pts := []fm.Vec3{}
+    $vcols := []int{}
+    $uvs := []fm.Vec2{}
+
+    gaze_yaw := -side * 0.028
+    cy := math.cos(gaze_yaw)
+    sy := math.sin(gaze_yaw)
+    cornea_limbus_ang := 0.495
+
+    for ir in 0:rows {
+        $alpha := 0.0
+        $uv_rad := 0.0
+        if ir <= 11 {
+            kt := f64(ir) / 11.0
+            alpha = 0.008 + kt * cornea_limbus_ang
+            uv_rad = kt * 0.47
+        } else {
+            kt := f64(ir - 11) / f64(EYE_RINGS - 11)
+            alpha = cornea_limbus_ang + kt * (math.pi() * 0.82 - cornea_limbus_ang)
+            uv_rad = 0.47 + kt * 0.51
+        }
+
+        sa := math.sin(alpha)
+        ca := math.cos(alpha)
+        cornea_t := clamp_f(1.0 - (alpha / cornea_limbus_ang) * (alpha / cornea_limbus_ang), 0.0, 1.0)
+        cornea_bulge := radius * 0.085 * cornea_t * cornea_t
+
+        for iu in 0:cols {
+            $tu := f64(iu) / f64(EYE_SEGS)
+            if iu == EYE_SEGS { tu = 0.0 }
+            phi := tu * 2.0 * math.pi()
+            cphi := math.cos(phi)
+            sphi := math.sin(phi)
+
+            lx := sa * cphi * radius
+            ly := sa * sphi * radius
+            lz := ca * radius + cornea_bulge
+
+            wx := center.x + lx * cy + lz * sy
+            wy := center.y + ly
+            wz := center.z - lx * sy + lz * cy
+
+            pts.push(fm.vec3(wx, wy, wz))
+            vcols.push(0xffffffff)
+            uv_u := clamp_f(0.5 + uv_rad * cphi, 0.005, 0.995)
+            uv_v := clamp_f(0.5 - uv_rad * sphi, 0.005, 0.995)
+            uvs.push(fm.vec2(uv_u, uv_v))
+        }
+    }
+    << append_welded_grid(dst, &pts, &vcols, &uvs, EYE_SEGS, EYE_RINGS, true, true) >>>
+}
+
+fn build_eyeballs_mesh(lm &FaceLandmarks) meshes.MeshData3D {
+    $m := meshes.new_mesh_data_3d()
+    r := lm.eye_radius
+    append_unified_eyeball($&m, fm.vec3(lm.eye_cx, lm.eye_cy, lm.eye_cz), r, 1.0) >>>
+    append_unified_eyeball($&m, fm.vec3(-lm.eye_cx, lm.eye_cy, lm.eye_cz), r, -1.0) >>>
+    m.validate() >>>
+    << m
+}
+
+// Rasterizes front-facing supraorbital & eyelid triangles of the deformed 3D scan onto a fast heightfield
+// so 3D eyebrow & eyelash hair cards conform tightly to the real scanned skin!
+fn build_front_brow_lid_z_grid(skin &meshes.MeshData3D) []f64 {
+    x_min := -0.44
+    x_span := 0.88
+    y_min := 0.00
+    y_span := 0.34
+    $grid := []f64{}
+    grid.reserve(BROW_Z_GRID_W * BROW_Z_GRID_H)
+    for _ in 0:(BROW_Z_GRID_W * BROW_Z_GRID_H) {
+        grid.push(-1.0)
+    }
+
+    tcount := skin.triangle_count()
+    for ti in 0:tcount {
+        p0 := skin.vertices[skin.indices[ti * 3]].position
+        p1 := skin.vertices[skin.indices[ti * 3 + 1]].position
+        p2 := skin.vertices[skin.indices[ti * 3 + 2]].position
+        if p0.z < 0.28 && p1.z < 0.28 && p2.z < 0.28 { -> }
+        max_y := math.max(p0.y, math.max(p1.y, p2.y))
+        min_y := math.min(p0.y, math.min(p1.y, p2.y))
+        if max_y < y_min || min_y > (y_min + y_span) { -> }
+        max_x := math.max(p0.x, math.max(p1.x, p2.x))
+        min_x := math.min(p0.x, math.min(p1.x, p2.x))
+        if max_x < x_min || min_x > (x_min + x_span) { -> }
+
+        den := (p1.y - p2.y) * (p0.x - p2.x) + (p2.x - p1.x) * (p0.y - p2.y)
+        if math.abs(den) < 1e-8 { -> }
+        inv_den := 1.0 / den
+
+        gx0 := clamp_int(int(math.floor(((min_x - x_min) / x_span) * f64(BROW_Z_GRID_W - 1))), 0, BROW_Z_GRID_W - 1)
+        gx1 := clamp_int(int(math.ceil(((max_x - x_min) / x_span) * f64(BROW_Z_GRID_W - 1))), 0, BROW_Z_GRID_W - 1)
+        gy0 := clamp_int(int(math.floor(((min_y - y_min) / y_span) * f64(BROW_Z_GRID_H - 1))), 0, BROW_Z_GRID_H - 1)
+        gy1 := clamp_int(int(math.ceil(((max_y - y_min) / y_span) * f64(BROW_Z_GRID_H - 1))), 0, BROW_Z_GRID_H - 1)
+
+        for gy in gy0:(gy1 + 1) {
+            fy := y_min + (f64(gy) / f64(BROW_Z_GRID_H - 1)) * y_span
+            for gx in gx0:(gx1 + 1) {
+                fx := x_min + (f64(gx) / f64(BROW_Z_GRID_W - 1)) * x_span
+                w0 := ((p1.y - p2.y) * (fx - p2.x) + (p2.x - p1.x) * (fy - p2.y)) * inv_den
+                w1 := ((p2.y - p0.y) * (fx - p2.x) + (p0.x - p2.x) * (fy - p2.y)) * inv_den
+                w2 := 1.0 - w0 - w1
+                if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
+                    fz := w0 * p0.z + w1 * p1.z + w2 * p2.z
+                    idx := gy * BROW_Z_GRID_W + gx
+                    if fz > grid[idx] {
+                        grid[idx] = fz
+                    }
+                }
+            }
+        }
+    }
+    << grid
+}
+
+fn sample_brow_lid_z(grid &[]f64, x f64, y f64, fallback_z f64) f64 {
+    fx := clamp_f((x + 0.44) / 0.88, 0.0, 1.0) * f64(BROW_Z_GRID_W - 1)
+    fy := clamp_f((y - 0.00) / 0.34, 0.0, 1.0) * f64(BROW_Z_GRID_H - 1)
+    x0 := clamp_int(int(math.floor(fx)), 0, BROW_Z_GRID_W - 1)
+    y0 := clamp_int(int(math.floor(fy)), 0, BROW_Z_GRID_H - 1)
+    x1 := clamp_int(x0 + 1, 0, BROW_Z_GRID_W - 1)
+    y1 := clamp_int(y0 + 1, 0, BROW_Z_GRID_H - 1)
+    tx := fx - f64(x0)
+    ty := fy - f64(y0)
+
+    $z00 := grid[y0 * BROW_Z_GRID_W + x0]
+    $z10 := grid[y0 * BROW_Z_GRID_W + x1]
+    $z01 := grid[y1 * BROW_Z_GRID_W + x0]
+    $z11 := grid[y1 * BROW_Z_GRID_W + x1]
+    if z00 < 0.1 { z00 = fallback_z }
+    if z10 < 0.1 { z10 = fallback_z }
+    if z01 < 0.1 { z01 = fallback_z }
+    if z11 < 0.1 { z11 = fallback_z }
+
+    zt := z00 * (1.0 - tx) + z10 * tx
+    zb := z01 * (1.0 - tx) + z11 * tx
+    << zt * (1.0 - ty) + zb * ty
+}
+
+fn append_conformal_hair_card(
+    dst $&meshes.MeshData3D,
+    top_pts &[]fm.Vec3,
+    mid_pts &[]fm.Vec3,
+    bot_pts &[]fm.Vec3,
+    uv_v0 f64,
+    uv_v1 f64,
+    flip_u bool
+) int {
+    n := top_pts.len
+    if n < 2 || mid_pts.len != n || bot_pts.len != n {
+        >> errors.new("face_sculpt_3d: invalid conformal hair card")
+    }
+    uv_vm := (uv_v0 + uv_v1) * 0.5
+    for pass_i in 0:2 {
+        $pts := []fm.Vec3{}
+        $cols := []int{}
+        $uvs := []fm.Vec2{}
+        for iv in 0:3 {
+            $row_idx := iv
+            if pass_i == 1 { row_idx = 2 - iv }
+            $vv := uv_v0
+            if row_idx == 1 { vv = uv_vm }
+            if row_idx == 2 { vv = uv_v1 }
+            for iu in 0:n {
+                tf := f64(iu) / f64(n - 1)
+                $uu := tf
+                if flip_u { uu = 1.0 - tf }
+                $pt := top_pts[iu]
+                if row_idx == 1 { pt = mid_pts[iu] }
+                if row_idx == 2 { pt = bot_pts[iu] }
+                pts.push(pt)
+                cols.push(0xffffffff)
+                uvs.push(fm.vec2(clamp_f(0.02 + uu * 0.96, 0.01, 0.99), vv))
+            }
+        }
+        empty_m := []bool{}
+        append_welded_grid_masked(dst, &pts, &cols, &uvs, &empty_m, n - 1, 2, false, false, false) >>>
+    }
+    << 0
+}
+
+fn build_brows_lashes_mesh(p &FaceParams, lm &FaceLandmarks, skin &meshes.MeshData3D) meshes.MeshData3D {
+    $m := meshes.new_mesh_data_3d()
+    z_grid := build_front_brow_lid_z_grid(skin)
+    brow_sh := p.shape_of(PART_BROWS)
+    tilt_ft := p.get(FT_BROW_TILT)
+    thick_scale := 1.0 + 0.36 * p.get(FT_BROW_THICK)
+
+    expr := wrap_index(p.expr_mode, EXPR_COUNT)
+    $expr_brow := 0.0
+    if expr == EXPR_SURPRISED { expr_brow = 0.34 }
+    if expr == EXPR_STERN { expr_brow = -0.32 }
+
+    steps := 22
+    for si in 0:2 {
+        side := 1.0 - f64(si) * 2.0
+        $brow_top := []fm.Vec3{}
+        $brow_mid := []fm.Vec3{}
+        $brow_bot := []fm.Vec3{}
+
+        for k in 0:steps {
+            tf := f64(k) / f64(steps - 1)
+            $u := tf
+            if side < 0.0 { u = 1.0 - tf }
+            bx := side * (lm.eye_cx - 0.106 + u * 0.252)
+
+            $arch_y := 0.0
+            $w_base := 0.023
+            if brow_sh == 0 {
+                arch_y = 0.024 * math.sin(u * 2.42)
+                w_base = 0.023 * (1.0 - 0.46 * u * u)
+            } else if brow_sh == 1 {
+                arch_y = 0.038 * u - 0.006
+                w_base = 0.025 * (1.0 - 0.30 * u * u * u)
+            } else if brow_sh == 2 {
+                arch_y = 0.030 * math.sin(u * math.pi() * 0.92)
+                w_base = 0.017 * math.sin(0.24 + u * 2.52)
+            } else if brow_sh == 3 {
+                peak := 1.0 - math.abs(u - 0.65) * 2.15
+                arch_y = 0.034 * math.max(0.0, peak) + 0.010 * u
+                w_base = 0.021 * (1.0 - 0.46 * u * u)
+            } else if brow_sh == 4 {
+                arch_y = 0.018 * math.sin(u * 2.28)
+                w_base = 0.030 * (1.0 - 0.34 * u * u)
+            } else {
+                arch_y = 0.007 * math.sin(u * math.pi()) - 0.005 * u * u
+                w_base = 0.023 * (1.0 - 0.38 * u * u * u)
+            }
+
+            arch_y = arch_y + (u - 0.35) * 0.030 * tilt_ft + expr_brow * 0.020 * (1.0 - u * 1.15)
+            by := lm.brow_y + arch_y
+            hw := math.max(0.0065, w_base * thick_scale)
+            fb_z := 0.56 - 0.46 * math.max(0.0, math.abs(bx) - 0.14)
+            zt := sample_brow_lid_z(&z_grid, bx, by + hw, fb_z)
+            zm := sample_brow_lid_z(&z_grid, bx, by, fb_z)
+            zb := sample_brow_lid_z(&z_grid, bx, by - hw, fb_z)
+            brow_top.push(fm.vec3(bx, by + hw, zt + 0.0046))
+            brow_mid.push(fm.vec3(bx, by, zm + 0.0054))
+            brow_bot.push(fm.vec3(bx, by - hw, zb + 0.0046))
+        }
+        append_conformal_hair_card($&m, &brow_top, &brow_mid, &brow_bot, 0.03, 0.47, side < 0.0) >>>
+
+        $lash_root := []fm.Vec3{}
+        $lash_mid := []fm.Vec3{}
+        $lash_tip := []fm.Vec3{}
+        probe := eval_palpebral_bounds(p, lm, 0.0)
+        ew_in := probe[2]
+        ew_out := probe[3]
+
+        for k in 0:steps {
+            tf := f64(k) / f64(steps - 1)
+            $u := tf
+            if side < 0.0 { u = 1.0 - tf }
+            $edx := (u * 2.0 - 1.0) * ew_out
+            if u < 0.5 { edx = (u * 2.0 - 1.0) * ew_in }
+
+            bounds := eval_palpebral_bounds(p, lm, edx)
+            y_up := bounds[1]
+            arch_s := math.sin(u * math.pi())
+
+            lx := side * (lm.eye_cx + edx)
+            ly := y_up + 0.0010
+            dy_b := ly - lm.eye_cy
+            r_lid := lm.eye_radius + 0.0076
+            rad2 := math.max(0.0002, r_lid * r_lid - math.min(r_lid * r_lid * 0.94, edx * edx + dy_b * dy_b))
+            ball_z := lm.eye_cz + math.sqrt(rad2)
+            skin_z := sample_brow_lid_z(&z_grid, lx, ly, ball_z)
+            lz := math.max(ball_z, skin_z - 0.002)
+
+            lash_span := 0.010 + 0.013 * arch_s * (0.60 + 0.48 * u)
+            flare_x := side * (u - 0.32) * 0.012
+            lash_root.push(fm.vec3(lx, ly - 0.0015, lz))
+            lash_mid.push(fm.vec3(lx + flare_x * 0.45, ly + lash_span * 0.14, lz + lash_span * 0.62))
+            lash_tip.push(fm.vec3(lx + flare_x, ly + lash_span * 0.48, lz + lash_span * 0.98))
+        }
+        append_conformal_hair_card($&m, &lash_root, &lash_mid, &lash_tip, 0.53, 0.98, side < 0.0) >>>
+    }
+
+    m.validate() >>>
+    << m
+}

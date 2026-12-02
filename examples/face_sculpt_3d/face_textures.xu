@@ -1,0 +1,714 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+images #"github.com/xulang-org/nexus/resources/image"
+#errors
+#image/codec
+#image/png
+#math
+#path/filepath
+#strings
+
+const SKIN_TEX_SIZE = 512
+const EYE_TEX_SIZE = 512
+const HAIR_TEX_SIZE = 256
+const BROW_TEX_W = 512
+const BROW_TEX_H = 256
+const PHOTO_PROJ_SIZE = 192
+const PHOTO_THUMB_SIZE = 32
+
+struct PhotoProjectionMap {
+    active bool
+    source_path string
+    width int
+    height int
+    pixels []int
+    thumb_w int
+    thumb_h int
+    thumb_px []int
+}
+
+struct FaceTextureBundle {
+    skin_albedo images.ImageRGBA8
+    skin_orm images.ImageRGBA8
+    skin_normal images.ImageRGBA8
+    eye_albedo images.ImageRGBA8
+    brow_lash_albedo images.ImageRGBA8
+    hair_albedo images.ImageRGBA8
+    hair_normal images.ImageRGBA8
+}
+
+struct StudioDetailAssets {
+    loaded bool
+    has_scan_albedo bool
+    skin_albedo_scan images.ImageRGBA8
+    skin_normal images.ImageRGBA8
+    iris_detail images.ImageRGBA8
+    brow_alpha images.ImageRGBA8
+}
+
+fn empty_photo_projection() PhotoProjectionMap {
+    << PhotoProjectionMap{
+        active: false,
+        source_path: "",
+        width: 0,
+        height: 0,
+        pixels: []int{},
+        thumb_w: 0,
+        thumb_h: 0,
+        thumb_px: []int{}
+    }
+}
+
+fn linear_to_srgb_chan(v f64) int {
+    c := clamp_f(v, 0.0, 1.0)
+    if c <= 0.0031308 {
+        << int(math.round(c * 12.92 * 255.0))
+    }
+    encoded := 1.055 * math.exp(math.log(c) / 2.4) - 0.055
+    << int(math.round(clamp_f(encoded, 0.0, 1.0) * 255.0))
+}
+
+fn srgb_byte_to_linear(b int) f64 {
+    c := clamp_f(f64(b & 255) / 255.0, 0.0, 1.0)
+    if c <= 0.04045 {
+        << c / 12.92
+    }
+    << math.exp(math.log((c + 0.055) / 1.055) * 2.4)
+}
+
+fn pack_rgba_srgb_from_linear(col fm.Vec3) int {
+    r := linear_to_srgb_chan(col.x) & 255
+    g := linear_to_srgb_chan(col.y) & 255
+    b := linear_to_srgb_chan(col.z) & 255
+    << (r << 24) | (g << 16) | (b << 8) | 255
+}
+
+fn pack_rgba_srgb_alpha(col fm.Vec3, alpha_byte int) int {
+    r := linear_to_srgb_chan(col.x) & 255
+    g := linear_to_srgb_chan(col.y) & 255
+    b := linear_to_srgb_chan(col.z) & 255
+    << (r << 24) | (g << 16) | (b << 8) | (alpha_byte & 255)
+}
+
+fn pack_rgba_bytes(r int, g int, b int, a int) int {
+    << ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+fn unpack_pixel_linear(px int) fm.Vec3 {
+    r := (px >> 24) & 255
+    g := (px >> 16) & 255
+    b := (px >> 8) & 255
+    << fm.vec3(srgb_byte_to_linear(r), srgb_byte_to_linear(g), srgb_byte_to_linear(b))
+}
+
+fn hash2_noise(ix int, iy int, seed int) f64 {
+    $n := ix * 374761393 + iy * 668265263 + seed * 1442695041
+    n = (n ^ (n >> 13)) * 1274126177
+    n = (n ^ (n >> 16)) & 2147483647
+    << f64(n) / 2147483647.0
+}
+
+fn value_noise_2d(x f64, y f64, seed int) f64 {
+    ix := int(math.floor(x))
+    iy := int(math.floor(y))
+    fx := x - f64(ix)
+    fy := y - f64(iy)
+    ux := fx * fx * (3.0 - 2.0 * fx)
+    uy := fy * fy * (3.0 - 2.0 * fy)
+
+    v00 := hash2_noise(ix, iy, seed)
+    v10 := hash2_noise(ix + 1, iy, seed)
+    v01 := hash2_noise(ix, iy + 1, seed)
+    v11 := hash2_noise(ix + 1, iy + 1, seed)
+
+    nx0 := v00 * (1.0 - ux) + v10 * ux
+    nx1 := v01 * (1.0 - ux) + v11 * ux
+    << nx0 * (1.0 - uy) + nx1 * uy
+}
+
+fn clamp_int(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn mix_vec3(a fm.Vec3, b fm.Vec3, t f64) fm.Vec3 {
+    k := clamp_f(t, 0.0, 1.0)
+    << a.scaled(1.0 - k).add(b.scaled(k))
+}
+
+fn load_raw_rgba_png(path string) images.ImageRGBA8 {
+    raw := snapshot.read(path + "", 16777216) >>>
+    dec := codec.decode_rgba(&raw) >>>
+    w := dec.width()
+    h := dec.height()
+    if w <= 0 || h <= 0 {
+        >> errors.new("face_textures: empty studio asset png")
+    }
+    $px := []int{}
+    px.reserve(w * h)
+    for y in 0:h {
+        sy := dec.rect.min.y + y
+        for x in 0:w {
+            sx := dec.rect.min.x + x
+            p := dec.at_rgba32(sx, sy)
+            r := (p >> 24) & 255
+            g := (p >> 16) & 255
+            b := (p >> 8) & 255
+            a := p & 255
+            px.push((r << 24) | (g << 16) | (b << 8) | a)
+        }
+    }
+    << images.ImageRGBA8{width: w, height: h, pixels: px}
+}
+
+fn resolve_studio_asset_path(filename string) string {
+    exe_dir := executable_base_dir()
+    candidates := [
+        filepath.join(["examples", "face_sculpt_3d", "assets", filename + ""]),
+        filepath.join([exe_dir + "", "assets", filename + ""]),
+        filepath.join([exe_dir + "", "..", "Resources", "assets", filename + ""]),
+        filepath.join([exe_dir + "", "..", "examples", "face_sculpt_3d", "assets", filename + ""]),
+        filepath.join([exe_dir + "", "..", "..", "..", "examples", "face_sculpt_3d", "assets", filename + ""])
+    ]
+    for c in candidates {
+        if file_exists_local(c + "") {
+            << c + ""
+        }
+    }
+    << ""
+}
+
+fn empty_studio_detail_assets() StudioDetailAssets {
+    << StudioDetailAssets{
+        loaded: false,
+        has_scan_albedo: false,
+        skin_albedo_scan: images.ImageRGBA8{width: 1, height: 1, pixels: [0xd8a894ff]},
+        skin_normal: images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]},
+        iris_detail: images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]},
+        brow_alpha: images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]}
+    }
+}
+
+fn try_load_optional_rgba_png(path string) images.ImageRGBA8 {
+    if path.len == 0 {
+        << images.ImageRGBA8{width: 1, height: 1, pixels: [0xd8a894ff]}
+    }
+    << load_raw_rgba_png(path) >>> (err) {
+        _ := err
+        << images.ImageRGBA8{width: 1, height: 1, pixels: [0xd8a894ff]}
+    }
+}
+
+fn load_studio_detail_assets() StudioDetailAssets {
+    norm_p := resolve_studio_asset_path("skin_micro_normal.png")
+    iris_p := resolve_studio_asset_path("iris_stroma_detail.png")
+    brow_p := resolve_studio_asset_path("brow_lash_alpha.png")
+    alb_p := resolve_studio_asset_path("scan_skin_albedo.png")
+    if norm_p.len == 0 || iris_p.len == 0 || brow_p.len == 0 {
+        << empty_studio_detail_assets()
+    }
+    norm_img := load_raw_rgba_png(norm_p) >>> (err) {
+        _ := err
+        << empty_studio_detail_assets()
+    }
+    iris_img := load_raw_rgba_png(iris_p) >>> (err) {
+        _ := err
+        << empty_studio_detail_assets()
+    }
+    brow_img := load_raw_rgba_png(brow_p) >>> (err) {
+        _ := err
+        << empty_studio_detail_assets()
+    }
+    if norm_img.width != SKIN_TEX_SIZE || iris_img.width != EYE_TEX_SIZE || brow_img.width != BROW_TEX_W {
+        << empty_studio_detail_assets()
+    }
+    alb_img := try_load_optional_rgba_png(alb_p)
+    has_alb := alb_img.width == SKIN_TEX_SIZE && alb_img.height == SKIN_TEX_SIZE
+    << StudioDetailAssets{
+        loaded: true,
+        has_scan_albedo: has_alb,
+        skin_albedo_scan: alb_img,
+        skin_normal: norm_img,
+        iris_detail: iris_img,
+        brow_alpha: brow_img
+    }
+}
+
+fn sample_photo_projection_linear(proj &PhotoProjectionMap, u f64, v f64) fm.Vec3 {
+    if !proj.active || proj.width < 2 || proj.height < 2 {
+        << fm.vec3(0.5, 0.5, 0.5)
+    }
+    pu := clamp_f((u - 0.33) / 0.34, 0.0, 1.0) * f64(proj.width - 1)
+    pv := clamp_f((v - 0.14) / 0.54, 0.0, 1.0) * f64(proj.height - 1)
+    x0 := clamp_int(int(math.floor(pu)), 0, proj.width - 1)
+    y0 := clamp_int(int(math.floor(pv)), 0, proj.height - 1)
+    x1 := clamp_int(x0 + 1, 0, proj.width - 1)
+    y1 := clamp_int(y0 + 1, 0, proj.height - 1)
+    tx := pu - f64(x0)
+    ty := pv - f64(y0)
+
+    c00 := unpack_pixel_linear(proj.pixels[y0 * proj.width + x0])
+    c10 := unpack_pixel_linear(proj.pixels[y0 * proj.width + x1])
+    c01 := unpack_pixel_linear(proj.pixels[y1 * proj.width + x0])
+    c11 := unpack_pixel_linear(proj.pixels[y1 * proj.width + x1])
+
+    top := c00.scaled(1.0 - tx).add(c10.scaled(tx))
+    bot := c01.scaled(1.0 - tx).add(c11.scaled(tx))
+    << top.scaled(1.0 - ty).add(bot.scaled(ty))
+}
+
+fn head_y_to_uv_v(y f64, _chin_y f64) f64 {
+    << clamp_f(0.328 - y * 0.405, 0.020, 0.880)
+}
+
+fn uv_v_to_head_y(v f64, _chin_y f64) f64 {
+    << (0.328 - v) / 0.405
+}
+
+fn fill_skin_pbr_pixels(
+    fp &FaceParams,
+    proj &PhotoProjectionMap,
+    detail &StudioDetailAssets,
+    albedo_px $&[]int,
+    orm_px $&[]int
+) {
+    base_skin := fp.effective_skin_linear()
+    luma := base_skin.x * 0.299 + base_skin.y * 0.587 + base_skin.z * 0.114
+
+    gain_r := base_skin.x / 0.585
+    gain_g := base_skin.y / 0.365
+    gain_b := base_skin.z / 0.285
+
+    lip_vermilion := mix_vec3(
+        fm.vec3(0.48, 0.140, 0.165),
+        fm.vec3(0.24, 0.078, 0.092),
+        clamp_f((0.56 - luma) * 1.6, 0.0, 1.0)
+    )
+    lip_sh := fp.shape_of(PART_LIPS)
+    $lip_tint_boost := 0.36 + 0.12 * clamp_f(fp.get(FT_LIP_UPPER) + fp.get(FT_LIP_LOWER), -0.6, 0.8)
+    if lip_sh == 1 || lip_sh == 3 { lip_tint_boost = lip_tint_boost + 0.12 }
+    if lip_sh == 2 { lip_tint_boost = lip_tint_boost - 0.10 }
+
+    albedo_px.reserve(SKIN_TEX_SIZE * SKIN_TEX_SIZE)
+    orm_px.reserve(SKIN_TEX_SIZE * SKIN_TEX_SIZE)
+
+    for iy in 0:SKIN_TEX_SIZE {
+        v := f64(iy) / f64(SKIN_TEX_SIZE - 1)
+        if v >= 0.92 {
+            for ix in 0:SKIN_TEX_SIZE {
+                u := f64(ix) / f64(SKIN_TEX_SIZE - 1)
+                if u >= 0.28 && u <= 0.56 {
+                    tu := (u - 0.28) / 0.28
+                    groove := gauss1(math.sin(tu * math.pi() * 8.0), 0.14) * 0.18
+                    gum_top := smoothstep_f(0.94, 0.92, v) * 0.24
+                    enamel := mix_vec3(fm.vec3(0.84, 0.80, 0.72), fm.vec3(0.62, 0.28, 0.30), gum_top).scaled(1.0 - groove)
+                    albedo_px.push(pack_rgba_srgb_from_linear(enamel))
+                    orm_px.push(pack_rgba_bytes(int(math.round((0.92 - groove) * 255.0)), 36, 0, 255))
+                } else {
+                    oral_col := fm.vec3(0.036, 0.014, 0.016)
+                    albedo_px.push(pack_rgba_srgb_from_linear(oral_col))
+                    orm_px.push(pack_rgba_bytes(42, 142, 0, 255))
+                }
+            }
+            ->
+        }
+
+        for ix in 0:SKIN_TEX_SIZE {
+            u := f64(ix) / f64(SKIN_TEX_SIZE - 1)
+            du := math.abs(u - 0.5)
+            front_w := smoothstep_f(0.24, 0.06, du)
+
+            $col := base_skin
+            $lip_zone := 0.0
+            if detail.has_scan_albedo {
+                scan_lin := unpack_pixel_linear(detail.skin_albedo_scan.pixels[iy * SKIN_TEX_SIZE + ix])
+
+                rear_pocket := (1.0 - smoothstep_f(0.045, 0.072, v)) * (
+                    (1.0 - smoothstep_f(0.06, 0.10, u)) + smoothstep_f(0.90, 0.94, u)
+                )
+                lip_zone = (1.0 - smoothstep_f(0.038, 0.054, du)) *
+                    smoothstep_f(0.444, 0.453, v) *
+                    (1.0 - smoothstep_f(0.484, 0.495, v))
+
+                eye_u_d := math.min(math.abs(u - 0.424), math.abs(u - 0.576))
+                mucosa_zone := gauss1(v - 0.2965, 0.0055) * (1.0 - smoothstep_f(0.030, 0.042, eye_u_d))
+
+                skinned := fm.vec3(
+                    clamp_f(scan_lin.x * gain_r, 0.0, 0.97),
+                    clamp_f(scan_lin.y * gain_g, 0.0, 0.94),
+                    clamp_f(scan_lin.z * gain_b, 0.0, 0.92)
+                )
+                $c := skinned
+                if lip_zone > 0.01 {
+                    stria := clamp_f(scan_lin.x / 0.48, 0.78, 1.22)
+                    target_lip := mix_vec3(skinned, lip_vermilion.scaled(stria), clamp_f(lip_tint_boost + 0.38, 0.25, 0.86))
+                    c = mix_vec3(c, target_lip, lip_zone)
+                }
+                if mucosa_zone > 0.01 {
+                    c = mix_vec3(c, scan_lin, mucosa_zone * 0.72)
+                }
+                if rear_pocket > 0.01 {
+                    c = mix_vec3(c, scan_lin, clamp_f(rear_pocket, 0.0, 1.0))
+                }
+                if fp.shape_of(PART_HAIR) != HAIR_SHAPE_BALD {
+                    root_sh := gauss1(v - 0.155, 0.032) * front_w * 0.10
+                    c = c.scaled(1.0 - root_sh)
+                }
+                col = c
+            } else {
+                n_pore := value_noise_2d(u * 180.0, v * 180.0, 709) - 0.5
+                col = base_skin.scaled(1.0 + n_pore * 0.02)
+                lip_zone = (1.0 - smoothstep_f(0.038, 0.054, du)) *
+                    smoothstep_f(0.445, 0.454, v) *
+                    (1.0 - smoothstep_f(0.484, 0.494, v))
+                col = mix_vec3(col, lip_vermilion, lip_zone * 0.82)
+            }
+
+            if proj.active && fp.use_photo_tex && u > 0.33 && u < 0.67 && v > 0.14 && v < 0.66 {
+                photo_lin := sample_photo_projection_linear(proj, u, v)
+                ellip_r := math.sqrt((du / 0.145) * (du / 0.145) + ((v - 0.39) / 0.22) * ((v - 0.39) / 0.22))
+                ellip_w := 1.0 - smoothstep_f(0.54, 0.92, ellip_r)
+                eye_d := math.min(math.abs(u - 0.424), math.abs(u - 0.576))
+                eye_cut := gauss2(eye_d, v - 0.296, 0.046, 0.028)
+                brow_cut := gauss2(eye_d, v - 0.254, 0.050, 0.018)
+                feature_keep := clamp_f(1.0 - eye_cut * 1.3 - brow_cut * 0.85 - lip_zone * 0.70, 0.0, 1.0)
+                blend_w := clamp_f(ellip_w * feature_keep * 0.36, 0.0, 0.40)
+                col = mix_vec3(col, photo_lin, blend_w)
+            }
+
+            nostril_ao := gauss2(du - 0.022, v - 0.398, 0.010, 0.007) * front_w * 0.52
+            oral_slit_ao := gauss1(v - 0.468, 0.0055) * (1.0 - smoothstep_f(0.036, 0.052, du)) * 0.38
+            ear_concha_ao := gauss2(du - 0.255, v - 0.345, 0.028, 0.055) * 0.28
+            submental_ao := gauss1(v - 0.655, 0.030) * front_w * 0.20
+            ao := clamp_f(1.0 - nostril_ao - oral_slit_ao - ear_concha_ao - submental_ao, 0.28, 1.0)
+
+            tzone_dewy := gauss2(du, v - 0.382, 0.036, 0.048) * 0.18 +
+                gauss2(du, v - 0.205, 0.085, 0.048) * 0.11 +
+                gauss2(du - 0.082, v - 0.355, 0.048, 0.048) * 0.10 +
+                lip_zone * 0.34
+            rough := clamp_f(0.58 - tzone_dewy * front_w + smoothstep_f(0.62, 0.85, v) * 0.08, 0.22, 0.76)
+
+            albedo_px.push(pack_rgba_srgb_from_linear(col))
+            orm_px.push(pack_rgba_bytes(
+                int(math.round(ao * 255.0)),
+                int(math.round(rough * 255.0)),
+                0,
+                255
+            ))
+        }
+    }
+}
+
+fn build_procedural_skin_normal() images.ImageRGBA8 {
+    $px := []int{}
+    px.reserve(SKIN_TEX_SIZE * SKIN_TEX_SIZE)
+    for iy in 0:SKIN_TEX_SIZE {
+        v := f64(iy) / f64(SKIN_TEX_SIZE - 1)
+        for ix in 0:SKIN_TEX_SIZE {
+            u := f64(ix) / f64(SKIN_TEX_SIZE - 1)
+            du := math.abs(u - 0.5)
+            front := smoothstep_f(0.26, 0.06, du) * (1.0 - smoothstep_f(0.82, 0.88, v))
+            h0 := value_noise_2d(u * 170.0, v * 170.0, 313)
+            hx := value_noise_2d((u + 0.002) * 170.0, v * 170.0, 313)
+            hy := value_noise_2d(u * 170.0, (v + 0.002) * 170.0, 313)
+            dx := (hx - h0) * 0.75 * front
+            dy := (hy - h0) * 0.75 * front
+            inv := 1.0 / math.sqrt(dx * dx + dy * dy + 1.0)
+            px.push(pack_rgba_bytes(
+                int(math.round((-dx * inv * 0.5 + 0.5) * 255.0)),
+                int(math.round((-dy * inv * 0.5 + 0.5) * 255.0)),
+                int(math.round((inv * 0.5 + 0.5) * 255.0)),
+                255
+            ))
+        }
+    }
+    << images.ImageRGBA8{width: SKIN_TEX_SIZE, height: SKIN_TEX_SIZE, pixels: px}
+}
+
+fn build_unified_eye_texture(fp &FaceParams, detail &StudioDetailAssets) images.ImageRGBA8 {
+    iris_base := fp.effective_iris_linear()
+    collarette_gold := fm.vec3(
+        clamp_f(iris_base.x * 1.48 + 0.09, 0.0, 1.0),
+        clamp_f(iris_base.y * 1.34 + 0.06, 0.0, 1.0),
+        clamp_f(iris_base.z * 1.06 + 0.02, 0.0, 1.0)
+    )
+    limbal_dark := iris_base.scaled(0.12)
+    sclera_ivory := fm.vec3(0.83, 0.80, 0.78)
+    sclera_vein_pink := fm.vec3(0.72, 0.38, 0.38)
+    iris_outer_r := 0.48
+
+    $px := []int{}
+    px.reserve(EYE_TEX_SIZE * EYE_TEX_SIZE)
+
+    for iy in 0:EYE_TEX_SIZE {
+        ny := (0.5 - f64(iy) / f64(EYE_TEX_SIZE - 1)) * 2.0
+        for ix in 0:EYE_TEX_SIZE {
+            nx := (f64(ix) / f64(EYE_TEX_SIZE - 1) - 0.5) * 2.0
+            r := math.sqrt(nx * nx + ny * ny)
+            $col := sclera_ivory
+
+            $stroma_m := 0.5
+            $col_ring := 0.0
+            $vein_m := 0.0
+            if detail.loaded {
+                ir_norm := r / iris_outer_r
+                if ir_norm <= 1.06 {
+                    sx := clamp_int(int(math.round(((nx / iris_outer_r) * 0.5 + 0.5) * f64(EYE_TEX_SIZE - 1))), 0, EYE_TEX_SIZE - 1)
+                    sy := clamp_int(int(math.round((0.5 - (ny / iris_outer_r) * 0.5) * f64(EYE_TEX_SIZE - 1))), 0, EYE_TEX_SIZE - 1)
+                    dpx := detail.iris_detail.pixels[sy * EYE_TEX_SIZE + sx]
+                    stroma_m = f64((dpx >> 24) & 255) / 255.0
+                    col_ring = f64((dpx >> 16) & 255) / 255.0
+                }
+                dpx_full := detail.iris_detail.pixels[iy * EYE_TEX_SIZE + ix]
+                vein_m = f64(dpx_full & 255) / 255.0
+            } else {
+                ang := math.atan2(ny, nx)
+                f1 := math.sin(ang * 42.0 + math.sin(r * 24.0 + ang * 7.0) * 0.65)
+                f2 := math.sin(ang * 79.0 - r * 18.0)
+                stroma_m = clamp_f(0.5 + 0.28 * f1 + 0.20 * f2, 0.0, 1.0)
+                col_ring = gauss1((r / iris_outer_r) - 0.42, 0.085)
+                vein_m = value_noise_2d(nx * 24.0, ny * 24.0, 503) * 0.45
+            }
+
+            sclera_vascular := smoothstep_f(iris_outer_r + 0.06, 0.88, r) * (0.18 + 0.36 * vein_m)
+            col = mix_vec3(sclera_ivory, sclera_vein_pink, clamp_f(sclera_vascular, 0.0, 0.44))
+
+            if r < iris_outer_r + 0.025 {
+                ir := r / iris_outer_r
+                fiber_gain := 0.68 + 0.74 * stroma_m
+                $icol := iris_base.scaled(fiber_gain)
+                icol = mix_vec3(icol, collarette_gold.scaled(0.88 + 0.24 * stroma_m), col_ring * 0.68)
+
+                limbal := smoothstep_f(0.75, 0.98, ir)
+                icol = mix_vec3(icol, limbal_dark, limbal * 0.88)
+
+                caustic := smoothstep_f(-0.02, -0.36, ny) * gauss1(ir - 0.60, 0.18)
+                icol = icol.scaled(1.0 + caustic * 0.46)
+
+                pupil_w := smoothstep_f(0.31, 0.25, ir)
+                icol = mix_vec3(icol, fm.vec3(0.008, 0.008, 0.012), pupil_w)
+
+                iris_blend := 1.0 - smoothstep_f(0.95, 1.05, ir)
+                col = mix_vec3(col, icol, iris_blend)
+            }
+
+            upper_lid_ao := smoothstep_f(0.10, 0.48, ny) * 0.38
+            col = col.scaled(1.0 - upper_lid_ao)
+
+            catch_key := gauss2(nx - 0.135, ny - 0.145, 0.048, 0.038)
+            catch_fill := gauss2(nx + 0.155, ny + 0.135, 0.028, 0.022) * 0.45
+            catch_w := clamp_f(smoothstep_f(0.32, 0.78, catch_key) * 0.92 + catch_fill, 0.0, 0.96)
+            col = mix_vec3(col, fm.vec3(0.98, 0.99, 1.00), catch_w)
+
+            px.push(pack_rgba_srgb_from_linear(col))
+        }
+    }
+    << images.ImageRGBA8{width: EYE_TEX_SIZE, height: EYE_TEX_SIZE, pixels: px}
+}
+
+fn build_brow_lash_texture(fp &FaceParams, detail &StudioDetailAssets) images.ImageRGBA8 {
+    hair_base := fp.effective_hair_linear()
+    lash_base := mix_vec3(hair_base.scaled(0.42), fm.vec3(0.020, 0.018, 0.022), 0.68)
+    $px := []int{}
+    px.reserve(BROW_TEX_W * BROW_TEX_H)
+
+    for iy in 0:BROW_TEX_H {
+        is_lash := iy >= (BROW_TEX_H / 2)
+        for ix in 0:BROW_TEX_W {
+            $sh := 0.78
+            $alpha_b := 255
+            if detail.loaded {
+                dpx := detail.brow_alpha.pixels[iy * BROW_TEX_W + ix]
+                sh = f64((dpx >> 24) & 255) / 255.0
+                alpha_b = dpx & 255
+            } else {
+                u := f64(ix) / f64(BROW_TEX_W - 1)
+                v_loc := f64(iy % (BROW_TEX_H / 2)) / f64(BROW_TEX_H / 2 - 1)
+                st := value_noise_2d(u * 120.0, v_loc * 16.0, 409)
+                sh = 0.65 + 0.35 * st
+                env := math.sin(clamp_f(u, 0.0, 1.0) * math.pi()) * gauss1(v_loc - 0.5, 0.24)
+                alpha_b = int(math.round(clamp_f(env * (0.6 + 0.6 * st), 0.0, 1.0) * 255.0))
+            }
+            $col := hair_base.scaled(0.72 + 0.42 * sh)
+            if is_lash {
+                col = lash_base.scaled(0.68 + 0.44 * sh)
+            }
+            px.push(pack_rgba_srgb_alpha(col, alpha_b))
+        }
+    }
+    << images.ImageRGBA8{width: BROW_TEX_W, height: BROW_TEX_H, pixels: px}
+}
+
+fn fill_hair_pbr_pixels(fp &FaceParams, alb_px $&[]int, nrm_px $&[]int) {
+    hair_base := fp.effective_hair_linear()
+    $h_grid := []f64{}
+    alb_px.reserve(HAIR_TEX_SIZE * HAIR_TEX_SIZE)
+    nrm_px.reserve(HAIR_TEX_SIZE * HAIR_TEX_SIZE)
+    h_grid.reserve(HAIR_TEX_SIZE * HAIR_TEX_SIZE)
+
+    for iy in 0:HAIR_TEX_SIZE {
+        v := f64(iy) / f64(HAIR_TEX_SIZE - 1)
+        for ix in 0:HAIR_TEX_SIZE {
+            u := f64(ix) / f64(HAIR_TEX_SIZE - 1)
+            s_clump := value_noise_2d(u * 36.0, v * 3.0, 173)
+            s_med := value_noise_2d(u * 108.0, v * 5.0, 223)
+            s_fine := value_noise_2d(u * 240.0, v * 9.0, 617)
+            strand := 0.66 + 0.24 * s_clump + 0.26 * s_med + 0.22 * s_fine
+            h_grid.push(0.45 * s_clump + 0.35 * s_med + 0.20 * s_fine)
+
+            root_ao := 0.56 + 0.44 * smoothstep_f(0.0, 0.18, v)
+            tip_ao := 1.0 - 0.16 * smoothstep_f(0.84, 1.0, v)
+            sheen1 := gauss1(v - (0.32 + (s_clump - 0.5) * 0.06), 0.075) * 0.28
+            sheen2 := gauss1(v - (0.48 + (s_med - 0.5) * 0.05), 0.095) * 0.15
+
+            mult := root_ao * tip_ao * strand + sheen1 + sheen2
+            col := fm.vec3(
+                clamp_f(hair_base.x * mult + sheen1 * 0.042, 0.0, 1.0),
+                clamp_f(hair_base.y * mult + sheen1 * 0.036, 0.0, 1.0),
+                clamp_f(hair_base.z * mult + sheen1 * 0.034, 0.0, 1.0)
+            )
+            alb_px.push(pack_rgba_srgb_from_linear(col))
+        }
+    }
+
+    for iy in 0:HAIR_TEX_SIZE {
+        ym := (iy + HAIR_TEX_SIZE - 1) % HAIR_TEX_SIZE
+        yp := (iy + 1) % HAIR_TEX_SIZE
+        for ix in 0:HAIR_TEX_SIZE {
+            xm := (ix + HAIR_TEX_SIZE - 1) % HAIR_TEX_SIZE
+            xp := (ix + 1) % HAIR_TEX_SIZE
+            dx := (h_grid[iy * HAIR_TEX_SIZE + xp] - h_grid[iy * HAIR_TEX_SIZE + xm]) * 1.8
+            dy := (h_grid[yp * HAIR_TEX_SIZE + ix] - h_grid[ym * HAIR_TEX_SIZE + ix]) * 0.4
+            inv := 1.0 / math.sqrt(dx * dx + dy * dy + 1.0)
+            nrm_px.push(pack_rgba_bytes(
+                int(math.round((-dx * inv * 0.5 + 0.5) * 255.0)),
+                int(math.round((-dy * inv * 0.5 + 0.5) * 255.0)),
+                int(math.round((inv * 0.5 + 0.5) * 255.0)),
+                255
+            ))
+        }
+    }
+}
+
+fn build_face_texture_bundle_cached(
+    fp &FaceParams,
+    proj &PhotoProjectionMap,
+    detail &StudioDetailAssets
+) FaceTextureBundle {
+    $albedo_px := []int{}
+    $orm_px := []int{}
+    fill_skin_pbr_pixels(fp, proj, detail, $&albedo_px, $&orm_px)
+
+    $skin_nrm := images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]}
+    if detail.loaded {
+        skin_nrm = images.ImageRGBA8{width: detail.skin_normal.width, height: detail.skin_normal.height, pixels: ~detail.skin_normal.pixels}
+    } else {
+        skin_nrm = build_procedural_skin_normal()
+    }
+
+    eye_img := build_unified_eye_texture(fp, detail)
+    brow_img := build_brow_lash_texture(fp, detail)
+    $hair_alb_px := []int{}
+    $hair_nrm_px := []int{}
+    fill_hair_pbr_pixels(fp, $&hair_alb_px, $&hair_nrm_px)
+
+    << FaceTextureBundle{
+        skin_albedo: images.ImageRGBA8{width: SKIN_TEX_SIZE, height: SKIN_TEX_SIZE, pixels: albedo_px},
+        skin_orm: images.ImageRGBA8{width: SKIN_TEX_SIZE, height: SKIN_TEX_SIZE, pixels: orm_px},
+        skin_normal: skin_nrm,
+        eye_albedo: eye_img,
+        brow_lash_albedo: brow_img,
+        hair_albedo: images.ImageRGBA8{width: HAIR_TEX_SIZE, height: HAIR_TEX_SIZE, pixels: hair_alb_px},
+        hair_normal: images.ImageRGBA8{width: HAIR_TEX_SIZE, height: HAIR_TEX_SIZE, pixels: hair_nrm_px}
+    }
+}
+
+fn build_face_texture_bundle(fp &FaceParams, proj &PhotoProjectionMap) FaceTextureBundle {
+    detail := load_studio_detail_assets()
+    << build_face_texture_bundle_cached(fp, proj, &detail)
+}
+
+// Box-downsamples textures cleanly for compact (< 1.5 MB) glTF 2.0 .glb binary embedding while keeping live GPU at 512x512.
+fn downsample_image_box(src &images.ImageRGBA8, max_dim int) images.ImageRGBA8 {
+    if max_dim < 1 || src.width < 1 || src.height < 1 || (src.width <= max_dim && src.height <= max_dim) {
+        << images.ImageRGBA8{width: src.width, height: src.height, pixels: ~src.pixels}
+    }
+    sw := src.width
+    sh := src.height
+    $dst_w := max_dim
+    $dst_h := max_dim
+    if sw > sh && sw > 0 {
+        dst_h = max_int(1, (sh * max_dim) / sw)
+    } else if sh > sw && sh > 0 {
+        dst_w = max_int(1, (sw * max_dim) / sh)
+    }
+    if dst_w < 1 || dst_h < 1 {
+        << images.ImageRGBA8{width: src.width, height: src.height, pixels: ~src.pixels}
+    }
+    $out := []int{}
+    out.reserve(dst_w * dst_h)
+    for dy in 0:dst_h {
+        y0 := (dy * sh) / dst_h
+        y1 := max_int(y0 + 1, ((dy + 1) * sh) / dst_h)
+        for dx in 0:dst_w {
+            x0 := (dx * sw) / dst_w
+            x1 := max_int(x0 + 1, ((dx + 1) * sw) / dst_w)
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            $sa := 0
+            $cnt := 0
+            for sy in y0:min_int(sh, y1) {
+                for sx in x0:min_int(sw, x1) {
+                    p := src.pixels[sy * sw + sx]
+                    sr = sr + ((p >> 24) & 255)
+                    sg = sg + ((p >> 16) & 255)
+                    sb = sb + ((p >> 8) & 255)
+                    sa = sa + (p & 255)
+                    cnt = cnt + 1
+                }
+            }
+            if cnt > 0 {
+                out.push(pack_rgba_bytes(sr / cnt, sg / cnt, sb / cnt, sa / cnt))
+            } else {
+                out.push(0x808080ff)
+            }
+        }
+    }
+    << images.ImageRGBA8{width: dst_w, height: dst_h, pixels: out}
+}
+
+fn encode_image_png_u8(img &images.ImageRGBA8) []u8 {
+    img.validate() >>>
+    $bb := strings.new_byte_builder(img.pixels.len * 4)
+    for px in img.pixels {
+        bb.write_byte((px >> 24) & 255)
+        bb.write_byte((px >> 16) & 255)
+        bb.write_byte((px >> 8) & 255)
+        bb.write_byte(px & 255)
+    }
+    raw_rgba := bb.to_string()
+    png_str := png.encode_rgba_bytes(&raw_rgba, img.width, img.height) >>>
+    $out := []u8{}
+    out.reserve(png_str.len)
+    for i in 0:png_str.len {
+        out.push(u8(png_str[i] & 255))
+    }
+    << out
+}
+
+fn encode_image_png_string(img &images.ImageRGBA8) string {
+    img.validate() >>>
+    $bb := strings.new_byte_builder(img.pixels.len * 4)
+    for px in img.pixels {
+        bb.write_byte((px >> 24) & 255)
+        bb.write_byte((px >> 16) & 255)
+        bb.write_byte((px >> 8) & 255)
+        bb.write_byte(px & 255)
+    }
+    raw_rgba := bb.to_string()
+    << png.encode_rgba_bytes(&raw_rgba, img.width, img.height) >>>
+}
