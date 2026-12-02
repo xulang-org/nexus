@@ -1,5 +1,14 @@
 # Nexus Engine 发布说明
 
+## v0.1.5
+
+只读类型化 `const` 查找表优化、新增 `tetris_3d` 与 `face_sculpt_3d` 3D 示例及 2D/3D 渲染更新，并对齐 **Xu SDK v0.16.7**。
+
+### 核心亮点
+
+- **类型化只读 `const` 查找表优化**：将 ADPCM、诊断日志、软件 Bloom、3D 贴花几何、2D 阴影与项目编辑器查找表提升为文件顶部类型化 `const` 数组（`formats/wav/adpcm.xu`、`foundation/diagnostics/log.xu`、`rendering/`、`resources/lighting2d/`、`cmd/project_editor/`）。
+- **新增 3D 示例与渲染完善**：新增 `examples/tetris_3d` 与 `examples/face_sculpt_3d` 示例及测试套件（`tests/tetris_3d_checks.xu`、`tests/face_sculpt_3d_checks.xu`），同步升级 `overlay.xu`、`present.xu` 渲染路径及 `tools/check_sdk.py` SDK 版本兼容检查（对齐 **Xu SDK v0.16.7**）。
+
 ## v0.1.4
 
 架构模块化阶段 2–10、物理/渲染/运行时/音频/编辑器性能优化波次 P11–P12，以及 XACP v0.2.0-dev 协议与线编码对齐版本，对齐 **Xu SDK v0.14.4**。
