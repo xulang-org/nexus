@@ -15,6 +15,7 @@ struct Material {
     float4 uv_rect;
     float4 pbr_ext0;
     float4 pbr_ext1;
+    float4 pbr_ext2;
 };
 
 struct ClusteredLighting {
@@ -77,11 +78,17 @@ Texture2D<float4> occlusion_texture : register(t4, space2);
 SamplerState occlusion_sampler : register(s4, space2);
 Texture2D<float4> shadow_texture : register(t5, space2);
 SamplerState shadow_sampler : register(s5, space2);
+Texture2D<float4> detail_normal_texture : register(t6, space2);
+SamplerState detail_normal_sampler : register(s6, space2);
+Texture2D<float4> ibl_brdf : register(t7, space2);
+SamplerState ibl_brdf_sampler : register(s7, space2);
+Texture2D<float4> ibl_env : register(t8, space2);
+SamplerState ibl_env_sampler : register(s8, space2);
 
-StructuredBuffer<LightGpu> lights : register(t6, space2);
-StructuredBuffer<uint> cluster_counts : register(t7, space2);
-StructuredBuffer<uint> cluster_indices : register(t8, space2);
-StructuredBuffer<ProbeShGpu> probes : register(t9, space2);
+StructuredBuffer<LightGpu> lights : register(t9, space2);
+StructuredBuffer<uint> cluster_counts : register(t10, space2);
+StructuredBuffer<uint> cluster_indices : register(t11, space2);
+StructuredBuffer<ProbeShGpu> probes : register(t12, space2);
 
 cbuffer MaterialBlock : register(b0, space3) { Material p; };
 cbuffer LightingBlock : register(b1, space3) { ClusteredLighting l; };
@@ -108,32 +115,75 @@ cbuffer IrrBlock : register(b3, space3) { IrradianceUniform irr; };
 #include "irradiance_common.inc"
 #include "shadow.inc"
 
+float2 equirect_uv(float3 d) {
+    return float2(atan2(d.z, d.x) * (0.5 / 3.14159265359) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / 3.14159265359);
+}
+
 Output main(Input input, bool is_front : SV_IsFrontFace) {
     Output output;
     int mask = int(p.maps_normal.x);
     float2 sample_uv = p.uv_rect.xy + input.texture_uv * p.uv_rect.zw;
-    float3 base = p.base_metallic.xyz * input.vertex_color.xyz;
-    float alpha = input.vertex_color.a;
-    if ((mask & 1) != 0) {
-        float4 base_texel = base_texture.Sample(base_sampler, sample_uv);
-        base *= base_texel.rgb;
-        alpha *= base_texel.a;
-    }
-    alpha *= p.pbr_ext0.x;
-    bool cutout_discard = (p.surface.w > 0.0 && alpha < p.surface.w);
-
     float clearcoat = clamp(p.pbr_ext0.y, 0.0, 1.0);
     float clearcoat_roughness = max(0.045, p.pbr_ext0.z);
     float ior = max(1.0, p.pbr_ext0.w);
     float3 sheen_color = max(p.pbr_ext1.xyz, float3(0.0, 0.0, 0.0));
     float sheen_roughness = max(0.045, p.pbr_ext1.w);
 
-    float3 shading_normal = unit_safe(input.world_normal);
-    if ((mask & 8) != 0) {
-        float3 adj_tangent = p.uv_rect.z < 0.0 ? -input.world_tangent : input.world_tangent;
-        float3 adj_bitangent = p.uv_rect.w < 0.0 ? -input.world_bitangent : input.world_bitangent;
-        shading_normal = normal_map_direction(input.world_normal, adj_tangent, adj_bitangent,
-            normal_texture.Sample(normal_sampler, sample_uv).rgb, p.maps_normal.z);
+    float3 geo_n = unit_safe(input.world_normal);
+    float3 adj_tangent = p.uv_rect.z < 0.0 ? -input.world_tangent : input.world_tangent;
+    float3 adj_bitangent = p.uv_rect.w < 0.0 ? -input.world_bitangent : input.world_bitangent;
+    float3 t_ortho = unit_safe(adj_tangent - geo_n * dot(geo_n, adj_tangent));
+    float3 b_ortho = unit_safe(cross(geo_n, t_ortho));
+    if (dot(b_ortho, unit_safe(adj_bitangent)) < 0.0) b_ortho = -b_ortho;
+
+    float3 v_ind = unit_safe(l.eye_exposure.xyz - input.world);
+    bool is_eye_cornea = (abs(ior - 1.38) < 0.018 && p.base_metallic.w < 0.05);
+    float iris_mask = 0.0;
+    float3 cornea_n = geo_n;
+    float3 iris_n = geo_n;
+    float2 base_uv = sample_uv;
+    if (is_eye_cornea) {
+        float2 duv = sample_uv - float2(0.5, 0.5);
+        float r_uv = length(duv);
+        iris_mask = clamp((0.268 - r_uv) / 0.042, 0.0, 1.0);
+        float3 v_ts = float3(dot(v_ind, t_ortho), dot(v_ind, b_ortho), max(dot(v_ind, geo_n), 0.15));
+        float chamber_depth = 0.054 * iris_mask * max(0.0, 1.0 - r_uv * r_uv * 11.0);
+        base_uv = clamp(sample_uv - (v_ts.xy / (v_ts.z + 0.38)) * chamber_depth, float2(0.002, 0.002), float2(0.998, 0.998));
+        cornea_n = unit_safe(geo_n + (t_ortho * duv.x + b_ortho * duv.y) * (0.95 * iris_mask));
+        iris_n = unit_safe(geo_n - (t_ortho * duv.x + b_ortho * duv.y) * (2.65 * iris_mask));
+    }
+
+    float3 base = p.base_metallic.xyz * input.vertex_color.xyz;
+    float alpha = input.vertex_color.a;
+    if ((mask & 1) != 0) {
+        float4 base_texel = base_texture.Sample(base_sampler, base_uv);
+        base *= base_texel.rgb;
+        alpha *= base_texel.a;
+    }
+    alpha *= p.pbr_ext0.x;
+    bool cutout_discard = (p.surface.w > 0.0 && alpha < p.surface.w);
+    if (p.pbr_ext2.w >= 1.0 && p.surface.w >= 0.0) {
+        float phase = p.pbr_ext2.w - 1.0;
+        float ign = frac(52.9829189 * frac(dot(input.position.xy + float2(phase * 47.0, phase * 17.0), float2(0.06711056, 0.00583715))));
+        if (alpha < clamp(ign * 0.90 + 0.05, 0.05, 0.95)) cutout_discard = true;
+        alpha = 1.0;
+    }
+
+    float4 detail_texel = float4(0.5, 0.5, 1.0, 0.5);
+    bool has_detail = ((mask & 32) != 0 && p.pbr_ext2.y > 0.001);
+    if (has_detail) {
+        detail_texel = detail_normal_texture.Sample(detail_normal_sampler, sample_uv * p.pbr_ext2.x);
+    }
+
+    float3 shading_normal = is_eye_cornea ? cornea_n : geo_n;
+    if (!is_eye_cornea) {
+        if (has_detail) {
+            float3 macro_tex = ((mask & 8) != 0) ? normal_texture.Sample(normal_sampler, sample_uv).rgb : float3(0.5, 0.5, 1.0);
+            float m_scale = ((mask & 8) != 0) ? p.maps_normal.z : 0.0;
+            shading_normal = normal_map_detail_rnm(input.world_normal, adj_tangent, adj_bitangent, macro_tex, m_scale, detail_texel.rg, p.pbr_ext2.y);
+        } else if ((mask & 8) != 0) {
+            shading_normal = normal_map_direction(input.world_normal, adj_tangent, adj_bitangent, normal_texture.Sample(normal_sampler, sample_uv).rgb, p.maps_normal.z);
+        }
     }
     bool surface_front = is_front;
     if (p.surface.x < 0.0) surface_front = !surface_front;
@@ -149,6 +199,10 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
     float metallic = p.base_metallic.w * orm.z;
     float roughness = max(0.045, p.emission_roughness.w * orm.y);
     float occlusion = 1.0 + ao_strength * (orm.x - 1.0);
+    if (has_detail) {
+        occlusion *= lerp(1.0, detail_texel.b, clamp(p.pbr_ext2.y * 0.55, 0.0, 0.75));
+        roughness = clamp(roughness + (detail_texel.a - 0.5) * p.pbr_ext2.y * 0.16, 0.045, 1.0);
+    }
     float3 emission = p.emission_roughness.xyz;
     if ((mask & 4) != 0) emission *= emission_texture.Sample(emission_sampler, sample_uv).rgb;
 
@@ -165,31 +219,65 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
         return output;
     }
 
+    bool is_skin_sss = ((abs(ior - 1.40) < 0.025 || p.pbr_ext2.z > 0.05) && metallic < 0.15 && !is_eye_cornea);
     float3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) {
         indirect_ambient += xu_sample_irradiance(input.world, shading_normal, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
     }
-    float3 linear_color = indirect_ambient * occlusion * base * (1.0 - metallic) + emission;
-    float3 v_ind = unit_safe(l.eye_exposure.xyz - input.world);
-    float nv_ind = max(dot(shading_normal, v_ind), 0.0001);
-    float max_sheen_ind = max(sheen_color.x, max(sheen_color.y, sheen_color.z));
-    if (max_sheen_ind > 0.0) {
-        linear_color += indirect_ambient * occlusion * sheen_color * pow(1.0 - nv_ind, 2.0) * 0.35;
-    }
-    float3 refl_dir = reflect(-v_ind, shading_normal);
-    float sky_t = clamp(refl_dir.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 env_hemi = indirect_ambient * lerp(float3(0.42, 0.40, 0.38), float3(1.50, 1.58, 1.72), sky_t);
-    if (metallic > 0.001) {
-        float ior_r_ind = (ior - 1.0) / max(ior + 1.0, 1e-4);
-        float f0_ind_s = ior_r_ind * ior_r_ind;
-        float3 f0_ind = lerp(float3(f0_ind_s, f0_ind_s, f0_ind_s), base, metallic);
-        float3 r1 = float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness);
-        float3 f_rough = f0_ind + (max(r1, f0_ind) - f0_ind) * pow(1.0 - nv_ind, 5.0);
-        linear_color += env_hemi * occlusion * f_rough * metallic * (1.0 - roughness * 0.45);
-    }
-    if (clearcoat > 0.001) {
-        float cc_f_ind = 0.04 + 0.96 * pow(1.0 - nv_ind, 5.0);
-        linear_color += env_hemi * occlusion * (clearcoat * cc_f_ind * (1.0 - clearcoat_roughness * 0.55));
+
+    float nv_ind = clamp(dot(shading_normal, v_ind), 0.001, 0.999);
+    float ior_r_ind = (ior - 1.0) / max(ior + 1.0, 1e-4);
+    float f0_s = ior_r_ind * ior_r_ind;
+    float3 f0_ind = lerp(float3(f0_s, f0_s, f0_s), base, metallic);
+    float3 refl_dir = unit_safe(reflect(-v_ind, shading_normal));
+
+    float3 linear_color = float3(0.0, 0.0, 0.0);
+    if (irr.dims_mode.w > 0.001) {
+        float ibl_str = irr.dims_mode.w;
+        float3 n_diff = is_eye_cornea ? iris_n : shading_normal;
+        float3 ibl_irr = ibl_env.SampleLevel(ibl_env_sampler, equirect_uv(n_diff), 4.0).rgb * ibl_str;
+        float3 total_irr = indirect_ambient * 0.58 + ibl_irr * 0.20;
+        if (is_skin_sss) {
+            float3 back_irr = ibl_env.SampleLevel(ibl_env_sampler, equirect_uv(-shading_normal), 4.0).rgb * ibl_str;
+            total_irr += back_irr * float3(0.085, 0.026, 0.014) * max(p.pbr_ext2.z, 0.65);
+        }
+        float spec_rough = is_eye_cornea ? 0.075 : roughness;
+        float3 prefiltered = ibl_env.SampleLevel(ibl_env_sampler, equirect_uv(refl_dir), clamp(spec_rough * 4.0, 0.0, 4.0)).rgb * ibl_str;
+        float2 env_brdf = ibl_brdf.SampleLevel(ibl_brdf_sampler, float2(nv_ind, spec_rough), 0.0).rg;
+        float3 FssEss = f0_ind * env_brdf.x + env_brdf.y;
+        float Ess = env_brdf.x + env_brdf.y;
+        float Ems = max(1.0 - Ess, 0.0);
+        float3 Favg = f0_ind + (float3(1.0, 1.0, 1.0) - f0_ind) / 21.0;
+        float3 Fms = FssEss * Favg / max(float3(1.0, 1.0, 1.0) - Ems * Favg, float3(1e-4, 1e-4, 1e-4));
+        float3 spec_energy = FssEss + Fms * Ems;
+        float3 kd_ibl = max(float3(1.0, 1.0, 1.0) - spec_energy, float3(0.0, 0.0, 0.0)) * (1.0 - metallic);
+        linear_color = total_irr * occlusion * base * kd_ibl + prefiltered * spec_energy * lerp(occlusion, 1.0, 0.45) + emission;
+        if (clearcoat > 0.001 && !is_eye_cornea) {
+            float3 cc_pref = ibl_env.SampleLevel(ibl_env_sampler, equirect_uv(refl_dir), clamp(clearcoat_roughness * 4.0, 0.0, 4.0)).rgb * ibl_str;
+            float cc_f = 0.04 + 0.96 * pow(1.0 - nv_ind, 5.0);
+            linear_color += cc_pref * (clearcoat * cc_f * lerp(occlusion, 1.0, 0.5));
+        }
+        float max_sheen_ind = max(sheen_color.x, max(sheen_color.y, sheen_color.z));
+        if (max_sheen_ind > 0.0) {
+            linear_color += total_irr * occlusion * sheen_color * pow(1.0 - nv_ind, 2.2) * 0.32;
+        }
+    } else {
+        linear_color = indirect_ambient * occlusion * base * (1.0 - metallic) + emission;
+        float max_sheen_ind = max(sheen_color.x, max(sheen_color.y, sheen_color.z));
+        if (max_sheen_ind > 0.0) {
+            linear_color += indirect_ambient * occlusion * sheen_color * pow(1.0 - nv_ind, 2.0) * 0.35;
+        }
+        float sky_t = clamp(refl_dir.y * 0.5 + 0.5, 0.0, 1.0);
+        float3 env_hemi = indirect_ambient * lerp(float3(0.42, 0.40, 0.38), float3(1.50, 1.58, 1.72), sky_t);
+        if (metallic > 0.001) {
+            float3 r1 = float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness);
+            float3 f_rough = f0_ind + (max(r1, f0_ind) - f0_ind) * pow(1.0 - nv_ind, 5.0);
+            linear_color += env_hemi * occlusion * f_rough * metallic * (1.0 - roughness * 0.45);
+        }
+        if (clearcoat > 0.001) {
+            float cc_f_ind = 0.04 + 0.96 * pow(1.0 - nv_ind, 5.0);
+            linear_color += env_hemi * occlusion * (clearcoat * cc_f_ind * (1.0 - clearcoat_roughness * 0.55));
+        }
     }
 
     float shadow_vis = 1.0;
@@ -213,9 +301,16 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
         float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
-        linear_color += pbr_source_direct_ext(base, metallic, roughness, clearcoat, clearcoat_roughness, ior,
-            sheen_color, sheen_roughness, shading_normal, input.world, l.eye_exposure.xyz,
-            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+        float3 vis_rgb = (is_skin_sss && vis < 0.999 && vis > 0.001)
+            ? float3(pow(vis, 0.52), pow(vis, 0.86), pow(vis, 1.08)) : float3(vis, vis, vis);
+        if (is_eye_cornea) {
+            linear_color += pbr_eye_source_direct_ext(base, iris_mask, cornea_n, iris_n, input.world, l.eye_exposure.xyz,
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+        } else {
+            linear_color += pbr_character_source_direct_ext(base, metallic, roughness, clearcoat, clearcoat_roughness, ior,
+                sheen_color, sheen_roughness, shading_normal, input.world_tangent, input.world, l.eye_exposure.xyz,
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis_rgb;
+        }
     }
 
     if (l.ambient_count.w > 0.5) {
@@ -225,14 +320,22 @@ Output main(Input input, bool is_front : SV_IsFrontFace) {
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];
             float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
-            linear_color += pbr_source_direct_ext(base, metallic, roughness, clearcoat, clearcoat_roughness, ior,
-                sheen_color, sheen_roughness, shading_normal, input.world, l.eye_exposure.xyz,
-                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+            float3 vis_rgb = (is_skin_sss && vis < 0.999 && vis > 0.001)
+                ? float3(pow(vis, 0.52), pow(vis, 0.86), pow(vis, 1.08)) : float3(vis, vis, vis);
+            if (is_eye_cornea) {
+                linear_color += pbr_eye_source_direct_ext(base, iris_mask, cornea_n, iris_n, input.world, l.eye_exposure.xyz,
+                    lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+            } else {
+                linear_color += pbr_character_source_direct_ext(base, metallic, roughness, clearcoat, clearcoat_roughness, ior,
+                    sheen_color, sheen_roughness, shading_normal, input.world_tangent, input.world, l.eye_exposure.xyz,
+                    lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis_rgb;
+            }
         }
     }
 
     if (cutout_discard) discard;
     output.hdr_color = float4(max(linear_color, float3(0.0, 0.0, 0.0)), alpha);
-    output.normal_roughness = float4(shading_normal, roughness);
+    float out_rough = (is_skin_sss && p.pbr_ext2.z > 0.01) ? -roughness : roughness;
+    output.normal_roughness = float4(shading_normal, out_rough);
     return output;
 }

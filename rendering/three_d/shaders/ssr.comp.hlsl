@@ -51,7 +51,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float2 uv = (float2(gid) + 0.5) * inv_res;
     float d = src_depth.SampleLevel(depth_sampler, uv, 0.0).r;
     float4 nr = src_normal.SampleLevel(normal_sampler, uv, 0.0);
-    float roughness = nr.w, nlen = length(nr.xyz);
+    float roughness = abs(nr.w), nlen = length(nr.xyz);
     if (d <= 1e-6 || nlen < 1e-4 || roughness > info.z) {
         dst_ssr[gid] = float4(0.0, 0.0, 0.0, 0.0);
         return;

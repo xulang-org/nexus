@@ -32,6 +32,11 @@ pub struct Material3D {
     sheen_color fm.Vec3
     sheen_roughness f64
     ior f64
+    detail_normal_texture TextureRef3D
+    detail_uv_scale f64
+    detail_normal_scale f64
+    subsurface f64
+    dither_alpha bool
 }
 fn color_range(color fm.Vec3, maximum f64) bool {
     << color.is_finite() && color.x >= 0.0 && color.y >= 0.0 && color.z >= 0.0 &&
@@ -43,7 +48,9 @@ pub fn material_3d(base fm.Vec3, metallic f64, roughness f64, emission fm.Vec3) 
         normal_scale: 1.0, occlusion_texture: no_texture(), occlusion_texture_strength: 1.0, surface_mode: 0,
         alpha_cutoff: 0.0, uv_region: fm.rect2(0.0, 0.0, 1.0, 1.0), flip_u: false, flip_v: false, shaded: true,
         alpha: 1.0, alpha_blend: false, clearcoat: 0.0, clearcoat_roughness: 0.08,
-        sheen_color: fm.vec3(0.0, 0.0, 0.0), sheen_roughness: 0.5, ior: 1.5}
+        sheen_color: fm.vec3(0.0, 0.0, 0.0), sheen_roughness: 0.5, ior: 1.5,
+        detail_normal_texture: no_texture(), detail_uv_scale: 16.0, detail_normal_scale: 0.0,
+        subsurface: 0.0, dither_alpha: false}
     material.check() >>>
     << material
 }
@@ -67,7 +74,10 @@ fn (material &Material3D) check() int {
         !fm.finite(material.clearcoat_roughness) || material.clearcoat_roughness < 0.045 || material.clearcoat_roughness > 1.0 ||
         !color_range(material.sheen_color, 1.0) ||
         !fm.finite(material.sheen_roughness) || material.sheen_roughness < 0.045 || material.sheen_roughness > 1.0 ||
-        !fm.finite(material.ior) || material.ior < 1.0 || material.ior > 2.5 {
+        !fm.finite(material.ior) || material.ior < 1.0 || material.ior > 2.5 ||
+        !fm.finite(material.detail_uv_scale) || material.detail_uv_scale < 0.25 || material.detail_uv_scale > 256.0 ||
+        !fm.finite(material.detail_normal_scale) || material.detail_normal_scale < 0.0 || material.detail_normal_scale > 4.0 ||
+        !fm.finite(material.subsurface) || material.subsurface < 0.0 || material.subsurface > 1.0 {
         >> errors.new("nexus GPU: invalid linear material color, metallic, roughness, alpha cutoff or UV region")
     }
     << 0
@@ -82,6 +92,10 @@ pub fn (material &Material3D) clearcoat_roughness() f64 { << material.clearcoat_
 pub fn (material &Material3D) sheen_color() fm.Vec3 { << material.sheen_color }
 pub fn (material &Material3D) sheen_roughness() f64 { << material.sheen_roughness }
 pub fn (material &Material3D) ior() f64 { << material.ior }
+pub fn (material &Material3D) subsurface() f64 { << material.subsurface }
+pub fn (material &Material3D) is_dither_alpha() bool { << material.dither_alpha }
+pub fn (material &Material3D) detail_uv_scale() f64 { << material.detail_uv_scale }
+pub fn (material &Material3D) detail_normal_scale() f64 { << material.detail_normal_scale }
 pub fn (material &Material3D) uv_region() fm.Rect2 { << material.uv_region }
 pub fn (material &Material3D) is_flip_u() bool { << material.flip_u }
 pub fn (material &Material3D) is_flip_v() bool { << material.flip_v }
@@ -113,7 +127,12 @@ fn (material &Material3D) clone_material() Material3D {
         clearcoat_roughness: material.clearcoat_roughness,
         sheen_color: material.sheen_color,
         sheen_roughness: material.sheen_roughness,
-        ior: material.ior
+        ior: material.ior,
+        detail_normal_texture: material.detail_normal_texture,
+        detail_uv_scale: material.detail_uv_scale,
+        detail_normal_scale: material.detail_normal_scale,
+        subsurface: material.subsurface,
+        dither_alpha: material.dither_alpha
     }
 }
 pub fn (material &Material3D) with_alpha_cutoff(cutoff f64) Material3D {
@@ -192,6 +211,21 @@ pub fn (material &Material3D) with_ior(ior f64) Material3D {
     next.ior = ior
     << next
 }
+pub fn (material &Material3D) with_subsurface(amount f64) Material3D {
+    material.check() >>>
+    if !fm.finite(amount) || amount < 0.0 || amount > 1.0 {
+        >> errors.new("nexus GPU: material subsurface must be finite and in 0...1")
+    }
+    $next := material.clone_material()
+    next.subsurface = amount
+    << next
+}
+pub fn (material &Material3D) with_dither_alpha(enabled bool) Material3D {
+    material.check() >>>
+    $next := material.clone_material()
+    next.dither_alpha = enabled
+    << next
+}
 pub fn (material &Material3D) uv_transform() fm.Vec4 {
     $u0 := material.uv_region.position.x
     $su := material.uv_region.size.x
@@ -216,6 +250,7 @@ fn material_words(material &Material3D, orientation f64) []int {
     if material.has_emission_texture() { texture_mode = texture_mode + 4.0 }
     if material.has_normal_texture() { texture_mode = texture_mode + 8.0 }
     if material.has_occlusion_texture() { texture_mode = texture_mode + 16.0 }
+    if material.has_detail_normal_texture() { texture_mode = texture_mode + 32.0 }
     $shading_mode := 1.0
     if !material.shaded { shading_mode = 2.0 }
     $alpha_ctrl := material.alpha_cutoff
@@ -228,13 +263,19 @@ fn material_words(material &Material3D, orientation f64) []int {
         uv.x,uv.y,uv.z,uv.w] { words.push(scalar_word(value) >>>) }
     << words
 }
-fn material_hdr_words(material &Material3D, orientation f64) []int {
+fn material_hdr_words_phased(material &Material3D, orientation f64, dither_phase f64) []int {
     $words := material_words(material, orientation) >>>
+    $dither_ctrl := 0.0
+    if material.dither_alpha { dither_ctrl = 1.0 + dither_phase }
     for value in [material.alpha, material.clearcoat, material.clearcoat_roughness, material.ior,
-        material.sheen_color.x, material.sheen_color.y, material.sheen_color.z, material.sheen_roughness] {
+        material.sheen_color.x, material.sheen_color.y, material.sheen_color.z, material.sheen_roughness,
+        material.detail_uv_scale, material.detail_normal_scale, material.subsurface, dither_ctrl] {
         words.push(scalar_word(value) >>>)
     }
     << words
+}
+fn material_hdr_words(material &Material3D, orientation f64) []int {
+    << material_hdr_words_phased(material, orientation, 0.0) >>>
 }
 fn lit_matrix_words_with_mvp(world fm.Mat4, mvp fm.Mat4) []int {
     inverse := world.affine_inverse() >>>

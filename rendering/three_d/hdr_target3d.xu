@@ -13,6 +13,7 @@ pub struct PostProcessProgram3D {
     pub gtao []u8
     pub gtao_blur []u8
     pub ssr []u8
+    pub ssss_blur []u8
     pub bloom_down []u8
     pub bloom_up []u8
     pub taa_resolve []u8
@@ -24,7 +25,7 @@ pub fn empty_postprocess_program_3d() PostProcessProgram3D {
     << PostProcessProgram3D{
         format: 0, entrypoint: "",
         hdr_vertex: []u8{}, hdr_fragment: []u8{},
-        gtao: []u8{}, gtao_blur: []u8{}, ssr: []u8{},
+        gtao: []u8{}, gtao_blur: []u8{}, ssr: []u8{}, ssss_blur: []u8{},
         bloom_down: []u8{}, bloom_up: []u8{}, taa_resolve: []u8{},
         composite_vertex: []u8{}, composite_fragment: []u8{}
     }
@@ -40,6 +41,9 @@ pub struct PostProcessConfig3D {
     pub ssr_max_roughness f64
     pub ssr_max_distance f64
     pub ssr_thickness f64
+    pub ssss_enabled bool
+    pub ssss_strength f64
+    pub ssss_radius f64
     pub bloom_enabled bool
     pub bloom_threshold f64
     pub bloom_knee f64
@@ -62,6 +66,9 @@ pub fn post_process_defaults_3d() PostProcessConfig3D {
         ssr_max_roughness: 0.55,
         ssr_max_distance: 10.0,
         ssr_thickness: 0.45,
+        ssss_enabled: false,
+        ssss_strength: 0.0,
+        ssss_radius: 0.026,
         bloom_enabled: true,
         bloom_threshold: 1.0,
         bloom_knee: 0.25,
@@ -82,6 +89,8 @@ pub fn (cfg &PostProcessConfig3D) validate() int {
         !fm.finite(cfg.ssr_max_roughness) || cfg.ssr_max_roughness < 0.045 || cfg.ssr_max_roughness > 1.0 ||
         !fm.finite(cfg.ssr_max_distance) || cfg.ssr_max_distance <= 0.0 || cfg.ssr_max_distance > 200.0 ||
         !fm.finite(cfg.ssr_thickness) || cfg.ssr_thickness <= 0.0 || cfg.ssr_thickness > 10.0 ||
+        !fm.finite(cfg.ssss_strength) || cfg.ssss_strength < 0.0 || cfg.ssss_strength > 2.0 ||
+        !fm.finite(cfg.ssss_radius) || cfg.ssss_radius <= 0.0 || cfg.ssss_radius > 1.0 ||
         !fm.finite(cfg.bloom_threshold) || cfg.bloom_threshold < 0.0 || cfg.bloom_threshold > 64.0 ||
         !fm.finite(cfg.bloom_knee) || cfg.bloom_knee < 0.0 || cfg.bloom_knee > 4.0 ||
         !fm.finite(cfg.bloom_intensity) || cfg.bloom_intensity < 0.0 || cfg.bloom_intensity > 4.0 ||
@@ -105,6 +114,10 @@ pub struct HdrTarget3D {
     passes []gpu.RenderPass
     empty_shadow_bytes []u8
     default_irr_bytes []u8
+    ibl_tex []gpu.TextureRef
+    ibl_samp []gpu.SamplerRef
+    ibl_intensity f64
+    dither_frame int
     cached_shadow_bytes []u8
     cached_shadow_tex []gpu.TextureRef
     cached_shadow_source int
@@ -117,6 +130,7 @@ pub struct HdrTarget3D {
     bound_clustered []gpu.BufferRef
     bound_shadow_mode int
     bound_irr_buf []gpu.BufferRef
+    bound_ibl_valid bool
     draw_count int
     lit_draws int
     light_candidates int
@@ -156,11 +170,15 @@ fn hdr_allocate_textures(dev &gpu.Device, w int, h int) []gpu.Texture {
     << [hdr_col, norm_rough, depth_tex]
 }
 
-fn build_default_irr_bytes() []u8 {
-    words := [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+fn build_irr_bytes_with_ibl(ibl_intensity f64) []u8 {
+    words := [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, ibl_intensity]
     $w := []int{}
     for v in words { w.push(scalar_word(v) >>>) }
     << word_bytes(&w) >>>
+}
+
+fn build_default_irr_bytes() []u8 {
+    << build_irr_bytes_with_ibl(0.0) >>>
 }
 
 pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D {
@@ -198,8 +216,8 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         stage: gpu.FRAGMENT,
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 6, storage_textures: 0, storage_buffers: 4,
-        uniform_sizes: [112, 80, 416, 48]
+        samplers: 9, storage_textures: 0, storage_buffers: 4,
+        uniform_sizes: [128, 80, 416, 48]
     }
     $vs := dev.shader_with_resources(&vs_desc, &program.hdr_vertex) >>>
     $fs := dev.shader_with_resources(&fs_desc, &program.hdr_fragment) >>>
@@ -246,6 +264,10 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         passes: []gpu.RenderPass{},
         empty_shadow_bytes: zero_bytes(416),
         default_irr_bytes: default_irr,
+        ibl_tex: []gpu.TextureRef{},
+        ibl_samp: []gpu.SamplerRef{},
+        ibl_intensity: 0.0,
+        dither_frame: 0,
         cached_shadow_bytes: []u8{},
         cached_shadow_tex: []gpu.TextureRef{},
         cached_shadow_source: -1,
@@ -258,6 +280,7 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         bound_clustered: []gpu.BufferRef{},
         bound_shadow_mode: -1,
         bound_irr_buf: []gpu.BufferRef{},
+        bound_ibl_valid: false,
         draw_count: 0,
         lit_draws: 0,
         light_candidates: 0,
@@ -269,6 +292,48 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         transparent_pass: false,
         ready: false,
         closed: false
+    }
+}
+
+pub fn (hdr $&HdrTarget3D) set_ibl(device &Device3D, ibl &EnvironmentIbl3D) int {
+    device.alive() >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) {
+        >> errors.new("nexus 3D: closed, active or foreign HDR target")
+    }
+    if ibl.closed || !ibl.ready || !ibl.owner.matches(device) || ibl.textures.len < 2 || ibl.samplers.len < 2 {
+        >> errors.new("nexus IBL: EnvironmentIbl3D must be baked on the same Device3D before binding")
+    }
+    hdr.ibl_tex = [ibl.textures[0].reference(), ibl.textures[1].reference()]
+    hdr.ibl_samp = [ibl.samplers[0].reference(), ibl.samplers[1].reference()]
+    hdr.ibl_intensity = ibl.intensity
+    hdr.default_irr_bytes = build_irr_bytes_with_ibl(ibl.intensity) >>>
+    hdr.cached_irr_valid = false
+    hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
+    hdr.bound_ibl_valid = false
+    << 0
+}
+
+pub fn (hdr $&HdrTarget3D) clear_ibl() int {
+    if hdr.closed || hdr.active {
+        >> errors.new("nexus 3D: closed or active HDR target")
+    }
+    hdr.ibl_tex = []gpu.TextureRef{}
+    hdr.ibl_samp = []gpu.SamplerRef{}
+    hdr.ibl_intensity = 0.0
+    hdr.default_irr_bytes = build_default_irr_bytes() >>>
+    hdr.cached_irr_valid = false
+    hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
+    hdr.bound_ibl_valid = false
+    << 0
+}
+
+pub fn (hdr $&HdrTarget3D) set_frame_index(frame_index int) {
+    if frame_index >= 0 {
+        hdr.dither_frame = frame_index
+    } else {
+        hdr.dither_frame = 0
     }
 }
 
@@ -313,6 +378,7 @@ pub fn (hdr $&HdrTarget3D) resize(device &Device3D, w int, h int) int {
     hdr.bound_clustered = []gpu.BufferRef{}
     hdr.bound_shadow_mode = -1
     hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
     << 0
 }
 
@@ -341,6 +407,7 @@ fn (hdr $&HdrTarget3D) start_color_pass(
     hdr.bound_clustered = []gpu.BufferRef{}
     hdr.bound_shadow_mode = -1
     hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
     if clear_targets {
         hdr.draw_count = 0
         hdr.lit_draws = 0
@@ -371,6 +438,7 @@ fn (hdr $&HdrTarget3D) start_transparent_pass(enc $&gpu.CommandEncoder, owns_enc
     hdr.bound_clustered = []gpu.BufferRef{}
     hdr.bound_shadow_mode = -1
     hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
     << 0
 }
 
@@ -500,7 +568,7 @@ pub fn (hdr $&HdrTarget3D) draw_clustered_gi(
         hdr.cached_irr_buf.len == 0 || !hdr.cached_irr_buf[0].same(buf_ref) {
         words := [irradiance.origin.x, irradiance.origin.y, irradiance.origin.z, f64(irradiance.nx),
             irradiance.spacing.x, irradiance.spacing.y, irradiance.spacing.z, f64(irradiance.ny),
-            f64(irradiance.nz), 1.0, irr_strength, 0.0]
+            f64(irradiance.nz), 1.0, irr_strength, hdr.ibl_intensity]
         $w := []int{}
         for v in words { w.push(scalar_word(v) >>>) }
         hdr.cached_irr_bytes = word_bytes(&w) >>>
@@ -508,6 +576,7 @@ pub fn (hdr $&HdrTarget3D) draw_clustered_gi(
         hdr.cached_irr_strength = irr_strength
         hdr.cached_irr_valid = true
         hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
     }
     no_shadow := no_shadow_binding()
     << hdr.draw_hdr_internal(device, clustered, &no_shadow, &irradiance.buffers[0], &hdr.cached_irr_bytes, mesh, world, view, view_projection, material) >>>
@@ -534,11 +603,12 @@ pub fn (hdr $&HdrTarget3D) draw_clustered_ddgi(
     buf_ref := ddgi.buffers[sh_idx].reference()
     if !hdr.cached_irr_valid || hdr.cached_irr_strength != irr_strength ||
         hdr.cached_irr_buf.len == 0 || !hdr.cached_irr_buf[0].same(buf_ref) {
-        hdr.cached_irr_bytes = ddgi.irradiance_uniform_bytes(irr_strength) >>>
+        hdr.cached_irr_bytes = ddgi.irradiance_uniform_bytes_ibl(irr_strength, hdr.ibl_intensity) >>>
         hdr.cached_irr_buf = [buf_ref]
         hdr.cached_irr_strength = irr_strength
         hdr.cached_irr_valid = true
         hdr.bound_irr_buf = []gpu.BufferRef{}
+    hdr.bound_ibl_valid = false
     }
     no_shadow := no_shadow_binding()
     << hdr.draw_hdr_internal(device, clustered, &no_shadow, &ddgi.buffers[sh_idx], &hdr.cached_irr_bytes, mesh, world, view, view_projection, material) >>>
@@ -578,7 +648,8 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
     sign := mvp.determinant_sign() >>>
     $orientation := 1.0
     if sign < 0 { orientation = -1.0 }
-    params := material_hdr_words(material, orientation) >>>
+    dither_phase := f64(hdr.dither_frame % 16) / 16.0
+    params := material_hdr_words_phased(material, orientation, dither_phase) >>>
     frag_bytes := word_bytes(&params) >>>
 
     $use_cached_shadow := false
@@ -624,6 +695,25 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
         } else {
             pass.sampler(gpu.FRAGMENT, i, &device.whites[0], &device.white_samplers[0]) >>>
         }
+    }
+    if material.detail_normal_texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 6, material.detail_normal_texture.image, material.detail_normal_texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 6, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if !hdr.bound_ibl_valid {
+        if hdr.ibl_intensity > 0.0 && hdr.ibl_tex.len >= 2 && hdr.ibl_samp.len >= 2 {
+            hdr.owner.device.validate_texture(hdr.ibl_tex[0]) >>>
+            hdr.owner.device.validate_texture(hdr.ibl_tex[1]) >>>
+            hdr.owner.device.validate_sampler(hdr.ibl_samp[0]) >>>
+            hdr.owner.device.validate_sampler(hdr.ibl_samp[1]) >>>
+            pass.sampler_ref(gpu.FRAGMENT, 7, hdr.ibl_tex[0], hdr.ibl_samp[0]) >>>
+            pass.sampler_ref(gpu.FRAGMENT, 8, hdr.ibl_tex[1], hdr.ibl_samp[1]) >>>
+        } else {
+            pass.sampler(gpu.FRAGMENT, 7, &device.whites[0], &device.white_samplers[0]) >>>
+            pass.sampler(gpu.FRAGMENT, 8, &device.whites[0], &device.white_samplers[0]) >>>
+        }
+        hdr.bound_ibl_valid = true
     }
     $shadow_mode := 0
     if use_cached_shadow { shadow_mode = 1 }
