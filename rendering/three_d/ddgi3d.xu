@@ -16,6 +16,9 @@ pub struct DdgiVolume3D {
     buffers []gpu.Buffer
     // [0]=bvh_nodes, [1]=rt_tris, [2]=rt_mats
     scene_buffers []gpu.Buffer
+    ao_bent_ref []TextureRef3D
+    ao_bent_ao_str f64
+    ao_bent_dir_str f64
     active_slot int
     frame_index int
     bvh_node_count int
@@ -91,7 +94,7 @@ pub fn (device &Device3D) ddgi_volume(program &DdgiProgram3D, cfg &DdgiConfig3D)
         stage: gpu.FRAGMENT,
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 2,
+        samplers: 3,
         storage_textures: 0,
         storage_buffers: 2,
         uniform_sizes: [192]
@@ -156,6 +159,9 @@ pub fn (device &Device3D) ddgi_volume(program &DdgiProgram3D, cfg &DdgiConfig3D)
         samplers: [near_samp],
         buffers: [b_sh0, b_sh1, b_vis0, b_vis1, b_rays],
         scene_buffers: [b_nodes, b_tris, b_mats],
+        ao_bent_ref: []TextureRef3D{},
+        ao_bent_ao_str: 0.0,
+        ao_bent_dir_str: 0.0,
         active_slot: 0,
         frame_index: 0,
         bvh_node_count: packed.node_count,
@@ -164,6 +170,39 @@ pub fn (device &Device3D) ddgi_volume(program &DdgiProgram3D, cfg &DdgiConfig3D)
         config: clone_ddgi_config(cfg),
         closed: false
     }
+}
+
+// Binds a screen-space RGBA16_FLOAT GTAO Bent-Normal texture (R=ao, GBA=bent_ws)
+// for DDGI Chebyshev screen-space irradiance steering and multi-bounce diffuse AO.
+pub fn (vol $&DdgiVolume3D) set_bent_normal_occlusion(
+    ao_bent TextureRef3D,
+    ao_strength f64,
+    bent_strength f64
+) int {
+    if vol.closed {
+        >> errors.new("nexus DDGI: closed DdgiVolume3D")
+    }
+    if !ao_bent.present {
+        >> errors.new("nexus DDGI: bent-normal occlusion TextureRef3D must be present")
+    }
+    if !fm.finite(ao_strength) || ao_strength < 0.0 || ao_strength > 1.0 ||
+        !fm.finite(bent_strength) || bent_strength < 0.0 || bent_strength > 1.0 {
+        >> errors.new("nexus DDGI: invalid bent-normal occlusion strength range")
+    }
+    vol.ao_bent_ref = [ao_bent]
+    vol.ao_bent_ao_str = ao_strength
+    vol.ao_bent_dir_str = bent_strength
+    << 0
+}
+
+pub fn (vol $&DdgiVolume3D) clear_bent_normal_occlusion() {
+    vol.ao_bent_ref = []TextureRef3D{}
+    vol.ao_bent_ao_str = 0.0
+    vol.ao_bent_dir_str = 0.0
+}
+
+pub fn (vol &DdgiVolume3D) has_bent_normal_occlusion() bool {
+    << vol.ao_bent_ref.len > 0 && vol.ao_bent_ref[0].present
 }
 
 pub fn (vol $&DdgiVolume3D) upload_scene(device &Device3D, scene &DdgiScene3D) int {
@@ -340,6 +379,14 @@ fn build_apply_ddgi_uniform_bytes(
     cfg := &vol.config
     $cheb_f := 0.0
     if use_chebyshev { cheb_f = 1.0 }
+    $ao_en := 0.0
+    $ao_str := 0.0
+    $dir_str := 0.0
+    if vol.ao_bent_ref.len > 0 && vol.ao_bent_ref[0].present {
+        ao_en = 1.0
+        ao_str = vol.ao_bent_ao_str
+        dir_str = vol.ao_bent_dir_str
+    }
     $w := []int{}
     for v in matrix_words(inv_vp) >>> { w.push(v) }
     for v in [eye.x, eye.y, eye.z, gi_strength,
@@ -348,7 +395,7 @@ fn build_apply_ddgi_uniform_bytes(
         f64(cfg.nz), cheb_f, cfg.normal_bias, cfg.view_bias,
         albedo_tint.x, albedo_tint.y, albedo_tint.z, f64(DDGI_VIS_RES),
         0.01, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0,
+        ao_str, dir_str, 0.0, ao_en,
         0.0, 0.0, 0.0, 0.0] {
         push_ddgi_word($&w, v) >>>
     }
@@ -450,6 +497,13 @@ fn (vol &DdgiVolume3D) record_apply_pass(
     vp := proj.multiply(view)
     inv_vp := mat4_inverse(vp) >>>
     u_bytes := build_apply_ddgi_uniform_bytes(vol, inv_vp, eye, gi_strength, albedo_tint, use_chebyshev) >>>
+    $has_ao_bent := false
+    if vol.ao_bent_ref.len > 0 && vol.ao_bent_ref[0].present {
+        ab_chk := &vol.ao_bent_ref[0]
+        vol.owner.device.validate_texture(ab_chk.image) >>>
+        vol.owner.device.validate_sampler(ab_chk.sampler) >>>
+        has_ao_bent = true
+    }
 
     sh_idx := vol.active_slot
     vis_idx := 2 + vol.active_slot
@@ -464,6 +518,12 @@ fn (vol &DdgiVolume3D) record_apply_pass(
     rpass.pipeline(&vol.pipelines[0]) >>>
     rpass.sampler(gpu.FRAGMENT, 0, &hdr.textures[2], &vol.samplers[0]) >>>
     rpass.sampler(gpu.FRAGMENT, 1, &hdr.textures[1], &vol.samplers[0]) >>>
+    if has_ao_bent {
+        ab_tex := &vol.ao_bent_ref[0]
+        rpass.sampler_ref(gpu.FRAGMENT, 2, ab_tex.image, ab_tex.sampler) >>>
+    } else {
+        rpass.sampler(gpu.FRAGMENT, 2, &device.whites[0], &device.white_samplers[0]) >>>
+    }
     rpass.uniform(gpu.FRAGMENT, 0, &u_bytes) >>>
     rpass.storage_buffer(gpu.FRAGMENT, 0, &vol.buffers[sh_idx]) >>>
     rpass.storage_buffer(gpu.FRAGMENT, 1, &vol.buffers[vis_idx]) >>>
@@ -637,6 +697,7 @@ pub fn (vol $&DdgiVolume3D) close() int {
         b := $&vol.scene_buffers[i]
         b.close() >>>
     }
+    vol.ao_bent_ref = []TextureRef3D{}
     vol.compute = []gpu.ComputePipeline{}
     vol.pipelines = []gpu.GraphicsPipeline{}
     vol.samplers = []gpu.Sampler{}

@@ -53,6 +53,25 @@ StructuredBuffer<MeshletInstanceGpu> instances : register(t9, space0);
 RWStructuredBuffer<IndexedIndirectCmd> commands : register(u0, space1);
 RWStructuredBuffer<uint> results : register(u1, space1);
 
+float unpack_u16_f16(uint h) {
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return 0.0;
+        uint m = mant;
+        uint e = 113u;
+        [loop]
+        while ((m & 0x400u) == 0u) {
+            m <<= 1u;
+            e -= 1u;
+        }
+        m &= 0x3FFu;
+        return asfloat((e << 23u) | (m << 13u));
+    }
+    uint ce = min(exp, 30u);
+    return asfloat(((ce + 112u) << 23u) | (mant << 13u));
+}
+
 float sample_hiz_level(int lvl, float2 uv) {
     if (lvl == 0) return hiz0.SampleLevel(s0, uv, 0.0).r;
     if (lvl == 1) return hiz1.SampleLevel(s1, uv, 0.0).r;
@@ -71,7 +90,50 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     if (gid >= count) return;
 
     MeshletGpu m = meshlets[gid];
+    int phase_mode = int(mip_sizes[0].z + 0.5);
+    if (phase_mode == 2) {
+        uint prev_res = results[gid];
+        if (prev_res == 1u) {
+            commands[gid].num_indices = 0u;
+            commands[gid].num_instances = 0u;
+            commands[gid].first_index = m.info.y;
+            commands[gid].vertex_offset = 0;
+            commands[gid].first_instance = gid;
+            return;
+        }
+        if (prev_res != 4u) {
+            return;
+        }
+    }
+
     MeshletInstanceGpu inst = instances[m.info.x];
+
+    if (phase_mode != 2 && m.info.w != 0u && inst.surface.w > 0.0) {
+        uint self_h = m.info.w & 0xFFFFu;
+        uint parent_h = (m.info.w >> 16u) & 0xFFFFu;
+        float lod_proj = mip_sizes[1].z;
+        bool lod_keep = false;
+        if (lod_proj <= 0.0) {
+            lod_keep = (self_h == 0u);
+        } else {
+            float max_px_err = max(mip_sizes[1].w, 0.0);
+            float max_sc = max(inst.scale_info.x, 1e-6);
+            float3 lod_c_w = mul(inst.model, float4(inst.surface.xyz, 1.0)).xyz;
+            float lod_r_w = inst.surface.w * max_sc;
+            float lod_dist = max(length(lod_c_w - eye_info.xyz) - lod_r_w, 1e-4);
+            float err_to_px = (max_sc * lod_proj) / lod_dist;
+            float self_err = unpack_u16_f16(self_h);
+            bool is_root = (parent_h >= 0x7BFFu);
+            float parent_err = is_root ? 0.0 : unpack_u16_f16(parent_h);
+            lod_keep = (self_err * err_to_px <= max_px_err) && (is_root || (parent_err * err_to_px > max_px_err));
+        }
+        if (!lod_keep) {
+            commands[gid].num_indices = 0u; commands[gid].num_instances = 0u;
+            commands[gid].first_index = m.info.y; commands[gid].vertex_offset = 0; commands[gid].first_instance = gid;
+            results[gid] = 6u;
+            return;
+        }
+    }
 
     float3 center_w = mul(inst.model, float4(m.bound_sphere.xyz, 1.0)).xyz;
     float radius_w = m.bound_sphere.w * max(inst.scale_info.x, 1e-4);
@@ -114,7 +176,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         return;
     }
 
-    if (hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
+    if (phase_mode != 2 && hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
         float cutoff = m.cone.w;
         float kappa = inst.scale_info.z;
         bool allow_cone = true;
@@ -184,5 +246,5 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     commands[gid].first_index = m.info.y;
     commands[gid].vertex_offset = 0;
     commands[gid].first_instance = gid;
-    results[gid] = 1u;
+    results[gid] = (phase_mode == 2) ? 5u : 1u;
 }

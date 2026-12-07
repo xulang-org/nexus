@@ -1,0 +1,328 @@
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2DShadow hw_depth_shadow;
+layout(set = 0, binding = 1) uniform sampler2DArray csm_array_tex;
+layout(set = 0, binding = 2) uniform sampler2D scene_depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D scene_normal_tex;
+
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D out_shadow_mask;
+
+layout(set = 2, binding = 0, std140) uniform CsmMaskParams {
+    mat4 inv_view_proj;
+    mat4 light_vp0;
+    mat4 light_vp1;
+    mat4 light_vp2;
+    mat4 light_vp3;
+    vec4 screen_info;
+    vec4 light_bias;
+    vec4 shadow_filter;
+    vec4 camera_plane;
+    vec4 range0;
+    vec4 range1;
+    vec4 range2;
+    vec4 range3;
+    vec4 limits;
+    vec4 grad_scales;
+    vec4 depth_coeffs; // x=c0, y=c1, z=depth_only, w=contact_shadow_strength
+    vec4 reserved;     // x=temporal_phase, y=contact_len, z=contact_thickness, w=contact_steps
+    mat4 view_proj;
+} params;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+float csm_fract(float x) {
+    return x - floor(x);
+}
+
+vec3 csm_unit_safe(vec3 v) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+float trace_contact_shadow(vec3 world, vec3 normal, vec3 toward_light, vec2 frag_xy) {
+    float contact_len = params.reserved.y;
+    float strength = clamp(params.depth_coeffs.w, 0.0, 1.0);
+    if (contact_len <= 1e-4 || strength <= 1e-4) return 1.0;
+    if (dot(normal, toward_light) <= -0.05) return 1.0;
+
+    int steps = clamp(int(params.reserved.w + 0.5), 4, 32);
+    float base_thick = max(params.reserved.z, 1e-4);
+    vec3 ray_origin = world + normal * max(0.002, contact_len * 0.015);
+
+    vec2 cell = floor(frag_xy + vec2(params.reserved.x * 29.0, params.reserved.x * 53.0));
+    float ign = csm_fract(52.9829189 * csm_fract(dot(cell, vec2(0.06711056, 0.00583715))));
+
+    float contact_occ = 0.0;
+    for (int s = 0; s < 32; ++s) {
+        if (s >= steps) break;
+        float t = (float(s) + max(ign, 0.08)) / float(steps);
+        vec3 p_ray = ray_origin + toward_light * (t * contact_len);
+        vec4 c_ray = params.view_proj * vec4(p_ray, 1.0);
+        if (c_ray.w <= 1e-5) break;
+        vec3 ray_ndc = c_ray.xyz / c_ray.w;
+        vec2 suv = vec2(ray_ndc.x * 0.5 + 0.5, 0.5 - ray_ndc.y * 0.5);
+        if (suv.x <= 0.001 || suv.x >= 0.999 || suv.y <= 0.001 || suv.y >= 0.999 ||
+            ray_ndc.z <= 1e-6 || ray_ndc.z >= 1.0) {
+            break;
+        }
+        float sd = textureLod(scene_depth_tex, suv, 0.0).r;
+        if (sd > ray_ndc.z + 1e-5) {
+            vec4 occ_raw = params.inv_view_proj * vec4(suv.x * 2.0 - 1.0, 1.0 - suv.y * 2.0, sd, 1.0);
+            vec3 w_occ = occ_raw.xyz / max(occ_raw.w, 1e-6);
+            float thick_limit = base_thick * max(1.0, c_ray.w * 0.04);
+            float occ_dist = length(p_ray - w_occ);
+            if (occ_dist > 1e-4 && occ_dist < thick_limit) {
+                float edge = clamp(min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)) * 12.0, 0.0, 1.0);
+                float tip_fade = 1.0 - smoothstep(0.7, 1.0, t);
+                float thick_fade = 1.0 - smoothstep(thick_limit * 0.65, thick_limit, occ_dist);
+                contact_occ = max(contact_occ, clamp(strength * edge * tip_fade * thick_fade, 0.0, 1.0));
+                if (contact_occ > 0.85) break;
+            }
+        }
+    }
+    return 1.0 - contact_occ;
+}
+
+float sample_layered_csm_pcss(
+    vec2 uv,
+    float receiver_z,
+    uint layer,
+    float bias,
+    float slope,
+    float texel,
+    float pcss_radius,
+    vec2 frag_xy
+) {
+    vec2 cell = floor(frag_xy + vec2(params.reserved.x * 47.0, params.reserved.x * 17.0));
+    float ign = csm_fract(52.9829189 * csm_fract(dot(cell, vec2(0.06711056, 0.00583715))));
+    float ang = 6.2831853 * ign;
+    float search_r = pcss_radius * texel;
+    float blocker_sum = 0.0;
+    float blocker_count = 0.0;
+
+    for (int k = 0; k < 16; ++k) {
+        float r = sqrt((float(k) + 0.5) / 16.0);
+        float theta = float(k) * 2.39996323 + ang;
+        vec2 offset = vec2(cos(theta), sin(theta)) * (r * search_r);
+        vec2 clamped = clamp(uv + offset, vec2(0.5 * texel), vec2(1.0 - 0.5 * texel));
+        float sample_d = textureLod(csm_array_tex, vec3(clamped, float(layer)), 0.0).r;
+        float tap_bias = bias + r * search_r * slope * 0.35;
+        if (sample_d > receiver_z + tap_bias) {
+            blocker_sum += max(0.0, sample_d - receiver_z);
+            blocker_count += 1.0;
+        }
+    }
+    if (blocker_count < 0.5) return 1.0;
+
+    float avg_blocker_delta = blocker_sum / blocker_count;
+    float penumbra_texels = clamp(0.75 + avg_blocker_delta * pcss_radius * 18.0, 0.75, pcss_radius * 2.5);
+    float filter_r = penumbra_texels * texel;
+    float vis = 0.0;
+    for (int k = 0; k < 16; ++k) {
+        float r = sqrt((float(k) + 0.5) / 16.0);
+        float theta = float(k) * 2.39996323 + ang;
+        vec2 raw_at = uv + vec2(cos(theta), sin(theta)) * (r * filter_r);
+        if (raw_at.x < 0.0 || raw_at.x > 1.0 || raw_at.y < 0.0 || raw_at.y > 1.0) {
+            vis += 1.0;
+            continue;
+        }
+        float sample_d = textureLod(csm_array_tex, vec3(raw_at, float(layer)), 0.0).r;
+        float tap_bias = bias + r * filter_r * slope * 0.35;
+        vis += (receiver_z + tap_bias >= sample_d) ? 1.0 : 0.0;
+    }
+    return vis / 16.0;
+}
+
+float sample_layered_cascade(
+    vec3 p,
+    uint layer,
+    float bias,
+    float slope,
+    float texel,
+    float pcss_radius,
+    vec2 frag_xy
+) {
+    if (p.x < -1.0 || p.x > 1.0 || p.y < -1.0 || p.y > 1.0 || p.z < 0.0 || p.z > 1.0) return 1.0;
+    vec2 uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (pcss_radius > 0.0001) {
+        return sample_layered_csm_pcss(uv, p.z, layer, bias, slope, texel, pcss_radius, frag_xy);
+    }
+    float visible = 0.0;
+    float total = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 at = (floor(uv / texel) + vec2(float(x), float(y)) + 0.5) * texel;
+            vec2 weights = max(vec2(1.5) - abs((at - uv) / texel), vec2(0.0));
+            float w = weights.x * weights.y;
+            total += w;
+            if (w <= 0.0) continue;
+            if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
+                visible += w;
+                continue;
+            }
+            float sample_d = textureLod(csm_array_tex, vec3(at, float(layer)), 0.0).r;
+            float tap_bias = bias + length(at - uv) * slope * 0.35;
+            visible += ((p.z + tap_bias >= sample_d) ? 1.0 : 0.0) * w;
+        }
+    }
+    return visible / max(total, 1e-5);
+}
+
+float sample_hardware_depth_compare(vec3 world, vec3 normal, vec3 toward_light, vec2 frag_xy) {
+    vec4 proj = params.light_vp0 * vec4(world, 1.0);
+    if (proj.w <= 1e-6) return 1.0;
+    vec3 p = proj.xyz / proj.w;
+    if (p.x < -1.0 || p.x > 1.0 || p.y < -1.0 || p.y > 1.0 || p.z < 0.0 || p.z > 1.0) return 1.0;
+
+    vec2 uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    float slope = 1.0 - max(0.0, dot(normal, toward_light));
+    float bias = params.light_bias.w + params.shadow_filter.y * slope;
+    float texel = params.shadow_filter.x;
+    float radius_texels = max(1.25, params.shadow_filter.z);
+
+    vec2 cell = floor(frag_xy + vec2(params.reserved.x * 47.0, params.reserved.x * 17.0));
+    float ign = csm_fract(52.9829189 * csm_fract(dot(cell, vec2(0.06711056, 0.00583715))));
+    float ang = 6.2831853 * ign;
+    int tap_count = (params.shadow_filter.z > 0.0001) ? 16 : 4;
+    float vis = 0.0;
+    for (int k = 0; k < tap_count; ++k) {
+        float r = sqrt((float(k) + 0.5) / float(tap_count));
+        float theta = float(k) * 2.39996323 + ang;
+        vec2 offset = vec2(cos(theta), sin(theta)) * (r * radius_texels * texel);
+        vec2 tap_uv = uv + offset;
+        if (tap_uv.x < 0.0 || tap_uv.x > 1.0 || tap_uv.y < 0.0 || tap_uv.y > 1.0) {
+            vis += 1.0;
+            continue;
+        }
+        float ref_z = clamp(p.z + bias + length(offset) * slope * 0.35, 0.0, 1.0);
+        vis += textureLod(hw_depth_shadow, vec3(tap_uv, ref_z), 0.0);
+    }
+    return vis / float(tap_count);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint w = uint(params.screen_info.x);
+    uint h = uint(params.screen_info.y);
+    if (gid.x >= w || gid.y >= h) return;
+
+    vec2 frag_xy = vec2(gid) + 0.5;
+    vec2 uv = frag_xy / params.screen_info.xy;
+    float d = textureLod(scene_depth_tex, uv, 0.0).r;
+    if (d <= 1e-6) {
+        imageStore(out_shadow_mask, ivec2(gid), vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    vec4 w_raw = params.inv_view_proj * vec4(ndc_x, ndc_y, d, 1.0);
+    vec3 world = w_raw.xyz / max(w_raw.w, 1e-6);
+    vec3 nw = textureLod(scene_normal_tex, uv, 0.0).xyz;
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    if (params.depth_coeffs.z < 0.5 && dot(nw, nw) > 1e-8) {
+        normal = csm_unit_safe(nw);
+    } else {
+        vec2 inv_wh = 1.0 / max(params.screen_info.xy, vec2(1.0));
+        float sx = (gid.x + 1u < w) ? 1.0 : -1.0;
+        float sy = (gid.y + 1u < h) ? 1.0 : -1.0;
+        vec2 uv_x = uv + vec2(inv_wh.x * sx, 0.0);
+        vec2 uv_y = uv + vec2(0.0, inv_wh.y * sy);
+        float dx_d = textureLod(scene_depth_tex, uv_x, 0.0).r;
+        float dy_d = textureLod(scene_depth_tex, uv_y, 0.0).r;
+        if (dx_d > 1e-6 && dy_d > 1e-6) {
+            vec4 wx_raw = params.inv_view_proj * vec4(uv_x.x * 2.0 - 1.0, 1.0 - uv_x.y * 2.0, dx_d, 1.0);
+            vec4 wy_raw = params.inv_view_proj * vec4(uv_y.x * 2.0 - 1.0, 1.0 - uv_y.y * 2.0, dy_d, 1.0);
+            vec3 dvx = (wx_raw.xyz / max(wx_raw.w, 1e-6) - world) * sx;
+            vec3 dvy = (world - wy_raw.xyz / max(wy_raw.w, 1e-6)) * sy;
+            normal = csm_unit_safe(cross(dvx, dvy));
+        }
+    }
+
+    vec3 toward_light = (params.shadow_filter.w > 1.5)
+        ? csm_unit_safe(params.light_bias.xyz - world)
+        : csm_unit_safe(params.light_bias.xyz);
+
+    if (params.screen_info.z > 0.5) {
+        float hw_vis = sample_hardware_depth_compare(world, normal, toward_light, frag_xy);
+        if (hw_vis > 0.001) {
+            hw_vis *= trace_contact_shadow(world, normal, toward_light, frag_xy);
+        }
+        imageStore(out_shadow_mask, ivec2(gid), vec4(hw_vis, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float distance = dot(params.camera_plane, vec4(world, 1.0));
+    if (distance < params.limits.x || distance > params.limits.y) {
+        float c_vis = trace_contact_shadow(world, normal, toward_light, frag_xy);
+        imageStore(out_shadow_mask, ivec2(gid), vec4(c_vis, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec4 p0 = params.light_vp0 * vec4(world, 1.0);
+    vec4 p1 = params.light_vp1 * vec4(world, 1.0);
+    vec4 p2 = params.light_vp2 * vec4(world, 1.0);
+    vec4 p3 = params.light_vp3 * vec4(world, 1.0);
+
+    uint layer = 0u;
+    if (distance > params.range0.y && params.limits.z > 1.5) layer = 1u;
+    if (distance > params.range1.y && params.limits.z > 2.5) layer = 2u;
+    if (distance > params.range2.y && params.limits.z > 3.5) layer = 3u;
+
+    vec3 p = p0.xyz / max(p0.w, 1e-6);
+    vec4 range = params.range0;
+    float grad_scale = 1.0;
+    vec3 next_p = p1.xyz / max(p1.w, 1e-6);
+    vec4 next_range = params.range1;
+    float next_grad_scale = params.grad_scales.y;
+
+    if (layer == 1u) {
+        p = p1.xyz / max(p1.w, 1e-6);
+        range = params.range1;
+        grad_scale = params.grad_scales.y;
+        next_p = p2.xyz / max(p2.w, 1e-6);
+        next_range = params.range2;
+        next_grad_scale = params.grad_scales.z;
+    } else if (layer == 2u) {
+        p = p2.xyz / max(p2.w, 1e-6);
+        range = params.range2;
+        grad_scale = params.grad_scales.z;
+        next_p = p3.xyz / max(p3.w, 1e-6);
+        next_range = params.range3;
+        next_grad_scale = params.grad_scales.w;
+    } else if (layer == 3u) {
+        p = p3.xyz / max(p3.w, 1e-6);
+        range = params.range3;
+        grad_scale = params.grad_scales.w;
+    }
+
+    float pcss_radius = max(0.0, params.shadow_filter.z);
+    float slope = 1.0 - max(0.0, dot(normal, toward_light));
+    float texel = params.shadow_filter.x;
+    float layer_bias = params.light_bias.w * range.w + params.shadow_filter.y * slope * grad_scale;
+    float layer_pcss = (pcss_radius > 0.0001)
+        ? max(0.75, pcss_radius / max(grad_scale / max(range.w, 1e-4), 1.0))
+        : 0.0;
+
+    float current = sample_layered_cascade(p, layer, layer_bias, slope, texel, layer_pcss, frag_xy);
+    if (range.y > range.z && distance > range.z) {
+        float next_vis = 1.0;
+        if (float(layer + 1u) < params.limits.z) {
+            float next_bias = params.light_bias.w * next_range.w + params.shadow_filter.y * slope * next_grad_scale;
+            float next_pcss = (pcss_radius > 0.0001)
+                ? max(0.75, pcss_radius / max(next_grad_scale / max(next_range.w, 1e-4), 1.0))
+                : 0.0;
+            next_vis = sample_layered_cascade(next_p, layer + 1u, next_bias, slope, texel, next_pcss, frag_xy);
+        }
+        float alpha = clamp((distance - range.z) / (range.y - range.z), 0.0, 1.0);
+        alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+        current = mix(current, next_vis, alpha);
+    }
+
+    if (current > 0.001) {
+        current *= trace_contact_shadow(world, normal, toward_light, frag_xy);
+    }
+
+    float cascade_norm = float(layer) / max(params.limits.z - 1.0, 1.0);
+    imageStore(out_shadow_mask, ivec2(gid), vec4(current, cascade_norm, 0.0, 1.0));
+}

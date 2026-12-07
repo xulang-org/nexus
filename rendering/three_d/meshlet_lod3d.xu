@@ -1,0 +1,523 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+#errors
+#math
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+
+pub const MAX_MESHLET_LOD_LEVELS = 8
+pub const LOD_ROOT_F16_SENTINEL = 31743
+
+pub struct MeshletLodLevel3D {
+    pub level int
+    pub mesh meshes.MeshData3D
+    pub build MeshletBuild3D
+    pub max_object_error f64
+    pub parent_error f64
+    pub triangle_count int
+    pub cluster_count int
+}
+
+pub struct MeshletHierarchy3D {
+    pub center fm.Vec3
+    pub radius f64
+    pub levels []MeshletLodLevel3D
+}
+
+pub struct RegisteredMeshletLod3D {
+    pub mesh_ids []int
+    pub center fm.Vec3
+    pub radius f64
+    pub max_errors []f64
+    pub packed_errors []int
+}
+
+// Encodes a non-negative object-space error into IEEE-754 positive half-float bits in [0 .. 31742],
+// reserving 31743 (0x7BFF) strictly as the root hierarchy sentinel (+infinity).
+pub fn pack_positive_f16_bits(val f64, round_up bool) int {
+    if !fm.finite(val) || val <= 0.0 {
+        << 0
+    }
+    if val >= 65472.0 {
+        << 31742
+    }
+    if val < 6.103515625e-5 {
+        scaled := val * 16777216.0
+        $mant := 0
+        if round_up {
+            mant = int(math.ceil(scaled))
+            if mant < 1 { mant = 1 }
+        } else {
+            mant = int(math.floor(scaled))
+        }
+        if mant >= 1024 {
+            << 1024
+        }
+        << mant
+    }
+
+    $e := 0
+    $m := val
+    while m >= 2.0 && e < 15 {
+        m = m * 0.5
+        e += 1
+    }
+    while m < 1.0 && e > -14 {
+        m = m * 2.0
+        e -= 1
+    }
+    frac := (m - 1.0) * 1024.0
+    $q := 0
+    if round_up {
+        q = int(math.ceil(frac))
+    } else {
+        q = int(math.floor(frac))
+    }
+    if q >= 1024 {
+        q = 0
+        e += 1
+    }
+    exp_bits := e + 15
+    if exp_bits >= 30 && q >= 1023 {
+        << 31742
+    }
+    if exp_bits > 30 {
+        << 31742
+    }
+    << (exp_bits << 10) | q
+}
+
+// Bit-exact CPU counterpart of meshlet_cull.comp unpack_u16_f16(h).
+pub fn unpack_positive_f16_bits(h int) f64 {
+    bits := h & 0xFFFF
+    exp := (bits >> 10) & 31
+    mant := bits & 1023
+    if exp == 0 {
+        if mant == 0 { << 0.0 }
+        << f64(mant) * 5.960464477539063e-8
+    }
+    $ce := exp
+    if ce > 30 { ce = 30 }
+    sig := 1.0 + f64(mant) / 1024.0
+    if ce >= 15 {
+        << sig * f64(1 << (ce - 15))
+    }
+    << sig / f64(1 << (15 - ce))
+}
+
+// Builds watertight monotonic (parent_h << 16 | self_h) u32 words across all LOD levels so every
+// camera distance and screen-space threshold selects a unique active LOD level without cracks or overlap.
+pub fn build_monotonic_lod_packed_errors(max_errors &[]f64) []int {
+    if max_errors.len == 0 {
+        << []int{}
+    }
+    $self_bits := [0]
+    for i in 1:max_errors.len {
+        $hb := pack_positive_f16_bits(max_errors[i], true)
+        prev := self_bits[i - 1]
+        if hb <= prev {
+            hb = prev + 1
+        }
+        if hb > 31742 {
+            hb = 31742
+        }
+        self_bits.push(hb)
+    }
+    $packed := []int{}
+    for i in 0:self_bits.len {
+        sh := self_bits[i]
+        $ph := LOD_ROOT_F16_SENTINEL
+        if i + 1 < self_bits.len {
+            ph = self_bits[i + 1]
+        }
+        packed.push((ph << 16) | sh)
+    }
+    << packed
+}
+
+// Evaluates the exact GPU per-cluster LOD DAG cut predicate on the CPU for deterministic verification.
+pub fn eval_gpu_lod_cut_cpu(
+    packed_error int,
+    lod_center fm.Vec3,
+    lod_radius f64,
+    world fm.Mat4,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) bool {
+    if packed_error == 0 || lod_radius <= 0.0 {
+        << true
+    }
+    self_h := packed_error & 0xFFFF
+    parent_h := (packed_error >> 16) & 0xFFFF
+    if proj_y_scale <= 0.0 || viewport_height < 1 {
+        << self_h == 0
+    }
+    lod_proj := proj_y_scale * 0.5 * f64(viewport_height)
+    max_px := math.max(max_pixel_error, 0.0)
+    max_sc := math.max(basis_scale_bounds(world).y, 1e-6)
+    lod_c_w := world.transform_point(lod_center)
+    lod_r_w := lod_radius * max_sc
+    lod_dist := math.max(lod_c_w.distance(eye) - lod_r_w, 1e-4)
+    err_to_px := (max_sc * lod_proj) / lod_dist
+    self_err := unpack_positive_f16_bits(self_h)
+    is_root := parent_h >= LOD_ROOT_F16_SENTINEL
+    $parent_err := 0.0
+    if !is_root {
+        parent_err = unpack_positive_f16_bits(parent_h)
+    }
+    << (self_err * err_to_px <= max_px) && (is_root || (parent_err * err_to_px > max_px))
+}
+
+fn lod_cell_hash(ix int, iy int, iz int) int {
+    << ((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791)) & 0x7FFFFFFF
+}
+
+// Computes conservative one-sided geometric deviation from fine_mesh vertices to coarse_mesh surface samples.
+fn estimate_simplification_step_error(fine_mesh &meshes.MeshData3D, coarse_mesh &meshes.MeshData3D, diag f64) f64 {
+    $samples := []fm.Vec3{}
+    samples.reserve(coarse_mesh.vertices.len + coarse_mesh.indices.len / 3)
+    for i in 0:coarse_mesh.vertices.len {
+        samples.push(coarse_mesh.vertices[i].position)
+    }
+    nt := coarse_mesh.indices.len / 3
+    for t in 0:nt {
+        p0 := coarse_mesh.vertices[coarse_mesh.indices[t * 3]].position
+        p1 := coarse_mesh.vertices[coarse_mesh.indices[t * 3 + 1]].position
+        p2 := coarse_mesh.vertices[coarse_mesh.indices[t * 3 + 2]].position
+        samples.push(p0.add(p1).add(p2).scaled(1.0 / 3.0))
+    }
+    if samples.len == 0 { << diag }
+
+    // Fast path for compact meshes; spatial hash acceleration for larger meshes.
+    if samples.len <= 256 {
+        $max_d2 := 0.0
+        for fi in 0:fine_mesh.vertices.len {
+            fp := fine_mesh.vertices[fi].position
+            $best_d2 := fp.distance_sq(samples[0])
+            for si in 1:samples.len {
+                d2 := fp.distance_sq(samples[si])
+                if d2 < best_d2 { best_d2 = d2 }
+            }
+            if best_d2 > max_d2 { max_d2 = best_d2 }
+        }
+        << math.sqrt(max_d2)
+    }
+
+    cell := math.max(diag / 16.0, 1e-5)
+    inv_cell := 1.0 / cell
+    $head := map[int]int{}
+    $next_idx := []int{}
+    next_idx.reserve(samples.len)
+    for _ in 0:samples.len { next_idx.push(-1) }
+    for si in 0:samples.len {
+        sp := samples[si]
+        ix := int(math.floor(sp.x * inv_cell))
+        iy := int(math.floor(sp.y * inv_cell))
+        iz := int(math.floor(sp.z * inv_cell))
+        key := lod_cell_hash(ix, iy, iz)
+        if head.has(key) {
+            next_idx[si] = head[key]
+        }
+        head[key] = si
+    }
+
+    $max_d2 := 0.0
+    for fi in 0:fine_mesh.vertices.len {
+        fp := fine_mesh.vertices[fi].position
+        ix := int(math.floor(fp.x * inv_cell))
+        iy := int(math.floor(fp.y * inv_cell))
+        iz := int(math.floor(fp.z * inv_cell))
+        $best_d2 := 1e30
+        $found := false
+        for dz in -1:2 {
+            for dy in -1:2 {
+                for dx in -1:2 {
+                    key := lod_cell_hash(ix + dx, iy + dy, iz + dz)
+                    if !head.has(key) { -> }
+                    $cur := head[key]
+                    while cur >= 0 {
+                        d2 := fp.distance_sq(samples[cur])
+                        if d2 < best_d2 { best_d2 = d2 }
+                        found = true
+                        cur = next_idx[cur]
+                    }
+                }
+            }
+        }
+        if !found {
+            for si in 0:samples.len {
+                d2 := fp.distance_sq(samples[si])
+                if d2 < best_d2 { best_d2 = d2 }
+            }
+        }
+        if best_d2 > max_d2 { max_d2 = best_d2 }
+    }
+    << math.sqrt(max_d2)
+}
+
+// Builds a Nanite-style multi-level Meshlet LOD hierarchy by progressively applying Garland-Heckbert QEM
+// simplification and 3D Morton spatial clustering with strictly monotonic object-space error bounds.
+pub fn build_meshlet_hierarchy(
+    data &meshes.MeshData3D,
+    lod_count int,
+    reduction_per_level f64,
+    max_verts int,
+    max_tris int
+) MeshletHierarchy3D {
+    data.validate() >>>
+    if lod_count < 1 || lod_count > MAX_MESHLET_LOD_LEVELS {
+        >> errors.new("nexus meshlet LOD: lod_count must be in 1..8")
+    }
+    if !fm.finite(reduction_per_level) || reduction_per_level <= 0.1 || reduction_per_level >= 0.95 {
+        >> errors.new("nexus meshlet LOD: reduction_per_level must be in (0.1, 0.95)")
+    }
+    bounds := data.bounds() >>>
+    center := bounds.minimum.add(bounds.maximum).scaled(0.5)
+    ext := bounds.maximum.sub(bounds.minimum)
+    diag := math.max(ext.length(), 1e-4)
+
+    $r2 := 0.0
+    for i in 0:data.vertices.len {
+        d2 := data.vertices[i].position.distance_sq(center)
+        if d2 > r2 { r2 = d2 }
+    }
+    radius := math.sqrt(r2) + 1e-4
+
+    lod0_copy := clone_mesh_for_meshlet(data) >>>
+    lod0_build := build_meshlets(&lod0_copy, max_verts, max_tris) >>>
+    lod0_tris := lod0_copy.triangle_count()
+    lod0_clusters := lod0_build.meshlets.len
+    $denom_tris := lod0_tris
+    if denom_tris < 1 { denom_tris = 1 }
+
+    $levels := []MeshletLodLevel3D{}
+    levels.push(MeshletLodLevel3D{
+        level: 0,
+        mesh: lod0_copy,
+        build: lod0_build,
+        max_object_error: 0.0,
+        parent_error: 1e30,
+        triangle_count: lod0_tris,
+        cluster_count: lod0_clusters
+    })
+
+    $cum_error := 0.0
+    for lv in 1:lod_count {
+        _ := lv
+        prev_idx := levels.len - 1
+        prev_tris := levels[prev_idx].triangle_count
+        if prev_tris <= 4 { <- }
+
+        $target_tris := int(math.round(f64(prev_tris) * reduction_per_level))
+        if target_tris >= prev_tris { target_tris = prev_tris - 1 }
+        if target_tris < 2 { target_tris = 2 }
+
+        simp := meshes.simplify_mesh_qem_count(&levels[prev_idx].mesh, target_tris) >>>
+        actual_tris := simp.triangle_count()
+        if actual_tris >= prev_tris { <- }
+
+        build := build_meshlets(&simp, max_verts, max_tris) >>>
+        build_clusters := build.meshlets.len
+        raw_err := estimate_simplification_step_error(&levels[prev_idx].mesh, &simp, diag)
+        // Conservative monotonic floor proportional to triangle decimation fraction (handles coplanar tessellation).
+        decim_frac := f64(prev_tris - actual_tris) / f64(denom_tris)
+        min_step := diag * math.max(decim_frac * 0.015, 1e-4)
+        cum_error += math.max(raw_err, min_step)
+
+        levels.push(MeshletLodLevel3D{
+            level: levels.len,
+            mesh: simp,
+            build: build,
+            max_object_error: cum_error,
+            parent_error: 1e30,
+            triangle_count: actual_tris,
+            cluster_count: build_clusters
+        })
+    }
+
+    for i in 0:(levels.len - 1) {
+        next_err := levels[i + 1].max_object_error
+        lv := $&levels[i]
+        lv.parent_error = next_err
+    }
+
+    << MeshletHierarchy3D{
+        center: center,
+        radius: radius,
+        levels: levels
+    }
+}
+
+pub fn (h &MeshletHierarchy3D) level_count() int {
+    << h.levels.len
+}
+
+pub fn projected_screen_pixel_error(
+    object_error f64,
+    center fm.Vec3,
+    radius f64,
+    world fm.Mat4,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int
+) f64 {
+    if object_error <= 0.0 { << 0.0 }
+    world_center := world.transform_point(center)
+    max_scale := math.max(basis_scale_bounds(world).y, 1e-6)
+    scaled_radius := radius * max_scale
+    dist := math.max(world_center.distance(eye) - scaled_radius, 1e-4)
+    $vh_i := viewport_height
+    if vh_i < 1 { vh_i = 1 }
+    vh := f64(vh_i)
+    py := math.max(math.abs(proj_y_scale), 1e-4)
+    << (object_error * max_scale * py * 0.5 * vh) / dist
+}
+
+// Selects the coarsest LOD level whose conservative screen-space projection error stays <= max_pixel_error.
+pub fn (h &MeshletHierarchy3D) select_lod(
+    world fm.Mat4,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) int {
+    if h.levels.len <= 1 { << 0 }
+    threshold := math.max(max_pixel_error, 0.0)
+    $chosen := 0
+    for i in 1:h.levels.len {
+        px_err := projected_screen_pixel_error(
+            h.levels[i].max_object_error,
+            h.center,
+            h.radius,
+            world,
+            eye,
+            proj_y_scale,
+            viewport_height
+        )
+        if px_err <= threshold {
+            chosen = i
+        } else {
+            <-
+        }
+    }
+    << chosen
+}
+
+pub fn (reg &RegisteredMeshletLod3D) select_lod(
+    world fm.Mat4,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) int {
+    if reg.mesh_ids.len <= 1 { << 0 }
+    threshold := math.max(max_pixel_error, 0.0)
+    $chosen := 0
+    for i in 1:reg.max_errors.len {
+        px_err := projected_screen_pixel_error(
+            reg.max_errors[i],
+            reg.center,
+            reg.radius,
+            world,
+            eye,
+            proj_y_scale,
+            viewport_height
+        )
+        if px_err <= threshold {
+            chosen = i
+        } else {
+            <-
+        }
+    }
+    << chosen
+}
+
+// Registers all LOD levels of a MeshletHierarchy3D into a MeshletVisRenderer3D prototype table.
+pub fn (mv $&MeshletVisRenderer3D) register_lod_hierarchy(
+    h &MeshletHierarchy3D,
+    max_verts int,
+    max_tris int
+) RegisteredMeshletLod3D {
+    if h.levels.len == 0 {
+        >> errors.new("nexus meshlet LOD: empty hierarchy")
+    }
+    $ids := []int{}
+    $errs := []f64{}
+    for i in 0:h.levels.len {
+        id := mv.add_mesh_clustered(&h.levels[i].mesh, max_verts, max_tris) >>>
+        ids.push(id)
+        errs.push(h.levels[i].max_object_error)
+    }
+    packed := build_monotonic_lod_packed_errors(&errs)
+    << RegisteredMeshletLod3D{
+        mesh_ids: ids,
+        center: h.center,
+        radius: h.radius,
+        max_errors: errs,
+        packed_errors: packed
+    }
+}
+
+pub fn (mv $&MeshletVisRenderer3D) add_lod_instance(
+    reg &RegisteredMeshletLod3D,
+    world fm.Mat4,
+    material &Material3D,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) int {
+    if reg.mesh_ids.len == 0 {
+        >> errors.new("nexus meshlet LOD: empty RegisteredMeshletLod3D")
+    }
+    lod := reg.select_lod(world, eye, proj_y_scale, viewport_height, max_pixel_error)
+    << mv.add_instance(reg.mesh_ids[lod], world, material) >>>
+}
+
+pub fn (mv $&MeshletVisRenderer3D) add_lod_instance_layered(
+    reg &RegisteredMeshletLod3D,
+    world fm.Mat4,
+    material &Material3D,
+    layer_index int,
+    eye fm.Vec3,
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) int {
+    if reg.mesh_ids.len == 0 {
+        >> errors.new("nexus meshlet LOD: empty RegisteredMeshletLod3D")
+    }
+    lod := reg.select_lod(world, eye, proj_y_scale, viewport_height, max_pixel_error)
+    << mv.add_instance_layered(reg.mesh_ids[lod], world, material, layer_index) >>>
+}
+
+// Registers a dynamic GPU-driven multi-LOD instance whose active cluster cut is evaluated every frame inside
+// meshlet_cull.comp without CPU re-selection on camera or transform updates.
+pub fn (mv $&MeshletVisRenderer3D) add_gpu_lod_instance(
+    reg &RegisteredMeshletLod3D,
+    world fm.Mat4,
+    material &Material3D
+) int {
+    if reg.mesh_ids.len == 0 || reg.mesh_ids.len != reg.packed_errors.len {
+        >> errors.new("nexus meshlet LOD: invalid RegisteredMeshletLod3D")
+    }
+    tex_slot := mv.resolve_material_tex_slot(material) >>>
+    << mv.add_gpu_lod_instance_raw(&reg.mesh_ids, &reg.packed_errors, reg.center, reg.radius, world, material, tex_slot) >>>
+}
+
+pub fn (mv $&MeshletVisRenderer3D) add_gpu_lod_instance_layered(
+    reg &RegisteredMeshletLod3D,
+    world fm.Mat4,
+    material &Material3D,
+    layer_index int
+) int {
+    if reg.mesh_ids.len == 0 || reg.mesh_ids.len != reg.packed_errors.len {
+        >> errors.new("nexus meshlet LOD: invalid RegisteredMeshletLod3D")
+    }
+    if mv.albedo_array.len == 0 || layer_index < 0 || layer_index >= mv.albedo_array_layers {
+        >> errors.new("nexus meshlet LOD: invalid texture array layer index or unbound TextureArray3D")
+    }
+    << mv.add_gpu_lod_instance_raw(&reg.mesh_ids, &reg.packed_errors, reg.center, reg.radius, world, material, layer_index + 1) >>>
+}

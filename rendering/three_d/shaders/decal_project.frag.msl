@@ -22,6 +22,8 @@ struct IrradianceUniform {
     float4 origin_nx;
     float4 spacing_ny;
     float4 dims_mode;
+    float4 ao_bent_params;     // x=ao_strength, y=bent_strength, z=0, w=ao_enabled
+    float4 shadow_mask_params; // x=shadow_enabled, y=shadow_light_idx, z=0, w=0
 };
 
 struct ProbeShGpu {
@@ -63,9 +65,13 @@ fragment float4 main0(
     texture2d<float> albedo_tex [[texture(0)]],
     depth2d<float> scene_depth_tex [[texture(1)]],
     texture2d<float> scene_normal_tex [[texture(2)]],
+    texture2d<float> ao_bent_tex [[texture(3)]],
+    texture2d<float> shadow_mask_tex [[texture(4)]],
     sampler albedo_samp [[sampler(0)]],
     sampler depth_samp [[sampler(1)]],
     sampler norm_samp [[sampler(2)]],
+    sampler ao_bent_samp [[sampler(3)]],
+    sampler shadow_mask_samp [[sampler(4)]],
     constant DecalFragUniform& u [[buffer(0)]],
     constant ClusteredLighting& l [[buffer(1)]],
     constant IrradianceUniform& irr [[buffer(2)]],
@@ -137,24 +143,58 @@ fragment float4 main0(
     float3 emission = u.emission_rough.rgb;
     int bmode = int(u.meta0.y + 0.5);
     if (bmode == 1) {
-        // Additive HDR premultiplied output: src.a = 0 so destination is untouched, src.rgb adds directly.
         return float4((base + emission) * alpha, 0.0);
     }
 
     float roughness = (bmode == 2) ? 0.9 : max(0.045, u.emission_rough.w);
     float metallic = (bmode == 2) ? 0.0 : clamp(u.meta0.x, 0.0, 1.0);
+
+    float3 n_gi = n;
+    float3 diff_ao = float3(1.0);
+    if (irr.ao_bent_params.w > 0.5) {
+        float4 ab = ao_bent_tex.sample(ao_bent_samp, screen_uv, level(0.0));
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            float3 b_unit = ab.yzw * rsqrt(b_l2);
+            float bent_str = clamp(irr.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(n, b_unit, bent_str));
+            float ndb = dot(n_gi, n);
+            if (ndb < 0.05) {
+                n_gi = unit_safe(n_gi + n * (0.05 - ndb));
+            }
+        }
+        if (irr.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(irr.ao_bent_params.x, 0.0, 1.0));
+            float3 base_c = clamp(base, float3(0.0), float3(1.0));
+            float3 mb_a = 2.0404 * base_c - 0.3324;
+            float3 mb_b = -4.7951 * base_c + 0.6417;
+            float3 mb_c = 2.7552 * base_c + 0.6903;
+            float3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(float3(ao_eff), ao_mb), float3(0.0), float3(1.0));
+        }
+    }
+
     float3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) {
-        indirect_ambient += xu_sample_irradiance(world_pos, n, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
+        indirect_ambient += xu_sample_irradiance(world_pos, n_gi, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
     }
-    float3 linear_color = indirect_ambient * base * (1.0 - metallic) + ((bmode == 2) ? float3(0.0) : emission);
+    float3 linear_color = indirect_ambient * base * (1.0 - metallic) * diff_ao + ((bmode == 2) ? float3(0.0) : emission);
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (irr.shadow_mask_params.x > 0.5) {
+        shadow_light_idx = int(irr.shadow_mask_params.y + 0.5);
+        shadow_vis = clamp(shadow_mask_tex.sample(shadow_mask_samp, screen_uv, level(0.0)).r, 0.0, 1.0);
+    }
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
         linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
-            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
     }
 
     if (l.ambient_count.w > 0.5) {
@@ -164,13 +204,13 @@ fragment float4 main0(
         uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];
+            float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
             linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
-                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
         }
     }
 
     if (bmode == 2) {
-        // Stain/darkener: blends locally-lit darkened albedo over underlying HDR scene (zero glow in pitch darkness).
         return float4(max(linear_color, float3(0.0)) * 0.20 * alpha, alpha);
     }
 

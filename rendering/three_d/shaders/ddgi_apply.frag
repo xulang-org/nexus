@@ -5,15 +5,21 @@ struct ProbeShGpu { vec4 dc; vec4 px; vec4 py; vec4 pz; };
 layout(location = 0) in vec2 uv;
 layout(set = 2, binding = 0) uniform sampler2D scene_depth_tex;
 layout(set = 2, binding = 1) uniform sampler2D normal_rough_tex;
-layout(set = 2, binding = 2, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
-layout(set = 2, binding = 3, std430) readonly buffer VisBuf { vec2 probe_vis[]; };
+layout(set = 2, binding = 2) uniform sampler2D ao_bent_tex;
+layout(set = 2, binding = 3, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
+layout(set = 2, binding = 4, std430) readonly buffer VisBuf { vec2 probe_vis[]; };
 
 layout(set = 3, binding = 0, std140) uniform DdgiApplyUniform {
     mat4 inv_vp; vec4 eye_strength; vec4 origin_nx; vec4 spacing_ny;
-    vec4 dims_flags; vec4 tint_visres; vec4 bias_misc; vec4 pad0; vec4 pad1;
+    vec4 dims_flags; vec4 tint_visres; vec4 bias_misc; vec4 ao_bent_params; vec4 pad1;
 } u;
 
 layout(location = 0) out vec4 output_color;
+
+vec3 ddgi_unit_safe(vec3 v) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
 
 vec2 sign_not_zero(vec2 v) {
     return vec2((v.x >= 0.0) ? 1.0 : -1.0, (v.y >= 0.0) ? 1.0 : -1.0);
@@ -60,6 +66,31 @@ void main() {
     vec3 N = normalize(nr.xyz), V = normalize(u.eye_strength.xyz - world_pos);
     vec3 biased_pos = world_pos + N * u.dims_flags.z + V * u.dims_flags.w;
 
+    vec3 N_irr = N;
+    vec3 diff_ao = vec3(1.0);
+    if (u.ao_bent_params.w > 0.5) {
+        vec4 ab = textureLod(ao_bent_tex, uv, 0.0);
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            vec3 b_unit = ab.yzw * inversesqrt(b_l2);
+            N_irr = ddgi_unit_safe(mix(N, b_unit, clamp(u.ao_bent_params.y, 0.0, 1.0)));
+            float ndb = dot(N_irr, N);
+            if (ndb < 0.05) {
+                N_irr = ddgi_unit_safe(N_irr + N * (0.05 - ndb));
+            }
+        }
+        if (u.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(u.ao_bent_params.x, 0.0, 1.0));
+            vec3 alb = clamp(u.tint_visres.rgb, vec3(0.0), vec3(1.0));
+            vec3 mb_a = 2.0404 * alb - 0.3324;
+            vec3 mb_b = -4.7951 * alb + 0.6417;
+            vec3 mb_c = 2.7552 * alb + 0.6903;
+            vec3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(vec3(ao_eff), ao_mb), vec3(0.0), vec3(1.0));
+        }
+    }
+
     int nx = int(u.origin_nx.w), ny = int(u.spacing_ny.w), nz = int(u.dims_flags.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) { output_color = vec4(0.0); return; }
 
@@ -102,11 +133,11 @@ void main() {
                     if (w_vis < 0.2) w_vis *= (w_vis * w_vis) / 0.04;
                     w = w_tri * w_vis;
                 }
-                sum_irr += max(sh.dc.xyz + sh.px.xyz * N.x + sh.py.xyz * N.y + sh.pz.xyz * N.z, vec3(0.0)) * w;
+                sum_irr += max(sh.dc.xyz + sh.px.xyz * N_irr.x + sh.py.xyz * N_irr.y + sh.pz.xyz * N_irr.z, vec3(0.0)) * w;
                 sum_w += w;
             }
         }
     }
     vec3 final_irr = (sum_w > 1e-6) ? (sum_irr / sum_w) : vec3(0.0);
-    output_color = vec4(max(final_irr * u.tint_visres.rgb * u.eye_strength.w, vec3(0.0)), 0.0);
+    output_color = vec4(max(final_irr * u.tint_visres.rgb * diff_ao * u.eye_strength.w, vec3(0.0)), 0.0);
 }

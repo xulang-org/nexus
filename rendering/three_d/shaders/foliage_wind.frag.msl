@@ -18,10 +18,22 @@ struct ClusteredLighting {
     float4 log_info;
 };
 
+struct Shadow {
+    float4x4 mvp[4];
+    float4 direction_bias;
+    float4 shadow_filter;
+    float4 depth;
+    float4 camera_depth;
+    float4 ranges[4];
+    float4 limits;
+    float4 gradient_scales;
+};
+
 struct IrradianceUniform {
     float4 origin_nx;
     float4 spacing_ny;
     float4 dims_mode;
+    float4 ao_bent_params; // x=ao_strength, y=bent_strength, z=reserved, w=enabled
 };
 
 struct ProbeShGpu {
@@ -60,11 +72,19 @@ struct FragOut {
 #define XU_VEC4 float4
 #define XU_MIX mix
 #define XU_FINITE isfinite
+#define XU_DDX(v) dfdx(v)
+#define XU_DDY(v) dfdy(v)
+#define XU_MAT4 float4x4
+#define XU_MUL(m,v) ((m)*(v))
+#define XU_SHADOW_RESOURCES texture2d<float> shadow_map, sampler shadow_sampling
+#define XU_SHADOW_READ(uv) shadow_map.sample(shadow_sampling,uv,level(0.0)).r
+#define XU_SHADOW_ARGS shadow_map,shadow_sampling
 #define XU_PROBE_PARAMS , device const ProbeShGpu* probes
 #define XU_PROBE_AT(idx) probes[idx]
 #include "pbr_common.inc"
 #include "cluster_common.inc"
 #include "irradiance_common.inc"
+#include "shadow.inc"
 
 static inline float3 foliage_light(
     float3 base, float roughness, float translucency, float h_frac,
@@ -112,17 +132,41 @@ fragment FragOut main0(
     FragIn in [[stage_in]],
     bool is_front [[front_facing]],
     texture2d<float> albedo_tex [[texture(0)]],
+    texture2d<float> shadow_texture [[texture(1)]],
+    texture2d<float> ao_bent_tex [[texture(2)]],
     sampler albedo_samp [[sampler(0)]],
+    sampler shadow_sampler [[sampler(1)]],
+    sampler ao_bent_samp [[sampler(2)]],
     constant FoliageMatUniform& fm_u [[buffer(0)]],
     constant ClusteredLighting& l [[buffer(1)]],
-    constant IrradianceUniform& irr [[buffer(2)]],
-    device const LightGpu* lights [[buffer(3)]],
-    device const uint* cluster_counts [[buffer(4)]],
-    device const uint* cluster_indices [[buffer(5)]],
-    device const ProbeShGpu* probes [[buffer(6)]]
+    constant Shadow& s [[buffer(2)]],
+    constant IrradianceUniform& irr [[buffer(3)]],
+    device const LightGpu* lights [[buffer(4)]],
+    device const uint* cluster_counts [[buffer(5)]],
+    device const uint* cluster_indices [[buffer(6)]],
+    device const ProbeShGpu* probes [[buffer(7)]]
 ) {
     float2 duv_dx = dfdx(in.texture_uv);
     float2 duv_dy = dfdy(in.texture_uv);
+    float3 n = unit_safe(in.world_normal);
+    if (!is_front) n = -n;
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (s.shadow_filter.w > 0.5 && s.shadow_filter.w < 4.5) {
+        shadow_light_idx = int(s.shadow_filter.z);
+        if (s.shadow_filter.w > 3.5) {
+            shadow_vis = cascade_shadow_visibility(in.world, n,
+                XU_MUL(s.mvp[0], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[1], XU_VEC4(in.world, 1.0)),
+                XU_MUL(s.mvp[2], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[3], XU_VEC4(in.world, 1.0)),
+                s.camera_depth, s.ranges[0], s.ranges[1], s.ranges[2], s.ranges[3], s.limits,
+                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, in.position.xy, shadow_texture, shadow_sampler);
+        } else {
+            shadow_vis = shadow_visibility(in.world, n, s.mvp[0], s.direction_bias,
+                s.shadow_filter, s.depth, s.gradient_scales.x, in.position.xy, shadow_texture, shadow_sampler);
+        }
+    }
+
     if (in.fade <= 0.001) discard_fragment();
     if (fm_u.params.z > 0.5 && in.fade < 0.999) {
         if (in.fade < bayer4x4(uint2(in.position.xy))) discard_fragment();
@@ -132,26 +176,58 @@ fragment FragOut main0(
     float alpha = texel.a * in.vertex_color.a;
     if (fm_u.params.x > 0.0 && alpha < fm_u.params.x) discard_fragment();
 
+    if (s.shadow_filter.w > 4.5) {
+        shadow_light_idx = int(s.shadow_filter.z);
+        float2 mask_uv = in.position.xy / max(l.screen_depth.xy, float2(1.0));
+        shadow_vis = clamp(shadow_texture.sample(shadow_sampler, mask_uv, level(0.0)).r, 0.0, 1.0);
+    }
+
     float3 gradient_tint = mix(fm_u.base_rough.rgb, fm_u.tip_sss.rgb, clamp(in.height_frac, 0.0, 1.0));
     float ao = mix(fm_u.params.y, 1.0, clamp(in.height_frac, 0.0, 1.0));
-    float3 base = texel.rgb * in.vertex_color.rgb * in.instance_tint * gradient_tint * ao;
+    float3 leaf_chroma = texel.rgb * in.vertex_color.rgb * in.instance_tint * gradient_tint;
+    float3 base = leaf_chroma * ao;
     float roughness = clamp(fm_u.base_rough.w, 0.045, 1.0);
     float translucency = max(fm_u.tip_sss.w, 0.0);
 
-    float3 n = unit_safe(in.world_normal);
-    if (!is_front) n = -n;
+    float3 n_gi = n;
+    float3 diff_ao = float3(1.0);
+    if (irr.ao_bent_params.w > 0.5) {
+        float2 px_uv = in.position.xy / max(l.screen_depth.xy, float2(1.0));
+        float4 ab = ao_bent_tex.sample(ao_bent_samp, px_uv, level(0.0));
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            float3 b_unit = ab.yzw * rsqrt(b_l2);
+            float bent_str = clamp(irr.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(n, b_unit, bent_str));
+            float ndb = dot(n_gi, n);
+            if (ndb < 0.05) {
+                n_gi = unit_safe(n_gi + n * (0.05 - ndb));
+            }
+        }
+        if (irr.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(irr.ao_bent_params.x, 0.0, 1.0));
+            float3 base_c = clamp(leaf_chroma, float3(0.0), float3(1.0));
+            float3 mb_a = 2.0404 * base_c - 0.3324;
+            float3 mb_b = -4.7951 * base_c + 0.6417;
+            float3 mb_c = 2.7552 * base_c + 0.6903;
+            float3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(float3(ao_eff), ao_mb), float3(0.0), float3(1.0));
+        }
+    }
 
     float3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) {
-        indirect_ambient += xu_sample_irradiance(in.world, n, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
+        indirect_ambient += xu_sample_irradiance(in.world, n_gi, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
     }
-    float3 linear_color = indirect_ambient * base;
+    float3 linear_color = indirect_ambient * base * diff_ao;
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
-        linear_color += foliage_light(base, roughness, translucency, in.height_frac, n, in.world, l.eye_exposure.xyz, lights[li]);
+        float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+        linear_color += foliage_light(base, roughness, translucency, in.height_frac, n, in.world, l.eye_exposure.xyz, lights[li]) * vis;
     }
 
     if (l.ambient_count.w > 0.5) {
@@ -160,7 +236,8 @@ fragment FragOut main0(
         uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];
-            linear_color += foliage_light(base, roughness, translucency, in.height_frac, n, in.world, l.eye_exposure.xyz, lights[li]);
+            float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+            linear_color += foliage_light(base, roughness, translucency, in.height_frac, n, in.world, l.eye_exposure.xyz, lights[li]) * vis;
         }
     }
 

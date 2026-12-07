@@ -31,7 +31,7 @@ def check_balanced(text: str, label: str) -> None:
 
 def main() -> int:
     discovered = mesh_shaders.discover_shaders(SHADERS_DIR)
-    assert len(discovered) == 45, f'expected 45 3D shaders, found {len(discovered)}'
+    assert len(discovered) == 56, f'expected 56 3D shaders, found {len(discovered)}'
 
     has_metal = False
     if shutil.which('xcrun') is not None:
@@ -68,9 +68,12 @@ def main() -> int:
                 'hdr_clustered.frag',
                 'mesh_indirect.frag',
                 'visbuffer_shade.comp',
+                'visbuffer_shade_array.comp',
                 'terrain_splat.frag',
+                'terrain_splat_array.frag',
                 'foliage_wind.frag',
                 'decal_project.frag',
+                'decal_project_array.frag',
             ):
                 for raw_path in (glsl_path, hlsl_path, msl_path):
                     raw_s = raw_path.read_text(encoding='utf-8')
@@ -84,7 +87,9 @@ def main() -> int:
                 assert 'gl_Position' in glsl_text, f'{glsl_path.name}: missing gl_Position write'
                 assert 'SV_Position' in hlsl_text, f'{hlsl_path.name}: missing SV_Position semantic'
             elif stage == 'frag':
-                if shader == 'shadow.frag':
+                if shader == 'shadow_depth.frag':
+                    assert re.search(r'\bvoid\s+main\s*\(', hlsl_text), f'{hlsl_path.name}: expected void main(...)'
+                elif shader == 'shadow.frag':
                     assert 'SV_Depth' in hlsl_text or 'SV_Target0' in hlsl_text
                 else:
                     assert 'SV_Target0' in hlsl_text, f'{hlsl_path.name}: missing SV_Target0 semantic'
@@ -131,7 +136,7 @@ def main() -> int:
             assert (tmp_path / 'out-metal' / f'{shader}.bin').stat().st_size > 0
 
     print(
-        f'PASS: shader_cross_backend_checks ({len(discovered)}/45 3D shaders verified across MSL/GLSL450/HLSL-SM6; '
+        f'PASS: shader_cross_backend_checks ({len(discovered)}/56 3D shaders verified across MSL/GLSL450/HLSL-SM6; '
         f'metal={has_metal}, glslang={has_glslang}, dxc={has_dxc})'
     )
     return 0

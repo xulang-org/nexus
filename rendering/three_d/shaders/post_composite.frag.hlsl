@@ -4,7 +4,7 @@ cbuffer CompositeParams : register(b0, space3) {
 };
 
 Texture2D<float4> hdr_tex : register(t0, space2);
-Texture2D<float> ao_tex : register(t1, space2);
+Texture2D<float4> ao_tex : register(t1, space2);
 Texture2D<float4> ssr_tex : register(t2, space2);
 Texture2D<float4> bloom_tex : register(t3, space2);
 

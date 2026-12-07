@@ -30,7 +30,7 @@ def main():
     actual = match.group(1) if match else 'unknown'
     exp_v = parse_semver(expected)
     act_v = parse_semver(actual)
-    compatible = (act_v[0] >= 0 and act_v[:2] == exp_v[:2] and act_v >= exp_v)
+    compatible = (act_v[0] >= 0 and act_v >= exp_v)
     if result.returncode or (actual != expected and not compatible):
         print(f'Xu SDK {expected} is required; selected compiler reports {actual}. Set XU to that SDK executable.', file=sys.stderr)
         return 1

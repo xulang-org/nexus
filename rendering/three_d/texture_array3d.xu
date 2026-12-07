@@ -1,0 +1,366 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+#gpu
+layout #gpu/layout
+#errors
+
+// Layered 2D Texture Array and Cubemap resource for material atlases, terrain splats,
+// shadow cascades, and skybox/reflection cubemaps, backed by #gpu TextureArray.
+pub struct TextureArray3D {
+    arrays []gpu.TextureArray
+    sampler_ref gpu.SamplerRef
+    soft_blobs []gpu.SoftBlob
+    has_gpu bool
+    device_id int
+    soft_levels int
+    soft_bytes int
+    layer_count int
+    cube bool
+    linear bool
+    repeat bool
+    srgb bool
+    closed bool
+    pub width int
+    pub height int
+}
+
+fn validate_texture_array_budget(
+    device &Device3D,
+    width int,
+    height int,
+    layers int,
+    srgb bool,
+    sampling TextureSampling3D
+) layout.TextureLayout2D {
+    sampling.validate() >>>
+    if width < 1 || height < 1 || width > 4096 || height > 4096 || width * height > 4194304 {
+        >> errors.new("nexus GPU: invalid 3D texture array dimensions")
+    }
+    if layers < 1 || layers > 256 {
+        >> errors.new("nexus GPU: texture array layer count must be 1..256")
+    }
+    $format := layout.RGBA8_UNORM
+    if srgb { format = layout.RGBA8_SRGB }
+    $levels := 1
+    if sampling.mip_filter != MIP_NONE { levels = 0 }
+    storage := layout.texture_2d(format, width, height, levels, 1, 1) >>>
+    total_bytes := storage.total_bytes() * layers
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D: upload texture arrays outside a frame") }
+    if device.is_gpu() {
+        dev := device.gpu_device() >>>
+        stats := dev.stats() >>>
+        $internal_bytes := device.target_width * device.target_height * 8 + 4
+        if device.render_scale == 2 {
+            internal_bytes = device.target_width * device.target_height * 36 + 4
+        }
+        user_bytes := stats.texture_bytes - internal_bytes - device_rt_texture_bytes(device)
+        user_count := stats.texture_count - device.targets.len - 1 - device_rt_texture_count(device)
+        if user_count >= 512 || total_bytes > 67108864 - user_bytes {
+            >> errors.new("nexus 3D: texture array capacity or full-chain 64 MiB budget exceeded")
+        }
+    } else if total_bytes > 67108864 {
+        >> errors.new("nexus 3D: texture array capacity or full-chain 64 MiB budget exceeded")
+    }
+    << storage
+}
+
+fn create_texture_array_3d_internal(
+    device &Device3D,
+    width int,
+    height int,
+    layers int,
+    cube bool,
+    layer_bytes &[][]u8,
+    srgb bool,
+    sampling TextureSampling3D
+) TextureArray3D {
+    if cube && (width != height || layers != 6) {
+        >> errors.new("nexus GPU: cubemap requires 6 square faces")
+    }
+    if layer_bytes.len != layers {
+        >> errors.new("nexus GPU: layer_bytes length must match layer count")
+    }
+    expected_mip0 := width * height * 4
+    for i in 0:layers {
+        if layer_bytes[i].len != expected_mip0 {
+            >> errors.new("nexus GPU: each texture array layer requires tight width*height*4 RGBA8 bytes")
+        }
+    }
+    storage := validate_texture_array_budget(device, width, height, layers, srgb, sampling) >>>
+    total_bytes := storage.total_bytes() * layers
+
+    if !device.is_gpu() {
+        $blobs := []gpu.SoftBlob{}
+        for i in 0:layers {
+            b := gpu.soft_blob_create(device.device_id, &layer_bytes[i]) >>> (err) {
+                for j in 0:blobs.len {
+                    _ := close_soft_blob($&blobs[j])
+                }
+                >> err
+            }
+            blobs.push(b)
+        }
+        << TextureArray3D{
+            arrays: []gpu.TextureArray{},
+            sampler_ref: gpu.SamplerRef{},
+            soft_blobs: blobs,
+            has_gpu: false,
+            device_id: device.device_id,
+            soft_levels: storage.level_count(),
+            soft_bytes: total_bytes,
+            layer_count: layers,
+            cube: cube,
+            linear: sampling.min_linear || sampling.mag_linear,
+            repeat: sampling.repeat_u || sampling.repeat_v,
+            srgb: srgb,
+            closed: false,
+            width: width,
+            height: height
+        }
+    }
+
+    dev := device.gpu_device() >>>
+    $format := layout.RGBA8_UNORM
+    if srgb { format = layout.RGBA8_SRGB }
+    $usage := gpu.TEXTURE_SAMPLED
+    if storage.level_count() > 1 { usage = usage | gpu.TEXTURE_COLOR_TARGET }
+
+    $arrays := []gpu.TextureArray{}
+    if cube {
+        arr := dev.texture_cube(gpu.TextureCubeDesc{
+            format: format,
+            size: width,
+            levels: storage.level_count(),
+            usage: usage
+        }) >>>
+        arrays.push(arr)
+    } else {
+        arr := dev.texture_2d_array(gpu.Texture2DArrayDesc{
+            format: format,
+            width: width,
+            height: height,
+            layers: layers,
+            levels: storage.level_count(),
+            usage: usage
+        }) >>>
+        arrays.push(arr)
+    }
+
+    for i in 0:layers {
+        $up := dev.upload_texture_layer(&arrays[0], i, 0, &layer_bytes[i]) >>> (err) {
+            _ := close_texture_array($&arrays[0])
+            >> err
+        }
+        up.wait() >>> (err) {
+            _ := up.close()
+            _ := close_texture_array($&arrays[0])
+            >> err
+        }
+        up.close() >>>
+    }
+
+    if storage.level_count() > 1 {
+        $mips := dev.generate_array_mips(&arrays[0]) >>> (err) {
+            _ := close_texture_array($&arrays[0])
+            >> err
+        }
+        mips.wait() >>> (err) {
+            _ := mips.close()
+            _ := close_texture_array($&arrays[0])
+            >> err
+        }
+        mips.close() >>>
+    }
+
+    sref := device_cached_sampler(device, sampling, storage.level_count()) >>> (err) {
+        _ := close_texture_array($&arrays[0])
+        >> err
+    }
+
+    << TextureArray3D{
+        arrays: arrays,
+        sampler_ref: sref,
+        soft_blobs: []gpu.SoftBlob{},
+        has_gpu: true,
+        device_id: 0,
+        soft_levels: storage.level_count(),
+        soft_bytes: total_bytes,
+        layer_count: layers,
+        cube: cube,
+        linear: sampling.min_linear || sampling.mag_linear,
+        repeat: sampling.repeat_u || sampling.repeat_v,
+        srgb: srgb,
+        closed: false,
+        width: width,
+        height: height
+    }
+}
+
+pub fn (device &Device3D) texture_2d_array_rgba_bytes(
+    width int,
+    height int,
+    layers int,
+    layer_bytes &[][]u8,
+    srgb bool,
+    sampling TextureSampling3D
+) TextureArray3D {
+    << create_texture_array_3d_internal(device, width, height, layers, false, layer_bytes, srgb, sampling) >>>
+}
+
+pub fn (device &Device3D) texture_cube_rgba_bytes(
+    size int,
+    face_bytes &[][]u8,
+    srgb bool,
+    sampling TextureSampling3D
+) TextureArray3D {
+    << create_texture_array_3d_internal(device, size, size, 6, true, face_bytes, srgb, sampling) >>>
+}
+
+pub fn (arr $&TextureArray3D) upload_layer_rgba_bytes(device &Device3D, layer int, bytes &[]u8) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D: update texture array layers outside a frame") }
+    if arr.closed { >> errors.new("nexus 3D: texture array is closed") }
+    if layer < 0 || layer >= arr.layer_count {
+        >> errors.new("nexus 3D: texture array layer index out of bounds")
+    }
+    if bytes.len != arr.width * arr.height * 4 {
+        >> errors.new("nexus 3D: layer update requires tight width*height*4 RGBA8 bytes")
+    }
+    if !arr.has_gpu {
+        if device.is_gpu() || device.device_id != arr.device_id {
+            >> errors.new("nexus 3D: foreign software texture array")
+        }
+        new_blob := gpu.soft_blob_create(device.device_id, bytes) >>>
+        _ := close_soft_blob($&arr.soft_blobs[layer])
+        arr.soft_blobs[layer] = new_blob
+        << 0
+    }
+    dev := device.gpu_device() >>>
+    dev.reference().validate_texture(arr.arrays[0].reference()) >>>
+    $up := dev.upload_texture_layer(&arr.arrays[0], layer, 0, bytes) >>>
+    up.wait() >>> (err) {
+        _ := up.close()
+        >> err
+    }
+    up.close() >>>
+    if arr.arrays[0].level_count() > 1 {
+        $mips := dev.generate_array_mips(&arr.arrays[0]) >>>
+        mips.wait() >>> (err) {
+            _ := mips.close()
+            >> err
+        }
+        mips.close() >>>
+    }
+    << 0
+}
+
+pub fn (arr &TextureArray3D) layers() int { << arr.layer_count }
+pub fn (arr &TextureArray3D) is_cube() bool { << arr.cube }
+
+pub fn (arr &TextureArray3D) mip_levels() int {
+    if arr.closed { >> errors.new("nexus 3D: texture array is closed") }
+    if !arr.has_gpu {
+        arr.soft_blobs[0].reference().validate(arr.device_id) >>>
+        << arr.soft_levels
+    }
+    arr.arrays[0].reference().validate() >>>
+    << arr.arrays[0].level_count()
+}
+
+pub fn (arr &TextureArray3D) storage_bytes() int {
+    if arr.closed { >> errors.new("nexus 3D: texture array is closed") }
+    if !arr.has_gpu {
+        arr.soft_blobs[0].reference().validate(arr.device_id) >>>
+        << arr.soft_bytes
+    }
+    arr.arrays[0].reference().validate() >>>
+    << arr.arrays[0].size_bytes()
+}
+
+pub fn (arr &TextureArray3D) reference() TextureRef3D {
+    if !arr.has_gpu {
+        if arr.closed || arr.soft_blobs.len == 0 {
+            << TextureRef3D{
+                image: gpu.TextureRef{},
+                sampler: gpu.SamplerRef{},
+                soft_pixels: gpu.empty_soft_blob_ref(),
+                present: true,
+                srgb: arr.srgb,
+                has_gpu: false,
+                device_id: arr.device_id,
+                width: arr.width,
+                height: arr.height,
+                linear: arr.linear,
+                repeat: arr.repeat
+            }
+        }
+        << TextureRef3D{
+            image: gpu.TextureRef{},
+            sampler: gpu.SamplerRef{},
+            soft_pixels: arr.soft_blobs[0].reference(),
+            present: true,
+            srgb: arr.srgb,
+            has_gpu: false,
+            device_id: arr.device_id,
+            width: arr.width,
+            height: arr.height,
+            linear: arr.linear,
+            repeat: arr.repeat
+        }
+    }
+    if arr.closed || arr.arrays.len == 0 {
+        << TextureRef3D{
+            image: gpu.TextureRef{},
+            sampler: gpu.SamplerRef{},
+            soft_pixels: gpu.empty_soft_blob_ref(),
+            present: true,
+            srgb: arr.srgb,
+            has_gpu: true,
+            device_id: 0,
+            width: arr.width,
+            height: arr.height,
+            linear: arr.linear,
+            repeat: arr.repeat
+        }
+    }
+    << TextureRef3D{
+        image: arr.arrays[0].reference(),
+        sampler: arr.sampler_ref,
+        soft_pixels: gpu.empty_soft_blob_ref(),
+        present: true,
+        srgb: arr.srgb,
+        has_gpu: true,
+        device_id: 0,
+        width: arr.width,
+        height: arr.height,
+        linear: arr.linear,
+        repeat: arr.repeat
+    }
+}
+
+fn close_texture_array(arr $&gpu.TextureArray) string {
+    arr.close() >>> (err) { << err.msg() }
+    << ""
+}
+
+pub fn (arr $&TextureArray3D) close() int {
+    if arr.closed { << 0 }
+    $first := ""
+    if arr.arrays.len > 0 {
+        first = close_texture_array($&arr.arrays[0])
+    }
+    for i in 0:arr.soft_blobs.len {
+        err := close_soft_blob($&arr.soft_blobs[i])
+        if first.len == 0 && err.len > 0 { first = err }
+    }
+    arr.arrays = []gpu.TextureArray{}
+    arr.soft_blobs = []gpu.SoftBlob{}
+    arr.closed = true
+    if first.len > 0 { >> errors.new(first) }
+    << 0
+}
+
+fn (arr $&TextureArray3D) drop() {
+    arr.close() >>> (err) { << }
+}

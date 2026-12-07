@@ -14,24 +14,59 @@ struct FoliageIndirectState {
     uint first_instance;
     uint frustum_culled;
     uint distance_culled;
-    uint pad;
+    uint hiz_culled;
 };
+
+layout(set = 0, binding = 0) uniform sampler2D hiz0;
+layout(set = 0, binding = 1) uniform sampler2D hiz1;
+layout(set = 0, binding = 2) uniform sampler2D hiz2;
+layout(set = 0, binding = 3) uniform sampler2D hiz3;
+layout(set = 0, binding = 4) uniform sampler2D hiz4;
+layout(set = 0, binding = 5) uniform sampler2D hiz5;
+layout(set = 0, binding = 6) uniform sampler2D hiz6;
+layout(set = 0, binding = 7) uniform sampler2D hiz7;
+
+layout(set = 0, binding = 8, std430) readonly buffer InstancesBuf { FoliageInstanceGpu instances[]; };
+layout(set = 1, binding = 0, std430) buffer VisibleIdxBuf { uint visible_indices[]; };
+layout(set = 1, binding = 1, std430) buffer StateBuf { FoliageIndirectState state; };
 
 layout(set = 2, binding = 0, std140) uniform FoliageCullParams {
     mat4 view_proj;
     vec4 camera_pos_count;
     vec4 dist_params;
     vec4 extra;
+    vec4 mip_sizes[8];
 } params;
-
-layout(set = 0, binding = 0, std430) readonly buffer InstancesBuf { FoliageInstanceGpu instances[]; };
-layout(set = 1, binding = 0, std430) buffer VisibleIdxBuf { uint visible_indices[]; };
-layout(set = 1, binding = 1, std430) buffer StateBuf { FoliageIndirectState state; };
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+float sample_foliage_hiz(int lvl, vec2 uv) {
+    if (lvl == 0) return textureLod(hiz0, uv, 0.0).r;
+    if (lvl == 1) return textureLod(hiz1, uv, 0.0).r;
+    if (lvl == 2) return textureLod(hiz2, uv, 0.0).r;
+    if (lvl == 3) return textureLod(hiz3, uv, 0.0).r;
+    if (lvl == 4) return textureLod(hiz4, uv, 0.0).r;
+    if (lvl == 5) return textureLod(hiz5, uv, 0.0).r;
+    if (lvl == 6) return textureLod(hiz6, uv, 0.0).r;
+    return textureLod(hiz7, uv, 0.0).r;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
+    if (params.mip_sizes[0].z > 0.5) {
+        if (gid == 0u) {
+            state.num_indices = uint(params.mip_sizes[0].w + 0.5);
+            state.num_instances = 0u;
+            state.first_index = 0u;
+            state.vertex_offset = 0;
+            state.first_instance = 0u;
+            state.frustum_culled = 0u;
+            state.distance_culled = 0u;
+            state.hiz_culled = 0u;
+        }
+        return;
+    }
+
     uint count = uint(params.camera_pos_count.w);
     if (gid >= count) return;
 
@@ -51,6 +86,8 @@ void main() {
     vec3 bmin = center - vec3(radius, half_y + params.extra.x, radius);
     vec3 bmax = center + vec3(radius, half_y + params.extra.x, radius);
     uint out_left = 1u, out_right = 1u, out_bottom = 1u, out_top = 1u, out_far = 1u, out_near = 1u, all_behind = 1u;
+    uint any_near_straddle = 0u;
+    float min_nx = 1e30, max_nx = -1e30, min_ny = 1e30, max_ny = -1e30, max_nz = -1e30;
 
     for (uint corner = 0u; corner < 8u; ++corner) {
         vec3 p = vec3(
@@ -66,11 +103,55 @@ void main() {
         if (c.z >= 0.0) out_far = 0u;
         if (c.w - c.z >= 0.0) out_near = 0u;
         if (c.w > 0.0) all_behind = 0u;
+        if (c.w <= 1e-5) {
+            any_near_straddle = 1u;
+        } else {
+            float inv_w = 1.0 / c.w;
+            float nx = c.x * inv_w, ny = c.y * inv_w, nz = c.z * inv_w;
+            min_nx = min(min_nx, nx); max_nx = max(max_nx, nx);
+            min_ny = min(min_ny, ny); max_ny = max(max_ny, ny);
+            max_nz = max(max_nz, nz);
+        }
     }
 
     if ((out_left | out_right | out_bottom | out_top | out_far | out_near | all_behind) != 0u) {
         atomicAdd(state.frustum_culled, 1u);
         return;
+    }
+
+    if (params.extra.y > 0.5 && any_near_straddle == 0u && max_nz <= 1.0) {
+        int levels = clamp(int(params.extra.z), 1, 8);
+        float u0 = clamp(min_nx * 0.5 + 0.5, 0.0, 1.0);
+        float u1 = clamp(max_nx * 0.5 + 0.5, 0.0, 1.0);
+        float v0 = clamp(0.5 - max_ny * 0.5, 0.0, 1.0);
+        float v1 = clamp(0.5 - min_ny * 0.5, 0.0, 1.0);
+
+        int chosen = levels - 1;
+        for (int k = 0; k < levels; ++k) {
+            float mw = params.mip_sizes[k].x, mh = params.mip_sizes[k].y;
+            if ((u1 - u0) * mw <= 3.0 && (v1 - v0) * mh <= 3.0) { chosen = k; break; }
+        }
+        float mw = params.mip_sizes[chosen].x, mh = params.mip_sizes[chosen].y;
+        int tx0 = clamp(int(floor(u0 * mw)), 0, int(mw) - 1);
+        int tx1 = clamp(int(floor(max(u1 * mw - 1e-5, u0 * mw))), tx0, int(mw) - 1);
+        int ty0 = clamp(int(floor(v0 * mh)), 0, int(mh) - 1);
+        int ty1 = clamp(int(floor(max(v1 * mh - 1e-5, v0 * mh))), ty0, int(mh) - 1);
+
+        if ((tx1 - tx0) <= 15 && (ty1 - ty0) <= 15) {
+            float hiz_min = 1.0;
+            vec2 inv_m = vec2(1.0 / mw, 1.0 / mh);
+            for (int y = ty0; y <= ty1; ++y) {
+                for (int x = tx0; x <= tx1; ++x) {
+                    vec2 uv = (vec2(float(x), float(y)) + 0.5) * inv_m;
+                    hiz_min = min(hiz_min, sample_foliage_hiz(chosen, uv));
+                }
+            }
+            float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
+            if (obj_nearest_z + params.extra.w < hiz_min) {
+                atomicAdd(state.hiz_culled, 1u);
+                return;
+            }
+        }
     }
 
     uint slot = atomicAdd(state.num_instances, 1u);

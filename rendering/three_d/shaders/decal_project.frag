@@ -9,11 +9,13 @@ struct ProbeShGpu { vec4 dc; vec4 px; vec4 py; vec4 pz; };
 layout(set = 2, binding = 0) uniform sampler2D albedo_tex;
 layout(set = 2, binding = 1) uniform sampler2D scene_depth_tex;
 layout(set = 2, binding = 2) uniform sampler2D scene_normal_tex;
+layout(set = 2, binding = 3) uniform sampler2D ao_bent_tex;
+layout(set = 2, binding = 4) uniform sampler2D shadow_mask_tex;
 
-layout(set = 2, binding = 3, std430) readonly buffer LightsBuf { LightGpu lights[]; };
-layout(set = 2, binding = 4, std430) readonly buffer CountsBuf { uint cluster_counts[]; };
-layout(set = 2, binding = 5, std430) readonly buffer IndicesBuf { uint cluster_indices[]; };
-layout(set = 2, binding = 6, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
+layout(set = 2, binding = 5, std430) readonly buffer LightsBuf { LightGpu lights[]; };
+layout(set = 2, binding = 6, std430) readonly buffer CountsBuf { uint cluster_counts[]; };
+layout(set = 2, binding = 7, std430) readonly buffer IndicesBuf { uint cluster_indices[]; };
+layout(set = 2, binding = 8, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
 
 layout(set = 3, binding = 0, std140) uniform DecalFragUniform {
     mat4 inv_vp;
@@ -31,7 +33,11 @@ layout(set = 3, binding = 1, std140) uniform ClusteredLighting {
 } l;
 
 layout(set = 3, binding = 2, std140) uniform IrradianceUniform {
-    vec4 origin_nx; vec4 spacing_ny; vec4 dims_mode;
+    vec4 origin_nx;
+    vec4 spacing_ny;
+    vec4 dims_mode;
+    vec4 ao_bent_params;
+    vec4 shadow_mask_params;
 } irr;
 
 layout(location = 0) out vec4 output_color;
@@ -109,16 +115,49 @@ void main() {
 
     float roughness = (bmode == 2) ? 0.9 : max(0.045, u.emission_rough.w);
     float metallic = (bmode == 2) ? 0.0 : clamp(u.meta0.x, 0.0, 1.0);
+
+    vec3 n_gi = n;
+    vec3 diff_ao = vec3(1.0);
+    if (irr.ao_bent_params.w > 0.5) {
+        vec4 ab = textureLod(ao_bent_tex, screen_uv, 0.0);
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            vec3 b_unit = ab.yzw * inversesqrt(b_l2);
+            float bent_str = clamp(irr.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(n, b_unit, bent_str));
+            float ndb = dot(n_gi, n);
+            if (ndb < 0.05) n_gi = unit_safe(n_gi + n * (0.05 - ndb));
+        }
+        if (irr.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(irr.ao_bent_params.x, 0.0, 1.0));
+            vec3 base_c = clamp(base, vec3(0.0), vec3(1.0));
+            vec3 mb_a = 2.0404 * base_c - 0.3324;
+            vec3 mb_b = -4.7951 * base_c + 0.6417;
+            vec3 mb_c = 2.7552 * base_c + 0.6903;
+            vec3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(vec3(ao_eff), ao_mb), vec3(0.0), vec3(1.0));
+        }
+    }
+
     vec3 indirect_ambient = l.ambient_count.xyz;
-    if (irr.dims_mode.y > 0.5) indirect_ambient += xu_sample_irradiance(world_pos, n, irr.origin_nx, irr.spacing_ny, irr.dims_mode) * irr.dims_mode.z;
-    vec3 linear_color = indirect_ambient * base * (1.0 - metallic) + ((bmode == 2) ? vec3(0.0) : emission);
+    if (irr.dims_mode.y > 0.5) indirect_ambient += xu_sample_irradiance(world_pos, n_gi, irr.origin_nx, irr.spacing_ny, irr.dims_mode) * irr.dims_mode.z;
+    vec3 linear_color = indirect_ambient * base * (1.0 - metallic) * diff_ao + ((bmode == 2) ? vec3(0.0) : emission);
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (irr.shadow_mask_params.x > 0.5) {
+        shadow_light_idx = int(irr.shadow_mask_params.y + 0.5);
+        shadow_vis = clamp(textureLod(shadow_mask_tex, screen_uv, 0.0).r, 0.0, 1.0);
+    }
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
         linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
-            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
     }
     if (l.ambient_count.w > 0.5) {
         float view_depth = -(dot(u.view_row2.xyz, world_pos) + u.view_row2.w);
@@ -126,8 +165,9 @@ void main() {
         uint local_count = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER), base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];
+            float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
             linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
-                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
         }
     }
 

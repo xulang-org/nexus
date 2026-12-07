@@ -52,16 +52,18 @@ layout(set = 0, binding = 3) uniform sampler2D albedo0;
 layout(set = 0, binding = 4) uniform sampler2D albedo1;
 layout(set = 0, binding = 5) uniform sampler2D albedo2;
 layout(set = 0, binding = 6) uniform sampler2D albedo3;
-layout(set = 0, binding = 7, r32ui) uniform readonly uimage2D vis_tex;
+layout(set = 0, binding = 7) uniform sampler2D ao_bent_tex;
+layout(set = 0, binding = 8, r32ui) uniform readonly uimage2D vis_tex;
+layout(set = 0, binding = 9, r32ui) uniform readonly uimage2D active_tile_tex;
 
-layout(set = 0, binding = 8, std430) readonly buffer MeshletsBuf { MeshletGpu meshlets[]; };
-layout(set = 0, binding = 9, std430) readonly buffer InstancesBuf { MeshletInstanceGpu instances[]; };
-layout(set = 0, binding = 10, std430) readonly buffer VertsBuf { float verts[]; };
-layout(set = 0, binding = 11, std430) readonly buffer IndicesBuf { uint indices[]; };
-layout(set = 0, binding = 12, std430) readonly buffer LightsBuf { LightGpu lights[]; };
-layout(set = 0, binding = 13, std430) readonly buffer CountsBuf { uint cluster_counts[]; };
-layout(set = 0, binding = 14, std430) readonly buffer ClusterIdxBuf { uint cluster_indices[]; };
-layout(set = 0, binding = 15, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
+layout(set = 0, binding = 10, std430) readonly buffer MeshletsBuf { MeshletGpu meshlets[]; };
+layout(set = 0, binding = 11, std430) readonly buffer InstancesBuf { MeshletInstanceGpu instances[]; };
+layout(set = 0, binding = 12, std430) readonly buffer VertsBuf { float verts[]; };
+layout(set = 0, binding = 13, std430) readonly buffer IndicesBuf { uint indices[]; };
+layout(set = 0, binding = 14, std430) readonly buffer LightsBuf { LightGpu lights[]; };
+layout(set = 0, binding = 15, std430) readonly buffer CountsBuf { uint cluster_counts[]; };
+layout(set = 0, binding = 16, std430) readonly buffer ClusterIdxBuf { uint cluster_indices[]; };
+layout(set = 0, binding = 17, std430) readonly buffer ProbesBuf { ProbeShGpu probes[]; };
 
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D out_hdr;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D out_norm_rough;
@@ -79,6 +81,7 @@ layout(set = 2, binding = 0, std140) uniform VisShadeUniform {
     vec4 irr_spacing_ny;
     vec4 irr_dims;
     ShadowData s;
+    vec4 ao_bent_params;
 } u;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -273,6 +276,10 @@ float eval_point_vis_shadow(vec3 world, vec3 world_x, vec3 world_y, vec3 normal)
 
 float eval_vis_shadow(vec3 world, vec3 world_x, vec3 world_y, vec3 normal, vec2 px_coord) {
     if (u.s.shadow_filter.w < 0.5) return 1.0;
+    if (u.s.shadow_filter.w > 4.5) {
+        vec2 mask_uv = (px_coord + 0.5) / max(u.screen_depth.xy, vec2(1.0));
+        return clamp(textureLod(shadow_map, mask_uv, 0.0).r, 0.0, 1.0);
+    }
     float pcss_radius = max(0.0, -u.s.gradient_scales.x);
     if (u.s.shadow_filter.w > 3.5) {
         vec4 c0 = u.s.mvp[0] * vec4(world, 1.0), c0x = u.s.mvp[0] * vec4(world_x, 1.0), c0y = u.s.mvp[0] * vec4(world_y, 1.0);
@@ -341,6 +348,14 @@ vec4 sample_albedo_grad(int slot, vec2 uv, vec2 grad_x, vec2 grad_y) {
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     uint sw = uint(u.screen_depth.x), sh = uint(u.screen_depth.y);
+    if (u.sky_color.w > 1.5) {
+        uint tiles_x = max((sw + 7u) / 8u, 1u);
+        uint wg_idx = gl_WorkGroupID.x;
+        uint packed_tile = imageLoad(active_tile_tex, ivec2(uint(wg_idx % tiles_x), uint(wg_idx / tiles_x))).r;
+        uint tx = packed_tile & 0xFFFFu;
+        uint ty = (packed_tile >> 16u) & 0x7FFFu;
+        gid = uvec2(tx * 8u + gl_LocalInvocationID.x, ty * 8u + gl_LocalInvocationID.y);
+    }
     if (gid.x >= sw || gid.y >= sh) return;
 
     uint vis_id = imageLoad(vis_tex, ivec2(gid)).r;
@@ -439,15 +454,50 @@ void main() {
         }
     }
 
+    float ao_val = 1.0;
+    vec3 n_gi = wn;
+    vec3 b_unit = wn;
+    bool has_bent = false;
+    if (u.ao_bent_params.w > 0.5) {
+        vec2 px_uv = (vec2(gid) + 0.5) * inv_wh;
+        vec4 ab = textureLod(ao_bent_tex, px_uv, 0.0);
+        ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            b_unit = ab.yzw * inversesqrt(b_l2);
+            has_bent = true;
+            float bent_str = clamp(u.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(wn, b_unit, bent_str));
+            float ndb = dot(n_gi, wn);
+            if (ndb < 0.05) {
+                n_gi = unit_safe(n_gi + wn * (0.05 - ndb));
+            }
+        }
+    }
+
     vec3 irr = u.ambient_count.xyz;
-    if (u.log_info.y > 0.5) irr += xu_sample_irradiance(world_pos, wn, u.irr_origin_nx, u.irr_spacing_ny, u.irr_dims) * u.log_info.z;
+    if (u.log_info.y > 0.5) irr += xu_sample_irradiance(world_pos, n_gi, u.irr_origin_nx, u.irr_spacing_ny, u.irr_dims) * u.log_info.z;
+    vec3 diff_ao = vec3(1.0);
+    if (u.ao_bent_params.w > 0.5 && u.ao_bent_params.x > 1e-4) {
+        float ao_eff = mix(1.0, ao_val, clamp(u.ao_bent_params.x, 0.0, 1.0));
+        vec3 mb_a = 2.0404 * base - 0.3324;
+        vec3 mb_b = -4.7951 * base + 0.6417;
+        vec3 mb_c = 2.7552 * base + 0.6903;
+        vec3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+        diff_ao = clamp(max(vec3(ao_eff), ao_mb), vec3(0.0), vec3(1.0));
+    }
 
     float nv = clamp(dot(wn, to_eye), 0.001, 0.999);
     vec3 f0 = mix(vec3(0.04), base, metallic);
     vec3 kd_ibl = vec3(1.0 - metallic);
     vec3 specular_ibl = vec3(0.0);
     if (u.irr_dims.y > 0.5) {
-        vec3 r_vec = unit_safe(reflect(-to_eye, wn));
+        vec3 r_geom = unit_safe(reflect(-to_eye, wn));
+        vec3 r_vec = r_geom;
+        if (has_bent) {
+            float spec_shift = roughness * roughness * 0.5 * clamp(u.ao_bent_params.y, 0.0, 1.0);
+            r_vec = unit_safe(mix(r_geom, reflect(-to_eye, n_gi), spec_shift));
+        }
         float u_eq = atan(r_vec.z, r_vec.x) * (0.5 / 3.14159265359) + 0.5;
         float v_eq = acos(clamp(r_vec.y, -1.0, 1.0)) / 3.14159265359;
         float lod = clamp(roughness * 4.0, 0.0, 4.0);
@@ -461,10 +511,24 @@ void main() {
         vec3 Fms = FssEss * Favg / max(vec3(1.0) - Ems * Favg, vec3(1e-4));
         vec3 spec_energy = FssEss + Fms * Ems;
         kd_ibl = max(vec3(1.0) - spec_energy, vec3(0.0)) * (1.0 - metallic);
-        specular_ibl = prefiltered * spec_energy * u.log_info.w;
+        float ibl_so = 1.0;
+        if (u.ao_bent_params.w > 0.5 && u.ao_bent_params.z > 1e-4) {
+            float so_lagarde = clamp(pow(max(nv + ao_val, 1e-5), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao_val, 0.0, 1.0);
+            float cone_vis = 1.0;
+            if (has_bent && ao_val < 0.995) {
+                float theta_v = acos(sqrt(clamp(1.0 - ao_val, 0.0, 1.0)));
+                float theta_s = max(0.06, roughness * 1.15);
+                float theta_rb = acos(clamp(dot(r_geom, b_unit), -1.0, 1.0));
+                float min_edge = max(0.0, theta_v - theta_s);
+                float max_edge = max(min_edge + 1e-3, theta_v + theta_s);
+                cone_vis = 1.0 - smoothstep(min_edge, max_edge, theta_rb);
+            }
+            ibl_so = mix(1.0, so_lagarde * mix(0.25, 1.0, cone_vis), clamp(u.ao_bent_params.z, 0.0, 1.0));
+        }
+        specular_ibl = prefiltered * spec_energy * (u.log_info.w * ibl_so);
     }
 
-    vec3 hdr_rgb = max(direct + irr * base * kd_ibl + specular_ibl + emission, 0.0);
+    vec3 hdr_rgb = max(direct + irr * base * kd_ibl * diff_ao + specular_ibl + emission, 0.0);
     imageStore(out_hdr, ivec2(gid), vec4(hdr_rgb, 1.0));
     imageStore(out_norm_rough, ivec2(gid), vec4(wn, roughness));
 }

@@ -18,10 +18,22 @@ struct ClusteredLighting {
     float4 log_info;
 };
 
+struct Shadow {
+    float4x4 mvp[4];
+    float4 direction_bias;
+    float4 shadow_filter;
+    float4 depth;
+    float4 camera_depth;
+    float4 ranges[4];
+    float4 limits;
+    float4 gradient_scales;
+};
+
 struct IrradianceUniform {
     float4 origin_nx;
     float4 spacing_ny;
     float4 dims_mode;
+    float4 ao_bent_params; // x=ao_strength, y=bent_strength, z=spec_occ_strength, w=enabled
 };
 
 struct ProbeShGpu {
@@ -35,7 +47,7 @@ struct TerrainMatUniform {
     float4 layer_albedo[4]; // rgb=tint, w=tile_scale
     float4 layer_pbr[4];    // x=roughness, y=metallic, z=height_bias, w=macro_var
     float4 terrain_info0;   // x=origin_x, y=origin_z, z=inv_size_x, w=inv_size_z
-    float4 terrain_info1;   // x=blend_sharpness, y=use_world_uv, z=exposure, w=out_mode (0=HDR,1=LDR)
+    float4 terrain_info1;   // x=blend_sharpness, y=use_world_uv, z=exposure, w=out_mode (0=HDR,1=LDR,2=Prepass)
 };
 
 struct FragIn {
@@ -58,11 +70,41 @@ struct FragOut {
 #define XU_VEC4 float4
 #define XU_MIX mix
 #define XU_FINITE isfinite
+#define XU_DDX(v) dfdx(v)
+#define XU_DDY(v) dfdy(v)
+#define XU_MAT4 float4x4
+#define XU_MUL(m,v) ((m)*(v))
+#define XU_SHADOW_RESOURCES texture2d<float> shadow_map, sampler shadow_sampling
+#define XU_SHADOW_READ(uv) shadow_map.sample(shadow_sampling,uv,level(0.0)).r
+#define XU_SHADOW_ARGS shadow_map,shadow_sampling
 #define XU_PROBE_PARAMS , device const ProbeShGpu* probes
 #define XU_PROBE_AT(idx) probes[idx]
 #include "pbr_common.inc"
 #include "cluster_common.inc"
 #include "irradiance_common.inc"
+#include "shadow.inc"
+
+static inline float xu_terrain_spec_occlusion(
+    float nv,
+    float3 r_geom,
+    float3 b_unit,
+    bool has_bent,
+    float ao_val,
+    float rough,
+    float so_str
+) {
+    float so_lagarde = clamp(pow(max(nv + ao_val, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + ao_val, 0.0, 1.0);
+    float cone_vis = 1.0;
+    if (has_bent && ao_val < 0.995) {
+        float theta_v = acos(sqrt(clamp(1.0 - ao_val, 0.0, 1.0)));
+        float theta_s = max(0.06, rough * 1.15);
+        float theta_rb = acos(clamp(dot(r_geom, b_unit), -1.0, 1.0));
+        float min_edge = max(0.0, theta_v - theta_s);
+        float max_edge = max(min_edge + 1e-3, theta_v + theta_s);
+        cone_vis = 1.0 - smoothstep(min_edge, max_edge, theta_rb);
+    }
+    return mix(1.0, so_lagarde * mix(0.25, 1.0, cone_vis), clamp(so_str, 0.0, 1.0));
+}
 
 fragment FragOut main0(
     FragIn in [[stage_in]],
@@ -71,19 +113,32 @@ fragment FragOut main0(
     texture2d<float> layer1_tex [[texture(2)]],
     texture2d<float> layer2_tex [[texture(3)]],
     texture2d<float> layer3_tex [[texture(4)]],
+    texture2d<float> shadow_texture [[texture(5)]],
+    texture2d<float> ao_bent_tex [[texture(6)]],
     sampler splat_samp [[sampler(0)]],
     sampler layer0_samp [[sampler(1)]],
     sampler layer1_samp [[sampler(2)]],
     sampler layer2_samp [[sampler(3)]],
     sampler layer3_samp [[sampler(4)]],
+    sampler shadow_sampler [[sampler(5)]],
+    sampler ao_bent_samp [[sampler(6)]],
     constant TerrainMatUniform& tm [[buffer(0)]],
     constant ClusteredLighting& l [[buffer(1)]],
-    constant IrradianceUniform& irr [[buffer(2)]],
-    device const LightGpu* lights [[buffer(3)]],
-    device const uint* cluster_counts [[buffer(4)]],
-    device const uint* cluster_indices [[buffer(5)]],
-    device const ProbeShGpu* probes [[buffer(6)]]
+    constant Shadow& s [[buffer(2)]],
+    constant IrradianceUniform& irr [[buffer(3)]],
+    device const LightGpu* lights [[buffer(4)]],
+    device const uint* cluster_counts [[buffer(5)]],
+    device const uint* cluster_indices [[buffer(6)]],
+    device const ProbeShGpu* probes [[buffer(7)]]
 ) {
+    FragOut out;
+    float3 shading_normal = unit_safe(in.world_normal);
+    if (tm.terrain_info1.w > 1.5) {
+        out.hdr_color = float4(0.0, 0.0, 0.0, 1.0);
+        out.normal_roughness = float4(shading_normal, 0.85);
+        return out;
+    }
+
     float2 suv = in.splat_uv;
     if (tm.terrain_info1.y > 0.5) {
         float2 norm_uv = clamp((in.world.xz - tm.terrain_info0.xy) * tm.terrain_info0.zw, float2(0.0), float2(1.0));
@@ -127,20 +182,86 @@ fragment FragOut main0(
         tm.layer_pbr[0].y * w.x + tm.layer_pbr[1].y * w.y + tm.layer_pbr[2].y * w.z + tm.layer_pbr[3].y * w.w,
         0.0, 1.0
     );
-    float3 shading_normal = unit_safe(in.world_normal);
+
+    float ao_val = 1.0;
+    float3 diff_ao = float3(1.0);
+    float3 n_gi = shading_normal;
+    float3 b_unit = shading_normal;
+    bool has_bent = false;
+    float bent_str = 0.0;
+    if (irr.ao_bent_params.w > 0.5) {
+        float2 px_uv = in.position.xy / max(l.screen_depth.xy, float2(1.0));
+        float4 ab = ao_bent_tex.sample(ao_bent_samp, px_uv, level(0.0));
+        ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            b_unit = ab.yzw * rsqrt(b_l2);
+            has_bent = true;
+            bent_str = clamp(irr.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(shading_normal, b_unit, bent_str));
+            float ndb = dot(n_gi, shading_normal);
+            if (ndb < 0.05) {
+                n_gi = unit_safe(n_gi + shading_normal * (0.05 - ndb));
+            }
+        }
+        if (irr.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(irr.ao_bent_params.x, 0.0, 1.0));
+            float3 base_c = clamp(base, float3(0.0), float3(1.0));
+            float3 mb_a = 2.0404 * base_c - 0.3324;
+            float3 mb_b = -4.7951 * base_c + 0.6417;
+            float3 mb_c = 2.7552 * base_c + 0.6903;
+            float3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(float3(ao_eff), ao_mb), float3(0.0), float3(1.0));
+        }
+    }
 
     float3 indirect_ambient = l.ambient_count.xyz;
     if (irr.dims_mode.y > 0.5) {
-        indirect_ambient += xu_sample_irradiance(in.world, shading_normal, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
+        indirect_ambient += xu_sample_irradiance(in.world, n_gi, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
     }
-    float3 linear_color = indirect_ambient * base * (1.0 - metallic);
+    float3 linear_color = indirect_ambient * base * (1.0 - metallic) * diff_ao;
+    if (metallic > 0.001) {
+        float3 v_ind = unit_safe(l.eye_exposure.xyz - in.world);
+        float nv_ind = clamp(dot(shading_normal, v_ind), 0.001, 0.999);
+        float3 r_geom = unit_safe(reflect(-v_ind, shading_normal));
+        float3 refl_dir = has_bent ? unit_safe(mix(r_geom, reflect(-v_ind, n_gi), roughness * roughness * 0.5 * bent_str)) : r_geom;
+        float spec_so = 1.0;
+        if (irr.ao_bent_params.w > 0.5 && irr.ao_bent_params.z > 1e-4) {
+            spec_so = xu_terrain_spec_occlusion(nv_ind, r_geom, b_unit, has_bent, ao_val, roughness, irr.ao_bent_params.z);
+        }
+        float3 f0_ind = mix(float3(0.04), base, metallic);
+        float3 f_rough = f0_ind + (max(float3(1.0 - roughness), f0_ind) - f0_ind) * pow(1.0 - nv_ind, 5.0);
+        float sky_t = clamp(refl_dir.y * 0.5 + 0.5, 0.0, 1.0);
+        float3 env_hemi = indirect_ambient * mix(float3(0.42, 0.40, 0.38), float3(1.50, 1.58, 1.72), sky_t);
+        linear_color += env_hemi * spec_so * f_rough * metallic * (1.0 - roughness * 0.45);
+    }
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (s.shadow_filter.w > 0.5) {
+        shadow_light_idx = int(s.shadow_filter.z);
+        if (s.shadow_filter.w > 4.5) {
+            float2 mask_uv = in.position.xy / max(l.screen_depth.xy, float2(1.0));
+            shadow_vis = clamp(shadow_texture.sample(shadow_sampler, mask_uv, level(0.0)).r, 0.0, 1.0);
+        } else if (s.shadow_filter.w > 3.5) {
+            shadow_vis = cascade_shadow_visibility(in.world, in.world_normal,
+                XU_MUL(s.mvp[0], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[1], XU_VEC4(in.world, 1.0)),
+                XU_MUL(s.mvp[2], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[3], XU_VEC4(in.world, 1.0)),
+                s.camera_depth, s.ranges[0], s.ranges[1], s.ranges[2], s.ranges[3], s.limits,
+                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, in.position.xy, shadow_texture, shadow_sampler);
+        } else {
+            shadow_vis = shadow_visibility(in.world, in.world_normal, s.mvp[0], s.direction_bias,
+                s.shadow_filter, s.depth, s.gradient_scales.x, in.position.xy, shadow_texture, shadow_sampler);
+        }
+    }
 
     uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
     uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
     for (uint di = 0u; di < dir_count; ++di) {
         uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
         linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
-            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
     }
 
     if (l.ambient_count.w > 0.5) {
@@ -149,12 +270,12 @@ fragment FragOut main0(
         uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
         for (uint ci = 0u; ci < local_count; ++ci) {
             uint li = cluster_indices[base_idx + ci];
+            float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
             linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
-                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
         }
     }
 
-    FragOut out;
     if (tm.terrain_info1.w > 0.5) {
         out.hdr_color = float4(aces_srgb(linear_color, max(tm.terrain_info1.z, 0.01)), 1.0);
     } else {

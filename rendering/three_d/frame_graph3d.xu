@@ -1,7 +1,11 @@
 @"github.com/xulang-org/nexus/rendering/three_d"
 
 #gpu
+layout #gpu/layout
+arena #container/arena
+#encoding/binary
 #errors
+fm #"github.com/xulang-org/nexus/foundation/math"
 
 // Begins a single-submit 3D frame graph on Device3D's shared GPU CommandEncoder.
 pub fn (device $&Device3D) begin_frame_graph(background int) int {
@@ -50,4 +54,534 @@ fn discard_encoder(enc $&gpu.CommandEncoder) {
         _ := ce
         <<
     }
+}
+
+// Per-frame linear scratch arena backed by stdlib container/arena.
+// Reuses backing []u8 slabs across frames via O(1) reset() for Uniform and staging payloads.
+pub struct FrameScratchArena3D {
+    slab arena.Arena
+}
+
+pub fn new_frame_scratch_arena_3d(initial_bytes int) FrameScratchArena3D {
+    << FrameScratchArena3D{slab: arena.new(initial_bytes)}
+}
+
+pub fn (scratch $&FrameScratchArena3D) reset() {
+    s := $&scratch.slab
+    s.reset()
+}
+
+pub fn (scratch $&FrameScratchArena3D) clear() {
+    s := $&scratch.slab
+    s.clear()
+}
+
+pub fn (scratch &FrameScratchArena3D) used_bytes() int {
+    << scratch.slab.used_bytes()
+}
+
+pub fn (scratch &FrameScratchArena3D) capacity_bytes() int {
+    << scratch.slab.capacity_bytes()
+}
+
+pub fn (scratch &FrameScratchArena3D) alloc_count() int {
+    << scratch.slab.alloc_count()
+}
+
+pub fn (scratch $&FrameScratchArena3D) alloc_zeroed(size int, align int) arena.ArenaSlice {
+    s := $&scratch.slab
+    << s.alloc_zeroed(size, align) >>>
+}
+
+pub fn (scratch $&FrameScratchArena3D) stage_bytes(src &[]u8) arena.ArenaSlice {
+    s := $&scratch.slab
+    << s.put_bytes(src) >>>
+}
+
+pub fn (scratch $&FrameScratchArena3D) pack_matrix(matrix fm.Mat4) arena.ArenaSlice {
+    $tmp := zero_bytes(64)
+    put_matrix_into($&tmp, 0, matrix) >>>
+    s := $&scratch.slab
+    << s.put_bytes(&tmp) >>>
+}
+
+pub fn (scratch $&FrameScratchArena3D) pack_words(words &[]int) arena.ArenaSlice {
+    $tmp := zero_bytes(words.len * 4)
+    if words.len > 0 {
+        binary.little_endian().put_u32_slice_bytes($&tmp, 0, words) >>>
+    }
+    s := $&scratch.slab
+    << s.put_bytes(&tmp) >>>
+}
+
+pub fn (scratch &FrameScratchArena3D) bytes_at(slice arena.ArenaSlice) []u8 {
+    << scratch.slab.bytes_at(slice)
+}
+
+// Declarative Render Dependency Graph (RDG) compiler and transient VRAM aliasing pool.
+// Inspired by UE5 RDG & Frostbite FrameGraph: performs dead-pass culling and greedy
+// lifetime-interval coloring so non-overlapping transient render targets share physical VRAM.
+pub struct VirtualTextureDesc3D {
+    pub format int
+    pub width int
+    pub height int
+    pub levels int
+    pub usage int
+}
+
+struct VirtualResourceEntry3D {
+    name string
+    desc VirtualTextureDesc3D
+    external bool
+    exported bool
+}
+
+struct GraphPassDecl3D {
+    name string
+    reads []int
+    writes []int
+    side_effect bool
+}
+
+pub struct CompiledPass3D {
+    pub pass_id int
+    pub name string
+    pub reads []int
+    pub writes []int
+}
+
+pub struct CompiledFrameGraph3D {
+    pub passes []CompiledPass3D
+    pub culled_pass_count int
+    pub virtual_to_physical []int
+    pub physical_descs []VirtualTextureDesc3D
+    pub unaliased_vram_bytes int
+    pub aliased_vram_bytes int
+    pub saved_vram_bytes int
+}
+
+pub struct FrameGraphBuilder3D {
+    resources []VirtualResourceEntry3D
+    passes []GraphPassDecl3D
+}
+
+pub fn new_frame_graph_builder_3d() FrameGraphBuilder3D {
+    << FrameGraphBuilder3D{
+        resources: []VirtualResourceEntry3D{},
+        passes: []GraphPassDecl3D{}
+    }
+}
+
+fn validate_virtual_tex_desc(desc VirtualTextureDesc3D) int {
+    target_size(desc.width, desc.height) >>>
+    if desc.levels < 0 || desc.levels > 16 {
+        >> errors.new("nexus 3D frame graph: invalid mip levels")
+    }
+    if desc.usage <= 0 {
+        >> errors.new("nexus 3D frame graph: transient texture usage cannot be empty")
+    }
+    _ := layout.texture_2d(desc.format, desc.width, desc.height, desc.levels, 1, 1) >>>
+    << 0
+}
+
+fn virtual_tex_storage_bytes(desc VirtualTextureDesc3D) int {
+    mem := layout.texture_2d(desc.format, desc.width, desc.height, desc.levels, 1, 1) >>>
+    << mem.total_bytes()
+}
+
+pub fn (b $&FrameGraphBuilder3D) create_transient(name string, desc VirtualTextureDesc3D) int {
+    validate_virtual_tex_desc(desc) >>>
+    if b.resources.len >= 512 {
+        >> errors.new("nexus 3D frame graph: virtual texture limit 512 exceeded")
+    }
+    id := b.resources.len
+    b.resources.push(VirtualResourceEntry3D{
+        name: name + "",
+        desc: desc,
+        external: false,
+        exported: false
+    })
+    << id
+}
+
+pub fn (b $&FrameGraphBuilder3D) import_external(name string, desc VirtualTextureDesc3D) int {
+    validate_virtual_tex_desc(desc) >>>
+    if b.resources.len >= 512 {
+        >> errors.new("nexus 3D frame graph: virtual texture limit 512 exceeded")
+    }
+    id := b.resources.len
+    b.resources.push(VirtualResourceEntry3D{
+        name: name + "",
+        desc: desc,
+        external: true,
+        exported: false
+    })
+    << id
+}
+
+pub fn (b $&FrameGraphBuilder3D) mark_output(vtex_id int) int {
+    if vtex_id < 0 || vtex_id >= b.resources.len {
+        >> errors.new("nexus 3D frame graph: invalid virtual texture id")
+    }
+    b.resources[vtex_id].exported = true
+    << 0
+}
+
+pub fn (b $&FrameGraphBuilder3D) add_pass(name string, reads &[]int, writes &[]int, side_effect bool) int {
+    if b.passes.len >= 512 {
+        >> errors.new("nexus 3D frame graph: pass limit 512 exceeded")
+    }
+    $r_copy := []int{}
+    for i in 0:reads.len {
+        rid := reads[i]
+        if rid < 0 || rid >= b.resources.len {
+            >> errors.new("nexus 3D frame graph: pass read references invalid virtual texture")
+        }
+        r_copy.push(rid)
+    }
+    $w_copy := []int{}
+    for i in 0:writes.len {
+        wid := writes[i]
+        if wid < 0 || wid >= b.resources.len {
+            >> errors.new("nexus 3D frame graph: pass write references invalid virtual texture")
+        }
+        w_copy.push(wid)
+    }
+    id := b.passes.len
+    b.passes.push(GraphPassDecl3D{
+        name: name + "",
+        reads: r_copy,
+        writes: w_copy,
+        side_effect: side_effect
+    })
+    << id
+}
+
+fn can_alias_virtual_desc(slot VirtualTextureDesc3D, cand VirtualTextureDesc3D) bool {
+    if slot.format != cand.format || slot.width != cand.width ||
+       slot.height != cand.height || slot.levels != cand.levels {
+        << false
+    }
+    // Depth targets and color/storage targets do not alias across incompatible usage classes.
+    slot_depth := (slot.usage & gpu.TEXTURE_DEPTH_TARGET) != 0
+    cand_depth := (cand.usage & gpu.TEXTURE_DEPTH_TARGET) != 0
+    << slot_depth == cand_depth
+}
+
+pub fn (b &FrameGraphBuilder3D) compile() CompiledFrameGraph3D {
+    rcount := b.resources.len
+    pcount := b.passes.len
+
+    // Track last writer pass per resource in authoring order and verify no transient is read before write.
+    $written_so_far := []bool{}
+    for ri in 0:rcount {
+        written_so_far.push(b.resources[ri].external)
+    }
+    for pi in 0:pcount {
+        p := &b.passes[pi]
+        for j in 0:p.reads.len {
+            rid := p.reads[j]
+            if !written_so_far[rid] {
+                >> errors.new("nexus 3D frame graph: transient resource read before any write: " + b.resources[rid].name)
+            }
+        }
+        for j in 0:p.writes.len {
+            wid := p.writes[j]
+            written_so_far[wid] = true
+        }
+    }
+
+    // Backward reachability: keep passes with side_effect, passes writing exported/external resources,
+    // and transitively any pass that writes a resource needed by a live downstream pass.
+    $res_needed := []bool{}
+    for ri in 0:rcount {
+        res_needed.push(b.resources[ri].exported)
+    }
+    $pass_live := []bool{}
+    for _ in 0:pcount {
+        pass_live.push(false)
+    }
+
+    $idx := pcount - 1
+    while idx >= 0 {
+        p := &b.passes[idx]
+        $live := p.side_effect
+        if !live {
+            for j in 0:p.writes.len {
+                wid := p.writes[j]
+                if res_needed[wid] || b.resources[wid].external {
+                    live = true
+                    <-
+                }
+            }
+        }
+        if live {
+            pass_live[idx] = true
+            for j in 0:p.reads.len {
+                res_needed[p.reads[j]] = true
+            }
+        }
+        idx -= 1
+    }
+
+    $live_passes := []CompiledPass3D{}
+    $culled := 0
+    for pi in 0:pcount {
+        if pass_live[pi] {
+            p := &b.passes[pi]
+            $rc := []int{}
+            for j in 0:p.reads.len { rc.push(p.reads[j]) }
+            $wc := []int{}
+            for j in 0:p.writes.len { wc.push(p.writes[j]) }
+            live_passes.push(CompiledPass3D{
+                pass_id: pi,
+                name: p.name + "",
+                reads: rc,
+                writes: wc
+            })
+        } else {
+            culled += 1
+        }
+    }
+
+    // Compute [first_use, last_use] over live execution indices (0..live_passes.len - 1).
+    $first_use := []int{}
+    $last_use := []int{}
+    for _ in 0:rcount {
+        first_use.push(-1)
+        last_use.push(-1)
+    }
+    for step in 0:live_passes.len {
+        lp := &live_passes[step]
+        for j in 0:lp.writes.len {
+            wid := lp.writes[j]
+            if first_use[wid] < 0 { first_use[wid] = step }
+            if step > last_use[wid] { last_use[wid] = step }
+        }
+        for j in 0:lp.reads.len {
+            rid := lp.reads[j]
+            if first_use[rid] < 0 { first_use[rid] = step }
+            if step > last_use[rid] { last_use[rid] = step }
+        }
+    }
+    // Exported transient outputs remain live until the end of the graph so downstream callers can sample them.
+    last_step := live_passes.len
+    for ri in 0:rcount {
+        if !b.resources[ri].external && b.resources[ri].exported && first_use[ri] >= 0 {
+            last_use[ri] = last_step
+        }
+    }
+
+    // Greedy interval coloring in ascending first_use order.
+    $v_to_phys := []int{}
+    for _ in 0:rcount { v_to_phys.push(-1) }
+
+    $transients := []int{}
+    for ri in 0:rcount {
+        if !b.resources[ri].external && first_use[ri] >= 0 {
+            transients.push(ri)
+        }
+    }
+    // Insertion sort transients by (first_use, ri) for optimal deterministic interval packing.
+    for i in 1:transients.len {
+        key := transients[i]
+        kf := first_use[key]
+        $j := i - 1
+        while j >= 0 && first_use[transients[j]] > kf {
+            transients[j + 1] = transients[j]
+            j -= 1
+        }
+        transients[j + 1] = key
+    }
+
+    $phys_descs := []VirtualTextureDesc3D{}
+    $phys_last_use := []int{}
+    $unaliased_bytes := 0
+
+    for ti in 0:transients.len {
+        ri := transients[ti]
+        desc := b.resources[ri].desc
+        vbytes := virtual_tex_storage_bytes(desc) >>>
+        unaliased_bytes += vbytes
+
+        f_step := first_use[ri]
+        l_step := last_use[ri]
+        $chosen := -1
+        for pi in 0:phys_descs.len {
+            if phys_last_use[pi] < f_step && can_alias_virtual_desc(phys_descs[pi], desc) {
+                chosen = pi
+                <-
+            }
+        }
+        if chosen >= 0 {
+            merged_usage := phys_descs[chosen].usage | desc.usage
+            phys_descs[chosen] = VirtualTextureDesc3D{
+                format: phys_descs[chosen].format,
+                width: phys_descs[chosen].width,
+                height: phys_descs[chosen].height,
+                levels: phys_descs[chosen].levels,
+                usage: merged_usage
+            }
+            phys_last_use[chosen] = l_step
+            v_to_phys[ri] = chosen
+        } else {
+            pid := phys_descs.len
+            phys_descs.push(desc)
+            phys_last_use.push(l_step)
+            v_to_phys[ri] = pid
+        }
+    }
+
+    $aliased_bytes := 0
+    for pi in 0:phys_descs.len {
+        aliased_bytes += virtual_tex_storage_bytes(phys_descs[pi]) >>>
+    }
+    $saved := unaliased_bytes - aliased_bytes
+    if saved < 0 { saved = 0 }
+
+    << CompiledFrameGraph3D{
+        passes: live_passes,
+        culled_pass_count: culled,
+        virtual_to_physical: v_to_phys,
+        physical_descs: phys_descs,
+        unaliased_vram_bytes: unaliased_bytes,
+        aliased_vram_bytes: aliased_bytes,
+        saved_vram_bytes: saved
+    }
+}
+
+pub struct TransientTexturePool3D {
+    owner DeviceRef3D
+    textures []gpu.Texture
+    descs []VirtualTextureDesc3D
+    rt_budget []chan RtBudgetTracker
+    rt_alloc_bytes int
+    rt_alloc_count int
+    closed bool
+}
+
+pub fn (device &Device3D) transient_texture_pool() TransientTexturePool3D {
+    device.alive() >>>
+    << TransientTexturePool3D{
+        owner: device.reference(),
+        textures: []gpu.Texture{},
+        descs: []VirtualTextureDesc3D{},
+        rt_budget: [device.rt_budget],
+        rt_alloc_bytes: 0,
+        rt_alloc_count: 0,
+        closed: false
+    }
+}
+
+fn same_virtual_desc(a VirtualTextureDesc3D, b VirtualTextureDesc3D) bool {
+    << a.format == b.format && a.width == b.width && a.height == b.height &&
+       a.levels == b.levels && a.usage == b.usage
+}
+
+pub fn (pool $&TransientTexturePool3D) realize(device &Device3D, compiled &CompiledFrameGraph3D) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D frame graph: realize transient pool outside an active frame") }
+    if pool.closed || !pool.owner.matches(device) {
+        >> errors.new("nexus 3D frame graph: closed or foreign transient pool")
+    }
+    if !device.is_gpu() {
+        >> errors.new("nexus 3D frame graph: transient GPU pool requires GPU backend")
+    }
+
+    // Fast path: if physical layout is identical to current allocation, reuse all textures with zero churn.
+    if pool.descs.len == compiled.physical_descs.len {
+        $same_all := true
+        for i in 0:pool.descs.len {
+            if !same_virtual_desc(pool.descs[i], compiled.physical_descs[i]) {
+                same_all = false
+                <-
+            }
+        }
+        if same_all { << 0 }
+    }
+
+    $needed_bytes := 0
+    for i in 0:compiled.physical_descs.len {
+        needed_bytes += virtual_tex_storage_bytes(compiled.physical_descs[i]) >>>
+    }
+    check_rt_vram_budget(
+        device,
+        compiled.physical_descs.len - pool.rt_alloc_count,
+        needed_bytes - pool.rt_alloc_bytes,
+        "nexus 3D frame graph: transient pool exceeds texture count or 256 MiB RT VRAM budget"
+    ) >>>
+
+    dev := device.gpu_device() >>>
+    $next_texs := []gpu.Texture{}
+    $next_descs := []VirtualTextureDesc3D{}
+    $actual_bytes := 0
+
+    for i in 0:compiled.physical_descs.len {
+        d := compiled.physical_descs[i]
+        t := dev.texture_2d(gpu.Texture2DDesc{
+            format: d.format,
+            width: d.width,
+            height: d.height,
+            levels: d.levels,
+            usage: d.usage
+        }) >>> (err) {
+            close_textures($&next_texs)
+            >> err
+        }
+        actual_bytes += t.size_bytes()
+        next_texs.push(t)
+        next_descs.push(d)
+    }
+
+    close_textures($&pool.textures)
+    if pool.rt_budget.len > 0 {
+        rt_budget_add(
+            pool.rt_budget[0],
+            actual_bytes - pool.rt_alloc_bytes,
+            next_texs.len - pool.rt_alloc_count
+        )
+    }
+    pool.textures = next_texs
+    pool.descs = next_descs
+    pool.rt_alloc_bytes = actual_bytes
+    pool.rt_alloc_count = pool.textures.len
+    << 0
+}
+
+pub fn (pool &TransientTexturePool3D) texture_ref(compiled &CompiledFrameGraph3D, vtex_id int) gpu.TextureRef {
+    if pool.closed { >> errors.new("nexus 3D frame graph: transient pool is closed") }
+    if vtex_id < 0 || vtex_id >= compiled.virtual_to_physical.len {
+        >> errors.new("nexus 3D frame graph: virtual texture id out of bounds")
+    }
+    pid := compiled.virtual_to_physical[vtex_id]
+    if pid < 0 || pid >= pool.textures.len {
+        >> errors.new("nexus 3D frame graph: virtual texture not realized in transient pool")
+    }
+    << pool.textures[pid].reference()
+}
+
+pub fn (pool &TransientTexturePool3D) physical_count() int {
+    << pool.textures.len
+}
+
+pub fn (pool &TransientTexturePool3D) allocated_bytes() int {
+    << pool.rt_alloc_bytes
+}
+
+pub fn (pool $&TransientTexturePool3D) close() int {
+    if pool.closed { << 0 }
+    close_textures($&pool.textures)
+    pool.textures = []gpu.Texture{}
+    pool.descs = []VirtualTextureDesc3D{}
+    if pool.rt_budget.len > 0 && (pool.rt_alloc_bytes > 0 || pool.rt_alloc_count > 0) {
+        rt_budget_add(pool.rt_budget[0], -pool.rt_alloc_bytes, -pool.rt_alloc_count)
+        pool.rt_alloc_bytes = 0
+        pool.rt_alloc_count = 0
+    }
+    pool.closed = true
+    << 0
+}
+
+fn (pool $&TransientTexturePool3D) drop() {
+    pool.close() >>> (err) { << }
 }

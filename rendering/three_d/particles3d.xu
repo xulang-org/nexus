@@ -493,7 +493,7 @@ fn safe_norm_3(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
     << v.normalized() >>>
 }
 
-fn build_sim_params_bytes(sys &GpuParticleSystem3D, dt f64, spawn_count int) []u8 {
+fn build_sim_params_bytes(sys &GpuParticleSystem3D, dt f64, spawn_count int, pass_mode f64) []u8 {
     e := &sys.emitter
     dir_n := safe_norm_3(e.direction, fm.vec3(0.0, 1.0, 0.0)) >>>
     vort_n := safe_norm_3(e.vortex_axis, fm.vec3(0.0, 1.0, 0.0)) >>>
@@ -534,15 +534,17 @@ fn build_sim_params_bytes(sys &GpuParticleSystem3D, dt f64, spawn_count int) []u
     push_vec4_scalars($&w, plane_n.x, plane_n.y, plane_n.z, e.plane_d) >>>
     // 13: plane_mat
     push_vec4_scalars($&w, plane_en, e.plane_restitution, e.plane_friction, 0.0) >>>
-    // 14..15: reserved
-    push_vec4_scalars($&w, 0.0, 0.0, 0.0, 0.0) >>>
+    // 14..15: reserved0.x = pass_mode (1.0 = pure-GPU counter reset, 0.0 = particle simulation)
+    push_vec4_scalars($&w, pass_mode, 0.0, 0.0, 0.0) >>>
     push_vec4_scalars($&w, 0.0, 0.0, 0.0, 0.0) >>>
     << word_bytes(&w) >>>
 }
 
-fn (sys $&GpuParticleSystem3D) prepare_sim_step(device &Device3D, dt f64) []u8 {
+fn (sys $&GpuParticleSystem3D) advance_sim_step_state(device &Device3D, dt f64, require_inactive bool) int {
     device.alive() >>>
-    if device.active { >> errors.new("nexus particles: step must run before device.begin") }
+    if require_inactive && device.active {
+        >> errors.new("nexus particles: step must run before device.begin")
+    }
     if sys.closed || !sys.owner.matches(device) {
         >> errors.new("nexus particles: closed or foreign particle system")
     }
@@ -565,24 +567,27 @@ fn (sys $&GpuParticleSystem3D) prepare_sim_step(device &Device3D, dt f64) []u8 {
 
     sys.elapsed += dt
     sys.frame_counter += 1
-
-    dev := device.gpu_device() >>>
-    if sys.counter_rst.len != 32 {
-        sys.counter_rst = counter_reset_bytes() >>>
-    }
-    $u_cnt := dev.upload(&sys.buffers[2], 0, &sys.counter_rst) >>>
-    u_cnt.close() >>>
-
-    << build_sim_params_bytes(sys, dt, spawn_count) >>>
+    << spawn_count
 }
 
-fn (sys &GpuParticleSystem3D) record_sim_dispatch(enc $&gpu.CommandEncoder, params &[]u8) int {
+fn (sys &GpuParticleSystem3D) record_sim_dispatch(
+    enc $&gpu.CommandEncoder,
+    rst_params &[]u8,
+    sim_params &[]u8
+) int {
     tw_empty := []gpu.StorageTextureWrite{}
     // CRITICAL: cycle=false preserves persistent particles state and reset counters!
-    bw := [gpu.write_buffer(&sys.buffers[0], false), gpu.write_buffer(&sys.buffers[1], false), gpu.write_buffer(&sys.buffers[2], false)]
-    $pass := enc.begin_compute_with_resources(&tw_empty, &bw) >>>
+    bw_rst := [gpu.write_buffer(&sys.buffers[0], false), gpu.write_buffer(&sys.buffers[1], false), gpu.write_buffer(&sys.buffers[2], false)]
+    $pass_rst := enc.begin_compute_with_resources(&tw_empty, &bw_rst) >>>
+    pass_rst.pipeline(&sys.compute[0]) >>>
+    pass_rst.uniform(0, rst_params) >>>
+    pass_rst.dispatch(1, 1, 1) >>>
+    pass_rst.end() >>>
+
+    bw_sim := [gpu.write_buffer(&sys.buffers[0], false), gpu.write_buffer(&sys.buffers[1], false), gpu.write_buffer(&sys.buffers[2], false)]
+    $pass := enc.begin_compute_with_resources(&tw_empty, &bw_sim) >>>
     pass.pipeline(&sys.compute[0]) >>>
-    pass.uniform(0, params) >>>
+    pass.uniform(0, sim_params) >>>
     groups := (sys.capacity + 63) / 64
     pass.dispatch(groups, 1, 1) >>>
     pass.end() >>>
@@ -590,20 +595,24 @@ fn (sys &GpuParticleSystem3D) record_sim_dispatch(enc $&gpu.CommandEncoder, para
 }
 
 pub fn (sys $&GpuParticleSystem3D) step(device &Device3D, dt f64) int {
-    params := sys.prepare_sim_step(device, dt) >>>
+    spawn_count := sys.advance_sim_step_state(device, dt, true) >>>
+    rst_params := build_sim_params_bytes(sys, dt, 0, 1.0) >>>
+    sim_params := build_sim_params_bytes(sys, dt, spawn_count, 0.0) >>>
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
-    sys.record_sim_dispatch($&enc, &params) >>>
+    sys.record_sim_dispatch($&enc, &rst_params, &sim_params) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
     << 0
 }
 
 pub fn (sys $&GpuParticleSystem3D) step_graph(device $&Device3D, dt f64) int {
-    params := sys.prepare_sim_step(device, dt) >>>
+    spawn_count := sys.advance_sim_step_state(device, dt, false) >>>
+    rst_params := build_sim_params_bytes(sys, dt, 0, 1.0) >>>
+    sim_params := build_sim_params_bytes(sys, dt, spawn_count, 0.0) >>>
     enc := acquire_graph_encoder(device) >>>
-    sys.record_sim_dispatch(enc, &params) >>>
-    device.graph_pass_count += 1
+    sys.record_sim_dispatch(enc, &rst_params, &sim_params) >>>
+    device.graph_pass_count += 2
     << 0
 }
 

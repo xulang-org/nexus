@@ -9,6 +9,8 @@ pub const SYS_UPDATE_MATRICES_BOUNDS = 2
 pub const SYS_STEP_PARTICLES = 3
 pub const SYS_AUDIO_ATTENUATION = 4
 pub const SYS_HEALTH_REGEN = 5
+pub const SYS_DAMP_VELOCITY = 6
+pub const SYS_APPLY_ACCELERATION = 7
 
 pub struct SystemSpec {
     pub name string
@@ -86,6 +88,26 @@ pub fn sys_health_regen() SystemSpec {
     }
 }
 
+pub fn sys_damp_velocity() SystemSpec {
+    << SystemSpec{
+        name: "DampVelocity",
+        kind: SYS_DAMP_VELOCITY,
+        required_mask: COMP_VELOCITY | COMP_PARTICLE,
+        read_mask: COMP_PARTICLE,
+        write_mask: COMP_VELOCITY
+    }
+}
+
+pub fn sys_apply_acceleration() SystemSpec {
+    << SystemSpec{
+        name: "ApplyAcceleration",
+        kind: SYS_APPLY_ACCELERATION,
+        required_mask: COMP_VELOCITY,
+        read_mask: 0,
+        write_mask: COMP_VELOCITY
+    }
+}
+
 pub fn systems_conflict(a &SystemSpec, b &SystemSpec) bool {
     aw_conflict := (a.write_mask & (b.read_mask | b.write_mask)) != 0
     bw_conflict := (b.write_mask & (a.read_mask | a.write_mask)) != 0
@@ -101,7 +123,7 @@ pub fn compile_schedule(systems &[]SystemSpec) EcsSchedule {
     $copied := []SystemSpec{}
     for i in 0:systems.len {
         s := &systems[i]
-        if s.kind < SYS_INTEGRATE_VELOCITY || s.kind > SYS_HEALTH_REGEN {
+        if s.kind < SYS_INTEGRATE_VELOCITY || s.kind > SYS_APPLY_ACCELERATION {
             >> errors.new("nexus ecs: unknown system kind")
         }
         copied.push(SystemSpec{
@@ -230,18 +252,29 @@ fn kernel_health_regen(hc $&HealthCol, count int, dt f64) {
     }
 }
 
-// Executes a single stage's ordered system list for one chunk; returns chunk entity count if any system ran, else 0.
-fn run_chunk_stage_systems(
+fn kernel_damp_velocity(lin $&[]fm.Vec3, damping &[]f64, count int, dt f64) {
+    for r in 0:count {
+        factor := math.max(0.0, 1.0 - damping[r] * dt)
+        lin[r] = lin[r].scaled(factor)
+    }
+}
+
+fn kernel_apply_acceleration(lin $&[]fm.Vec3, ang &[]fm.Vec3, count int, dt f64) {
+    for r in 0:count {
+        lin[r] = lin[r].add(ang[r].scaled(dt))
+    }
+}
+
+// Executes a single stage's ordered system list for one chunk using pre-known count (skips chk.meta channel lock).
+fn run_chunk_stage_systems_counted(
     chunk_mask int,
+    count int,
     kinds &[]int,
     req_masks &[]int,
     chk &EcsChunk,
     dt f64,
     listener fm.Vec3
 ) int {
-    meta := <-chk.meta
-    count := meta.count
-    chk.meta <- meta
     if count <= 0 { << 0 }
 
     $bounds_idx := -1
@@ -303,10 +336,36 @@ fn run_chunk_stage_systems(
             kernel_health_regen($&hc, count, dt)
             chk.healths <- hc
             did_any = true
+        } else if k == SYS_DAMP_VELOCITY {
+            $vc := <-chk.velocities
+            pc := <-chk.particles
+            kernel_damp_velocity($&vc.lin, &pc.damping, count, dt)
+            chk.particles <- pc
+            chk.velocities <- vc
+            did_any = true
+        } else if k == SYS_APPLY_ACCELERATION {
+            $vc := <-chk.velocities
+            kernel_apply_acceleration($&vc.lin, &vc.ang, count, dt)
+            chk.velocities <- vc
+            did_any = true
         }
     }
     if did_any { << count }
     << 0
+}
+
+fn run_chunk_stage_systems(
+    chunk_mask int,
+    kinds &[]int,
+    req_masks &[]int,
+    chk &EcsChunk,
+    dt f64,
+    listener fm.Vec3
+) int {
+    meta := <-chk.meta
+    count := meta.count
+    chk.meta <- meta
+    << run_chunk_stage_systems_counted(chunk_mask, count, kinds, req_masks, chk, dt, listener)
 }
 
 struct WorkerJob {
@@ -394,15 +453,21 @@ fn clone_ints(src &[]int) []int {
     << out
 }
 
+fn archetype_matches_any_stage(mask int, schedule &EcsSchedule) bool {
+    for st_i in 0:schedule.stages.len {
+        st := &schedule.stages[st_i]
+        for rm in st.req_masks {
+            if (mask & rm) == rm { << true }
+        }
+    }
+    << false
+}
+
+// Zero-heap-allocation sequential execution using arch.chunk_counts directly
+// (skips chk.meta channel lock/unlock and avoids [][]bool per-frame allocation).
 pub fn execute_sequential(world &EcsWorld, schedule &EcsSchedule, ctx FrameContext) int {
     if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() {
         >> errors.new("nexus ecs: invalid FrameContext")
-    }
-    $chunk_ran := [][]bool{}
-    for ai in 0:world.archetypes.len {
-        $flags := []bool{}
-        for _ in 0:world.archetypes[ai].chunks.len { flags.push(false) }
-        chunk_ran.push(flags)
     }
     for st_i in 0:schedule.stages.len {
         st := &schedule.stages[st_i]
@@ -417,22 +482,59 @@ pub fn execute_sequential(world &EcsWorld, schedule &EcsSchedule, ctx FrameConte
             }
             if !matches { -> }
             for ci in 0:arch.chunks.len {
-                if arch.chunk_counts[ci] <= 0 { -> }
+                cnt := arch.chunk_counts[ci]
+                if cnt <= 0 { -> }
                 chk := &arch.chunks[ci]
-                ran := run_chunk_stage_systems(arch.mask, &st.kinds, &st.req_masks, chk, ctx.dt, ctx.listener)
-                if ran > 0 {
-                    chunk_ran[ai][ci] = true
-                }
+                _ := run_chunk_stage_systems_counted(arch.mask, cnt, &st.kinds, &st.req_masks, chk, ctx.dt, ctx.listener)
             }
         }
     }
     $processed := 0
     for ai in 0:world.archetypes.len {
         arch := &world.archetypes[ai]
+        if arch.entity_count > 0 && archetype_matches_any_stage(arch.mask, schedule) {
+            processed += arch.entity_count
+        }
+    }
+    << processed
+}
+
+// User-defined custom chunk callbacks over SoA columns without enum hardcoding.
+pub fn for_each_transform_chunk(world &EcsWorld, required_mask int, f fn($&TransformCol, int)) int {
+    need := required_mask | COMP_TRANSFORM
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if (arch.mask & need) != need { -> }
         for ci in 0:arch.chunks.len {
-            if chunk_ran[ai][ci] {
-                processed += arch.chunk_counts[ci]
-            }
+            cnt := arch.chunk_counts[ci]
+            if cnt <= 0 { -> }
+            chk := &arch.chunks[ci]
+            $tc := <-chk.transforms
+            f($&tc, cnt)
+            chk.transforms <- tc
+            processed += cnt
+        }
+    }
+    << processed
+}
+
+pub fn for_each_transform_velocity_chunk(world &EcsWorld, required_mask int, f fn($&TransformCol, &VelocityCol, int)) int {
+    need := required_mask | COMP_TRANSFORM | COMP_VELOCITY
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if (arch.mask & need) != need { -> }
+        for ci in 0:arch.chunks.len {
+            cnt := arch.chunk_counts[ci]
+            if cnt <= 0 { -> }
+            chk := &arch.chunks[ci]
+            $tc := <-chk.transforms
+            vc := <-chk.velocities
+            f($&tc, &vc, cnt)
+            chk.velocities <- vc
+            chk.transforms <- tc
+            processed += cnt
         }
     }
     << processed

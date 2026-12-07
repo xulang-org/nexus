@@ -129,6 +129,7 @@ pub struct FoliageCullStats3D {
     pub visible int
     pub frustum_culled int
     pub distance_culled int
+    pub hiz_culled int
 }
 
 pub struct GpuFoliageBatch3D {
@@ -137,6 +138,10 @@ pub struct GpuFoliageBatch3D {
     pipelines []gpu.GraphicsPipeline // [0]=HDR MRT (CULL_NONE), [1]=Device3D (CULL_NONE)
     // [0]=VB, [1]=IB, [2]=instances(48B*N), [3]=visible_indices(4B*N), [4]=indirect_state(32B), [5]=dummy_probe(64B)
     buffers []gpu.Buffer
+    shadow_bind []ShadowBinding3D
+    ao_bent_ref []TextureRef3D
+    ao_bent_ao_str f64
+    ao_bent_dir_str f64
     count int
     index_count int
     bound_radius f64
@@ -244,12 +249,12 @@ pub fn (device &Device3D) foliage_batch(
     cdesc := gpu.ComputeResourcesDesc{
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 0,
+        samplers: 8,
         read_textures: 0,
         read_buffers: 1,
         write_textures: 0,
         write_buffers: 2,
-        uniform_sizes: [112],
+        uniform_sizes: [240],
         threads_x: 64,
         threads_y: 1,
         threads_z: 1
@@ -269,10 +274,10 @@ pub fn (device &Device3D) foliage_batch(
         stage: gpu.FRAGMENT,
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 1,
+        samplers: 3,
         storage_textures: 0,
         storage_buffers: 4,
-        uniform_sizes: [48, 80, 48]
+        uniform_sizes: [48, 80, 416, 64]
     }
     $vs := dev.shader_with_resources(&vs_desc, &program.vertex) >>>
     $fs := dev.shader_with_resources(&fs_desc, &program.fragment) >>>
@@ -294,6 +299,10 @@ pub fn (device &Device3D) foliage_batch(
         compute: [cpipe],
         pipelines: [p_hdr, p_dev],
         buffers: [vb, ib, inst_buf, vis_buf, state_buf, probe_buf],
+        shadow_bind: []ShadowBinding3D{},
+        ao_bent_ref: []TextureRef3D{},
+        ao_bent_ao_str: 0.0,
+        ao_bent_dir_str: 0.0,
         count: instances.len,
         index_count: mesh.indices.len,
         bound_radius: math.max(b_radius, 0.25),
@@ -306,11 +315,69 @@ pub fn (device &Device3D) foliage_batch(
     }
 }
 
-fn build_foliage_state_reset(index_count int) []u8 {
-    order := binary.little_endian()
-    $raw := zero_bytes(32)
-    order.put_u32_bytes($&raw, 0, index_count) >>>
-    << raw
+// Binds any GPU ShadowBinding3D (Directional, Spot, Point, 4-Cascade Atlas CSM,
+// or SHADOW_MODE_SCREEN_MASK = 5 denoised LayeredCsm3D + Contact Shadows) to GpuFoliageBatch3D,
+// attenuating both direct PBR lighting and backlit leaf/grass subsurface scattering inside shadows.
+pub fn (batch $&GpuFoliageBatch3D) set_shadow(shadow &ShadowBinding3D) int {
+    if batch.closed {
+        >> errors.new("nexus foliage 3D: closed GpuFoliageBatch3D")
+    }
+    if !shadow.present || !shadow.has_gpu {
+        >> errors.new("nexus foliage 3D: set_shadow requires a live GPU ShadowBinding3D")
+    }
+    batch.shadow_bind = [ShadowBinding3D{
+        image: shadow.image,
+        mask_sampler: shadow.mask_sampler,
+        soft_depth: shadow.soft_depth,
+        soft_res: shadow.soft_res,
+        description: shadow.description,
+        source: shadow.source,
+        present: shadow.present,
+        has_gpu: shadow.has_gpu,
+        screen_space_mask: shadow.screen_space_mask
+    }]
+    << 0
+}
+
+pub fn (batch $&GpuFoliageBatch3D) clear_shadow() {
+    batch.shadow_bind = []ShadowBinding3D{}
+}
+
+pub fn (batch &GpuFoliageBatch3D) has_shadow() bool {
+    << batch.shadow_bind.len > 0 && batch.shadow_bind[0].present && batch.shadow_bind[0].has_gpu
+}
+
+// Binds a screen-space RGBA16_FLOAT GTAO Bent-Normal texture (R=ao, GBA=bent_ws)
+// for foliage L1 SH GI steering and Jimenez chlorophyll multi-bounce diffuse AO.
+pub fn (batch $&GpuFoliageBatch3D) set_bent_normal_occlusion(
+    ao_bent TextureRef3D,
+    ao_strength f64,
+    bent_strength f64
+) int {
+    if batch.closed {
+        >> errors.new("nexus foliage 3D: closed GpuFoliageBatch3D")
+    }
+    if !ao_bent.present {
+        >> errors.new("nexus foliage 3D: bent-normal occlusion TextureRef3D must be present")
+    }
+    if !fm.finite(ao_strength) || ao_strength < 0.0 || ao_strength > 1.0 ||
+        !fm.finite(bent_strength) || bent_strength < 0.0 || bent_strength > 1.0 {
+        >> errors.new("nexus foliage 3D: invalid bent-normal occlusion strength range")
+    }
+    batch.ao_bent_ref = [ao_bent]
+    batch.ao_bent_ao_str = ao_strength
+    batch.ao_bent_dir_str = bent_strength
+    << 0
+}
+
+pub fn (batch $&GpuFoliageBatch3D) clear_bent_normal_occlusion() {
+    batch.ao_bent_ref = []TextureRef3D{}
+    batch.ao_bent_ao_str = 0.0
+    batch.ao_bent_dir_str = 0.0
+}
+
+pub fn (batch &GpuFoliageBatch3D) has_bent_normal_occlusion() bool {
+    << batch.ao_bent_ref.len > 0 && batch.ao_bent_ref[0].present
 }
 
 fn build_foliage_cull_params(
@@ -318,7 +385,12 @@ fn build_foliage_cull_params(
     camera_pos fm.Vec3,
     view_proj fm.Mat4,
     fade_start f64,
-    max_dist f64
+    max_dist f64,
+    hiz_enabled bool,
+    mip_widths &[]int,
+    mip_heights &[]int,
+    depth_epsilon f64,
+    reset_pass bool
 ) []u8 {
     $words := []int{}
     vp_w := matrix_words(view_proj) >>>
@@ -331,11 +403,109 @@ fn build_foliage_cull_params(
     push_fol_word($&words, fade_start) >>>
     push_fol_word($&words, batch.bound_radius) >>>
     push_fol_word($&words, batch.bound_half_y) >>>
+
+    $hiz_flag := 0.0
+    $levels := 1
+    if hiz_enabled {
+        hiz_flag = 1.0
+        levels = mip_widths.len
+    }
     push_fol_word($&words, 0.35) >>>
-    push_fol_word($&words, 0.0) >>>
-    push_fol_word($&words, 0.0) >>>
-    push_fol_word($&words, 0.0) >>>
+    push_fol_word($&words, hiz_flag) >>>
+    push_fol_word($&words, f64(levels)) >>>
+    push_fol_word($&words, depth_epsilon) >>>
+
+    $pass_mode := 0.0
+    if reset_pass { pass_mode = 1.0 }
+    for k in 0:8 {
+        $mw := 1.0
+        $mh := 1.0
+        if hiz_enabled && mip_widths.len > 0 {
+            $clamped := k
+            if clamped >= mip_widths.len { clamped = mip_widths.len - 1 }
+            mw = f64(mip_widths[clamped])
+            mh = f64(mip_heights[clamped])
+        }
+        $z_val := 0.0
+        $w_val := 0.0
+        if k == 0 {
+            z_val = pass_mode
+            w_val = f64(batch.index_count)
+        }
+        push_fol_word($&words, mw) >>>
+        push_fol_word($&words, mh) >>>
+        push_fol_word($&words, z_val) >>>
+        push_fol_word($&words, w_val) >>>
+    }
     << word_bytes(&words) >>>
+}
+
+fn (batch &GpuFoliageBatch3D) bind_foliage_cull_hiz_samplers(
+    device &Device3D,
+    pass $&gpu.ComputePass,
+    use_hiz bool,
+    hiz &HizPyramid3D
+) int {
+    if use_hiz {
+        for k in 0:8 {
+            $clamped := k
+            if clamped >= hiz.mips.len { clamped = hiz.mips.len - 1 }
+            pass.sampler(k, &hiz.mips[clamped], &hiz.samplers[0]) >>>
+        }
+    } else {
+        for k in 0:8 {
+            pass.sampler(k, &device.whites[0], &device.white_samplers[0]) >>>
+        }
+    }
+    << 0
+}
+
+fn (batch &GpuFoliageBatch3D) record_cull_passes(
+    device &Device3D,
+    enc $&gpu.CommandEncoder,
+    use_hiz bool,
+    hiz &HizPyramid3D,
+    reset_params &[]u8,
+    cull_params &[]u8
+) int {
+    tw_empty := []gpu.StorageTextureWrite{}
+    bw := [gpu.write_buffer(&batch.buffers[3], false), gpu.write_buffer(&batch.buffers[4], false)]
+
+    $rpass := enc.begin_compute_with_resources(&tw_empty, &bw) >>>
+    rpass.pipeline(&batch.compute[0]) >>>
+    batch.bind_foliage_cull_hiz_samplers(device, $&rpass, false, hiz) >>>
+    rpass.read_buffer(0, &batch.buffers[2]) >>>
+    rpass.uniform(0, reset_params) >>>
+    rpass.dispatch(1, 1, 1) >>>
+    rpass.end() >>>
+
+    $cpass := enc.begin_compute_with_resources(&tw_empty, &bw) >>>
+    cpass.pipeline(&batch.compute[0]) >>>
+    batch.bind_foliage_cull_hiz_samplers(device, $&cpass, use_hiz, hiz) >>>
+    cpass.read_buffer(0, &batch.buffers[2]) >>>
+    cpass.uniform(0, cull_params) >>>
+    groups := (batch.count + 63) / 64
+    cpass.dispatch(groups, 1, 1) >>>
+    cpass.end() >>>
+    << 0
+}
+
+fn (batch &GpuFoliageBatch3D) validate_cull_inputs(
+    device &Device3D,
+    camera_pos fm.Vec3,
+    view_projection fm.Mat4,
+    fade_start f64,
+    max_draw_distance f64
+) int {
+    if batch.closed || !batch.owner.matches(device) {
+        >> errors.new("nexus foliage 3D: closed or foreign GpuFoliageBatch3D")
+    }
+    if !camera_pos.is_finite() || !view_projection.is_finite() ||
+        !fm.finite(fade_start) || fade_start < 0.0 ||
+        !fm.finite(max_draw_distance) || max_draw_distance <= 0.1 || fade_start > max_draw_distance {
+        >> errors.new("nexus foliage 3D: invalid camera or draw distance parameters")
+    }
+    << 0
 }
 
 pub fn (batch $&GpuFoliageBatch3D) cull(
@@ -347,35 +517,124 @@ pub fn (batch $&GpuFoliageBatch3D) cull(
 ) int {
     device.alive() >>>
     if device.active { >> errors.new("nexus foliage 3D: run cull outside a frame") }
-    if batch.closed || !batch.owner.matches(device) {
-        >> errors.new("nexus foliage 3D: closed or foreign GpuFoliageBatch3D")
-    }
-    if !camera_pos.is_finite() || !view_projection.is_finite() ||
-        !fm.finite(fade_start) || fade_start < 0.0 ||
-        !fm.finite(max_draw_distance) || max_draw_distance <= 0.1 || fade_start > max_draw_distance {
-        >> errors.new("nexus foliage 3D: invalid camera or draw distance parameters")
+    batch.validate_cull_inputs(device, camera_pos, view_projection, fade_start, max_draw_distance) >>>
+
+    empty_w := []int{}
+    empty_h := []int{}
+    reset_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &empty_w, &empty_h, 0.0, true) >>>
+    cull_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &empty_w, &empty_h, 0.0, false) >>>
+    dummy_hiz := HizPyramid3D{
+        owner: device.reference(), pipelines: []gpu.ComputePipeline{}, samplers: []gpu.Sampler{},
+        mips: []gpu.Texture{}, rt_budget: []chan RtBudgetTracker{}, rt_alloc_bytes: 0, rt_alloc_count: 0,
+        mip_widths: empty_w, mip_heights: empty_h, source_width: 0, source_height: 0, ready: false, closed: true
     }
 
     dev := device.gpu_device() >>>
-    reset_bytes := build_foliage_state_reset(batch.index_count) >>>
-    $up := dev.upload(&batch.buffers[4], 0, &reset_bytes) >>>
-    up.close() >>>
-
-    params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance) >>>
     $enc := dev.command_encoder() >>>
-    tw_empty := []gpu.StorageTextureWrite{}
-    // CRITICAL: cycle=false preserves reset indirect command and compacts into visible_indices!
-    bw := [gpu.write_buffer(&batch.buffers[3], false), gpu.write_buffer(&batch.buffers[4], false)]
-    $pass := enc.begin_compute_with_resources(&tw_empty, &bw) >>>
-    pass.pipeline(&batch.compute[0]) >>>
-    pass.read_buffer(0, &batch.buffers[2]) >>>
-    pass.uniform(0, &params) >>>
-    groups := (batch.count + 63) / 64
-    pass.dispatch(groups, 1, 1) >>>
-    pass.end() >>>
+    batch.record_cull_passes(device, $&enc, false, &dummy_hiz, &reset_params, &cull_params) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
     $fence := enc.submit() >>>
     fence.close() >>>
 
+    batch.last_fade_start = fade_start
+    batch.last_max_dist = max_draw_distance
+    batch.culled = true
+    << 0
+}
+
+pub fn (batch $&GpuFoliageBatch3D) cull_graph(
+    device $&Device3D,
+    camera_pos fm.Vec3,
+    view_projection fm.Mat4,
+    fade_start f64,
+    max_draw_distance f64
+) int {
+    device.alive() >>>
+    batch.validate_cull_inputs(device, camera_pos, view_projection, fade_start, max_draw_distance) >>>
+
+    empty_w := []int{}
+    empty_h := []int{}
+    reset_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &empty_w, &empty_h, 0.0, true) >>>
+    cull_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &empty_w, &empty_h, 0.0, false) >>>
+    dummy_hiz := HizPyramid3D{
+        owner: device.reference(), pipelines: []gpu.ComputePipeline{}, samplers: []gpu.Sampler{},
+        mips: []gpu.Texture{}, rt_budget: []chan RtBudgetTracker{}, rt_alloc_bytes: 0, rt_alloc_count: 0,
+        mip_widths: empty_w, mip_heights: empty_h, source_width: 0, source_height: 0, ready: false, closed: true
+    }
+
+    enc := acquire_graph_encoder(device) >>>
+    batch.record_cull_passes(device, enc, false, &dummy_hiz, &reset_params, &cull_params) >>>
+    device.graph_pass_count += 2
+    batch.last_fade_start = fade_start
+    batch.last_max_dist = max_draw_distance
+    batch.culled = true
+    << 0
+}
+
+// GPU distance + 8-corner frustum + Reverse-Z 8-level Hi-Z pyramid occlusion culling for foliage instances.
+pub fn (batch $&GpuFoliageBatch3D) cull_with_hiz(
+    device &Device3D,
+    hiz &HizPyramid3D,
+    camera_pos fm.Vec3,
+    view_projection fm.Mat4,
+    fade_start f64,
+    max_draw_distance f64,
+    depth_epsilon f64
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus foliage 3D: run cull_with_hiz outside a frame") }
+    batch.validate_cull_inputs(device, camera_pos, view_projection, fade_start, max_draw_distance) >>>
+    if hiz.closed || !hiz.owner.matches(device) || !hiz.ready || hiz.mips.len == 0 {
+        >> errors.new("nexus foliage 3D: closed, foreign or unbuilt Hi-Z pyramid")
+    }
+    if !fm.finite(depth_epsilon) || depth_epsilon < 0.0 || depth_epsilon > 0.1 {
+        >> errors.new("nexus foliage 3D: invalid Hi-Z depth_epsilon")
+    }
+
+    reset_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon, true) >>>
+    cull_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon, false) >>>
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    batch.record_cull_passes(device, $&enc, true, hiz, &reset_params, &cull_params) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+
+    batch.last_fade_start = fade_start
+    batch.last_max_dist = max_draw_distance
+    batch.culled = true
+    << 0
+}
+
+pub fn (batch $&GpuFoliageBatch3D) cull_with_hiz_graph(
+    device $&Device3D,
+    hiz &HizPyramid3D,
+    camera_pos fm.Vec3,
+    view_projection fm.Mat4,
+    fade_start f64,
+    max_draw_distance f64,
+    depth_epsilon f64
+) int {
+    device.alive() >>>
+    batch.validate_cull_inputs(device, camera_pos, view_projection, fade_start, max_draw_distance) >>>
+    if hiz.closed || !hiz.owner.matches(device) || !hiz.ready || hiz.mips.len == 0 {
+        >> errors.new("nexus foliage 3D: closed, foreign or unbuilt Hi-Z pyramid")
+    }
+    if !fm.finite(depth_epsilon) || depth_epsilon < 0.0 || depth_epsilon > 0.1 {
+        >> errors.new("nexus foliage 3D: invalid Hi-Z depth_epsilon")
+    }
+
+    reset_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, false, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon, true) >>>
+    cull_params := build_foliage_cull_params(batch, camera_pos, view_projection, fade_start, max_draw_distance, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon, false) >>>
+
+    enc := acquire_graph_encoder(device) >>>
+    batch.record_cull_passes(device, enc, true, hiz, &reset_params, &cull_params) >>>
+    device.graph_pass_count += 2
     batch.last_fade_start = fade_start
     batch.last_max_dist = max_draw_distance
     batch.culled = true
@@ -398,11 +657,13 @@ pub fn (batch &GpuFoliageBatch3D) readback_stats(device &Device3D) FoliageCullSt
     vis := order.get_u32_bytes(&raw, 4) >>>
     f_culled := order.get_u32_bytes(&raw, 20) >>>
     d_culled := order.get_u32_bytes(&raw, 24) >>>
+    h_culled := order.get_u32_bytes(&raw, 28) >>>
     << FoliageCullStats3D{
         total: batch.count,
         visible: vis,
         frustum_culled: f_culled,
-        distance_culled: d_culled
+        distance_culled: d_culled,
+        hiz_culled: h_culled
     }
 }
 
@@ -460,12 +721,71 @@ fn build_foliage_mat_bytes(mat &FoliageMaterial3D, out_mode f64) []u8 {
     << word_bytes(&words) >>>
 }
 
+fn (batch &GpuFoliageBatch3D) build_foliage_irr_uniform_bytes(
+    has_gi bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64
+) []u8 {
+    $words := []int{}
+    if has_gi {
+        push_fol_word($&words, irr.origin.x) >>>
+        push_fol_word($&words, irr.origin.y) >>>
+        push_fol_word($&words, irr.origin.z) >>>
+        push_fol_word($&words, f64(irr.nx)) >>>
+        push_fol_word($&words, irr.spacing.x) >>>
+        push_fol_word($&words, irr.spacing.y) >>>
+        push_fol_word($&words, irr.spacing.z) >>>
+        push_fol_word($&words, f64(irr.ny)) >>>
+        push_fol_word($&words, f64(irr.nz)) >>>
+        push_fol_word($&words, 1.0) >>>
+        push_fol_word($&words, gi_strength) >>>
+        push_fol_word($&words, 0.0) >>>
+    } else {
+        for _ in 0:12 { words.push(0) }
+    }
+    if batch.ao_bent_ref.len > 0 && batch.ao_bent_ref[0].present {
+        push_fol_word($&words, batch.ao_bent_ao_str) >>>
+        push_fol_word($&words, batch.ao_bent_dir_str) >>>
+        push_fol_word($&words, 0.0) >>>
+        push_fol_word($&words, 1.0) >>>
+    } else {
+        for _ in 0:4 { words.push(0) }
+    }
+    << word_bytes(&words) >>>
+}
+
+fn (batch &GpuFoliageBatch3D) preflight_foliage_shadow_and_ao(
+    clustered &ClusteredRenderer3D,
+    view_projection fm.Mat4
+) []u8 {
+    if batch.ao_bent_ref.len > 0 && batch.ao_bent_ref[0].present {
+        ab := &batch.ao_bent_ref[0]
+        batch.owner.device.validate_texture(ab.image) >>>
+        batch.owner.device.validate_sampler(ab.sampler) >>>
+    }
+    if batch.shadow_bind.len > 0 && batch.shadow_bind[0].present && batch.shadow_bind[0].has_gpu {
+        sh := &batch.shadow_bind[0]
+        if sh.source < 0 || sh.source >= clustered.light_count {
+            >> errors.new("nexus foliage 3D: shadow light index out of range")
+        }
+        batch.owner.device.validate_texture(sh.image) >>>
+        if sh.screen_space_mask {
+            batch.owner.device.validate_sampler(sh.mask_sampler) >>>
+        }
+        sh.validate_camera(view_projection) >>>
+        sw := shadow_words(sh, sh.source) >>>
+        << word_bytes(&sw) >>>
+    }
+    << zero_bytes(416)
+}
+
 fn (batch &GpuFoliageBatch3D) record_draw(
     device &Device3D,
     pass $&gpu.RenderPass,
     pipe_idx int,
     clustered &ClusteredRenderer3D,
     probe_buf &gpu.Buffer,
+    shadow_bytes &[]u8,
     irr_bytes &[]u8,
     light_bytes &[]u8,
     vert_bytes &[]u8,
@@ -483,9 +803,26 @@ fn (batch &GpuFoliageBatch3D) record_draw(
     } else {
         pass.sampler(gpu.FRAGMENT, 0, &device.whites[0], &device.white_samplers[0]) >>>
     }
+    if batch.shadow_bind.len > 0 && batch.shadow_bind[0].present && batch.shadow_bind[0].has_gpu {
+        sh := &batch.shadow_bind[0]
+        if sh.screen_space_mask {
+            pass.sampler_ref(gpu.FRAGMENT, 1, sh.image, sh.mask_sampler) >>>
+        } else {
+            pass.sampler_ref(gpu.FRAGMENT, 1, sh.image, device.white_samplers[0].reference()) >>>
+        }
+    } else {
+        pass.sampler(gpu.FRAGMENT, 1, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if batch.ao_bent_ref.len > 0 && batch.ao_bent_ref[0].present {
+        ab := &batch.ao_bent_ref[0]
+        pass.sampler_ref(gpu.FRAGMENT, 2, ab.image, ab.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 2, &device.whites[0], &device.white_samplers[0]) >>>
+    }
     pass.uniform(gpu.FRAGMENT, 0, mat_bytes) >>>
     pass.uniform(gpu.FRAGMENT, 1, light_bytes) >>>
-    pass.uniform(gpu.FRAGMENT, 2, irr_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 2, shadow_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 3, irr_bytes) >>>
     pass.storage_buffer(gpu.FRAGMENT, 0, &clustered.buffers[0]) >>>
     pass.storage_buffer(gpu.FRAGMENT, 1, &clustered.buffers[1]) >>>
     pass.storage_buffer(gpu.FRAGMENT, 2, &clustered.buffers[2]) >>>
@@ -526,10 +863,11 @@ fn (batch &GpuFoliageBatch3D) record_draw_into_hdr_pass(
     wind.validate() >>>
     mat.validate(device) >>>
 
+    shadow_bytes := batch.preflight_foliage_shadow_and_ao(clustered, view_projection) >>>
     vert_bytes := build_foliage_vert_bytes(batch, camera_pos, view, view_projection, wind) >>>
     mat_bytes := build_foliage_mat_bytes(mat, 0.0) >>>
     light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>
-    irr_bytes := build_terrain_irr_bytes(use_gi, irr, gi_strength) >>>
+    irr_bytes := batch.build_foliage_irr_uniform_bytes(use_gi, irr, gi_strength) >>>
 
     c0 := gpu.ColorAttachment{view: hdr.textures[0].view(0) >>>, load: gpu.LOAD, store: gpu.STORE, clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}}
     c1 := gpu.ColorAttachment{view: hdr.textures[1].view(0) >>>, load: gpu.LOAD, store: gpu.STORE, clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}}
@@ -541,7 +879,7 @@ fn (batch &GpuFoliageBatch3D) record_draw_into_hdr_pass(
     if use_gi { probe_buf = &irr.buffers[0] }
 
     batch.record_draw(
-        device, $&pass, 0, clustered, probe_buf, &irr_bytes, &light_bytes, &vert_bytes, &mat_bytes, mat
+        device, $&pass, 0, clustered, probe_buf, &shadow_bytes, &irr_bytes, &light_bytes, &vert_bytes, &mat_bytes, mat
     ) >>>
 
     pass.end() >>>
@@ -620,14 +958,18 @@ pub fn (batch &GpuFoliageBatch3D) draw_into_device(
     wind.validate() >>>
     mat.validate(device) >>>
 
+    shadow_bytes := batch.preflight_foliage_shadow_and_ao(clustered, view_projection) >>>
     vert_bytes := build_foliage_vert_bytes(batch, camera_pos, view, view_projection, wind) >>>
     mat_bytes := build_foliage_mat_bytes(mat, 1.0) >>>
     light_bytes := clustered.lighting_uniform_bytes() >>>
-    empty_irr := zero_bytes(48)
+    empty_irr := batch.build_foliage_irr_uniform_bytes(false, &IrradianceGpu3D{
+        owner: device.reference(), buffers: []gpu.Buffer{}, origin: fm.vec3(0.0, 0.0, 0.0),
+        spacing: fm.vec3(1.0, 1.0, 1.0), nx: 0, ny: 0, nz: 0, closed: true
+    }, 0.0) >>>
 
     pass := $&device.passes[0]
     batch.record_draw(
-        device, pass, 1, clustered, &batch.buffers[5], &empty_irr, &light_bytes, &vert_bytes, &mat_bytes, mat
+        device, pass, 1, clustered, &batch.buffers[5], &shadow_bytes, &empty_irr, &light_bytes, &vert_bytes, &mat_bytes, mat
     ) >>>
     device.cached = false
     device.draw_count += 1
@@ -651,6 +993,8 @@ pub fn (batch $&GpuFoliageBatch3D) close() int {
         b := $&batch.buffers[i]
         b.close() >>>
     }
+    batch.shadow_bind = []ShadowBinding3D{}
+    batch.ao_bent_ref = []TextureRef3D{}
     batch.compute = []gpu.ComputePipeline{}
     batch.pipelines = []gpu.GraphicsPipeline{}
     batch.buffers = []gpu.Buffer{}

@@ -18,6 +18,10 @@ struct MeshletProtoEntry {
 
 struct MeshletInstanceEntry {
     mesh_id int
+    lod_mesh_ids []int
+    lod_packed_errors []int
+    lod_center fm.Vec3
+    lod_radius f64
     material Material3D
     world fm.Mat4
     tex_slot int
@@ -32,10 +36,12 @@ struct MeshletCullSpan {
 
 pub struct MeshletVisRenderer3D {
     owner DeviceRef3D
-    compute []gpu.ComputePipeline // [0]=meshlet_cull, [1]=visbuffer_shade
+    compute []gpu.ComputePipeline // [0]=meshlet_cull, [1]=visbuffer_shade, [2]=visbuffer_shade_array (optional)
+    compact_pipes []gpu.ComputePipeline // [0]=meshlet_compact, [1]=meshlet_disocclude (optional)
+    tile_pipes []gpu.ComputePipeline // [0]=visbuffer_tile_classify (optional)
     pipelines []gpu.GraphicsPipeline // [0]=CULL_BACK, [1]=CULL_NONE
-    textures []gpu.Texture // [0]=vis_tex (R32_UINT)
-    buffers []gpu.Buffer // [0]=verts, [1]=indices, [2]=meshlets, [3]=instances, [4]=commands, [5]=results, [6]=dummy_probe, [7]=draw_ids
+    textures []gpu.Texture // [0]=vis_tex (R32_UINT), [1]=active_tile_tex (R32_UINT)
+    buffers []gpu.Buffer // [0]=verts, [1]=indices, [2]=meshlets, [3]=instances, [4]=commands, [5]=results, [6]=dummy_probe, [7]=draw_ids, [8]=dispatch_args, [9]=candidate_ids, [10]=tile_dispatch_args
     rt_budget []chan RtBudgetTracker
     rt_alloc_bytes int
     rt_alloc_count int
@@ -45,6 +51,14 @@ pub struct MeshletVisRenderer3D {
     cull_spans []MeshletCullSpan
     spans_dirty bool
     albedo_refs []TextureRef3D
+    albedo_array []TextureRef3D
+    albedo_array_layers int
+    ao_bent_ref []TextureRef3D
+    ao_bent_ao_str f64
+    ao_bent_dir_str f64
+    ao_bent_so_str f64
+    lod_proj_factor f64
+    lod_max_pixel_error f64
     total_vertices int
     total_indices int
     total_meshlets int
@@ -53,7 +67,84 @@ pub struct MeshletVisRenderer3D {
     committed bool
     instances_dirty bool
     culled bool
+    vis_geo_ready bool
+    indirect_compacted bool
     closed bool
+}
+
+pub struct TwoPhaseOcclusionState3D {
+    has_history bool
+    last_eye fm.Vec3
+    last_forward fm.Vec3
+    last_stats MeshletCullStats3D
+    frame_index int
+    disoccluded_resets int
+}
+
+pub fn new_two_phase_occlusion_state_3d() TwoPhaseOcclusionState3D {
+    << TwoPhaseOcclusionState3D{
+        has_history: false,
+        last_eye: fm.vec3(0.0, 0.0, 0.0),
+        last_forward: fm.vec3(0.0, 0.0, -1.0),
+        last_stats: MeshletCullStats3D{visible: 0, frustum_culled: 0, cone_culled: 0, hiz_occluded: 0},
+        frame_index: 0,
+        disoccluded_resets: 0
+    }
+}
+
+fn extract_vp_forward(vp fm.Mat4) fm.Vec3 {
+    // Row 2 of clip-from-world (or camera forward proxy from view-projection columns)
+    fx := vp.c0.w - vp.c0.z
+    fy := vp.c1.w - vp.c1.z
+    fz := vp.c2.w - vp.c2.z
+    len_sq := fx * fx + fy * fy + fz * fz
+    if len_sq <= 1e-18 || !fm.finite(len_sq) {
+        << fm.vec3(0.0, 0.0, -1.0)
+    }
+    inv := 1.0 / math.sqrt(len_sq)
+    << fm.vec3(fx * inv, fy * inv, fz * inv)
+}
+
+pub fn (st &TwoPhaseOcclusionState3D) is_temporal_coherent(
+    next_vp fm.Mat4,
+    next_eye fm.Vec3,
+    max_translation f64,
+    min_forward_dot f64
+) bool {
+    if !st.has_history || !next_eye.is_finite() || !next_vp.is_finite() {
+        << false
+    }
+    dx := next_eye.x - st.last_eye.x
+    dy := next_eye.y - st.last_eye.y
+    dz := next_eye.z - st.last_eye.z
+    dist_sq := dx * dx + dy * dy + dz * dz
+    if dist_sq > max_translation * max_translation {
+        << false
+    }
+    fwd := extract_vp_forward(next_vp)
+    dot := fwd.x * st.last_forward.x + fwd.y * st.last_forward.y + fwd.z * st.last_forward.z
+    << dot >= min_forward_dot
+}
+
+pub fn (st $&TwoPhaseOcclusionState3D) record_frame(
+    view_projection fm.Mat4,
+    eye fm.Vec3,
+    stats MeshletCullStats3D
+) {
+    st.has_history = true
+    st.last_eye = eye
+    st.last_forward = extract_vp_forward(view_projection)
+    st.last_stats = stats
+    st.frame_index += 1
+}
+
+pub fn (st $&TwoPhaseOcclusionState3D) invalidate() {
+    st.has_history = false
+    st.disoccluded_resets += 1
+}
+
+pub fn (st &TwoPhaseOcclusionState3D) reset_count() int {
+    << st.disoccluded_resets
 }
 
 pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) MeshletVisRenderer3D {
@@ -66,13 +157,16 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         program.shade_compute.len == 0 {
         >> errors.new("nexus 3D: invalid or unsupported meshlet/visbuffer shaders")
     }
-    if !(dev.supports_texture_2d(layout.R32_UINT, gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ) >>>) {
+    if !(dev.supports_texture_2d(layout.R32_UINT, gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ) >>>) ||
+        !(dev.supports_texture_2d(layout.R32_UINT, gpu.TEXTURE_COMPUTE_STORAGE_WRITE | gpu.TEXTURE_COMPUTE_STORAGE_READ) >>>) {
         >> errors.new("nexus 3D: GPU does not support R32_UINT Visibility Buffer targets")
     }
 
     w := device.target_width * device.render_scale
     h := device.target_height * device.render_scale
-    check_rt_vram_budget(device, 1, w * h * 4,
+    tiles_x := (w + 7) / 8
+    tiles_y := (h + 7) / 8
+    check_rt_vram_budget(device, 2, w * h * 4 + tiles_x * tiles_y * 4,
         "nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     cdesc := gpu.ComputeResourcesDesc{
@@ -93,17 +187,64 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
     sdesc := gpu.ComputeResourcesDesc{
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 7,
-        read_textures: 1,
+        samplers: 8,
+        read_textures: 2,
         read_buffers: 8,
         write_textures: 2,
         write_buffers: 0,
-        uniform_sizes: [688],
+        uniform_sizes: [704],
         threads_x: 8,
         threads_y: 8,
         threads_z: 1
     }
     $shade_pipe := dev.compute_pipeline_with_resources(&sdesc, &program.shade_compute) >>>
+    $compute_pipes := [cull_pipe, shade_pipe]
+    if program.shade_array_compute.len > 0 {
+        sdesc_arr := gpu.ComputeResourcesDesc{
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            samplers: 5,
+            read_textures: 2,
+            read_buffers: 8,
+            write_textures: 2,
+            write_buffers: 0,
+            uniform_sizes: [704],
+            threads_x: 8,
+            threads_y: 8,
+            threads_z: 1
+        }
+        $shade_arr_pipe := dev.compute_pipeline_with_resources(&sdesc_arr, &program.shade_array_compute) >>>
+        compute_pipes.push(shade_arr_pipe)
+    }
+    $compact_pipes := []gpu.ComputePipeline{}
+    if program.compact_compute.len > 0 && program.disocclude_compute.len > 0 {
+        compact_desc := gpu.ComputePipelineDesc{
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            read_buffers: 1,
+            write_buffers: 3,
+            uniform_sizes: [16],
+            threads_x: 64,
+            threads_y: 1,
+            threads_z: 1
+        }
+        $compact_pipe := dev.compute_pipeline(&compact_desc, &program.compact_compute) >>>
+        disocclude_desc := gpu.ComputeResourcesDesc{
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            samplers: 8,
+            read_textures: 0,
+            read_buffers: 4,
+            write_textures: 0,
+            write_buffers: 2,
+            uniform_sizes: [224],
+            threads_x: 64,
+            threads_y: 1,
+            threads_z: 1
+        }
+        $disocclude_pipe := dev.compute_pipeline_with_resources(&disocclude_desc, &program.disocclude_compute) >>>
+        compact_pipes = [compact_pipe, disocclude_pipe]
+    }
 
     vs_desc := gpu.ShaderResourcesDesc{
         stage: gpu.VERTEX,
@@ -149,29 +290,63 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
     vs.close() >>>
     fs.close() >>>
 
+    $tile_pipes := []gpu.ComputePipeline{}
+    if program.tile_classify_compute.len > 0 {
+        tdesc := gpu.ComputeResourcesDesc{
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            samplers: 0,
+            read_textures: 1,
+            read_buffers: 1,
+            write_textures: 3,
+            write_buffers: 1,
+            uniform_sizes: [32],
+            threads_x: 8,
+            threads_y: 8,
+            threads_z: 1
+        }
+        $tpipe := dev.compute_pipeline_with_resources(&tdesc, &program.tile_classify_compute) >>>
+        tile_pipes = [tpipe]
+    }
+
     $vis_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R32_UINT,
         width: w, height: h, levels: 1,
         usage: gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ
     }) >>>
-    ab := vis_tex.size_bytes()
-    rt_budget_add(device.rt_budget, ab, 1)
+    $active_tile_tex := dev.texture_2d(gpu.Texture2DDesc{
+        format: layout.R32_UINT,
+        width: tiles_x, height: tiles_y, levels: 1,
+        usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE | gpu.TEXTURE_COMPUTE_STORAGE_READ
+    }) >>>
+    ab := vis_tex.size_bytes() + active_tile_tex.size_bytes()
+    rt_budget_add(device.rt_budget, ab, 2)
 
     << MeshletVisRenderer3D{
         owner: device.reference(),
-        compute: [cull_pipe, shade_pipe],
+        compute: compute_pipes,
+        compact_pipes: compact_pipes,
+        tile_pipes: tile_pipes,
         pipelines: [p_back, p_none],
-        textures: [vis_tex],
+        textures: [vis_tex, active_tile_tex],
         buffers: []gpu.Buffer{},
         rt_budget: [device.rt_budget],
         rt_alloc_bytes: ab,
-        rt_alloc_count: 1,
+        rt_alloc_count: 2,
         meshes: []MeshletProtoEntry{},
         instances: []MeshletInstanceEntry{},
         instance_dirty: []bool{},
         cull_spans: []MeshletCullSpan{},
         spans_dirty: false,
         albedo_refs: []TextureRef3D{},
+        albedo_array: []TextureRef3D{},
+        albedo_array_layers: 0,
+        ao_bent_ref: []TextureRef3D{},
+        ao_bent_ao_str: 0.0,
+        ao_bent_dir_str: 0.0,
+        ao_bent_so_str: 0.0,
+        lod_proj_factor: 0.0,
+        lod_max_pixel_error: 1.5,
         total_vertices: 0,
         total_indices: 0,
         total_meshlets: 0,
@@ -180,8 +355,96 @@ pub fn (device &Device3D) meshlet_vis_renderer(program &MeshletProgram3D) Meshle
         committed: false,
         instances_dirty: false,
         culled: false,
+        vis_geo_ready: false,
+        indirect_compacted: false,
         closed: false
     }
+}
+
+pub fn (mv &MeshletVisRenderer3D) has_indirect_compaction() bool {
+    << mv.compact_pipes.len == 2
+}
+
+pub fn (mv &MeshletVisRenderer3D) has_tile_classification() bool {
+    << mv.tile_pipes.len == 1
+}
+
+pub fn (mv $&MeshletVisRenderer3D) set_lod_screen_metric(
+    proj_y_scale f64,
+    viewport_height int,
+    max_pixel_error f64
+) int {
+    if mv.closed { >> errors.new("nexus meshlet: closed renderer") }
+    if !fm.finite(proj_y_scale) || proj_y_scale <= 0.0 || viewport_height < 1 ||
+        !fm.finite(max_pixel_error) || max_pixel_error < 0.0 || max_pixel_error > 256.0 {
+        >> errors.new("nexus meshlet: invalid GPU LOD screen-space metric parameters")
+    }
+    mv.lod_proj_factor = proj_y_scale * 0.5 * f64(viewport_height)
+    mv.lod_max_pixel_error = max_pixel_error
+    << 0
+}
+
+pub fn (mv $&MeshletVisRenderer3D) disable_lod_screen_metric() {
+    mv.lod_proj_factor = 0.0
+}
+
+pub fn (mv &MeshletVisRenderer3D) lod_screen_factor() f64 { << mv.lod_proj_factor }
+pub fn (mv &MeshletVisRenderer3D) lod_pixel_threshold() f64 { << mv.lod_max_pixel_error }
+
+pub fn (mv $&MeshletVisRenderer3D) set_bent_normal_occlusion(
+    ao_bent TextureRef3D,
+    ao_strength f64,
+    bent_strength f64,
+    spec_occ_strength f64
+) int {
+    if mv.closed { >> errors.new("nexus meshlet: closed renderer") }
+    if !ao_bent.present || !ao_bent.has_gpu {
+        >> errors.new("nexus meshlet: requires an active GPU AO+bent-normal TextureRef3D")
+    }
+    if !fm.finite(ao_strength) || ao_strength < 0.0 || ao_strength > 1.0 ||
+        !fm.finite(bent_strength) || bent_strength < 0.0 || bent_strength > 1.0 ||
+        !fm.finite(spec_occ_strength) || spec_occ_strength < 0.0 || spec_occ_strength > 1.0 {
+        >> errors.new("nexus meshlet: bent-normal occlusion strengths must be in 0.0..1.0")
+    }
+    mv.owner.device.validate_texture(ao_bent.image) >>>
+    mv.owner.device.validate_sampler(ao_bent.sampler) >>>
+    mv.ao_bent_ref = [ao_bent]
+    mv.ao_bent_ao_str = ao_strength
+    mv.ao_bent_dir_str = bent_strength
+    mv.ao_bent_so_str = spec_occ_strength
+    << 0
+}
+
+pub fn (mv $&MeshletVisRenderer3D) clear_bent_normal_occlusion() {
+    mv.ao_bent_ref = []TextureRef3D{}
+    mv.ao_bent_ao_str = 0.0
+    mv.ao_bent_dir_str = 0.0
+    mv.ao_bent_so_str = 0.0
+}
+
+pub fn (mv &MeshletVisRenderer3D) has_bent_normal_occlusion() bool {
+    << mv.ao_bent_ref.len > 0 && mv.ao_bent_ref[0].present
+}
+
+pub fn (mv $&MeshletVisRenderer3D) bind_albedo_texture_array(arr &TextureArray3D) int {
+    if mv.closed || mv.committed {
+        >> errors.new("nexus meshlet: bind albedo texture array before commit")
+    }
+    if mv.compute.len < 3 {
+        >> errors.new("nexus meshlet: program lacks visbuffer_shade_array compute shader")
+    }
+    if mv.albedo_refs.len > 0 {
+        >> errors.new("nexus meshlet: cannot bind TextureArray3D after adding per-material 2D albedo textures")
+    }
+    if arr.closed || !arr.has_gpu || arr.is_cube() {
+        >> errors.new("nexus meshlet: requires an active GPU 2D TextureArray3D")
+    }
+    ref := arr.reference()
+    mv.owner.device.validate_texture(ref.image) >>>
+    mv.owner.device.validate_sampler(ref.sampler) >>>
+    mv.albedo_array = [ref]
+    mv.albedo_array_layers = arr.layers()
+    << 0
 }
 
 fn clone_mesh_for_meshlet(src &meshes.MeshData3D) meshes.MeshData3D {
@@ -212,7 +475,8 @@ pub fn (mv $&MeshletVisRenderer3D) add_mesh_clustered(data &meshes.MeshData3D, m
         >> errors.new("nexus meshlet: cannot add meshes to closed or committed renderer")
     }
     build := build_meshlets(data, max_verts, max_tris) >>>
-    if mv.total_vertices + data.vertices.len > 1048576 || mv.total_indices + build.indices.len > 4194304 {
+    idx_len := build.indices.len
+    if mv.total_vertices + data.vertices.len > 1048576 || mv.total_indices + idx_len > 4194304 {
         >> errors.new("nexus meshlet: vertex or index buffer capacity exceeded")
     }
     copy := clone_mesh_for_meshlet(data) >>>
@@ -225,7 +489,7 @@ pub fn (mv $&MeshletVisRenderer3D) add_mesh_clustered(data &meshes.MeshData3D, m
         meshlet_offset: 0
     })
     mv.total_vertices += data.vertices.len
-    mv.total_indices += data.indices.len
+    mv.total_indices += idx_len
     << id
 }
 
@@ -236,12 +500,51 @@ fn instance_requires_no_cull(material &Material3D, world fm.Mat4) int {
     << 0
 }
 
+fn (mv &MeshletVisRenderer3D) instance_cluster_count(inst &MeshletInstanceEntry) int {
+    if inst.lod_mesh_ids.len > 0 {
+        $sum := 0
+        for i in 0:inst.lod_mesh_ids.len {
+            mid := inst.lod_mesh_ids[i]
+            sum += mv.meshes[mid].build.meshlets.len
+        }
+        << sum
+    }
+    << mv.meshes[inst.mesh_id].build.meshlets.len
+}
+
+fn (mv $&MeshletVisRenderer3D) resolve_material_tex_slot(material &Material3D) int {
+    tref := material.base_texture_ref()
+    $tex_slot := 0
+    if tref.present {
+        if mv.albedo_array.len > 0 {
+            >> errors.new("nexus meshlet: use layered instance API when TextureArray3D is bound")
+        }
+        mv.owner.device.validate_texture(tref.image) >>>
+        mv.owner.device.validate_sampler(tref.sampler) >>>
+        for ti in 0:mv.albedo_refs.len {
+            ar := &mv.albedo_refs[ti]
+            if ar.image.same(tref.image) && ar.sampler.same(tref.sampler) {
+                tex_slot = ti + 1
+                <-
+            }
+        }
+        if tex_slot == 0 {
+            if mv.albedo_refs.len >= 4 {
+                >> errors.new("nexus meshlet: at most 4 distinct base albedo textures supported per renderer batch")
+            }
+            mv.albedo_refs.push(tref)
+            tex_slot = mv.albedo_refs.len
+        }
+    }
+    << tex_slot
+}
+
 fn (mv $&MeshletVisRenderer3D) rebuild_cull_spans() {
     $spans := []MeshletCullSpan{}
     $cursor := 0
     for ii in 0:mv.instances.len {
         inst := &mv.instances[ii]
-        cnt := mv.meshes[inst.mesh_id].build.meshlets.len
+        cnt := mv.instance_cluster_count(inst)
         if cnt <= 0 { -> }
         if spans.len > 0 && spans[spans.len - 1].no_cull == inst.no_cull {
             last := spans.len - 1
@@ -253,6 +556,51 @@ fn (mv $&MeshletVisRenderer3D) rebuild_cull_spans() {
     }
     mv.cull_spans = spans
     mv.spans_dirty = false
+}
+
+pub fn (mv $&MeshletVisRenderer3D) add_instance_layered(
+    mesh_id int,
+    world fm.Mat4,
+    material &Material3D,
+    layer_index int
+) int {
+    if mv.closed || mv.committed {
+        >> errors.new("nexus meshlet: add instances before commit")
+    }
+    if mv.albedo_array.len == 0 || layer_index < 0 || layer_index >= mv.albedo_array_layers {
+        >> errors.new("nexus meshlet: invalid texture array layer index or unbound TextureArray3D")
+    }
+    if mesh_id < 0 || mesh_id >= mv.meshes.len {
+        >> errors.new("nexus meshlet: invalid prototype mesh id")
+    }
+    material.check() >>>
+    if !world.is_affine() {
+        >> errors.new("nexus meshlet: instance transform must be finite affine")
+    }
+    _ := world.affine_inverse() >>>
+    if mv.instances.len >= MAX_MESHLET_INSTANCES {
+        >> errors.new("nexus meshlet: instance limit 4096 exceeded")
+    }
+    m := &mv.meshes[mesh_id]
+    if mv.total_meshlets + m.build.meshlets.len > MAX_MESHLET_CLUSTERS {
+        >> errors.new("nexus meshlet: cluster budget 65536 exceeded")
+    }
+    no_cull := (instance_requires_no_cull(material, world) >>>) != 0
+    id := mv.instances.len
+    mv.instances.push(MeshletInstanceEntry{
+        mesh_id: mesh_id,
+        lod_mesh_ids: []int{},
+        lod_packed_errors: []int{},
+        lod_center: fm.vec3(0.0, 0.0, 0.0),
+        lod_radius: 0.0,
+        material: material.clone_material(),
+        world: world,
+        tex_slot: layer_index + 1,
+        no_cull: no_cull
+    })
+    mv.instance_dirty.push(false)
+    mv.total_meshlets += m.build.meshlets.len
+    << id
 }
 
 pub fn (mv $&MeshletVisRenderer3D) add_instance(mesh_id int, world fm.Mat4, material &Material3D) int {
@@ -274,30 +622,15 @@ pub fn (mv $&MeshletVisRenderer3D) add_instance(mesh_id int, world fm.Mat4, mate
     if mv.total_meshlets + m.build.meshlets.len > MAX_MESHLET_CLUSTERS {
         >> errors.new("nexus meshlet: cluster budget 65536 exceeded")
     }
-    tref := material.base_texture_ref()
-    $tex_slot := 0
-    if tref.present {
-        mv.owner.device.validate_texture(tref.image) >>>
-        mv.owner.device.validate_sampler(tref.sampler) >>>
-        for ti in 0:mv.albedo_refs.len {
-            ar := &mv.albedo_refs[ti]
-            if ar.image.same(tref.image) && ar.sampler.same(tref.sampler) {
-                tex_slot = ti + 1
-                <-
-            }
-        }
-        if tex_slot == 0 {
-            if mv.albedo_refs.len >= 4 {
-                >> errors.new("nexus meshlet: at most 4 distinct base albedo textures supported per renderer batch")
-            }
-            mv.albedo_refs.push(tref)
-            tex_slot = mv.albedo_refs.len
-        }
-    }
+    tex_slot := mv.resolve_material_tex_slot(material) >>>
     no_cull := (instance_requires_no_cull(material, world) >>>) != 0
     id := mv.instances.len
     mv.instances.push(MeshletInstanceEntry{
         mesh_id: mesh_id,
+        lod_mesh_ids: []int{},
+        lod_packed_errors: []int{},
+        lod_center: fm.vec3(0.0, 0.0, 0.0),
+        lod_radius: 0.0,
         material: material.clone_material(),
         world: world,
         tex_slot: tex_slot,
@@ -305,6 +638,68 @@ pub fn (mv $&MeshletVisRenderer3D) add_instance(mesh_id int, world fm.Mat4, mate
     })
     mv.instance_dirty.push(false)
     mv.total_meshlets += m.build.meshlets.len
+    << id
+}
+
+fn (mv $&MeshletVisRenderer3D) add_gpu_lod_instance_raw(
+    mesh_ids &[]int,
+    packed_errors &[]int,
+    lod_center fm.Vec3,
+    lod_radius f64,
+    world fm.Mat4,
+    material &Material3D,
+    tex_slot int
+) int {
+    if mv.closed || mv.committed {
+        >> errors.new("nexus meshlet: add instances before commit")
+    }
+    if mesh_ids.len == 0 || mesh_ids.len != packed_errors.len {
+        >> errors.new("nexus meshlet: invalid GPU LOD hierarchy registration")
+    }
+    if !lod_center.is_finite() || !fm.finite(lod_radius) || lod_radius <= 0.0 {
+        >> errors.new("nexus meshlet: GPU LOD bounding sphere must be finite and positive")
+    }
+    material.check() >>>
+    if !world.is_affine() {
+        >> errors.new("nexus meshlet: instance transform must be finite affine")
+    }
+    _ := world.affine_inverse() >>>
+    if mv.instances.len >= MAX_MESHLET_INSTANCES {
+        >> errors.new("nexus meshlet: instance limit 4096 exceeded")
+    }
+
+    $ids_copy := []int{}
+    $errs_copy := []int{}
+    $cluster_sum := 0
+    for i in 0:mesh_ids.len {
+        mid := mesh_ids[i]
+        perr := packed_errors[i]
+        if mid < 0 || mid >= mv.meshes.len || perr == 0 {
+            >> errors.new("nexus meshlet: invalid prototype mesh id or packed LOD error bound")
+        }
+        cluster_sum += mv.meshes[mid].build.meshlets.len
+        ids_copy.push(mid)
+        errs_copy.push(perr)
+    }
+    if cluster_sum == 0 || mv.total_meshlets + cluster_sum > MAX_MESHLET_CLUSTERS {
+        >> errors.new("nexus meshlet: cluster budget 65536 exceeded")
+    }
+
+    no_cull := (instance_requires_no_cull(material, world) >>>) != 0
+    id := mv.instances.len
+    mv.instances.push(MeshletInstanceEntry{
+        mesh_id: ids_copy[0],
+        lod_mesh_ids: ids_copy,
+        lod_packed_errors: errs_copy,
+        lod_center: lod_center,
+        lod_radius: lod_radius,
+        material: material.clone_material(),
+        world: world,
+        tex_slot: tex_slot,
+        no_cull: no_cull
+    })
+    mv.instance_dirty.push(false)
+    mv.total_meshlets += cluster_sum
     << id
 }
 
@@ -338,6 +733,9 @@ pub fn (mv $&MeshletVisRenderer3D) set_instance_transform(instance_id int, world
 }
 
 fn jacobi_rot(app f64, aqq f64, apq f64) fm.Vec3 {
+    if math.abs(apq) <= 1e-30 {
+        << fm.vec3(1.0, 0.0, 0.0)
+    }
     tau := (aqq - app) / (2.0 * apq)
     $t := 0.0
     if tau >= 0.0 {
@@ -362,59 +760,72 @@ fn basis_scale_bounds(m fm.Mat4) fm.Vec2 {
     if !fm.finite(scale) || scale <= 0.0 {
         << fm.vec2(0.0, 0.0)
     }
-    if g01 == 0.0 && g02 == 0.0 && g12 == 0.0 {
+    // O(1) fast path for orthogonal TRS transforms (including floating-point rotation rounding ~1e-16).
+    off_tol := scale * 1e-12
+    if math.abs(g01) <= off_tol && math.abs(g02) <= off_tol && math.abs(g12) <= off_tol {
         sx := math.sqrt(g00)
         sy := math.sqrt(g11)
         sz := math.sqrt(g22)
         << fm.vec2(math.min(sx, math.min(sy, sz)), math.max(sx, math.max(sy, sz)))
     }
 
+    // Zero-allocation scalar 3x3 symmetric Jacobi fallback for sheared/skewed transforms.
     inv_scale := 1.0 / scale
-    $d := [g00 * inv_scale, g11 * inv_scale, g22 * inv_scale]
-    $o := [g01 * inv_scale, g02 * inv_scale, g12 * inv_scale]
+    $d0 := g00 * inv_scale
+    $d1 := g11 * inv_scale
+    $d2 := g22 * inv_scale
+    $o01 := g01 * inv_scale
+    $o02 := g02 * inv_scale
+    $o12 := g12 * inv_scale
 
     for _ in 0:24 {
-        a0 := math.abs(o[0])
-        a1 := math.abs(o[1])
-        a2 := math.abs(o[2])
-        $p := 0
-        $q := 1
-        $opq := 0
-        $orp := 1
-        $orq := 2
-        $max_off := a0
-        if a1 >= max_off && a1 >= a2 {
-            p = 0
-            q = 2
-            opq = 1
-            orp = 0
-            orq = 2
-            max_off = a1
-        } else if a2 > max_off {
-            p = 1
-            q = 2
-            opq = 2
-            orp = 0
-            orq = 1
-            max_off = a2
+        a01 := math.abs(o01)
+        a02 := math.abs(o02)
+        a12 := math.abs(o12)
+        if a01 >= a02 && a01 >= a12 {
+            if a01 <= 1e-15 { <- }
+            rot := jacobi_rot(d0, d1, o01)
+            c := rot.x
+            s := rot.y
+            t := rot.z
+            d0 = d0 - t * o01
+            d1 = d1 + t * o01
+            o01 = 0.0
+            nrp := c * o02 - s * o12
+            nrq := s * o02 + c * o12
+            o02 = nrp
+            o12 = nrq
+        } else if a02 >= a12 {
+            if a02 <= 1e-15 { <- }
+            rot := jacobi_rot(d0, d2, o02)
+            c := rot.x
+            s := rot.y
+            t := rot.z
+            d0 = d0 - t * o02
+            d2 = d2 + t * o02
+            o02 = 0.0
+            nrp := c * o01 - s * o12
+            nrq := s * o01 + c * o12
+            o01 = nrp
+            o12 = nrq
+        } else {
+            if a12 <= 1e-15 { <- }
+            rot := jacobi_rot(d1, d2, o12)
+            c := rot.x
+            s := rot.y
+            t := rot.z
+            d1 = d1 - t * o12
+            d2 = d2 + t * o12
+            o12 = 0.0
+            nrp := c * o01 - s * o02
+            nrq := s * o01 + c * o02
+            o01 = nrp
+            o02 = nrq
         }
-        if max_off <= 1e-15 { <- }
-
-        rot := jacobi_rot(d[p], d[q], o[opq])
-        c := rot.x
-        s := rot.y
-        t := rot.z
-        d[p] = d[p] - t * o[opq]
-        d[q] = d[q] + t * o[opq]
-        o[opq] = 0.0
-        new_rp := c * o[orp] - s * o[orq]
-        new_rq := s * o[orp] + c * o[orq]
-        o[orp] = new_rp
-        o[orq] = new_rq
     }
 
-    ev_min := math.max(0.0, math.min(d[0], math.min(d[1], d[2])))
-    ev_max := math.max(ev_min, math.max(d[0], math.max(d[1], d[2])))
+    ev_min := math.max(0.0, math.min(d0, math.min(d1, d2)))
+    ev_max := math.max(ev_min, math.max(d0, math.max(d1, d2)))
     $min_sc := math.sqrt(ev_min * scale)
     $max_sc := math.sqrt(ev_max * scale)
     if !fm.finite(min_sc) || min_sc < 0.0 { min_sc = 0.0 }
@@ -422,32 +833,82 @@ fn basis_scale_bounds(m fm.Mat4) fm.Vec2 {
     << fm.vec2(min_sc, max_sc)
 }
 
-fn pack_instance_into(bytes $&[]u8, base int, inst &MeshletInstanceEntry) int {
-    order := binary.little_endian()
-    inv_t := (inst.world.affine_inverse() >>>).transposed()
+pub fn basis_scale_bounds_3d(m fm.Mat4) fm.Vec2 {
+    << basis_scale_bounds(m)
+}
 
-    mw := matrix_words(inst.world) >>>
-    for j in 0:16 { order.put_u32_bytes(bytes, base + j * 4, mw[j]) >>> }
-    nw := matrix_words(inv_t) >>>
-    for j in 0:16 { order.put_u32_bytes(bytes, base + 64 + j * 4, nw[j]) >>> }
+fn put_material_words_into(bytes $&[]u8, offset int, material &Material3D, orientation f64) int {
+    material.check() >>>
+    if offset < 0 || offset > bytes.len - 80 {
+        >> errors.new("encoding/binary: out of bounds")
+    }
+    $texture_mode := 0.0
+    if material.has_base_texture() { texture_mode = texture_mode + 1.0 }
+    if material.has_orm_texture() { texture_mode = texture_mode + 2.0 }
+    if material.has_emission_texture() { texture_mode = texture_mode + 4.0 }
+    if material.has_normal_texture() { texture_mode = texture_mode + 8.0 }
+    if material.has_occlusion_texture() { texture_mode = texture_mode + 16.0 }
+    if material.has_detail_normal_texture() { texture_mode = texture_mode + 32.0 }
+    $shading_mode := 1.0
+    if !material.shaded { shading_mode = 2.0 }
+    $alpha_ctrl := material.alpha_cutoff
+    if material.alpha_blend { alpha_ctrl = 0.0 - (material.alpha + 1.0) }
+    uv := material.uv_transform()
+    put_scalar_unchecked(bytes, offset, material.base.x) >>>
+    put_scalar_unchecked(bytes, offset + 4, material.base.y) >>>
+    put_scalar_unchecked(bytes, offset + 8, material.base.z) >>>
+    put_scalar_unchecked(bytes, offset + 12, material.metallic) >>>
+    put_scalar_unchecked(bytes, offset + 16, material.emission.x) >>>
+    put_scalar_unchecked(bytes, offset + 20, material.emission.y) >>>
+    put_scalar_unchecked(bytes, offset + 24, material.emission.z) >>>
+    put_scalar_unchecked(bytes, offset + 28, material.roughness) >>>
+    put_scalar_unchecked(bytes, offset + 32, texture_mode) >>>
+    put_scalar_unchecked(bytes, offset + 36, material.occlusion_strength) >>>
+    put_scalar_unchecked(bytes, offset + 40, material.normal_scale) >>>
+    put_scalar_unchecked(bytes, offset + 44, f64(material.surface_mode)) >>>
+    put_scalar_unchecked(bytes, offset + 48, orientation) >>>
+    put_scalar_unchecked(bytes, offset + 52, material.occlusion_texture_strength) >>>
+    put_scalar_unchecked(bytes, offset + 56, shading_mode) >>>
+    put_scalar_unchecked(bytes, offset + 60, alpha_ctrl) >>>
+    put_scalar_unchecked(bytes, offset + 64, uv.x) >>>
+    put_scalar_unchecked(bytes, offset + 68, uv.y) >>>
+    put_scalar_unchecked(bytes, offset + 72, uv.z) >>>
+    put_scalar_unchecked(bytes, offset + 76, uv.w) >>>
+    << 80
+}
+
+fn pack_instance_into(bytes $&[]u8, base int, inst &MeshletInstanceEntry) int {
+    if base < 0 || base > bytes.len - 224 {
+        >> errors.new("encoding/binary: out of bounds")
+    }
+    inv_t := (inst.world.affine_inverse() >>>).transposed()
+    put_matrix_into(bytes, base, inst.world) >>>
+    put_matrix_into(bytes, base + 64, inv_t) >>>
 
     $orient := 1.0
     if (inst.world.determinant_sign() >>>) < 0 { orient = -1.0 }
     scale_bounds := basis_scale_bounds(inst.world)
     min_sc := scale_bounds.x
     max_sc := scale_bounds.y
-    kappa := max_sc / math.max(min_sc, 1e-6)
-    for j in 0:4 {
-        $sv := 0.0
-        if j == 0 { sv = max_sc }
-        if j == 1 { sv = f64(inst.tex_slot) }
-        if j == 2 { sv = kappa }
-        if j == 3 { sv = orient }
-        put_scalar(bytes, base + 128 + j * 4, sv) >>>
+    denom := math.max(min_sc, 1e-6)
+    $kappa := 1.0
+    if denom > 0.0 { kappa = max_sc / denom }
+    put_scalar_unchecked(bytes, base + 128, max_sc) >>>
+    put_scalar_unchecked(bytes, base + 132, f64(inst.tex_slot)) >>>
+    put_scalar_unchecked(bytes, base + 136, kappa) >>>
+    put_scalar_unchecked(bytes, base + 140, orient) >>>
+    put_material_words_into(bytes, base + 144, &inst.material, orient) >>>
+    if inst.lod_radius > 0.0 {
+        put_scalar_unchecked(bytes, base + 192, inst.lod_center.x) >>>
+        put_scalar_unchecked(bytes, base + 196, inst.lod_center.y) >>>
+        put_scalar_unchecked(bytes, base + 200, inst.lod_center.z) >>>
+        put_scalar_unchecked(bytes, base + 204, inst.lod_radius) >>>
+    } else {
+        put_scalar_unchecked(bytes, base + 192, 0.0) >>>
+        put_scalar_unchecked(bytes, base + 196, 0.0) >>>
+        put_scalar_unchecked(bytes, base + 200, 0.0) >>>
+        put_scalar_unchecked(bytes, base + 204, 0.0) >>>
     }
-
-    mat_w := material_words(&inst.material, orient) >>>
-    for j in 0:20 { order.put_u32_bytes(bytes, base + 144 + j * 4, mat_w[j]) >>> }
     << 0
 }
 
@@ -462,6 +923,32 @@ fn (mv &MeshletVisRenderer3D) pack_instances_range(start_idx int, end_idx int) [
 
 fn (mv &MeshletVisRenderer3D) pack_instances_bytes() []u8 {
     << mv.pack_instances_range(0, mv.instances.len) >>>
+}
+
+fn pack_meshlet_cluster_into(
+    ml_bytes $&[]u8,
+    cursor int,
+    instance_idx int,
+    m &MeshletProtoEntry,
+    d &MeshletDesc3D,
+    packed_lod_err int
+) int {
+    base := cursor * 48
+    put_scalar_unchecked(ml_bytes, base, d.center.x) >>>
+    put_scalar_unchecked(ml_bytes, base + 4, d.center.y) >>>
+    put_scalar_unchecked(ml_bytes, base + 8, d.center.z) >>>
+    put_scalar_unchecked(ml_bytes, base + 12, d.radius) >>>
+    put_scalar_unchecked(ml_bytes, base + 16, d.cone_axis.x) >>>
+    put_scalar_unchecked(ml_bytes, base + 20, d.cone_axis.y) >>>
+    put_scalar_unchecked(ml_bytes, base + 24, d.cone_axis.z) >>>
+    put_scalar_unchecked(ml_bytes, base + 28, d.cone_cutoff) >>>
+    first_idx := m.index_offset + d.triangle_offset * 3
+    idx_cnt := d.triangle_count * 3
+    put_u32_le_unchecked(ml_bytes, base + 32, instance_idx)
+    put_u32_le_unchecked(ml_bytes, base + 36, first_idx)
+    put_u32_le_unchecked(ml_bytes, base + 40, idx_cnt)
+    put_u32_le_unchecked(ml_bytes, base + 44, packed_lod_err)
+    << 0
 }
 
 pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
@@ -481,31 +968,26 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     res_len := mv.total_meshlets * 4
     id_len := mv.total_meshlets * 4
 
+    cand_len := mv.total_meshlets * 4
     dev := device.gpu_device() >>>
     stats := dev.stats() >>>
-    total_size := vb_len + ib_len + ml_len + inst_len + cmd_len + res_len + id_len + 64
-    if stats.buffer_count + 8 > 1024 || total_size > 67108864 - stats.buffer_bytes {
+    total_size := vb_len + ib_len + ml_len + inst_len + cmd_len + res_len + id_len + 64 + 64 + cand_len
+    if stats.buffer_count + 11 > 1024 || total_size > 67108864 - stats.buffer_bytes {
         >> errors.new("nexus meshlet: exceeds 1024-buffer or 64 MiB budget")
     }
 
     $vb_bytes := zero_bytes(vb_len)
     $ib_bytes := zero_bytes(ib_len)
-    order := binary.little_endian()
     for mi in 0:mv.meshes.len {
         entry := &mv.meshes[mi]
         vbase := entry.vertex_offset * 64
         for v in 0:entry.data.vertices.len {
-            vert := &entry.data.vertices[v]
-            vals := [vert.position.x, vert.position.y, vert.position.z,
-                f64((vert.color >> 24) & 255) / 255.0, f64((vert.color >> 16) & 255) / 255.0,
-                f64((vert.color >> 8) & 255) / 255.0, f64(vert.color & 255) / 255.0,
-                vert.normal.x, vert.normal.y, vert.normal.z, vert.uv.x, vert.uv.y,
-                vert.tangent.x, vert.tangent.y, vert.tangent.z, vert.tangent.w]
-            for j in 0:16 { put_scalar($&vb_bytes, vbase + v * 64 + j * 4, vals[j]) >>> }
+            put_vertex_into($&vb_bytes, vbase + v * 64, &entry.data.vertices[v]) >>>
         }
         ibase := entry.index_offset * 4
+        voff := entry.vertex_offset
         for k in 0:entry.build.indices.len {
-            order.put_u32_bytes($&ib_bytes, ibase + k * 4, entry.build.indices[k] + entry.vertex_offset) >>>
+            put_u32_le_unchecked($&ib_bytes, ibase + k * 4, entry.build.indices[k] + voff)
         }
     }
 
@@ -513,21 +995,25 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     $cursor := 0
     for ii in 0:mv.instances.len {
         inst := &mv.instances[ii]
-        mid := inst.mesh_id
-        m := &mv.meshes[mid]
-        for ci in 0:m.build.meshlets.len {
-            d := &m.build.meshlets[ci]
-            base := cursor * 48
-            vals := [d.center.x, d.center.y, d.center.z, d.radius,
-                     d.cone_axis.x, d.cone_axis.y, d.cone_axis.z, d.cone_cutoff]
-            for j in 0:8 { put_scalar($&ml_bytes, base + j * 4, vals[j]) >>> }
-            first_idx := m.index_offset + d.triangle_offset * 3
-            idx_cnt := d.triangle_count * 3
-            order.put_u32_bytes($&ml_bytes, base + 32, ii) >>>
-            order.put_u32_bytes($&ml_bytes, base + 36, first_idx) >>>
-            order.put_u32_bytes($&ml_bytes, base + 40, idx_cnt) >>>
-            order.put_u32_bytes($&ml_bytes, base + 44, ci) >>>
-            cursor += 1
+        if inst.lod_mesh_ids.len > 0 {
+            for li in 0:inst.lod_mesh_ids.len {
+                mid := inst.lod_mesh_ids[li]
+                perr := inst.lod_packed_errors[li]
+                m := &mv.meshes[mid]
+                for ci in 0:m.build.meshlets.len {
+                    d := &m.build.meshlets[ci]
+                    pack_meshlet_cluster_into($&ml_bytes, cursor, ii, m, d, perr) >>>
+                    cursor += 1
+                }
+            }
+        } else {
+            mid := inst.mesh_id
+            m := &mv.meshes[mid]
+            for ci in 0:m.build.meshlets.len {
+                d := &m.build.meshlets[ci]
+                pack_meshlet_cluster_into($&ml_bytes, cursor, ii, m, d, 0) >>>
+                cursor += 1
+            }
         }
     }
 
@@ -535,17 +1021,28 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     dummy_zeros := zero_bytes(64)
     $id_bytes := zero_bytes(id_len)
     for i in 0:mv.total_meshlets {
-        order.put_u32_bytes($&id_bytes, i * 4, i) >>>
+        put_u32_le_unchecked($&id_bytes, i * 4, i)
     }
+
+    $disp_init := zero_bytes(32)
+    put_u32_le_unchecked($&disp_init, 4, 1)
+    put_u32_le_unchecked($&disp_init, 8, 1)
+    $tile_init := zero_bytes(32)
+    put_u32_le_unchecked($&tile_init, 4, 1)
+    put_u32_le_unchecked($&tile_init, 8, 1)
+    put_u32_le_unchecked($&tile_init, 28, ((mv.width + 7) / 8) * ((mv.height + 7) / 8))
 
     $vb := dev.buffer(vb_len, gpu.BUFFER_VERTEX | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $ib := dev.buffer(ib_len, gpu.BUFFER_INDEX | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $ml_buf := dev.buffer(ml_len, gpu.BUFFER_GRAPHICS_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $inst_buf := dev.buffer(inst_len, gpu.BUFFER_GRAPHICS_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $cmd_buf := dev.buffer(cmd_len, gpu.BUFFER_INDIRECT | gpu.BUFFER_COMPUTE_STORAGE_WRITE) >>>
-    $res_buf := dev.buffer(res_len, gpu.BUFFER_COMPUTE_STORAGE_WRITE) >>>
+    $res_buf := dev.buffer(res_len, gpu.BUFFER_COMPUTE_STORAGE_WRITE | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $dummy_p := dev.buffer(64, gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
     $id_buf := dev.buffer(id_len, gpu.BUFFER_VERTEX) >>>
+    $disp_buf := dev.buffer(32, gpu.BUFFER_INDIRECT | gpu.BUFFER_COMPUTE_STORAGE_WRITE | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+    $cand_buf := dev.buffer(cand_len, gpu.BUFFER_COMPUTE_STORAGE_WRITE | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+    $tile_args_buf := dev.buffer(32, gpu.BUFFER_INDIRECT | gpu.BUFFER_COMPUTE_STORAGE_WRITE | gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
 
     $u0 := dev.upload(&vb, 0, &vb_bytes) >>>
     u0.close() >>>
@@ -559,12 +1056,18 @@ pub fn (mv $&MeshletVisRenderer3D) commit(device &Device3D) int {
     u4.close() >>>
     $u5 := dev.upload(&id_buf, 0, &id_bytes) >>>
     u5.close() >>>
+    $u6 := dev.upload(&disp_buf, 0, &disp_init) >>>
+    u6.close() >>>
+    $u7 := dev.upload(&tile_args_buf, 0, &tile_init) >>>
+    u7.close() >>>
 
-    mv.buffers = [vb, ib, ml_buf, inst_buf, cmd_buf, res_buf, dummy_p, id_buf]
+    mv.buffers = [vb, ib, ml_buf, inst_buf, cmd_buf, res_buf, dummy_p, id_buf, disp_buf, cand_buf, tile_args_buf]
     mv.rebuild_cull_spans()
     mv.committed = true
     mv.instances_dirty = false
     mv.culled = false
+    mv.vis_geo_ready = false
+    mv.indirect_compacted = false
     << 0
 }
 
@@ -617,7 +1120,7 @@ pub fn (mv $&MeshletVisRenderer3D) sync_instances(device &Device3D) int {
     << 0
 }
 
-fn build_meshlet_cull_uniform(
+fn build_meshlet_cull_uniform_mode(
     count int,
     eye fm.Vec3,
     view_projection fm.Mat4,
@@ -625,11 +1128,17 @@ fn build_meshlet_cull_uniform(
     hiz_enabled bool,
     mip_widths &[]int,
     mip_heights &[]int,
-    depth_epsilon f64
+    depth_epsilon f64,
+    phase_mode int,
+    lod_proj_factor f64,
+    lod_max_pixel_error f64
 ) []u8 {
-    $words := []int{}
-    for w in matrix_words(view_projection) >>> { words.push(w) }
-    for v in [eye.x, eye.y, eye.z, f64(count)] { words.push(scalar_word(v) >>>) }
+    $bytes := zero_bytes(224)
+    put_matrix_into($&bytes, 0, view_projection) >>>
+    put_scalar_unchecked($&bytes, 64, eye.x) >>>
+    put_scalar_unchecked($&bytes, 68, eye.y) >>>
+    put_scalar_unchecked($&bytes, 72, eye.z) >>>
+    put_scalar_unchecked($&bytes, 76, f64(count)) >>>
     $hf := 0.0
     $lvls := 1.0
     if hiz_enabled {
@@ -638,7 +1147,10 @@ fn build_meshlet_cull_uniform(
     }
     $cf := 0.0
     if enable_cone_cull { cf = 1.0 }
-    for v in [hf, lvls, depth_epsilon, cf] { words.push(scalar_word(v) >>>) }
+    put_scalar_unchecked($&bytes, 80, hf) >>>
+    put_scalar_unchecked($&bytes, 84, lvls) >>>
+    put_scalar_unchecked($&bytes, 88, depth_epsilon) >>>
+    put_scalar_unchecked($&bytes, 92, cf) >>>
     for k in 0:8 {
         $mw := 1.0
         $mh := 1.0
@@ -648,9 +1160,32 @@ fn build_meshlet_cull_uniform(
             mw = f64(mip_widths[cl])
             mh = f64(mip_heights[cl])
         }
-        for v in [mw, mh, 0.0, 0.0] { words.push(scalar_word(v) >>>) }
+        off := 96 + k * 16
+        put_scalar_unchecked($&bytes, off, mw) >>>
+        put_scalar_unchecked($&bytes, off + 4, mh) >>>
     }
-    << word_bytes(&words) >>>
+    put_scalar_unchecked($&bytes, 104, f64(phase_mode)) >>>
+    put_scalar_unchecked($&bytes, 120, lod_proj_factor) >>>
+    put_scalar_unchecked($&bytes, 124, lod_max_pixel_error) >>>
+    << bytes
+}
+
+fn build_meshlet_cull_uniform(
+    count int,
+    eye fm.Vec3,
+    view_projection fm.Mat4,
+    enable_cone_cull bool,
+    hiz_enabled bool,
+    mip_widths &[]int,
+    mip_heights &[]int,
+    depth_epsilon f64,
+    lod_proj_factor f64,
+    lod_max_pixel_error f64
+) []u8 {
+    << build_meshlet_cull_uniform_mode(
+        count, eye, view_projection, enable_cone_cull, hiz_enabled, mip_widths, mip_heights, depth_epsilon, 0,
+        lod_proj_factor, lod_max_pixel_error
+    ) >>>
 }
 
 fn (mv &MeshletVisRenderer3D) record_cull_pass(
@@ -698,7 +1233,10 @@ pub fn (mv $&MeshletVisRenderer3D) cull(
     }
     if mv.instances_dirty || mv.spans_dirty { mv.sync_instances(device) >>> }
     empty_dims := []int{}
-    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0) >>>
+    pbytes := build_meshlet_cull_uniform(
+        mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0,
+        mv.lod_proj_factor, mv.lod_max_pixel_error
+    ) >>>
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     dummy_hiz := HizPyramid3D{
@@ -741,7 +1279,10 @@ pub fn (mv $&MeshletVisRenderer3D) cull_graph(
     }
     enc := acquire_graph_encoder(device) >>>
     empty_dims := []int{}
-    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0) >>>
+    pbytes := build_meshlet_cull_uniform(
+        mv.total_meshlets, eye, view_projection, enable_cone_cull, false, &empty_dims, &empty_dims, 0.0,
+        mv.lod_proj_factor, mv.lod_max_pixel_error
+    ) >>>
     dummy_hiz := HizPyramid3D{
         owner: device.reference(),
         pipelines: []gpu.ComputePipeline{},
@@ -783,7 +1324,10 @@ pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz(
         >> errors.new("nexus meshlet: invalid camera or depth epsilon")
     }
     if mv.instances_dirty || mv.spans_dirty { mv.sync_instances(device) >>> }
-    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon) >>>
+    pbytes := build_meshlet_cull_uniform(
+        mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon,
+        mv.lod_proj_factor, mv.lod_max_pixel_error
+    ) >>>
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     mv.record_cull_pass(device, $&enc, &pbytes, true, hiz) >>>
@@ -815,16 +1359,69 @@ pub fn (mv $&MeshletVisRenderer3D) cull_with_hiz_graph(
         >> errors.new("nexus meshlet: call sync_instances before cull_graph")
     }
     enc := acquire_graph_encoder(device) >>>
-    pbytes := build_meshlet_cull_uniform(mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon) >>>
+    pbytes := build_meshlet_cull_uniform(
+        mv.total_meshlets, eye, view_projection, enable_cone_cull, true, &hiz.mip_widths, &hiz.mip_heights, depth_epsilon,
+        mv.lod_proj_factor, mv.lod_max_pixel_error
+    ) >>>
     mv.record_cull_pass(device, enc, &pbytes, true, hiz) >>>
     device.graph_pass_count += 1
     mv.culled = true
     << 0
 }
 
+// Temporal Hi-Z culling with automatic camera-cut / disocclusion safety fallback.
+// Returns 1 when temporal Hi-Z occlusion was used, or 0 when camera jump/first-frame
+// safely fell back to frustum+cone culling to prevent false-negative popping.
+pub fn (mv $&MeshletVisRenderer3D) cull_two_phase_hiz(
+    device &Device3D,
+    state $&TwoPhaseOcclusionState3D,
+    prev_hiz &HizPyramid3D,
+    eye fm.Vec3,
+    view_projection fm.Mat4,
+    enable_cone_cull bool,
+    depth_epsilon f64,
+    max_camera_step f64
+) int {
+    use_temporal := !prev_hiz.closed && prev_hiz.ready &&
+        state.is_temporal_coherent(view_projection, eye, max_camera_step, 0.85)
+    if use_temporal {
+        mv.cull_with_hiz(device, prev_hiz, eye, view_projection, enable_cone_cull, depth_epsilon) >>>
+        state.record_frame(view_projection, eye, state.last_stats)
+        << 1
+    }
+    state.invalidate()
+    mv.cull(device, eye, view_projection, enable_cone_cull) >>>
+    state.record_frame(view_projection, eye, state.last_stats)
+    << 0
+}
+
+pub fn (mv $&MeshletVisRenderer3D) cull_two_phase_hiz_graph(
+    device $&Device3D,
+    state $&TwoPhaseOcclusionState3D,
+    prev_hiz &HizPyramid3D,
+    eye fm.Vec3,
+    view_projection fm.Mat4,
+    enable_cone_cull bool,
+    depth_epsilon f64,
+    max_camera_step f64
+) int {
+    use_temporal := !prev_hiz.closed && prev_hiz.ready &&
+        state.is_temporal_coherent(view_projection, eye, max_camera_step, 0.85)
+    if use_temporal {
+        mv.cull_with_hiz_graph(device, prev_hiz, eye, view_projection, enable_cone_cull, depth_epsilon) >>>
+        state.record_frame(view_projection, eye, state.last_stats)
+        << 1
+    }
+    state.invalidate()
+    mv.cull_graph(device, eye, view_projection, enable_cone_cull) >>>
+    state.record_frame(view_projection, eye, state.last_stats)
+    << 0
+}
+
 pub fn (mv &MeshletVisRenderer3D) meshlet_count() int { << mv.total_meshlets }
 pub fn (mv &MeshletVisRenderer3D) instance_count() int { << mv.instances.len }
 pub fn (mv &MeshletVisRenderer3D) cull_span_count() int { << mv.cull_spans.len }
+pub fn (mv &MeshletVisRenderer3D) albedo_array_layer_count() int { << mv.albedo_array_layers }
 
 pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
     device.alive() >>>
@@ -836,9 +1433,14 @@ pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
     target_size(w, h) >>>
     if mv.width == w && mv.height == h { << 0 }
 
-    old_bytes := mv.width * mv.height * 4
+    old_tx := (mv.width + 7) / 8
+    old_ty := (mv.height + 7) / 8
+    new_tx := (w + 7) / 8
+    new_ty := (h + 7) / 8
+    old_bytes := mv.width * mv.height * 4 + old_tx * old_ty * 4
+    new_bytes := w * h * 4 + new_tx * new_ty * 4
     dev := device.gpu_device() >>>
-    check_rt_vram_budget(device, 0, w * h * 4 - old_bytes,
+    check_rt_vram_budget(device, 0, new_bytes - old_bytes,
         "nexus 3D: visibility buffer exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     for i in 0:mv.textures.len {
@@ -850,13 +1452,18 @@ pub fn (mv $&MeshletVisRenderer3D) resize(device &Device3D, w int, h int) int {
         width: w, height: h, levels: 1,
         usage: gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_COMPUTE_STORAGE_READ
     }) >>>
-    nb := vis_tex.size_bytes()
-    mv.textures = [vis_tex]
+    $active_tile_tex := dev.texture_2d(gpu.Texture2DDesc{
+        format: layout.R32_UINT,
+        width: new_tx, height: new_ty, levels: 1,
+        usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE | gpu.TEXTURE_COMPUTE_STORAGE_READ
+    }) >>>
+    nb := vis_tex.size_bytes() + active_tile_tex.size_bytes()
+    mv.textures = [vis_tex, active_tile_tex]
     if mv.rt_budget.len > 0 {
-        rt_budget_add(mv.rt_budget[0], nb - mv.rt_alloc_bytes, 1 - mv.rt_alloc_count)
+        rt_budget_add(mv.rt_budget[0], nb - mv.rt_alloc_bytes, 2 - mv.rt_alloc_count)
     }
     mv.rt_alloc_bytes = nb
-    mv.rt_alloc_count = 1
+    mv.rt_alloc_count = 2
     mv.width = w
     mv.height = h
     << 0
@@ -867,6 +1474,14 @@ pub fn (mv $&MeshletVisRenderer3D) close() int {
     for i in 0:mv.compute.len {
         c := $&mv.compute[i]
         c.close() >>>
+    }
+    for i in 0:mv.compact_pipes.len {
+        cp := $&mv.compact_pipes[i]
+        cp.close() >>>
+    }
+    for i in 0:mv.tile_pipes.len {
+        tp := $&mv.tile_pipes[i]
+        tp.close() >>>
     }
     for i in 0:mv.pipelines.len {
         p := $&mv.pipelines[i]
@@ -881,10 +1496,15 @@ pub fn (mv $&MeshletVisRenderer3D) close() int {
         b.close() >>>
     }
     mv.compute = []gpu.ComputePipeline{}
+    mv.compact_pipes = []gpu.ComputePipeline{}
+    mv.tile_pipes = []gpu.ComputePipeline{}
     mv.pipelines = []gpu.GraphicsPipeline{}
     mv.textures = []gpu.Texture{}
     mv.buffers = []gpu.Buffer{}
     mv.cull_spans = []MeshletCullSpan{}
+    mv.albedo_array = []TextureRef3D{}
+    mv.albedo_array_layers = 0
+    mv.ao_bent_ref = []TextureRef3D{}
     if mv.rt_budget.len > 0 && (mv.rt_alloc_bytes > 0 || mv.rt_alloc_count > 0) {
         rt_budget_add(mv.rt_budget[0], -mv.rt_alloc_bytes, -mv.rt_alloc_count)
         mv.rt_alloc_bytes = 0
@@ -892,6 +1512,8 @@ pub fn (mv $&MeshletVisRenderer3D) close() int {
     }
     mv.committed = false
     mv.culled = false
+    mv.vis_geo_ready = false
+    mv.indirect_compacted = false
     mv.closed = true
     << 0
 }
