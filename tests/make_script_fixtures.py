@@ -125,7 +125,7 @@ for name,body,needle in [
     ('missing','    emit_signal("moved")\n    << delta','literal signal name'),
     ('extra','    emit_signal("moved", 1.0, 2.0)\n    << delta','exactly two'),
     ('nonliteral','    emit_signal(axis, 1.0)\n    << delta','literal signal name'),
-    ('interpolated','    emit_signal("$axis", 1.0)\n    << delta','literal signal name'),
+    ('interpolated','    emit_signal("${axis}", 1.0)\n    << delta','literal signal name'),
     ('bool','    emit_signal("moved", true)\n    << delta','type mismatch'),
     ('int','    emit_signal("moved", 1)\n    << delta','outside the scalar'),
     ('expression','    << emit_signal("moved", 1.0)','outside the scalar'),

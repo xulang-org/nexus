@@ -1,5 +1,17 @@
 # Nexus Engine Releases
 
+## v0.1.6
+
+GPU-driven VisBuffer & continuous LOD hierarchy, denoised Layered CSM & hardware depth shadows, Bent-Normal GI/AO, open-world pipeline upgrades, SSSS soft HDR character shading & `face_sculpt_3d` anatomy/micro-detail overhaul, and alignment with **Xu SDK v0.18.2**.
+
+### Highlights
+
+- **GPU-Driven VisBuffer & Watertight Continuous LOD (`MeshletVisRenderer3D`)**: Adds continuous LOD hierarchy watertight GPU DAG cut, single-encoder two-phase Hi-Z + indirect disocclusion compaction, and 8×8 tile-classified indirect VisBuffer shading.
+- **Denoised Layered CSM, Hardware Depth Shadows & Bent-Normal GI/AO**: Adds 4-cascade `Texture2DArray` `LayeredCsm3D` and zero-color `HardwareDepthShadow3D` with 16-tap Vogel PCSS, screen-space ray-marched contact shadows, SVGF spatiotemporal variance-guided denoising, and depth-only silhouette-safe RGBA16F GTAO world-space Bent Normals with L1 SH/DDGI steering & spherical-cap specular cone occlusion.
+- **Open-World Pipeline & Core Subsystems**: Adds declarative `FrameGraphBuilder3D` VRAM aliasing, pure-Xu BC1/BC5 mip encoding, `Texture2DArray`, 16× anisotropic & hardware compare sampling, mmap PNG, `simd_f32` SoA math, ECS/SceneTree/audio upgrades, terrain Z+Normal prepass & multi-biome array terrain, single-draw instanced decals, pure-GPU reset + 8-level Hi-Z foliage culling, 4-cascade CSM + 3D temporal froxel volumetric god-rays, and 56/56 cross-backend 3D shaders (MSL / GLSL 450 / HLSL SM 6.0).
+- **SSSS, Soft HDR Character Shading & `face_sculpt_3d` Upgrade**: Adds screen-space subsurface scattering (`ssss_blur.comp`), soft HDR skin/eye/hair shading, grazing detail filtering, MIT ICT-FaceKit anatomy, real-scan micro-pore/albedo transfer, hairline baby-hair, ocular micro-details, and Hanfu brocade.
+- **Xu SDK v0.18.2 Alignment**: Aligns all 49 `xu.xun` manifests, project templates (`resources/project/mod.xu`), script/compiler lexer migration, and SDK verification checks to **Xu SDK v0.18.2**.
+
 ## v0.1.5
 
 Typed read-only `const` lookup-table refactor, new `tetris_3d` and `face_sculpt_3d` examples, 2D/3D rendering updates, and alignment with **Xu SDK v0.16.7**.
