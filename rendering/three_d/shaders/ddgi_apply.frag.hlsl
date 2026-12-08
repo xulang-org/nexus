@@ -2,20 +2,27 @@ struct ProbeShGpu { float4 dc; float4 px; float4 py; float4 pz; };
 
 cbuffer DdgiApplyUniform : register(b0, space3) {
     column_major float4x4 inv_vp; float4 eye_strength; float4 origin_nx; float4 spacing_ny;
-    float4 dims_flags; float4 tint_visres; float4 bias_misc; float4 pad0; float4 pad1;
+    float4 dims_flags; float4 tint_visres; float4 bias_misc; float4 ao_bent_params; float4 pad1;
 };
 
 Texture2D<float> scene_depth_tex : register(t0, space2);
 Texture2D<float4> normal_rough_tex : register(t1, space2);
+Texture2D<float4> ao_bent_tex : register(t2, space2);
 SamplerState depth_samp : register(s0, space2);
 SamplerState norm_samp : register(s1, space2);
-StructuredBuffer<ProbeShGpu> probes : register(t2, space2);
-StructuredBuffer<float2> probe_vis : register(t3, space2);
+SamplerState ao_bent_samp : register(s2, space2);
+StructuredBuffer<ProbeShGpu> probes : register(t3, space2);
+StructuredBuffer<float2> probe_vis : register(t4, space2);
 
 struct Input {
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
 };
+
+float3 ddgi_unit_safe(float3 v) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * rsqrt(l2)) : float3(0.0, 1.0, 0.0);
+}
 
 float2 sign_not_zero(float2 v) {
     return float2((v.x >= 0.0) ? 1.0 : -1.0, (v.y >= 0.0) ? 1.0 : -1.0);
@@ -62,6 +69,31 @@ float4 main(Input input) : SV_Target0 {
     float3 N = normalize(nr.xyz), V = normalize(eye_strength.xyz - world_pos);
     float3 biased_pos = world_pos + N * dims_flags.z + V * dims_flags.w;
 
+    float3 N_irr = N;
+    float3 diff_ao = float3(1.0, 1.0, 1.0);
+    if (ao_bent_params.w > 0.5) {
+        float4 ab = ao_bent_tex.SampleLevel(ao_bent_samp, input.uv, 0.0);
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            float3 b_unit = ab.yzw * rsqrt(b_l2);
+            N_irr = ddgi_unit_safe(lerp(N, b_unit, clamp(ao_bent_params.y, 0.0, 1.0)));
+            float ndb = dot(N_irr, N);
+            if (ndb < 0.05) {
+                N_irr = ddgi_unit_safe(N_irr + N * (0.05 - ndb));
+            }
+        }
+        if (ao_bent_params.x > 1e-4) {
+            float ao_eff = lerp(1.0, ao_val, clamp(ao_bent_params.x, 0.0, 1.0));
+            float3 alb = clamp(tint_visres.rgb, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+            float3 mb_a = 2.0404 * alb - 0.3324;
+            float3 mb_b = -4.7951 * alb + 0.6417;
+            float3 mb_c = 2.7552 * alb + 0.6903;
+            float3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(float3(ao_eff, ao_eff, ao_eff), ao_mb), float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+        }
+    }
+
     int nx = int(origin_nx.w), ny = int(spacing_ny.w), nz = int(dims_flags.x);
     if (nx <= 0 || ny <= 0 || nz <= 0) return float4(0.0, 0.0, 0.0, 0.0);
 
@@ -104,11 +136,11 @@ float4 main(Input input) : SV_Target0 {
                     if (w_vis < 0.2) w_vis *= (w_vis * w_vis) / 0.04;
                     w = w_tri * w_vis;
                 }
-                sum_irr += max(sh.dc.xyz + sh.px.xyz * N.x + sh.py.xyz * N.y + sh.pz.xyz * N.z, float3(0.0, 0.0, 0.0)) * w;
+                sum_irr += max(sh.dc.xyz + sh.px.xyz * N_irr.x + sh.py.xyz * N_irr.y + sh.pz.xyz * N_irr.z, float3(0.0, 0.0, 0.0)) * w;
                 sum_w += w;
             }
         }
     }
     float3 final_irr = (sum_w > 1e-6) ? (sum_irr / sum_w) : float3(0.0, 0.0, 0.0);
-    return float4(max(final_irr * tint_visres.rgb * eye_strength.w, float3(0.0, 0.0, 0.0)), 0.0);
+    return float4(max(final_irr * tint_visres.rgb * diff_ao * eye_strength.w, float3(0.0, 0.0, 0.0)), 0.0);
 }

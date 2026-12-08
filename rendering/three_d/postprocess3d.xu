@@ -2,6 +2,7 @@
 
 #gpu
 #errors
+#math
 layout #gpu/layout
 fm #"github.com/xulang-org/nexus/foundation/math"
 
@@ -10,9 +11,9 @@ pub struct PostProcessPipeline3D {
     compute []gpu.ComputePipeline // [0]=gtao, [1]=gtao_blur, [2]=ssr, [3]=bloom_down, [4]=bloom_up, [5]=taa
     pipelines []gpu.GraphicsPipeline // [0]=composite
     samplers []gpu.Sampler // [0]=nearest, [1]=linear
-    // [0]=ao_raw R16F, [1]=ao_blur R16F, [2]=ssr RGBA16F
+    // [0]=ao_bent_raw/out RGBA16F (r=ao, gba=bent_normal_ws), [1]=ao_bent_blur RGBA16F, [2]=ssr RGBA16F
     // [3..6]=bloom_down[0..3] RGBA16F, [7..9]=bloom_up[0..2] RGBA16F
-    // [10..11]=taa_history[0..1] RGBA16F
+    // [10..11]=taa_history[0..1] RGBA16F, [12..13]=ssss_ping/pong RGBA16F
     textures []gpu.Texture
     dummy_black []gpu.Texture
     rt_budget []chan RtBudgetTracker
@@ -24,6 +25,10 @@ pub struct PostProcessPipeline3D {
     height int
     effect_w int
     effect_h int
+    spec_occ_strength f64
+    ao_ready bool
+    prepass_ao_active bool
+    prepass_ao_skip_comp bool
     taa_idx int
     taa_frame int
     taa_valid bool
@@ -51,6 +56,8 @@ pub fn taa_halton_jitter(frame_index int) fm.Vec2 {
     hy := halton_scalar(idx, 3) - 0.5
     << fm.vec2(hx, hy)
 }
+
+pub fn (pp &PostProcessPipeline3D) taa_frame_index() int { << pp.taa_frame }
 
 pub fn (pp &PostProcessPipeline3D) jitter_projection(proj fm.Mat4, cfg &PostProcessConfig3D) fm.Mat4 {
     if !cfg.taa_enabled || pp.width <= 0 || pp.height <= 0 {
@@ -83,7 +90,7 @@ fn pp_effect_dims(w int, h int) []int {
 }
 
 fn pp_textures_bytes(w int, h int, ew int, eh int, bw &[]int, bh &[]int) int {
-    $total := ew * eh * 12 + w * h * 16 // ao_raw(2) + ao_blur(2) + ssr(8) at effect_res; taa0(8) + taa1(8) at full_res
+    $total := ew * eh * 24 + w * h * 32 // ao_bent_raw(8) + ao_bent_blur(8) + ssr(8) at effect_res; taa0(8) + taa1(8) + ssss_ping(8) + ssss_pong(8) at full_res
     for i in 0:4 { total += bw[i] * bh[i] * 8 }
     for i in 0:3 { total += bw[i] * bh[i] * 8 }
     << total
@@ -91,8 +98,8 @@ fn pp_textures_bytes(w int, h int, ew int, eh int, bw &[]int, bh &[]int) int {
 
 fn pp_allocate_textures(dev &gpu.Device, w int, h int, ew int, eh int, bw &[]int, bh &[]int) []gpu.Texture {
     usage_comp := gpu.TEXTURE_SAMPLED | gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    $ao_raw := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
-    $ao_blur := dev.texture_2d(gpu.Texture2DDesc{format: layout.R16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
+    $ao_raw := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
+    $ao_blur := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
     $ssr_tex := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: ew, height: eh, levels: 1, usage: usage_comp}) >>>
     $bd0 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[0], height: bh[0], levels: 1, usage: usage_comp}) >>>
     $bd1 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[1], height: bh[1], levels: 1, usage: usage_comp}) >>>
@@ -103,7 +110,9 @@ fn pp_allocate_textures(dev &gpu.Device, w int, h int, ew int, eh int, bw &[]int
     $bu2 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: bw[0], height: bh[0], levels: 1, usage: usage_comp}) >>>
     $taa0 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
     $taa1 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
-    << [ao_raw, ao_blur, ssr_tex, bd0, bd1, bd2, bd3, bu0, bu1, bu2, taa0, taa1]
+    $ssss0 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
+    $ssss1 := dev.texture_2d(gpu.Texture2DDesc{format: layout.RGBA16_FLOAT, width: w, height: h, levels: 1, usage: usage_comp}) >>>
+    << [ao_raw, ao_blur, ssr_tex, bd0, bd1, bd2, bd3, bu0, bu1, bu2, taa0, taa1, ssss0, ssss1]
 }
 
 fn pp_compute_pipe(
@@ -135,7 +144,7 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
     if !device.is_gpu() { >> errors.new("nexus postprocess: requires GPU backend") }
     dev := device.gpu_device() >>>
     if (dev.shader_formats() & program.format) == 0 || program.entrypoint.len == 0 ||
-        program.gtao.len == 0 || program.gtao_blur.len == 0 || program.ssr.len == 0 ||
+        program.gtao.len == 0 || program.gtao_blur.len == 0 || program.ssr.len == 0 || program.ssss_blur.len == 0 ||
         program.bloom_down.len == 0 || program.bloom_up.len == 0 || program.taa_resolve.len == 0 ||
         program.composite_vertex.len == 0 || program.composite_fragment.len == 0 {
         >> errors.new("nexus postprocess: incomplete shader program")
@@ -155,14 +164,15 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
     pp_fill_bloom_dims(w, h, $&bw, $&bh)
 
     needed := pp_textures_bytes(w, h, ew, eh, &bw, &bh) + 4
-    check_rt_vram_budget(device, 13, needed, "nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget") >>>
+    check_rt_vram_budget(device, 15, needed, "nexus postprocess: exceeds texture count or 256 MiB RT VRAM budget") >>>
 
     $c_gtao := pp_compute_pipe(dev, program, 2, 144, &program.gtao) >>>
     $c_blur := pp_compute_pipe(dev, program, 3, 80, &program.gtao_blur) >>>
-    $c_ssr := pp_compute_pipe(dev, program, 4, 224, &program.ssr) >>>
+    $c_ssr := pp_compute_pipe(dev, program, 5, 224, &program.ssr) >>>
     $c_bdown := pp_compute_pipe(dev, program, 1, 32, &program.bloom_down) >>>
     $c_bup := pp_compute_pipe(dev, program, 2, 32, &program.bloom_up) >>>
     $c_taa := pp_compute_pipe(dev, program, 3, 80, &program.taa_resolve) >>>
+    $c_ssss := pp_compute_pipe(dev, program, 4, 96, &program.ssss_blur) >>>
 
     vs_desc := gpu.ShaderResourcesDesc{
         stage: gpu.VERTEX, format: program.format, entrypoint: program.entrypoint + "",
@@ -202,7 +212,7 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
 
     << PostProcessPipeline3D{
         owner: device.reference(),
-        compute: [c_gtao, c_blur, c_ssr, c_bdown, c_bup, c_taa],
+        compute: [c_gtao, c_blur, c_ssr, c_bdown, c_bup, c_taa, c_ssss],
         pipelines: [p_comp],
         samplers: [near_samp, lin_samp],
         textures: textures,
@@ -216,6 +226,10 @@ pub fn (device &Device3D) postprocess_pipeline(program &PostProcessProgram3D) Po
         height: h,
         effect_w: ew,
         effect_h: eh,
+        spec_occ_strength: 1.0,
+        ao_ready: false,
+        prepass_ao_active: false,
+        prepass_ao_skip_comp: false,
         taa_idx: 0,
         taa_frame: 0,
         taa_valid: false,
@@ -263,6 +277,9 @@ pub fn (pp $&PostProcessPipeline3D) resize(device &Device3D, w int, h int) int {
     pp.height = h
     pp.effect_w = ew
     pp.effect_h = eh
+    pp.ao_ready = false
+    pp.prepass_ao_active = false
+    pp.prepass_ao_skip_comp = false
     pp.taa_idx = 0
     pp.taa_frame = 0
     pp.taa_valid = false
@@ -274,6 +291,72 @@ fn pack_f32_words(vals &[]f64) []u8 {
     $words := []int{}
     for v in vals { words.push(scalar_word(v) >>>) }
     << word_bytes(&words) >>>
+}
+
+fn (pp $&PostProcessPipeline3D) record_gtao_bent_passes(
+    enc $&gpu.CommandEncoder,
+    depth_tex &gpu.Texture,
+    norm_rough &gpu.Texture,
+    view fm.Mat4,
+    inv_proj fm.Mat4,
+    cfg &PostProcessConfig3D,
+    depth_only bool
+) int {
+    egw := (pp.effect_w + 7) / 8
+    egh := (pp.effect_h + 7) / 8
+    bw_empty := []gpu.StorageBufferWrite{}
+    $rad_val := cfg.ao_radius
+    $dir_scale := 1.0
+    if depth_only {
+        rad_val = -cfg.ao_radius
+        dir_scale = 2.0
+    }
+    $gtao_w := []int{}
+    for w in matrix_words(inv_proj) >>> { gtao_w.push(w) }
+    for w in matrix_words(view) >>> { gtao_w.push(w) }
+    for v in [f64(pp.effect_w), f64(pp.effect_h), rad_val, cfg.ao_bias] { gtao_w.push(scalar_word(v) >>>) }
+    gtao_bytes := word_bytes(&gtao_w) >>>
+
+    tw_ao0 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
+    $p_gtao := enc.begin_compute_with_resources(&tw_ao0, &bw_empty) >>>
+    p_gtao.pipeline(&pp.compute[0]) >>>
+    p_gtao.sampler(0, depth_tex, &pp.samplers[0]) >>>
+    p_gtao.sampler(1, norm_rough, &pp.samplers[0]) >>>
+    p_gtao.uniform(0, &gtao_bytes) >>>
+    p_gtao.dispatch(egw, egh, 1) >>>
+    p_gtao.end() >>>
+
+    // Pass H: textures[0] -> textures[1]
+    $blur_h_w := []int{}
+    for w in matrix_words(inv_proj) >>> { blur_h_w.push(w) }
+    for v in [f64(pp.effect_w), f64(pp.effect_h), dir_scale, 0.0] { blur_h_w.push(scalar_word(v) >>>) }
+    blur_h_bytes := word_bytes(&blur_h_w) >>>
+    tw_ao1 := [gpu.write_texture(&pp.textures[1], 0, 0, true)]
+    $p_blur_h := enc.begin_compute_with_resources(&tw_ao1, &bw_empty) >>>
+    p_blur_h.pipeline(&pp.compute[1]) >>>
+    p_blur_h.sampler(0, &pp.textures[0], &pp.samplers[0]) >>>
+    p_blur_h.sampler(1, depth_tex, &pp.samplers[0]) >>>
+    p_blur_h.sampler(2, norm_rough, &pp.samplers[0]) >>>
+    p_blur_h.uniform(0, &blur_h_bytes) >>>
+    p_blur_h.dispatch(egw, egh, 1) >>>
+    p_blur_h.end() >>>
+
+    // Pass V: textures[1] -> textures[0]
+    $blur_v_w := []int{}
+    for w in matrix_words(inv_proj) >>> { blur_v_w.push(w) }
+    for v in [f64(pp.effect_w), f64(pp.effect_h), 0.0, dir_scale] { blur_v_w.push(scalar_word(v) >>>) }
+    blur_v_bytes := word_bytes(&blur_v_w) >>>
+    tw_ao2 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
+    $p_blur_v := enc.begin_compute_with_resources(&tw_ao2, &bw_empty) >>>
+    p_blur_v.pipeline(&pp.compute[1]) >>>
+    p_blur_v.sampler(0, &pp.textures[1], &pp.samplers[0]) >>>
+    p_blur_v.sampler(1, depth_tex, &pp.samplers[0]) >>>
+    p_blur_v.sampler(2, norm_rough, &pp.samplers[0]) >>>
+    p_blur_v.uniform(0, &blur_v_bytes) >>>
+    p_blur_v.dispatch(egw, egh, 1) >>>
+    p_blur_v.end() >>>
+    pp.ao_ready = true
+    << 3
 }
 
 fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
@@ -289,13 +372,14 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
     cfg &PostProcessConfig3D,
     build_hiz bool
 ) int {
-    need_ao := cfg.ao_enabled && cfg.ao_strength > 0.0
+    need_ao := (cfg.ao_enabled && cfg.ao_strength > 0.0) || pp.prepass_ao_active
     need_ssr := cfg.ssr_enabled && cfg.ssr_strength > 0.0
+    need_ssss := cfg.ssss_enabled && cfg.ssss_strength > 0.0
     need_bloom := cfg.bloom_enabled && cfg.bloom_intensity > 0.0
     need_taa := cfg.taa_enabled
 
     $inv_proj := fm.identity_3d()
-    if need_ao || need_ssr {
+    if need_ao || need_ssr || need_ssss {
         inv_proj = mat4_inverse(proj) >>>
     }
     bw_empty := []gpu.StorageBufferWrite{}
@@ -310,72 +394,80 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         hiz.ready = true
     }
 
-    // 1. GTAO + Separable 2-Pass Bilateral Blur (half-res on >= 512x512 targets).
-    if need_ao {
-        $gtao_w := []int{}
-        for w in matrix_words(inv_proj) >>> { gtao_w.push(w) }
-        for w in matrix_words(view) >>> { gtao_w.push(w) }
-        for v in [f64(pp.effect_w), f64(pp.effect_h), cfg.ao_radius, cfg.ao_bias] { gtao_w.push(scalar_word(v) >>>) }
-        gtao_bytes := word_bytes(&gtao_w) >>>
-
-        tw_ao0 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
-        $p_gtao := enc.begin_compute_with_resources(&tw_ao0, &bw_empty) >>>
-        p_gtao.pipeline(&pp.compute[0]) >>>
-        p_gtao.sampler(0, depth_tex, &pp.samplers[0]) >>>
-        p_gtao.sampler(1, norm_rough, &pp.samplers[0]) >>>
-        p_gtao.uniform(0, &gtao_bytes) >>>
-        p_gtao.dispatch(egw, egh, 1) >>>
-        p_gtao.end() >>>
-
-        // Pass H: textures[0] -> textures[1]
-        $blur_h_w := []int{}
-        for w in matrix_words(inv_proj) >>> { blur_h_w.push(w) }
-        for v in [f64(pp.effect_w), f64(pp.effect_h), 1.0, 0.0] { blur_h_w.push(scalar_word(v) >>>) }
-        blur_h_bytes := word_bytes(&blur_h_w) >>>
-        tw_ao1 := [gpu.write_texture(&pp.textures[1], 0, 0, true)]
-        $p_blur_h := enc.begin_compute_with_resources(&tw_ao1, &bw_empty) >>>
-        p_blur_h.pipeline(&pp.compute[1]) >>>
-        p_blur_h.sampler(0, &pp.textures[0], &pp.samplers[0]) >>>
-        p_blur_h.sampler(1, depth_tex, &pp.samplers[0]) >>>
-        p_blur_h.sampler(2, norm_rough, &pp.samplers[0]) >>>
-        p_blur_h.uniform(0, &blur_h_bytes) >>>
-        p_blur_h.dispatch(egw, egh, 1) >>>
-        p_blur_h.end() >>>
-
-        // Pass V: textures[1] -> textures[0]
-        $blur_v_w := []int{}
-        for w in matrix_words(inv_proj) >>> { blur_v_w.push(w) }
-        for v in [f64(pp.effect_w), f64(pp.effect_h), 0.0, 1.0] { blur_v_w.push(scalar_word(v) >>>) }
-        blur_v_bytes := word_bytes(&blur_v_w) >>>
-        tw_ao2 := [gpu.write_texture(&pp.textures[0], 0, 0, true)]
-        $p_blur_v := enc.begin_compute_with_resources(&tw_ao2, &bw_empty) >>>
-        p_blur_v.pipeline(&pp.compute[1]) >>>
-        p_blur_v.sampler(0, &pp.textures[1], &pp.samplers[0]) >>>
-        p_blur_v.sampler(1, depth_tex, &pp.samplers[0]) >>>
-        p_blur_v.sampler(2, norm_rough, &pp.samplers[0]) >>>
-        p_blur_v.uniform(0, &blur_v_bytes) >>>
-        p_blur_v.dispatch(egw, egh, 1) >>>
-        p_blur_v.end() >>>
+    // 1. GTAO + Separable 2-Pass Bilateral Blur (skipped when pre-evaluated before PBR shading).
+    if cfg.ao_enabled && cfg.ao_strength > 0.0 {
+        if !pp.prepass_ao_active {
+            _ := pp.record_gtao_bent_passes(enc, depth_tex, norm_rough, view, inv_proj, cfg, false) >>>
+        }
+    } else if !pp.prepass_ao_active {
+        pp.ao_ready = false
     }
 
-    // 2. Hi-Z Accelerated Screen-Space Reflections (half-res on >= 512x512 targets).
+    // 1.5. Separable Screen-Space Subsurface Scattering (Burley/Jimenez RGB Dermal Diffusion + Crisp Specular Preservation).
+    if need_ssss {
+        proj_scale := math.max(0.5, math.abs(proj.c1.y))
+        $ssss_h_w := []int{}
+        for w in matrix_words(inv_proj) >>> { ssss_h_w.push(w) }
+        for v in [f64(pp.width), f64(pp.height), 1.0, 0.0, cfg.ssss_radius, cfg.ssss_strength, proj_scale, 0.0] {
+            ssss_h_w.push(scalar_word(v) >>>)
+        }
+        ssss_h_bytes := word_bytes(&ssss_h_w) >>>
+        tw_ssss0 := [gpu.write_texture(&pp.textures[12], 0, 0, true)]
+        $p_ssss_h := enc.begin_compute_with_resources(&tw_ssss0, &bw_empty) >>>
+        p_ssss_h.pipeline(&pp.compute[6]) >>>
+        p_ssss_h.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        p_ssss_h.sampler(1, depth_tex, &pp.samplers[0]) >>>
+        p_ssss_h.sampler(2, norm_rough, &pp.samplers[0]) >>>
+        p_ssss_h.sampler(3, hdr_col, &pp.samplers[0]) >>>
+        p_ssss_h.uniform(0, &ssss_h_bytes) >>>
+        p_ssss_h.dispatch(gw, gh, 1) >>>
+        p_ssss_h.end() >>>
+
+        $ssss_v_w := []int{}
+        for w in matrix_words(inv_proj) >>> { ssss_v_w.push(w) }
+        for v in [f64(pp.width), f64(pp.height), 0.0, 1.0, cfg.ssss_radius, cfg.ssss_strength, proj_scale, 1.0] {
+            ssss_v_w.push(scalar_word(v) >>>)
+        }
+        ssss_v_bytes := word_bytes(&ssss_v_w) >>>
+        tw_ssss1 := [gpu.write_texture(&pp.textures[13], 0, 0, true)]
+        $p_ssss_v := enc.begin_compute_with_resources(&tw_ssss1, &bw_empty) >>>
+        p_ssss_v.pipeline(&pp.compute[6]) >>>
+        p_ssss_v.sampler(0, &pp.textures[12], &pp.samplers[1]) >>>
+        p_ssss_v.sampler(1, depth_tex, &pp.samplers[0]) >>>
+        p_ssss_v.sampler(2, norm_rough, &pp.samplers[0]) >>>
+        p_ssss_v.sampler(3, hdr_col, &pp.samplers[0]) >>>
+        p_ssss_v.uniform(0, &ssss_v_bytes) >>>
+        p_ssss_v.dispatch(gw, gh, 1) >>>
+        p_ssss_v.end() >>>
+    }
+
+    // 2. Hi-Z Accelerated Screen-Space Reflections + Bent-Normal Specular Occlusion (half-res on >= 512x512 targets).
     if need_ssr {
+        $so_flag := 1.0
+        if need_ao && pp.spec_occ_strength > 0.0 {
+            so_flag = 1.0 + math.min(1.0, pp.spec_occ_strength)
+        }
         $ssr_w := []int{}
         for w in matrix_words(view) >>> { ssr_w.push(w) }
         for w in matrix_words(proj) >>> { ssr_w.push(w) }
         for w in matrix_words(inv_proj) >>> { ssr_w.push(w) }
         for v in [f64(pp.effect_w), f64(pp.effect_h), cfg.ssr_max_roughness, cfg.ssr_max_distance,
-                  z_near, z_far, cfg.ssr_thickness, 1.0] {
+                  z_near, z_far, cfg.ssr_thickness, so_flag] {
             ssr_w.push(scalar_word(v) >>>)
         }
         ssr_bytes := word_bytes(&ssr_w) >>>
         tw_ssr := [gpu.write_texture(&pp.textures[2], 0, 0, true)]
         $p_ssr := enc.begin_compute_with_resources(&tw_ssr, &bw_empty) >>>
         p_ssr.pipeline(&pp.compute[2]) >>>
-        p_ssr.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        if need_ssss {
+            p_ssr.sampler(0, &pp.textures[13], &pp.samplers[1]) >>>
+        } else {
+            p_ssr.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        }
         p_ssr.sampler(1, norm_rough, &pp.samplers[0]) >>>
         p_ssr.sampler(2, depth_tex, &pp.samplers[0]) >>>
         p_ssr.sampler(3, &hiz.mips[0], &pp.samplers[0]) >>>
+        p_ssr.sampler(4, &pp.textures[0], &pp.samplers[1]) >>>
         p_ssr.uniform(0, &ssr_bytes) >>>
         p_ssr.dispatch(egw, egh, 1) >>>
         p_ssr.end() >>>
@@ -397,7 +489,11 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         tw_taa := [gpu.write_texture(&pp.textures[curr_slot], 0, 0, true)]
         $p_taa := enc.begin_compute_with_resources(&tw_taa, &bw_empty) >>>
         p_taa.pipeline(&pp.compute[5]) >>>
-        p_taa.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        if need_ssss {
+            p_taa.sampler(0, &pp.textures[13], &pp.samplers[1]) >>>
+        } else {
+            p_taa.sampler(0, hdr_col, &pp.samplers[1]) >>>
+        }
         p_taa.sampler(1, &pp.textures[prev_slot], &pp.samplers[1]) >>>
         p_taa.sampler(2, depth_tex, &pp.samplers[0]) >>>
         p_taa.uniform(0, &taa_bytes) >>>
@@ -417,6 +513,8 @@ fn (pp $&PostProcessPipeline3D) run_compute_graph_textures(
         p_bd0.pipeline(&pp.compute[3]) >>>
         if need_taa {
             p_bd0.sampler(0, &pp.textures[curr_slot], &pp.samplers[1]) >>>
+        } else if need_ssss {
+            p_bd0.sampler(0, &pp.textures[13], &pp.samplers[1]) >>>
         } else {
             p_bd0.sampler(0, hdr_col, &pp.samplers[1]) >>>
         }
@@ -511,7 +609,7 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
     }
 
     $ao_str := 0.0
-    if cfg.ao_enabled { ao_str = cfg.ao_strength }
+    if cfg.ao_enabled && !pp.prepass_ao_skip_comp { ao_str = cfg.ao_strength }
     $ssr_str := 0.0
     if cfg.ssr_enabled { ssr_str = cfg.ssr_strength }
     $bloom_str := 0.0
@@ -525,10 +623,12 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
     pass.pipeline(&pp.pipelines[0]) >>>
     if cfg.taa_enabled {
         pass.sampler(gpu.FRAGMENT, 0, &pp.textures[curr_taa_tex], &pp.samplers[1]) >>>
+    } else if cfg.ssss_enabled && cfg.ssss_strength > 0.0 {
+        pass.sampler(gpu.FRAGMENT, 0, &pp.textures[13], &pp.samplers[1]) >>>
     } else {
         pass.sampler(gpu.FRAGMENT, 0, hdr_col, &pp.samplers[1]) >>>
     }
-    if cfg.ao_enabled && cfg.ao_strength > 0.0 {
+    if ao_str > 0.0 {
         pass.sampler(gpu.FRAGMENT, 1, &pp.textures[0], &pp.samplers[1]) >>>
     } else {
         pass.sampler(gpu.FRAGMENT, 1, &device.whites[0], &device.white_samplers[0]) >>>
@@ -550,6 +650,8 @@ fn (pp $&PostProcessPipeline3D) apply_textures_internal(
         pp.taa_idx = 1 - pp.taa_idx
         pp.taa_frame += 1
     }
+    pp.prepass_ao_active = false
+    pp.prepass_ao_skip_comp = false
     device.cached = false
     device.draw_count += 1
     if device.frame_graph_active { device.graph_pass_count += 1 }
@@ -590,6 +692,142 @@ pub fn (pp $&PostProcessPipeline3D) apply(
     cfg &PostProcessConfig3D
 ) int {
     << pp.apply_with_hiz(device, hdr, hiz, view, proj, z_near, z_far, cfg, true) >>>
+}
+
+pub fn (pp $&PostProcessPipeline3D) set_specular_occlusion_strength(strength f64) int {
+    if pp.closed {
+        >> errors.new("nexus postprocess: closed postprocess pipeline")
+    }
+    if !fm.finite(strength) || strength < 0.0 || strength > 1.0 {
+        >> errors.new("nexus postprocess: specular occlusion strength must be in 0.0..1.0")
+    }
+    pp.spec_occ_strength = strength
+    << 0
+}
+
+pub fn (pp &PostProcessPipeline3D) specular_occlusion_strength() f64 {
+    << pp.spec_occ_strength
+}
+
+fn (pp &PostProcessPipeline3D) validate_prepass_ao(
+    device &Device3D,
+    hdr &HdrTarget3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &PostProcessConfig3D
+) fm.Mat4 {
+    if pp.closed || !pp.owner.matches(device) {
+        >> errors.new("nexus postprocess: closed or foreign postprocess pipeline")
+    }
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) {
+        >> errors.new("nexus postprocess: closed, active or foreign HDR target")
+    }
+    if hdr.width != pp.width || hdr.height != pp.height {
+        >> errors.new("nexus postprocess: resolution mismatch with HDR target")
+    }
+    cfg.validate() >>>
+    if !view.is_affine() || !proj.is_finite() {
+        >> errors.new("nexus postprocess: invalid camera view or projection matrix")
+    }
+    << mat4_inverse(proj) >>>
+}
+
+pub fn (pp $&PostProcessPipeline3D) evaluate_ao_bent_depth_only(
+    device &Device3D,
+    hdr &HdrTarget3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &PostProcessConfig3D
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus postprocess: evaluate_ao_bent_depth_only outside an active Device3D frame") }
+    inv_proj := pp.validate_prepass_ao(device, hdr, view, proj, cfg) >>>
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    _ := pp.record_gtao_bent_passes($&enc, &hdr.textures[2], &hdr.textures[1], view, inv_proj, cfg, true) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    pp.prepass_ao_active = true
+    << 0
+}
+
+pub fn (pp $&PostProcessPipeline3D) evaluate_ao_bent_depth_only_graph(
+    device $&Device3D,
+    hdr &HdrTarget3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &PostProcessConfig3D
+) int {
+    device.alive() >>>
+    inv_proj := pp.validate_prepass_ao(device, hdr, view, proj, cfg) >>>
+    enc := acquire_graph_encoder(device) >>>
+    passes := pp.record_gtao_bent_passes(enc, &hdr.textures[2], &hdr.textures[1], view, inv_proj, cfg, true) >>>
+    device.graph_pass_count += passes
+    pp.prepass_ao_active = true
+    << 0
+}
+
+pub fn (pp $&PostProcessPipeline3D) evaluate_ao_bent(
+    device &Device3D,
+    hdr &HdrTarget3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &PostProcessConfig3D
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus postprocess: evaluate_ao_bent outside an active Device3D frame") }
+    inv_proj := pp.validate_prepass_ao(device, hdr, view, proj, cfg) >>>
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    _ := pp.record_gtao_bent_passes($&enc, &hdr.textures[2], &hdr.textures[1], view, inv_proj, cfg, false) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    pp.prepass_ao_active = true
+    << 0
+}
+
+pub fn (pp $&PostProcessPipeline3D) evaluate_ao_bent_graph(
+    device $&Device3D,
+    hdr &HdrTarget3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &PostProcessConfig3D
+) int {
+    device.alive() >>>
+    inv_proj := pp.validate_prepass_ao(device, hdr, view, proj, cfg) >>>
+    enc := acquire_graph_encoder(device) >>>
+    passes := pp.record_gtao_bent_passes(enc, &hdr.textures[2], &hdr.textures[1], view, inv_proj, cfg, false) >>>
+    device.graph_pass_count += passes
+    pp.prepass_ao_active = true
+    << 0
+}
+
+pub fn (pp $&PostProcessPipeline3D) mark_ao_consumed_in_lighting(skip_composite_ao bool) {
+    pp.prepass_ao_skip_comp = skip_composite_ao
+}
+
+pub fn (pp $&PostProcessPipeline3D) clear_prepass_ao_state() {
+    pp.prepass_ao_active = false
+    pp.prepass_ao_skip_comp = false
+}
+
+pub fn (pp &PostProcessPipeline3D) ao_bent_texture_ref() TextureRef3D {
+    if pp.closed || !pp.ao_ready {
+        >> errors.new("nexus postprocess: evaluate GTAO pass before referencing AO+bent-normal texture")
+    }
+    << TextureRef3D{
+        image: pp.textures[0].reference(),
+        sampler: pp.samplers[1].reference(),
+        soft_pixels: gpu.empty_soft_blob_ref(),
+        present: true,
+        srgb: false,
+        has_gpu: true,
+        device_id: 0,
+        width: pp.effect_w,
+        height: pp.effect_h,
+        linear: true,
+        repeat: false
+    }
 }
 
 pub fn (pp $&PostProcessPipeline3D) reset_taa() {

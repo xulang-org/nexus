@@ -282,22 +282,77 @@ def build_scanned_skin_albedo_and_normal(
             g = cur[1] * (1.0 - beard_mask) + (target_low_g * pore_detail) * beard_mask
             b = cur[2] * (1.0 - beard_mask) + (target_low_b * pore_detail) * beard_mask
 
-            # Enhance natural rosy lip vermilion richness slightly so lips look healthy & lifelike
-            if in_lips > 0.02:
-                r = r * (1.0 + 0.06 * in_lips)
-                g = g * (1.0 - 0.08 * in_lips)
-                b = b * (1.0 - 0.05 * in_lips)
+            # Step 2B: Pure luminous East-Asian warm ivory-peach porcelain dermis (zero blotchy male scan artifacts!)
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            base_lum = max(0.04, 0.299 * target_low_r + 0.587 * target_low_g + 0.114 * target_low_b)
+            micro_q = clamp(lum / base_lum, 0.982, 1.018)
+            # Warm peachy-ivory SSS skin tone (R > G > B, never corpse-grey!)
+            r = 0.685 * micro_q
+            g = 0.495 * micro_q
+            b = 0.425 * micro_q
 
-            # Medial tear-duct caruncle & wet palpebral waterline rose
-            d_car_l = gauss2(u - 0.451, vf - 0.296, 0.006, 0.005)
-            d_car_r = gauss2(u - 0.549, vf - 0.296, 0.006, 0.005)
-            in_eye_u = (1.0 - smoothstep(0.032, 0.044, abs(u - 0.424))) + (1.0 - smoothstep(0.032, 0.044, abs(u - 0.576)))
-            waterline = gauss1(vf - 0.2965, 0.0045) * clamp(in_eye_u)
-            mucosa_w = clamp(max(d_car_l, d_car_r) * 0.78 + waterline * 0.48, 0.0, 0.80)
-            if mucosa_w > 0.002:
-                r = r * (1.0 - mucosa_w) + 0.52 * mucosa_w
-                g = g * (1.0 - mucosa_w) + 0.19 * mucosa_w
-                b = b * (1.0 - mucosa_w) + 0.20 * mucosa_w
+            # Subtle natural anatomical warmth on ears, cheeks, and nasal tip
+            ear_warm = smoothstep(0.24, 0.38, du) * (1.0 - smoothstep(0.44, 0.49, du)) * gauss1(vf - 0.32, 0.08)
+            r += 0.055 * ear_warm
+            g -= 0.015 * ear_warm
+
+            # Peach-blossom outer eyeshadow & lower-outer halo aligned 1:1 to eye UVs (u=0.424 / 0.576, vf=0.296)
+            eyeshadow_w = (
+                gauss2(u - 0.414, vf - 0.291, 0.028, 0.013)
+                + gauss2(u - 0.586, vf - 0.291, 0.028, 0.013)
+                + 0.72 * gauss2(u - 0.402, vf - 0.302, 0.019, 0.008)
+                + 0.72 * gauss2(u - 0.598, vf - 0.302, 0.019, 0.008)
+            )
+            eyeshadow_w = clamp(eyeshadow_w * 0.50, 0.0, 0.54)
+            if eyeshadow_w > 0.002:
+                r = r * (1.0 - eyeshadow_w) + 0.62 * eyeshadow_w
+                g = g * (1.0 - eyeshadow_w) + 0.25 * eyeshadow_w
+                b = b * (1.0 - eyeshadow_w) + 0.23 * eyeshadow_w
+
+            # Crisp smoky espresso upper & inner lashline rim (eliminates any pink eyelid bevel!)
+            in_lash_u = (1.0 - smoothstep(0.028, 0.042, abs(u - 0.424))) + (1.0 - smoothstep(0.028, 0.042, abs(u - 0.576)))
+            liner_w = gauss1(vf - 0.289, 0.0038) * clamp(in_lash_u) * 0.88
+            if liner_w > 0.002:
+                r = r * (1.0 - liner_w) + 0.032 * liner_w
+                g = g * (1.0 - liner_w) + 0.018 * liner_w
+                b = b * (1.0 - liner_w) + 0.019 * liner_w
+
+            # Soft diffused peach-rose apple-cheek blush & nasal-tip warmth
+            blush_w = clamp(
+                0.30 * (gauss2(u - 0.398, vf - 0.338, 0.038, 0.028) + gauss2(u - 0.602, vf - 0.338, 0.038, 0.028))
+                + 0.20 * gauss2(u - 0.500, vf - 0.372, 0.015, 0.013),
+                0.0, 0.34,
+            )
+            if blush_w > 0.002:
+                r = r * (1.0 - blush_w) + 0.72 * blush_w
+                g = g * (1.0 - blush_w) + 0.30 * blush_w
+                b = b * (1.0 - blush_w) + 0.28 * blush_w
+
+            # Clean, petite M-shaped coral-peach petal lip glaze (tapered corners, zero rectangular bleed!)
+            u_lip_n = min(1.0, du / 0.038)
+            cupid_dip = 0.0038 * gauss1(du, 0.0055) - 0.0028 * gauss1(du - 0.0105, 0.0055)
+            lip_top_v = 0.451 + cupid_dip + 0.015 * (u_lip_n ** 1.85)
+            lip_bot_v = 0.484 - 0.016 * (u_lip_n ** 1.75)
+            w_lip_u = 1.0 - smoothstep(0.030, 0.039, du)
+            w_lip_v = smoothstep(lip_top_v - 0.0028, lip_top_v + 0.0022, vf) * (1.0 - smoothstep(lip_bot_v - 0.0025, lip_bot_v + 0.0030, vf))
+            petal_lip = clamp(w_lip_u * w_lip_v, 0.0, 1.0)
+            if petal_lip > 0.005:
+                inner_seam = gauss2(du, vf - 0.4675, 0.026, 0.0042)
+                lip_r = 0.56 * (1.0 - 0.32 * inner_seam) + 0.35 * (0.32 * inner_seam)
+                lip_g = 0.165 * (1.0 - 0.45 * inner_seam) + 0.068 * (0.45 * inner_seam)
+                lip_b = 0.155 * (1.0 - 0.40 * inner_seam) + 0.072 * (0.40 * inner_seam)
+                lw = petal_lip * 0.88
+                r = r * (1.0 - lw) + lip_r * lw
+                g = g * (1.0 - lw) + lip_g * lw
+                b = b * (1.0 - lw) + lip_b * lw
+
+            # Dark espresso orbital pocket behind eyeball so palpebral rim looks crisp & lined
+            in_socket = (gauss2(u - 0.424, vf - 0.296, 0.022, 0.0068) + gauss2(u - 0.576, vf - 0.296, 0.022, 0.0068))
+            sock_dark = clamp(smoothstep(0.28, 0.68, in_socket), 0.0, 0.94)
+            if sock_dark > 0.005:
+                r = r * (1.0 - sock_dark) + 0.025 * sock_dark
+                g = g * (1.0 - sock_dark) + 0.015 * sock_dark
+                b = b * (1.0 - sock_dark) + 0.018 * sock_dark
 
             # Darken deep rear socket bag & inner oral cavity
             rear_socket = (1.0 - smoothstep(0.045, 0.070, vf)) * (
@@ -315,30 +370,17 @@ def build_scanned_skin_albedo_and_normal(
 
     write_png_rgba(out_albedo, size, size, albedo_rows)
 
-    # Step 3: 512x512 tangent normal map from real 1K Infinite-Level_02_Tangent_SmoothUV.jpg
-    # Gently attenuate coarse beard-stubble & brow-hair normal spikes while preserving fine skin pores!
+    # Step 3: Ultra-silky porcelain micro-normal map (zero coarse wrinkles or male stubble bumps!)
     nrm_rows = bytearray()
     for iy in range(size):
         nrm_rows.append(0)
         vf = iy / (size - 1)
-        wy_brow = smoothstep(0.228, 0.244, vf) * (1.0 - smoothstep(0.266, 0.280, vf))
-        wy_beard = smoothstep(0.40, 0.44, vf) * (1.0 - smoothstep(0.70, 0.80, vf))
         for ix in range(size):
             u = ix / (size - 1)
-            du = abs(u - 0.5)
             nr, ng, nb = nrm_512[iy * size + ix]
-            nx = (nr / 255.0) * 2.0 - 1.0
-            ny = (ng / 255.0) * 2.0 - 1.0
-            nz = max(0.05, (nb / 255.0) * 2.0 - 1.0)
-            atten = 1.0
-            if wy_brow > 0.01:
-                du_b = min(abs(u - 0.432), abs(u - 0.568))
-                atten *= 1.0 - 0.65 * wy_brow * (1.0 - smoothstep(0.036, 0.075, du_b))
-            if wy_beard > 0.01:
-                in_lips_n = (1.0 - smoothstep(0.038, 0.054, du)) * smoothstep(0.444, 0.452, vf) * (1.0 - smoothstep(0.485, 0.494, vf))
-                atten *= 1.0 - 0.42 * wy_beard * (1.0 - smoothstep(0.16, 0.25, du)) * (1.0 - in_lips_n)
-            nx *= atten
-            ny *= atten
+            nx = ((nr / 255.0) * 2.0 - 1.0) * 0.10
+            ny = ((ng / 255.0) * 2.0 - 1.0) * 0.10
+            nz = max(0.20, (nb / 255.0) * 2.0 - 1.0)
             inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
             nrm_rows.extend((
                 int(round((nx * inv * 0.5 + 0.5) * 255.0)),
@@ -351,9 +393,9 @@ def build_scanned_skin_albedo_and_normal(
 
 
 def load_and_sculpt_scan_head(glb_path: Path, out_obj: Path) -> tuple[list[tuple[float, float, float]], list[tuple[float, float]], list[tuple[float, float, float]], list[int]]:
-    """Loads LeePerrySmith.glb, aligns & symmetrizes midline, opens full-width almond eyelids
-    cleanly around recessed 3D eyeballs (zero sclera poke-through!), relaxes mouth corners,
-    and writes watertight Wavefront OBJ."""
+    from build_wuxia_head_sculpt import build_wuxia_head_obj
+    _ = glb_path
+    return build_wuxia_head_obj(out_obj)
     raw = glb_path.read_bytes()
     j_len, _ = struct.unpack_from("<II", raw, 12)
     doc = json.loads(raw[20 : 20 + j_len].decode("utf-8"))
@@ -447,51 +489,146 @@ def load_and_sculpt_scan_head(glb_path: Path, out_obj: Path) -> tuple[list[tuple
                 canthal_y = 0.075 + 0.008 * (u_lat - 0.35)
 
                 if 0.264 < vf <= 0.2962:
-                    # Lift upper eyelid into a clean, symmetrical open almond arch!
-                    w_up = gauss1(vf - 0.2895, 0.0074) * lat_env
+                    w_up = gauss1(vf - 0.2895, 0.0078) * lat_env
                     w_fold = gauss1(vf - 0.2810, 0.0060) * lat_env
-                    y_target_up = canthal_y + 0.033 * (max(0.0, arch) ** 0.78)
-                    py = py * (1.0 - w_up * 0.95) + y_target_up * (w_up * 0.95) + 0.012 * w_fold
-                    # Delicate supratarsal double-eyelid crease
-                    pz -= 0.006 * gauss1(vf - 0.2800, 0.0030) * lat_env
+                    y_target_up = canthal_y + 0.041 * (max(0.0, arch) ** 0.76)
+                    py = py * (1.0 - w_up * 0.96) + y_target_up * (w_up * 0.96) + 0.012 * w_fold
+                    pz -= 0.005 * gauss1(vf - 0.2800, 0.0030) * lat_env
                 elif 0.2962 < vf < 0.326:
-                    # Gently lower lower eyelid margin
-                    w_lo = gauss1(vf - 0.3045, 0.0074) * lat_env
-                    y_target_lo = canthal_y - 0.024 * (max(0.0, arch) ** 0.85)
-                    py = py * (1.0 - w_lo * 0.92) + y_target_lo * (w_lo * 0.92)
+                    w_lo = gauss1(vf - 0.3045, 0.0078) * lat_env
+                    y_target_lo = canthal_y - 0.028 * (max(0.0, arch) ** 0.82)
+                    py = py * (1.0 - w_lo * 0.94) + y_target_lo * (w_lo * 0.94)
 
-                # Guarantee outer eyelid skin smoothly wraps outside the 3D eyeball sphere (+6.5mm skin thickness)!
-                dx_b = ax - EYE_BASE_CX
-                dy_b = py - EYE_BASE_CY
-                r_wrap = EYE_BASE_R + 0.0075
-                d2_b = dx_b * dx_b + dy_b * dy_b
-                if d2_b < r_wrap * r_wrap:
-                    z_min_lid = EYE_BASE_CZ + math.sqrt(r_wrap * r_wrap - d2_b)
-                    if pz < z_min_lid:
-                        pz = z_min_lid
+                # Only push OUTER eyelid skin (outside the palpebral slit) past eyeball; tuck inner slit behind!
+                in_slit = 0.2920 < vf < 0.3010 and 0.145 < ax < 0.328
+                if in_slit:
+                    pz = min(pz, EYE_BASE_CZ - 0.018)
+                else:
+                    dx_b = ax - EYE_BASE_CX
+                    dy_b = py - EYE_BASE_CY
+                    r_wrap = EYE_BASE_R + 0.0075
+                    d2_b = dx_b * dx_b + dy_b * dy_b
+                    if d2_b < r_wrap * r_wrap:
+                        z_min_lid = EYE_BASE_CZ + math.sqrt(r_wrap * r_wrap - d2_b)
+                        if pz < z_min_lid:
+                            pz = z_min_lid
 
-        # B. Serene, natural neutral mouth relaxation (widen slightly & lift outer corners gently)
-        if abs(py + 0.35) < 0.10 and ax < 0.22 and pz > 0.50:
-            mw = gauss2(ax, py + 0.35, 0.16, 0.055) * smoothstep(0.52, 0.60, pz)
-            px *= 1.0 + 0.08 * mw
-            corner_w = gauss2(ax - 0.145, py + 0.355, 0.048, 0.038) * smoothstep(0.52, 0.59, pz)
-            py += 0.012 * corner_w
+        # B. True 1:1:1 East-Asian Wuxia Craniofacial Re-Proportioning
+        # 1. Compress oversized bulbous forehead dome into graceful 1/3 upper court (上庭)
+        if py > 0.14:
+            t_fh = smoothstep(0.14, 0.56, py)
+            py = 0.14 + (py - 0.14) * 0.68
+            if pz > 0.08:
+                pz -= 0.068 * t_fh * smoothstep(0.08, 0.48, pz)
+            px *= 1.0 - 0.06 * t_fh
 
-        # C. Sculpted classical portrait bust collar below y = -0.74
-        if py < -0.74:
-            t_low = smoothstep(-0.74, -1.55, py)
-            max_rx = 0.36 + 0.22 * smoothstep(-0.74, -1.25, py)
-            if ax > max_rx:
-                excess = ax - max_rx
-                px = sign_x * (max_rx + excess * (1.0 - 0.78 * t_low))
-            if py < -1.16:
-                py = -1.16 + (py + 1.16) * 0.22
-            pz = pz * (1.0 - 0.22 * t_low) - 0.03 * t_low
+        if pz > 0.25 and py > 0.11 and py < 0.30 and ax < 0.42:
+            w_brow_boss = gauss1(py - 0.185, 0.050) * (1.0 - smoothstep(0.24, 0.38, ax)) * smoothstep(0.36, 0.54, pz)
+            pz -= 0.028 * w_brow_boss
+
+        # 2. Refined petite Wuxia nose (悬胆琼鼻: narrow bridge & alar wings, upturned delicate tip)
+        if pz > 0.44 and py > -0.22 and py < 0.12 and ax < 0.22:
+            w_nose_w = gauss1(py + 0.05, 0.11) * (1.0 - smoothstep(0.06, 0.19, ax)) * smoothstep(0.48, 0.62, pz)
+            px *= 1.0 - 0.28 * w_nose_w
+            w_tip = gauss2(ax, py + 0.128, 0.075, 0.055) * smoothstep(0.58, 0.70, pz)
+            py += 0.020 * w_tip
+            px *= 1.0 - 0.18 * w_tip
+            pz -= 0.014 * w_tip
+            w_radix = gauss2(ax, py - 0.055, 0.065, 0.045) * smoothstep(0.44, 0.56, pz)
+            pz += 0.014 * w_radix
+
+        # 3. Serene upturned petal mouth (no horizontal pinching -> zero vertical lip wrinkles!)
+        if abs(py + 0.35) < 0.10 and ax < 0.24 and pz > 0.48:
+            corner_w = gauss2(ax - 0.138, py + 0.355, 0.048, 0.038) * smoothstep(0.50, 0.58, pz)
+            py += 0.018 * corner_w
+            pz -= 0.012 * gauss2(ax, py + 0.35, 0.15, 0.055) * smoothstep(0.54, 0.64, pz)
+
+        # 4. Lifted youthful apple cheeks + sleek V-oval jawline (eliminates heavy jowls & sagging double chin!)
+        apple_w = gauss2(ax - 0.26, py + 0.10, 0.12, 0.10) * smoothstep(0.28, 0.48, pz)
+        pz += 0.020 * apple_w
+        py += 0.010 * apple_w
+
+        if py < -0.06 and py > -0.82:
+            t_jaw = smoothstep(-0.06, -0.66, py) * (1.0 - smoothstep(-0.72, -0.84, py))
+            px *= 1.0 - 0.25 * t_jaw * smoothstep(0.06, 0.38, ax)
+            # Lift hanging male chin up by +0.105 so lower court (下庭) matches 1:1:1 三庭!
+            lift_chin = smoothstep(-0.24, -0.72, py) * (1.0 - smoothstep(-0.76, -0.90, py))
+            py += 0.105 * lift_chin
+            if pz > 0.18:
+                pz -= 0.025 * lift_chin * smoothstep(0.18, 0.50, pz)
+
+        submental = gauss1(py + 0.70, 0.070) * smoothstep(-0.05, 0.36, pz)
+        px *= 1.0 - 0.16 * submental
+        if pz > 0.08:
+            pz -= 0.095 * submental * smoothstep(0.08, 0.44, pz)
+
+        # C. Slender graceful swan neck & clavicle collar below y = -0.66
+        if py < -0.66:
+            t_low = smoothstep(-0.66, -1.26, py)
+            target_rx = 0.235 + 0.072 * t_low
+            target_rz = 0.228 + 0.048 * t_low
+            ang_neck = math.atan2(px, pz + 0.11)
+            ellip_x = target_rx * math.sin(ang_neck)
+            ellip_z = target_rz * math.cos(ang_neck) - 0.11
+            blend_c = smoothstep(-0.70, -1.08, py)
+            px = px * (1.0 - blend_c * 0.92) + ellip_x * (blend_c * 0.92)
+            pz = pz * (1.0 - blend_c * 0.90) + ellip_z * (blend_c * 0.90)
+            if py < -1.10:
+                py = -1.10 + (py + 1.10) * 0.12
 
         sculpted_welded.append((px, py, pz))
 
-    welded_nrm = [[0.0, 0.0, 0.0] for _ in range(len(sculpted_welded))]
+    # D. Strong 8-pass Taubin (lambda/mu) smoothing across forehead, cheeks, mouth & chin
+    adj: list[set[int]] = [set() for _ in range(len(sculpted_welded))]
     num_tris = len(indices) // 3
+    for ti in range(num_tris):
+        wa = vert_to_widx[indices[ti * 3]]
+        wb = vert_to_widx[indices[ti * 3 + 1]]
+        wc = vert_to_widx[indices[ti * 3 + 2]]
+        adj[wa].update((wb, wc))
+        adj[wb].update((wa, wc))
+        adj[wc].update((wa, wb))
+
+    smooth_weights: list[float] = []
+    for widx, (px, py, pz) in enumerate(sculpted_welded):
+        ax = abs(px)
+        vf = welded_front_vf[widx]
+        if welded_is_rear_bag[widx] or pz < 0.08 or py < -0.74 or (0.2915 < vf < 0.3015 and 0.14 < ax < 0.33):
+            smooth_weights.append(0.0)
+            continue
+        near_lid = gauss2(ax - EYE_BASE_CX, py - EYE_BASE_CY, 0.092, 0.032)
+        near_nostril = gauss2(ax - 0.065, py + 0.145, 0.045, 0.028)
+        protect = clamp(max(near_lid * 0.90, near_nostril * 0.70))
+        w_zone = smoothstep(0.08, 0.28, pz) * (1.0 - protect)
+        smooth_weights.append(w_zone)
+
+    for step_w in (0.48, -0.49, 0.48, -0.49, 0.45, -0.46, 0.40, -0.41):
+        nxt_pts: list[tuple[float, float, float]] = []
+        for widx, (px, py, pz) in enumerate(sculpted_welded):
+            sw = smooth_weights[widx]
+            nbrs = adj[widx]
+            if sw <= 0.01 or not nbrs:
+                nxt_pts.append((px, py, pz))
+                continue
+            inv_n = 1.0 / len(nbrs)
+            mx = sum(sculpted_welded[nb][0] for nb in nbrs) * inv_n
+            my = sum(sculpted_welded[nb][1] for nb in nbrs) * inv_n
+            mz = sum(sculpted_welded[nb][2] for nb in nbrs) * inv_n
+            k = step_w * sw
+            nx_p = px + k * (mx - px)
+            ny_p = py + k * (my - py)
+            nz_p = pz + k * (mz - pz)
+            dx_b = abs(nx_p) - EYE_BASE_CX
+            dy_b = ny_p - EYE_BASE_CY
+            r_wrap = EYE_BASE_R + 0.0072
+            d2_b = dx_b * dx_b + dy_b * dy_b
+            vf_w = welded_front_vf[widx]
+            if d2_b < r_wrap * r_wrap and nz_p > EYE_BASE_CZ - 0.010 and not (0.2915 < vf_w < 0.3015):
+                nz_p = max(nz_p, EYE_BASE_CZ + math.sqrt(r_wrap * r_wrap - d2_b))
+            nxt_pts.append((nx_p, ny_p, nz_p))
+        sculpted_welded = nxt_pts
+
+    welded_nrm = [[0.0, 0.0, 0.0] for _ in range(len(sculpted_welded))]
     for ti in range(num_tris):
         ia, ib, ic = indices[ti * 3], indices[ti * 3 + 1], indices[ti * 3 + 2]
         wa, wb, wc = vert_to_widx[ia], vert_to_widx[ib], vert_to_widx[ic]
@@ -575,73 +712,64 @@ def build_brow_lash_alpha(out_path: Path, width: int = 512, height: int = 256) -
     shade_buf = [0.78] * (width * height)
     half_h = height // 2
 
-    for iy in range(half_h - 2):
-        vn = iy / (half_h - 1)
-        for ix in range(width):
-            un = ix / (width - 1)
-            env_u = smoothstep(0.06, 0.22, un) * (1.0 - smoothstep(0.74, 0.95, un))
-            bed = gauss1(vn - 0.52, 0.15) * env_u * 0.34
-            idx = iy * width + ix
-            alpha_buf[idx] = clamp(bed)
-            shade_buf[idx] = 0.58
-
-    num_hairs = 420
+    num_hairs = 480
     for hi in range(num_hairs):
         t = hi / (num_hairs - 1)
-        u0 = 0.02 + t * 0.92 + (hash2(hi, 17, 401) - 0.5) * 0.015
-        head_sparse = 0.62 + 0.38 * smoothstep(0.02, 0.18, u0)
+        u0 = 0.03 + t * 0.90 + (hash2(hi, 17, 401) - 0.5) * 0.014
+        head_sparse = 0.48 + 0.52 * smoothstep(0.03, 0.22, u0)
+        tail_taper = 1.0 - 0.35 * smoothstep(0.75, 0.96, u0)
         row_band = hash2(hi, 53, 719) - 0.5
-        v0 = 0.25 + row_band * 0.175 * math.sin(clamp(u0 * 1.02) * math.pi * 0.92 + 0.12)
-        angle_up = (1.0 - smoothstep(0.0, 0.28, u0)) * 0.62 - row_band * 0.52 * smoothstep(0.12, 0.78, u0)
-        du = 0.060 + 0.028 * math.sin(clamp(u0) * math.pi)
-        dv = du * angle_up * 1.15
+        v0 = 0.24 + row_band * 0.155 * math.sin(clamp(u0 * 1.02) * math.pi * 0.92 + 0.10)
+        angle_up = (1.0 - smoothstep(0.0, 0.28, u0)) * 0.58 - row_band * 0.48 * smoothstep(0.12, 0.78, u0)
+        du = 0.056 + 0.026 * math.sin(clamp(u0) * math.pi)
+        dv = du * angle_up * 1.12
         steps = 64
-        hair_lum = 0.56 + 0.44 * hash2(hi, 89, 907)
+        hair_lum = 0.58 + 0.42 * hash2(hi, 89, 907)
         for s in range(steps):
             st = s / (steps - 1)
             cu = u0 + du * st + 0.004 * st * st
             cv = v0 + dv * (st * (1.0 - 0.26 * st))
-            rad_px = (1.72 * (1.0 - 0.64 * st)) * (0.68 + 0.32 * math.sin(clamp(u0) * math.pi))
+            rad_px = (1.55 * (1.0 - 0.68 * st)) * (0.68 + 0.32 * math.sin(clamp(u0) * math.pi))
             px = cu * (width - 1)
             py = cv * (height - 1)
             ix0 = max(0, int(px - 2))
             ix1 = min(width - 1, int(px + 2))
             iy0 = max(1, int(py - 2))
             iy1 = min(half_h - 3, int(py + 2))
-            root_in = math.sin(clamp(st * 4.2, 0.0, 1.0) * math.pi * 0.5) * head_sparse
+            root_in = math.sin(clamp(st * 3.8, 0.0, 1.0) * math.pi * 0.5) * head_sparse * tail_taper
             for py_i in range(iy0, iy1 + 1):
                 for px_i in range(ix0, ix1 + 1):
                     d = math.hypot(px_i - px, py_i - py)
-                    cov = clamp(1.25 - d / max(0.64, rad_px)) * root_in
+                    cov = clamp(1.22 - d / max(0.60, rad_px)) * root_in
                     if cov > alpha_buf[py_i * width + px_i]:
                         idx = py_i * width + px_i
                         alpha_buf[idx] = cov
-                        shade_buf[idx] = hair_lum * (0.66 + 0.34 * st)
+                        shade_buf[idx] = hair_lum * (0.68 + 0.32 * st)
 
     for iy in range(half_h + 2, height):
         vn = (iy - half_h) / (half_h - 1)
-        liner = gauss1(vn - 0.09, 0.080) + gauss1(vn - 0.22, 0.14) * 0.36
-        if liner > 0.03:
+        liner = gauss1(vn - 0.06, 0.042)
+        if liner > 0.08:
             for ix in range(width):
                 un = ix / (width - 1)
-                env_u = smoothstep(0.03, 0.14, un) * (1.0 - smoothstep(0.88, 0.98, un))
+                env_u = smoothstep(0.04, 0.16, un) * (1.0 - smoothstep(0.86, 0.97, un))
                 idx = iy * width + ix
-                alpha_buf[idx] = clamp(liner * env_u * 0.95)
-                shade_buf[idx] = 0.20
+                alpha_buf[idx] = clamp(liner * env_u * 0.92)
+                shade_buf[idx] = 0.22
 
-    num_lashes = 118
+    num_lashes = 112
     for li in range(num_lashes):
         t = li / (num_lashes - 1)
-        u_root = 0.04 + t * 0.91 + (hash2(li, 31, 521) - 0.5) * 0.006
+        u_root = 0.05 + t * 0.89 + (hash2(li, 31, 521) - 0.5) * 0.006
         eye_env = math.sin(clamp(u_root) * math.pi)
-        lash_len = (0.18 + 0.22 * eye_env * (0.68 + 0.42 * u_root)) * (0.88 + 0.20 * hash2(li, 71, 643))
-        clump_lean = math.sin(li * 1.45) * 0.013 + (u_root - 0.40) * 0.034
-        steps = 120
+        lash_len = (0.15 + 0.20 * eye_env * (0.65 + 0.45 * u_root)) * (0.88 + 0.20 * hash2(li, 71, 643))
+        clump_lean = math.sin(li * 1.45) * 0.012 + (u_root - 0.40) * 0.030
+        steps = 100
         for s in range(steps):
             st = s / (steps - 1)
             cu = u_root + clump_lean * (st ** 1.20)
-            cv = 0.542 + lash_len * st
-            rad_px = 2.20 * (1.0 - 0.72 * (st ** 0.88))
+            cv = 0.532 + lash_len * st
+            rad_px = 1.95 * (1.0 - 0.76 * (st ** 0.86))
             px = cu * (width - 1)
             py = cv * (height - 1)
             ix0 = max(0, int(px - 2))
@@ -651,11 +779,11 @@ def build_brow_lash_alpha(out_path: Path, width: int = 512, height: int = 256) -
             for py_i in range(iy0, iy1 + 1):
                 for px_i in range(ix0, ix1 + 1):
                     d = math.hypot(px_i - px, py_i - py)
-                    cov = clamp(1.32 - d / max(0.68, rad_px))
+                    cov = clamp(1.28 - d / max(0.62, rad_px))
                     if cov > alpha_buf[py_i * width + px_i]:
                         idx = py_i * width + px_i
                         alpha_buf[idx] = cov
-                        shade_buf[idx] = 0.18 + 0.20 * (1.0 - st)
+                        shade_buf[idx] = 0.20 + 0.20 * (1.0 - st)
 
     rows = bytearray()
     for iy in range(height):

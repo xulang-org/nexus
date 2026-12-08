@@ -17,11 +17,59 @@ float3 reconstruct_view(float4x4 m, float2 uv, float depth) {
     return v.xyz / max(v.w, 1e-6);
 }
 
+float3 reconstruct_depth_normal_vs(float4x4 m, float2 uv, float2 inv_res, float center_d, float3 P) {
+    float2 uvl = clamp(uv - float2(inv_res.x, 0.0), float2(0.0001, 0.0001), float2(0.9999, 0.9999));
+    float2 uvr = clamp(uv + float2(inv_res.x, 0.0), float2(0.0001, 0.0001), float2(0.9999, 0.9999));
+    float2 uvu = clamp(uv - float2(0.0, inv_res.y), float2(0.0001, 0.0001), float2(0.9999, 0.9999));
+    float2 uvd = clamp(uv + float2(0.0, inv_res.y), float2(0.0001, 0.0001), float2(0.9999, 0.9999));
+
+    float dl = src_depth.SampleLevel(depth_sampler, uvl, 0.0).r;
+    float dr = src_depth.SampleLevel(depth_sampler, uvr, 0.0).r;
+    float du = src_depth.SampleLevel(depth_sampler, uvu, 0.0).r;
+    float dd = src_depth.SampleLevel(depth_sampler, uvd, 0.0).r;
+
+    bool vl = dl > 1e-6, vr = dr > 1e-6;
+    float3 dpdx = float3(1.0, 0.0, 0.0);
+    if (vl && vr) {
+        dpdx = (abs(dr - center_d) < abs(center_d - dl))
+            ? (reconstruct_view(m, uvr, dr) - P)
+            : (P - reconstruct_view(m, uvl, dl));
+    } else if (vr) {
+        dpdx = reconstruct_view(m, uvr, dr) - P;
+    } else if (vl) {
+        dpdx = P - reconstruct_view(m, uvl, dl);
+    }
+
+    bool vu = du > 1e-6, vd = dd > 1e-6;
+    float3 dpdy = float3(0.0, 1.0, 0.0);
+    if (vu && vd) {
+        dpdy = (abs(du - center_d) < abs(center_d - dd))
+            ? (reconstruct_view(m, uvu, du) - P)
+            : (P - reconstruct_view(m, uvd, dd));
+    } else if (vu) {
+        dpdy = reconstruct_view(m, uvu, du) - P;
+    } else if (vd) {
+        dpdy = P - reconstruct_view(m, uvd, dd);
+    }
+
+    float3 n = cross(dpdx, dpdy);
+    float nl = length(n);
+    return (nl > 1e-7) ? (n / nl) : float3(0.0, 0.0, 1.0);
+}
+
 float integrate_arc(float h1, float h2, float n) {
     return 0.25 * (
         -cos(2.0 * h1 - n) + cos(n) + 2.0 * h1 * sin(n) +
         -cos(2.0 * h2 - n) + cos(n) + 2.0 * h2 * sin(n)
     );
+}
+
+float2 integrate_bent_wedge(float h1, float h2, float n) {
+    float bt1 = -0.25 * cos(2.0 * h1 - n) + 0.5 * h1 * sin(n);
+    float bt2 = -0.25 * cos(2.0 * h2 - n) + 0.5 * h2 * sin(n);
+    float bv1 =  0.25 * sin(2.0 * h1 - n) + 0.5 * h1 * cos(n);
+    float bv2 =  0.25 * sin(2.0 * h2 - n) + 0.5 * h2 * cos(n);
+    return float2(bt1 - bt2, bv1 - bv2);
 }
 
 [numthreads(8, 8, 1)]
@@ -34,7 +82,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float2 uv = (float2(gid) + 0.5) * inv_res;
     float d = src_depth.SampleLevel(depth_sampler, uv, 0.0).r;
     if (d <= 1e-6) {
-        dst_ao[gid] = float4(1.0, 0.0, 0.0, 1.0);
+        dst_ao[gid] = float4(1.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -43,17 +91,24 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 P_raw = mul(inv_proj, float4(ndc_x, ndc_y, d, 1.0));
     float inv_w = max(P_raw.w, 1e-6);
     float3 P = P_raw.xyz / inv_w;
-    float3 nw = src_normal.SampleLevel(normal_sampler, uv, 0.0).xyz;
-    float nlen = length(nw);
-    if (nlen < 1e-4) {
-        dst_ao[gid] = float4(1.0, 0.0, 0.0, 1.0);
-        return;
+
+    bool depth_only = info.z < 0.0;
+    float3 N = float3(0.0, 0.0, 1.0);
+    if (depth_only) {
+        N = reconstruct_depth_normal_vs(inv_proj, uv, inv_res, d, P);
+    } else {
+        float3 nw = src_normal.SampleLevel(normal_sampler, uv, 0.0).xyz;
+        float nlen = length(nw);
+        if (nlen < 1e-4) {
+            dst_ao[gid] = float4(1.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        N = normalize(mul(view, float4(nw / nlen, 0.0)).xyz);
     }
-    float3 N = normalize(mul(view, float4(nw / nlen, 0.0)).xyz);
     float is_ortho = step(abs(mul(inv_proj, float4(0.0, 0.0, 1.0, 0.0)).w), 1e-6);
     float3 V = (is_ortho > 0.5) ? float3(0.0, 0.0, 1.0) : normalize(-P);
 
-    float radius = info.z;
+    float radius = max(abs(info.z), 1e-4);
     float bias = info.w;
     float fx = 0.5 / max(abs(inv_proj[0][0]), 1e-5);
     float fy = 0.5 / max(abs(inv_proj[1][1]), 1e-5);
@@ -74,6 +129,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float rad_jitter = (float((py + 4u - px) & 3u) + 0.5) * 0.25;
 
     float vis_sum = 0.0;
+    float3 bent_sum = float3(0.0, 0.0, 0.0);
     for (int s_idx = 0; s_idx < SLICES; ++s_idx) {
         float ang = rot + float(s_idx) * (PI / float(SLICES));
         float2 dir_uv = float2(cos(ang), sin(ang));
@@ -82,14 +138,19 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float pn_len = length(pn_raw);
         if (pn_len < 1e-5) {
             vis_sum += 1.0;
+            bent_sum += N * HALF_PI;
             continue;
         }
         float3 plane_normal = pn_raw / pn_len;
         float3 tangent = normalize(cross(V, plane_normal));
 
-        float3 n_proj = N - plane_normal * dot(N, plane_normal);
+        float n_out = dot(N, plane_normal);
+        float3 n_proj = N - plane_normal * n_out;
         float n_proj_len = length(n_proj);
-        if (n_proj_len < 1e-5) continue;
+        if (n_proj_len < 1e-5) {
+            bent_sum += N * (HALF_PI * 0.25);
+            continue;
+        }
 
         float3 n_slice = n_proj / n_proj_len;
         float n_angle = clamp(atan2(dot(n_slice, tangent), dot(n_slice, V)), -HALF_PI + 1e-4, HALF_PI - 1e-4);
@@ -148,9 +209,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
         float h2 = -acos(clamp(max_cos2, -1.0, 1.0));
         h1 = n_angle + min(h1 - n_angle, HALF_PI);
         h2 = n_angle + max(h2 - n_angle, -HALF_PI);
-        vis_sum += integrate_arc(h1, h2, n_angle) * n_proj_len;
+        float slice_vis = clamp(integrate_arc(h1, h2, n_angle), 0.0, 1.0);
+        vis_sum += slice_vis * n_proj_len;
+
+        float2 bv = integrate_bent_wedge(h1, h2, n_angle);
+        bent_sum += (tangent * bv.x + V * bv.y) * n_proj_len + plane_normal * (n_out * HALF_PI * slice_vis);
     }
 
     float ao = clamp(vis_sum / float(SLICES), 0.0, 1.0);
-    dst_ao[gid] = float4(ao, 0.0, 0.0, 1.0);
+    float3 bent_vs = (length(bent_sum) > 1e-4) ? normalize(bent_sum) : N;
+    float3 bent_ws = normalize(mul(float4(bent_vs, 0.0), view).xyz);
+    dst_ao[gid] = float4(ao, bent_ws.x, bent_ws.y, bent_ws.z);
 }

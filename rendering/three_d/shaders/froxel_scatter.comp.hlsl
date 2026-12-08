@@ -12,14 +12,26 @@ cbuffer FroxelScatterParams : register(b0, space2) {
     float4 sun_dir_en;
     float4 sun_rad_boost;
     float4 wind_vel_pad;
-    float4 pad0;
+    float4 temporal_info;
     column_major float4x4 sun_shadow_vp;
     float4 sun_shadow_info;
+    column_major float4x4 csm_vp1;
+    column_major float4x4 csm_vp2;
+    column_major float4x4 csm_vp3;
+    column_major float4x4 prev_vp;
+    float4 csm_camera_plane;
+    float4 csm_splits;
+    float4 csm_bias_scales;
+    float4 prev_eye_far;
+    float4 prev_fwd_near;
 };
 
 Texture2D<float> shadow_tex : register(t0, space0);
+Texture2DArray<float4> csm_array_tex : register(t1, space0);
 SamplerState shadow_samp : register(s0, space0);
-StructuredBuffer<LightGpu> lights : register(t1, space0);
+SamplerState csm_samp : register(s1, space0);
+StructuredBuffer<LightGpu> lights : register(t2, space0);
+StructuredBuffer<float4> prev_scatter : register(t3, space0);
 RWStructuredBuffer<float4> froxel_scatter : register(u0, space1);
 
 float hg_phase(float cos_theta, float g) {
@@ -46,6 +58,100 @@ float noise3d(float3 x) {
     );
 }
 
+float froxel_ign(uint fx, uint fy, uint fz, float phase) {
+    float px = float(fx) + 17.0 * phase;
+    float py = float(fy) + 29.0 * phase;
+    float pz = float(fz) + 11.0 * phase;
+    return frac(52.9829189 * frac(0.06711056 * px + 0.00583715 * py + 0.38196601 * pz));
+}
+
+float sample_csm_layer_pcf(float4 sc, uint layer, float bias, float texel) {
+    if (sc.w <= 1e-6) return 1.0;
+    float3 ndc = sc.xyz / sc.w;
+    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    float2 suv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float vis_sum = 0.0;
+    for (int sy = 0; sy < 2; ++sy) {
+        for (int sx = 0; sx < 2; ++sx) {
+            float2 off = (float2(float(sx), float(sy)) - float2(0.5, 0.5)) * texel;
+            float2 at = clamp(suv + off, float2(0.0, 0.0), float2(1.0, 1.0));
+            float depth_sample = csm_array_tex.SampleLevel(csm_samp, float3(at, float(layer)), 0.0).r;
+            vis_sum += (depth_sample - bias > ndc.z) ? 0.0 : 1.0;
+        }
+    }
+    return vis_sum * 0.25;
+}
+
+float eval_layered_csm_sun_vis(float3 world_pos) {
+    float dist = dot(csm_camera_plane, float4(world_pos, 1.0));
+    if (dist < sun_shadow_info.w || dist > csm_splits.w) {
+        return 1.0;
+    }
+    float casc_n = max(temporal_info.z, 1.0);
+    uint layer = 0u;
+    if (dist > csm_splits.x && casc_n > 1.5) layer = 1u;
+    if (dist > csm_splits.y && casc_n > 2.5) layer = 2u;
+    if (dist > csm_splits.z && casc_n > 3.5) layer = 3u;
+
+    float4 sc = mul(sun_shadow_vp, float4(world_pos, 1.0));
+    float bscale = csm_bias_scales.x;
+    float split_end = csm_splits.x;
+    float4 next_sc = mul(csm_vp1, float4(world_pos, 1.0));
+    float next_bscale = csm_bias_scales.y;
+
+    if (layer == 1u) {
+        sc = mul(csm_vp1, float4(world_pos, 1.0));
+        bscale = csm_bias_scales.y;
+        split_end = csm_splits.y;
+        next_sc = mul(csm_vp2, float4(world_pos, 1.0));
+        next_bscale = csm_bias_scales.z;
+    } else if (layer == 2u) {
+        sc = mul(csm_vp2, float4(world_pos, 1.0));
+        bscale = csm_bias_scales.z;
+        split_end = csm_splits.z;
+        next_sc = mul(csm_vp3, float4(world_pos, 1.0));
+        next_bscale = csm_bias_scales.w;
+    } else if (layer == 3u) {
+        sc = mul(csm_vp3, float4(world_pos, 1.0));
+        bscale = csm_bias_scales.w;
+        split_end = csm_splits.w;
+    }
+
+    float texel = max(temporal_info.w, 1.0 / 4096.0);
+    float base_bias = sun_shadow_info.y * max(bscale, 1e-4) + sun_shadow_info.z * 0.35;
+    float vis = sample_csm_layer_pcf(sc, layer, base_bias, texel);
+
+    if (float(layer + 1u) < casc_n && split_end > 1e-4) {
+        float blend_start = split_end * 0.88;
+        if (dist > blend_start && split_end > blend_start) {
+            float next_bias = sun_shadow_info.y * max(next_bscale, 1e-4) + sun_shadow_info.z * 0.35;
+            float next_vis = sample_csm_layer_pcf(next_sc, layer + 1u, next_bias, texel);
+            float t = clamp((dist - blend_start) / (split_end - blend_start), 0.0, 1.0);
+            vis = lerp(vis, next_vis, t * t * (3.0 - 2.0 * t));
+        }
+    }
+    return vis;
+}
+
+float4 sample_prev_froxel_trilinear(float2 uv, float z_norm, uint fx_n, uint fy_n, uint fz_n) {
+    float fx = clamp(uv.x * float(fx_n) - 0.5, 0.0, float(fx_n - 1u));
+    float fy = clamp(uv.y * float(fy_n) - 0.5, 0.0, float(fy_n - 1u));
+    float fz = clamp(z_norm * float(fz_n) - 0.5, 0.0, float(fz_n - 1u));
+
+    uint x0 = uint(floor(fx)), y0 = uint(floor(fy)), z0 = uint(floor(fz));
+    uint x1 = min(x0 + 1u, fx_n - 1u), y1 = min(y0 + 1u, fy_n - 1u), z1 = min(z0 + 1u, fz_n - 1u);
+    float tx = fx - float(x0), ty = fy - float(y0), tz = fz - float(z0);
+
+    uint slice_xy = fx_n * fy_n;
+    float4 c00 = lerp(prev_scatter[z0 * slice_xy + y0 * fx_n + x0], prev_scatter[z0 * slice_xy + y0 * fx_n + x1], tx);
+    float4 c10 = lerp(prev_scatter[z0 * slice_xy + y1 * fx_n + x0], prev_scatter[z0 * slice_xy + y1 * fx_n + x1], tx);
+    float4 c01 = lerp(prev_scatter[z1 * slice_xy + y0 * fx_n + x0], prev_scatter[z1 * slice_xy + y0 * fx_n + x1], tx);
+    float4 c11 = lerp(prev_scatter[z1 * slice_xy + y1 * fx_n + x0], prev_scatter[z1 * slice_xy + y1 * fx_n + x1], tx);
+    return lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz);
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
     uint gid = dispatch_id.x;
@@ -70,7 +176,16 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 
     float fog_near = grid_near.w, fog_far = fog_far_dens.x, ratio = fog_far / max(fog_near, 1e-4);
     float z0 = fog_near * pow(ratio, float(fz) / float(fz_n)), z1 = fog_near * pow(ratio, float(fz + 1u) / float(fz_n));
-    float3 world_pos = eye + ray_dir * (0.5 * (z0 + z1) / cos_ang);
+    float z_mid = 0.5 * (z0 + z1);
+    float3 p_center = eye + ray_dir * (z_mid / cos_ang);
+
+    float temporal_blend = clamp(wind_vel_pad.w, 0.0, 0.95);
+    float z_sample = z_mid;
+    if (temporal_blend > 0.001) {
+        float jitter = clamp(froxel_ign(fx, fy, fz, temporal_info.y), 0.08, 0.92);
+        z_sample = lerp(z0, z1, jitter);
+    }
+    float3 world_pos = eye + ray_dir * (z_sample / cos_ang);
 
     float h_above = max(world_pos.y - fog_far_dens.w, 0.0);
     float dens = fog_far_dens.y * exp(-h_above * fog_far_dens.z);
@@ -83,7 +198,9 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
     float3 albedo = fog_albedo_scat.rgb, sun_dir = normalize(sun_dir_en.xyz);
     float sun_phase = hg_phase(dot(ray_dir, sun_dir), g);
     float sun_vis = 1.0;
-    if (sun_shadow_info.x > 0.5) {
+    if (sun_shadow_info.x > 1.5) {
+        sun_vis = eval_layered_csm_sun_vis(world_pos);
+    } else if (sun_shadow_info.x > 0.5) {
         float4 sc = mul(sun_shadow_vp, float4(world_pos, 1.0));
         if (sc.w > 1e-6) {
             float3 ndc = sc.xyz / sc.w;
@@ -132,5 +249,26 @@ void main(uint3 dispatch_id : SV_DispatchThreadID) {
 
     float3 scat = in_scatter * (dens * fog_albedo_scat.w);
     float ext = dens * fog_phase_ext.y;
-    froxel_scatter[gid] = float4(max(scat, float3(0.0, 0.0, 0.0)), max(ext, 0.0));
+    float4 curr = float4(max(scat, float3(0.0, 0.0, 0.0)), max(ext, 0.0));
+
+    if (temporal_info.x > 0.5 && temporal_blend > 0.001) {
+        float4 pclip = mul(prev_vp, float4(p_center, 1.0));
+        if (pclip.w > 1e-5) {
+            float3 pndc = pclip.xyz / pclip.w;
+            float2 puv = float2(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+            float pnear = max(prev_fwd_near.w, 1e-4);
+            float pfar = max(prev_eye_far.w, pnear + 1e-3);
+            float pview_z = dot(p_center - prev_eye_far.xyz, prev_fwd_near.xyz);
+            if (puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0 &&
+                pview_z >= pnear && pview_z <= pfar) {
+                float pz_norm = log(pview_z / pnear) / max(log(pfar / pnear), 1e-4);
+                float4 hist = sample_prev_froxel_trilinear(puv, pz_norm, fx_n, fy_n, fz_n);
+                float4 hi_cap = max(curr * 4.0 + float4(0.35, 0.35, 0.35, 0.15), float4(0.5, 0.5, 0.5, 0.5));
+                hist = clamp(hist, float4(0.0, 0.0, 0.0, 0.0), hi_cap);
+                curr = lerp(curr, hist, temporal_blend);
+            }
+        }
+    }
+
+    froxel_scatter[gid] = curr;
 }

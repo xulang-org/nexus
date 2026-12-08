@@ -5,13 +5,13 @@ struct CullMeshletParams {
     float4x4 view_proj;
     float4 eye_info;      // xyz=camera eye, w=meshlet_count
     float4 hiz_info;      // x=hiz_enabled, y=hiz_levels, z=depth_epsilon, w=cone_cull_enabled
-    float4 mip_sizes[8];
+    float4 mip_sizes[8];  // mip_sizes[0].z = phase_mode, mip_sizes[1].zw = (lod_proj_factor, lod_max_pixel_error)
 };
 
 struct MeshletGpu {
     float4 bound_sphere;  // xyz=local center, w=local radius
     float4 cone;          // xyz=local axis, w=cone_cutoff (> 1.5 disables backface culling)
-    uint4 info;           // x=instance_id, y=first_index, z=index_count, w=local_tri_pad
+    uint4 info;           // x=instance_id, y=first_index, z=index_count, w=packed_lod_errors (low16=self_f16, high16=parent_f16)
 };
 
 struct MeshletInstanceGpu {
@@ -21,7 +21,7 @@ struct MeshletInstanceGpu {
     float4 base_metallic;
     float4 emission_roughness;
     float4 maps_normal;
-    float4 surface;
+    float4 surface;       // xyz=shared hierarchy center, w=shared hierarchy radius (>0 enables GPU LOD cut)
     float4 uv_rect;
 };
 
@@ -32,6 +32,24 @@ struct IndexedIndirectCmd {
     int vertex_offset;
     uint first_instance;
 };
+
+static inline float unpack_u16_f16(uint h) {
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return 0.0;
+        uint m = mant;
+        uint e = 113u;
+        while ((m & 0x400u) == 0u) {
+            m <<= 1u;
+            e -= 1u;
+        }
+        m &= 0x3FFu;
+        return as_type<float>((e << 23u) | (m << 13u));
+    }
+    uint ce = min(exp, 30u);
+    return as_type<float>(((ce + 112u) << 23u) | (mant << 13u));
+}
 
 static inline float sample_hiz_level(
     int lvl, float2 uv,
@@ -78,7 +96,54 @@ kernel void main0(
     if (gid >= count) return;
 
     MeshletGpu m = meshlets[gid];
+    int phase_mode = int(params.mip_sizes[0].z + 0.5);
+    if (phase_mode == 2) {
+        uint prev_res = results[gid];
+        if (prev_res == 1u) {
+            commands[gid].num_indices = 0u;
+            commands[gid].num_instances = 0u;
+            commands[gid].first_index = m.info.y;
+            commands[gid].vertex_offset = 0;
+            commands[gid].first_instance = gid;
+            return;
+        }
+        if (prev_res != 4u) {
+            return;
+        }
+    }
+
     MeshletInstanceGpu inst = instances[m.info.x];
+
+    // 0. GPU-Driven Continuous LOD Hierarchy Cut (watertight single-level DAG partition).
+    if (phase_mode != 2 && m.info.w != 0u && inst.surface.w > 0.0) {
+        uint self_h = m.info.w & 0xFFFFu;
+        uint parent_h = (m.info.w >> 16u) & 0xFFFFu;
+        float lod_proj = params.mip_sizes[1].z;
+        bool lod_keep = false;
+        if (lod_proj <= 0.0) {
+            lod_keep = (self_h == 0u);
+        } else {
+            float max_px_err = max(params.mip_sizes[1].w, 0.0);
+            float max_sc = max(inst.scale_info.x, 1e-6);
+            float3 lod_c_w = (inst.model * float4(inst.surface.xyz, 1.0)).xyz;
+            float lod_r_w = inst.surface.w * max_sc;
+            float lod_dist = max(length(lod_c_w - params.eye_info.xyz) - lod_r_w, 1e-4);
+            float err_to_px = (max_sc * lod_proj) / lod_dist;
+            float self_err = unpack_u16_f16(self_h);
+            bool is_root = (parent_h >= 0x7BFFu);
+            float parent_err = is_root ? 0.0 : unpack_u16_f16(parent_h);
+            lod_keep = (self_err * err_to_px <= max_px_err) && (is_root || (parent_err * err_to_px > max_px_err));
+        }
+        if (!lod_keep) {
+            commands[gid].num_indices = 0u;
+            commands[gid].num_instances = 0u;
+            commands[gid].first_index = m.info.y;
+            commands[gid].vertex_offset = 0;
+            commands[gid].first_instance = gid;
+            results[gid] = 6u; // LOD hierarchy cut culled
+            return;
+        }
+    }
 
     float3 center_w = (inst.model * float4(m.bound_sphere.xyz, 1.0)).xyz;
     float radius_w = m.bound_sphere.w * max(inst.scale_info.x, 1e-4);
@@ -139,7 +204,7 @@ kernel void main0(
     }
 
     // 2. Conservative Normal Cone Backface Cluster Culling (single-sided materials only, non-mirrored only).
-    if (params.hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
+    if (phase_mode != 2 && params.hiz_info.w > 0.5 && m.cone.w <= 1.5 && inst.maps_normal.w < 0.5 && inst.scale_info.w >= 0.0 && any_near_straddle == 0u) {
         float cutoff = m.cone.w;
         float kappa = inst.scale_info.z;
         bool allow_cone = true;
@@ -156,7 +221,6 @@ kernel void main0(
                 float dist = length(view_vec);
                 if (dist > radius_w + 1e-4) {
                     float3 vdir = view_vec / dist;
-                    // Account for both cone half-angle sin(alpha) and sphere angular radius r/dist.
                     if (dot(vdir, axis_w) >= cutoff + radius_w / dist) {
                         commands[gid].num_indices = 0u;
                         commands[gid].num_instances = 0u;
@@ -225,5 +289,5 @@ kernel void main0(
     commands[gid].first_index = m.info.y;
     commands[gid].vertex_offset = 0;
     commands[gid].first_instance = gid;
-    results[gid] = 1u; // visible
+    results[gid] = (phase_mode == 2) ? 5u : 1u; // 1u=Phase1 visible, 5u=Phase2 disoccluded
 }

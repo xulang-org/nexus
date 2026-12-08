@@ -8,6 +8,8 @@ fm #"github.com/xulang-org/nexus/foundation/math"
 policy #"github.com/xulang-org/nexus/resources/shadow"
 lights #"github.com/xulang-org/nexus/resources/lighting"
 
+pub const SHADOW_MODE_SCREEN_MASK = 5
+
 pub struct ShadowProgram3D { pub format int
     pub entrypoint string
     pub vertex []u8
@@ -30,6 +32,8 @@ pub struct ShadowMap3D {
     owner DeviceRef3D
     images []gpu.Texture
     pipelines []gpu.GraphicsPipeline
+    soft_blobs []gpu.SoftBlob
+    soft_res int
     has_gpu bool
     description policy.ShadowDescription3D
     front int
@@ -38,13 +42,54 @@ pub struct ShadowMap3D {
 }
 pub struct ShadowBinding3D {
     image gpu.TextureRef
+    mask_sampler gpu.SamplerRef
+    soft_depth gpu.SoftBlobRef
+    soft_res int
     description policy.ShadowDescription3D
     source int
     present bool
     has_gpu bool
+    screen_space_mask bool
 }
 pub fn no_shadow_binding() ShadowBinding3D {
-    << ShadowBinding3D{image: gpu.TextureRef{},description: policy.default_directional(),source: -1,present: false,has_gpu: false}
+    << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_res: 0,description: policy.default_directional(),source: -1,present: false,has_gpu: false,screen_space_mask: false}
+}
+pub fn (binding &ShadowBinding3D) is_screen_space_mask() bool { << binding.screen_space_mask }
+fn new_screen_space_shadow_binding_for_light(
+    mask_tex gpu.TextureRef,
+    mask_samp gpu.SamplerRef,
+    description policy.ShadowDescription3D,
+    light &lights.Light3D,
+    light_slot int
+) ShadowBinding3D {
+    if light_slot < 0 { >> errors.new("nexus shadow: invalid light slot") }
+    if !(description.matches_source(light) >>>) {
+        >> errors.new("nexus shadow: bound source must match rendered projection")
+    }
+    mask_tex.validate() >>>
+    mask_samp.validate() >>>
+    << ShadowBinding3D{
+        image: mask_tex,
+        mask_sampler: mask_samp,
+        soft_depth: gpu.empty_soft_blob_ref(),
+        soft_res: 0,
+        description: description,
+        source: light_slot,
+        present: true,
+        has_gpu: true,
+        screen_space_mask: true
+    }
+}
+fn new_screen_space_shadow_binding(
+    mask_tex gpu.TextureRef,
+    mask_samp gpu.SamplerRef,
+    description policy.ShadowDescription3D,
+    lighting &lights.Environment3D,
+    source int
+) ShadowBinding3D {
+    lighting.validate() >>>
+    light := lighting.source(source) >>>
+    << new_screen_space_shadow_binding_for_light(mask_tex, mask_samp, description, &light, source) >>>
 }
 fn shadow_columns(description &policy.ShadowDescription3D) int {
     if description.kind()==lights.POINT { << 3 }
@@ -64,7 +109,7 @@ pub fn (device &Device3D) shadow_map(description policy.ShadowDescription3D,prog
     height := size*((description.face_count()+columns-1)/columns)
     if !device.is_gpu() {
         if width*height*16>67108864 { >> errors.new("nexus shadow: shared 512-texture / 64 MiB budget exceeded") }
-        << ShadowMap3D{owner: device.reference(),images: []gpu.Texture{},pipelines: []gpu.GraphicsPipeline{},has_gpu: false,
+        << ShadowMap3D{owner: device.reference(),images: []gpu.Texture{},pipelines: []gpu.GraphicsPipeline{},soft_blobs: []gpu.SoftBlob{},soft_res: 0,has_gpu: false,
             description: description,front: 0,ready: false,closed: false}
     }
     dev := device.gpu_device() >>>
@@ -96,7 +141,7 @@ pub fn (device &Device3D) shadow_map(description policy.ShadowDescription3D,prog
     pipeline := dev.graphics_pipeline(&vs,&fs,&desc) >>>
     vs.close() >>>
     fs.close() >>>
-    << ShadowMap3D{owner: device.reference(),images: images,pipelines: [pipeline],has_gpu: true,description: description,front: 0,ready: false,closed: false}
+    << ShadowMap3D{owner: device.reference(),images: images,pipelines: [pipeline],soft_blobs: []gpu.SoftBlob{},soft_res: 0,has_gpu: true,description: description,front: 0,ready: false,closed: false}
 }
 // All visible casters, including those outside the main camera, are supplied
 // explicitly. Double buffering publishes only a successfully submitted map.
@@ -143,8 +188,21 @@ pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,
         }
     }
     if !shadow.has_gpu {
+        for bi in 0:shadow.soft_blobs.len {
+            _ := close_soft_blob($&shadow.soft_blobs[bi])
+        }
+        shadow.soft_blobs = []gpu.SoftBlob{}
+        shadow.soft_res = 0
         $soft_tris := 0
         for i in 0:casters.len { soft_tris += casters[i].mesh.count/3 }
+        if description.kind() == lights.DIRECTIONAL && description.cascade_count() == 0 && casters.len > 0 {
+            $sres := description.resolution()
+            if sres > 512 { sres = 512 }
+            vp0 := description.view_projection(0) >>>
+            blob := soft_rasterize_shadow_blob(shadow.owner.device_id, sres, vp0, casters) >>>
+            shadow.soft_blobs = [blob]
+            shadow.soft_res = sres
+        }
         shadow.description=description
         shadow.ready=true
         << soft_tris
@@ -221,18 +279,24 @@ pub fn (shadow &ShadowMap3D) binding(lighting &lights.Environment3D,source int) 
     light := lighting.source(source) >>>
     if !(shadow.description.matches_source(&light) >>>) { >> errors.new("nexus shadow: bound source must match rendered projection") }
     if !shadow.has_gpu {
-        << ShadowBinding3D{image: gpu.TextureRef{},description: shadow.description,source: source,present: true,has_gpu: false}
+        $sref := gpu.empty_soft_blob_ref()
+        if shadow.soft_blobs.len > 0 { sref = shadow.soft_blobs[0].reference() }
+        << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: sref,soft_res: shadow.soft_res,description: shadow.description,source: source,present: true,has_gpu: false,screen_space_mask: false}
     }
     front := shadow.front
     reference := shadow.images[front].reference()
     reference.validate() >>>
-    << ShadowBinding3D{image: reference,description: shadow.description,source: source,present: true,has_gpu: true}
+    << ShadowBinding3D{image: reference,mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_res: 0,description: shadow.description,source: source,present: true,has_gpu: true,screen_space_mask: false}
 }
 fn shadow_words(binding &ShadowBinding3D,index int) []int {
     if !binding.present { $empty := []int{}
         for i in 0:104 { empty.push(0) }
         << empty }
-    << shadow_description_words(&binding.description,index) >>>
+    $words := shadow_description_words(&binding.description,index) >>>
+    if binding.screen_space_mask {
+        words[71] = scalar_word(f64(SHADOW_MODE_SCREEN_MASK)) >>>
+    }
+    << words
 }
 fn shadow_description_words(description &policy.ShadowDescription3D,index int) []int {
     $words := []int{}
@@ -286,6 +350,11 @@ pub fn (shadow $&ShadowMap3D) close() int {
         pipeline_error := close_shadow_pipeline(pipeline)
         if first.len==0 { first=pipeline_error }
     }
+    for bi in 0:shadow.soft_blobs.len {
+        berr := close_soft_blob($&shadow.soft_blobs[bi])
+        if first.len==0 { first=berr }
+    }
+    shadow.soft_blobs = []gpu.SoftBlob{}
     shadow.images = []gpu.Texture{}
     shadow.pipelines = []gpu.GraphicsPipeline{}
     shadow.closed=true

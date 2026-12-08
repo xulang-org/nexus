@@ -1,0 +1,97 @@
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2D src_hdr;
+layout(set = 0, binding = 1) uniform sampler2D src_depth;
+layout(set = 0, binding = 2) uniform sampler2D src_normal;
+layout(set = 0, binding = 3) uniform sampler2D raw_hdr;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D dst_hdr;
+
+layout(set = 2, binding = 0, std140) uniform SsssParams {
+    mat4 inv_proj;
+    vec4 info; // x=width, y=height, z=dir_x, w=dir_y
+    vec4 cfg;  // x=ssss_radius, y=ssss_strength, z=proj_scale, w=is_vertical_pass
+} params;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+float linear_view_depth(mat4 inv_proj, vec2 uv, float d) {
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    float vz = inv_proj[0].z * ndc_x + inv_proj[1].z * ndc_y + inv_proj[2].z * d + inv_proj[3].z;
+    float vw = inv_proj[0].w * ndc_x + inv_proj[1].w * ndc_y + inv_proj[2].w * d + inv_proj[3].w;
+    return -(vz / max(vw, 1e-6));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint w = uint(params.info.x), h = uint(params.info.y);
+    if (gid.x >= w || gid.y >= h) return;
+
+    vec2 inv_res = vec2(1.0 / params.info.x, 1.0 / params.info.y);
+    vec2 uv = (vec2(gid) + 0.5) * inv_res;
+    vec4 center_col = textureLod(src_hdr, uv, 0.0);
+    float center_d = textureLod(src_depth, uv, 0.0).r;
+    vec4 center_nr = textureLod(src_normal, uv, 0.0);
+
+    // Only skin pixels carry negative roughness in normal_roughness.w
+    if (center_d <= 1e-6 || center_nr.w >= -0.001 || params.cfg.y <= 0.001) {
+        imageStore(dst_hdr, ivec2(gid), center_col);
+        return;
+    }
+
+    float center_lin = max(linear_view_depth(params.inv_proj, uv, center_d), 0.12);
+    float cn_len = length(center_nr.xyz);
+    vec3 center_n = (cn_len > 1e-4) ? (center_nr.xyz / cn_len) : vec3(0.0, 0.0, 1.0);
+
+    float px_radius = clamp(params.cfg.x * params.cfg.z * params.info.y * 0.5 / center_lin, 0.45, 7.5);
+    vec2 step_uv = params.info.zw * inv_res * (px_radius * 0.25);
+    float depth_sigma = 1.0 / max(params.cfg.x * 1.35, 0.006);
+
+    const float offsets[9] = float[9](-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0);
+    // Burley/Jimenez human dermis 1D separable RGB kernel (Red widest, Green mid, Blue tightest)
+    const vec3 kernel[9] = vec3[9](
+        vec3(0.042, 0.010, 0.003),
+        vec3(0.078, 0.036, 0.016),
+        vec3(0.122, 0.098, 0.068),
+        vec3(0.168, 0.204, 0.208),
+        vec3(0.180, 0.304, 0.410),
+        vec3(0.168, 0.204, 0.208),
+        vec3(0.122, 0.098, 0.068),
+        vec3(0.078, 0.036, 0.016),
+        vec3(0.042, 0.010, 0.003)
+    );
+
+    vec3 sum_rgb = vec3(0.0);
+    vec3 sum_w = vec3(0.0);
+    for (int k = 0; k < 9; ++k) {
+        vec2 suv = clamp(uv + step_uv * offsets[k], vec2(0.0005), vec2(0.9995));
+        float sd = textureLod(src_depth, suv, 0.0).r;
+        vec4 snr = textureLod(src_normal, suv, 0.0);
+        if (sd <= 1e-6 || snr.w >= -0.001) continue;
+
+        float slin = max(linear_view_depth(params.inv_proj, suv, sd), 0.12);
+        float dz = (slin - center_lin) * depth_sigma;
+        float w_depth = exp(-dz * dz);
+        float sn_len = length(snr.xyz);
+        float w_norm = (sn_len > 1e-4) ? pow(max(dot(center_n, snr.xyz / sn_len), 0.0), 2.5) : 1.0;
+        float bilat = (k == 4) ? 1.0 : (w_depth * (0.25 + 0.75 * w_norm));
+
+        vec3 sc = textureLod(src_hdr, suv, 0.0).rgb;
+        // Soft-compress sharp specular spikes inside the dermal diffusion integral so highlights don't bloom into pink blobs
+        vec3 diff_part = sc / (vec3(1.0) + max(sc - vec3(0.55), vec3(0.0)) * 1.8);
+        vec3 kw = kernel[k] * bilat;
+        sum_rgb += diff_part * kw;
+        sum_w += kw;
+    }
+
+    vec3 blurred = sum_rgb / max(sum_w, vec3(1e-4));
+    float strength = clamp(params.cfg.y, 0.0, 1.5);
+    vec3 out_rgb = mix(center_col.rgb, blurred, clamp(strength, 0.0, 1.0));
+    if (params.cfg.w > 0.5) {
+        vec3 orig = textureLod(raw_hdr, uv, 0.0).rgb;
+        vec3 orig_diff = orig / (vec3(1.0) + max(orig - vec3(0.55), vec3(0.0)) * 1.8);
+        vec3 crisp_spec = max(orig - orig_diff, vec3(0.0));
+        out_rgb = mix(orig_diff, blurred, clamp(strength, 0.0, 1.0)) + crisp_spec;
+    }
+    imageStore(dst_hdr, ivec2(gid), vec4(max(out_rgb, vec3(0.0)), center_col.a));
+}

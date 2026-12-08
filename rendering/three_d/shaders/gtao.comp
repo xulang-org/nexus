@@ -2,7 +2,7 @@
 
 layout(set = 0, binding = 0) uniform sampler2D src_depth;
 layout(set = 0, binding = 1) uniform sampler2D src_normal;
-layout(set = 1, binding = 0, r16f) uniform writeonly image2D dst_ao;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D dst_ao;
 
 layout(set = 2, binding = 0, std140) uniform GtaoParams {
     mat4 inv_proj;
@@ -19,11 +19,59 @@ vec3 reconstruct_view(mat4 inv_proj, vec2 uv, float depth) {
     return v.xyz / max(v.w, 1e-6);
 }
 
+vec3 reconstruct_depth_normal_vs(mat4 inv_proj, vec2 uv, vec2 inv_res, float center_d, vec3 P) {
+    vec2 uvl = clamp(uv - vec2(inv_res.x, 0.0), vec2(0.0001), vec2(0.9999));
+    vec2 uvr = clamp(uv + vec2(inv_res.x, 0.0), vec2(0.0001), vec2(0.9999));
+    vec2 uvu = clamp(uv - vec2(0.0, inv_res.y), vec2(0.0001), vec2(0.9999));
+    vec2 uvd = clamp(uv + vec2(0.0, inv_res.y), vec2(0.0001), vec2(0.9999));
+
+    float dl = textureLod(src_depth, uvl, 0.0).r;
+    float dr = textureLod(src_depth, uvr, 0.0).r;
+    float du = textureLod(src_depth, uvu, 0.0).r;
+    float dd = textureLod(src_depth, uvd, 0.0).r;
+
+    bool vl = dl > 1e-6, vr = dr > 1e-6;
+    vec3 dpdx = vec3(1.0, 0.0, 0.0);
+    if (vl && vr) {
+        dpdx = (abs(dr - center_d) < abs(center_d - dl))
+            ? (reconstruct_view(inv_proj, uvr, dr) - P)
+            : (P - reconstruct_view(inv_proj, uvl, dl));
+    } else if (vr) {
+        dpdx = reconstruct_view(inv_proj, uvr, dr) - P;
+    } else if (vl) {
+        dpdx = P - reconstruct_view(inv_proj, uvl, dl);
+    }
+
+    bool vu = du > 1e-6, vd = dd > 1e-6;
+    vec3 dpdy = vec3(0.0, 1.0, 0.0);
+    if (vu && vd) {
+        dpdy = (abs(du - center_d) < abs(center_d - dd))
+            ? (reconstruct_view(inv_proj, uvu, du) - P)
+            : (P - reconstruct_view(inv_proj, uvd, dd));
+    } else if (vu) {
+        dpdy = reconstruct_view(inv_proj, uvu, du) - P;
+    } else if (vd) {
+        dpdy = P - reconstruct_view(inv_proj, uvd, dd);
+    }
+
+    vec3 n = cross(dpdx, dpdy);
+    float nl = length(n);
+    return (nl > 1e-7) ? (n / nl) : vec3(0.0, 0.0, 1.0);
+}
+
 float integrate_arc(float h1, float h2, float n) {
     return 0.25 * (
         -cos(2.0 * h1 - n) + cos(n) + 2.0 * h1 * sin(n) +
         -cos(2.0 * h2 - n) + cos(n) + 2.0 * h2 * sin(n)
     );
+}
+
+vec2 integrate_bent_wedge(float h1, float h2, float n) {
+    float bt1 = -0.25 * cos(2.0 * h1 - n) + 0.5 * h1 * sin(n);
+    float bt2 = -0.25 * cos(2.0 * h2 - n) + 0.5 * h2 * sin(n);
+    float bv1 =  0.25 * sin(2.0 * h1 - n) + 0.5 * h1 * cos(n);
+    float bv2 =  0.25 * sin(2.0 * h2 - n) + 0.5 * h2 * cos(n);
+    return vec2(bt1 - bt2, bv1 - bv2);
 }
 
 void main() {
@@ -35,7 +83,7 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) * inv_res;
     float d = textureLod(src_depth, uv, 0.0).r;
     if (d <= 1e-6) {
-        imageStore(dst_ao, ivec2(gid), vec4(1.0, 0.0, 0.0, 1.0));
+        imageStore(dst_ao, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
 
@@ -44,17 +92,24 @@ void main() {
     vec4 P_raw = params.inv_proj * vec4(ndc_x, ndc_y, d, 1.0);
     float inv_w = max(P_raw.w, 1e-6);
     vec3 P = P_raw.xyz / inv_w;
-    vec3 nw = textureLod(src_normal, uv, 0.0).xyz;
-    float nlen = length(nw);
-    if (nlen < 1e-4) {
-        imageStore(dst_ao, ivec2(gid), vec4(1.0, 0.0, 0.0, 1.0));
-        return;
+
+    bool depth_only = params.info.z < 0.0;
+    vec3 N = vec3(0.0, 0.0, 1.0);
+    if (depth_only) {
+        N = reconstruct_depth_normal_vs(params.inv_proj, uv, inv_res, d, P);
+    } else {
+        vec3 nw = textureLod(src_normal, uv, 0.0).xyz;
+        float nlen = length(nw);
+        if (nlen < 1e-4) {
+            imageStore(dst_ao, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        N = normalize((params.view * vec4(nw / nlen, 0.0)).xyz);
     }
-    vec3 N = normalize((params.view * vec4(nw / nlen, 0.0)).xyz);
     float is_ortho = step(abs((params.inv_proj * vec4(0.0, 0.0, 1.0, 0.0)).w), 1e-6);
     vec3 V = (is_ortho > 0.5) ? vec3(0.0, 0.0, 1.0) : normalize(-P);
 
-    float radius = params.info.z;
+    float radius = max(abs(params.info.z), 1e-4);
     float bias = params.info.w;
     float fx = 0.5 / max(abs(params.inv_proj[0][0]), 1e-5);
     float fy = 0.5 / max(abs(params.inv_proj[1][1]), 1e-5);
@@ -75,6 +130,7 @@ void main() {
     float rad_jitter = (float((py + 4u - px) & 3u) + 0.5) * 0.25;
 
     float vis_sum = 0.0;
+    vec3 bent_sum = vec3(0.0);
     for (int s_idx = 0; s_idx < SLICES; ++s_idx) {
         float ang = rot + float(s_idx) * (PI / float(SLICES));
         vec2 dir_uv = vec2(cos(ang), sin(ang));
@@ -83,14 +139,19 @@ void main() {
         float pn_len = length(pn_raw);
         if (pn_len < 1e-5) {
             vis_sum += 1.0;
+            bent_sum += N * HALF_PI;
             continue;
         }
         vec3 plane_normal = pn_raw / pn_len;
         vec3 tangent = normalize(cross(V, plane_normal));
 
-        vec3 n_proj = N - plane_normal * dot(N, plane_normal);
+        float n_out = dot(N, plane_normal);
+        vec3 n_proj = N - plane_normal * n_out;
         float n_proj_len = length(n_proj);
-        if (n_proj_len < 1e-5) continue;
+        if (n_proj_len < 1e-5) {
+            bent_sum += N * (HALF_PI * 0.25);
+            continue;
+        }
 
         vec3 n_slice = n_proj / n_proj_len;
         float n_angle = clamp(atan(dot(n_slice, tangent), dot(n_slice, V)), -HALF_PI + 1e-4, HALF_PI - 1e-4);
@@ -149,9 +210,15 @@ void main() {
         float h2 = -acos(clamp(max_cos2, -1.0, 1.0));
         h1 = n_angle + min(h1 - n_angle, HALF_PI);
         h2 = n_angle + max(h2 - n_angle, -HALF_PI);
-        vis_sum += integrate_arc(h1, h2, n_angle) * n_proj_len;
+        float slice_vis = clamp(integrate_arc(h1, h2, n_angle), 0.0, 1.0);
+        vis_sum += slice_vis * n_proj_len;
+
+        vec2 bv = integrate_bent_wedge(h1, h2, n_angle);
+        bent_sum += (tangent * bv.x + V * bv.y) * n_proj_len + plane_normal * (n_out * HALF_PI * slice_vis);
     }
 
     float ao = clamp(vis_sum / float(SLICES), 0.0, 1.0);
-    imageStore(dst_ao, ivec2(gid), vec4(ao, 0.0, 0.0, 1.0));
+    vec3 bent_vs = (length(bent_sum) > 1e-4) ? normalize(bent_sum) : N;
+    vec3 bent_ws = normalize((vec4(bent_vs, 0.0) * params.view).xyz);
+    imageStore(dst_ao, ivec2(gid), vec4(ao, bent_ws.x, bent_ws.y, bent_ws.z));
 }

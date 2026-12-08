@@ -8,6 +8,7 @@ layout #gpu/layout
 fm #"github.com/xulang-org/nexus/foundation/math"
 
 pub const MAX_DECALS = 512
+const DECAL_INSTANCE_GPU_STRIDE = 208
 
 pub const DECAL_BLEND_ALPHA = 0
 pub const DECAL_BLEND_ADDITIVE = 1
@@ -31,6 +32,8 @@ pub struct DecalProgram3D {
     pub entrypoint string
     pub vertex []u8
     pub fragment []u8
+    pub array_vertex []u8
+    pub array_fragment []u8
 }
 
 pub fn empty_decal_program_3d() DecalProgram3D {
@@ -38,7 +41,9 @@ pub fn empty_decal_program_3d() DecalProgram3D {
         format: 0,
         entrypoint: "",
         vertex: []u8{},
-        fragment: []u8{}
+        fragment: []u8{},
+        array_vertex: []u8{},
+        array_fragment: []u8{}
     }
 }
 
@@ -153,11 +158,70 @@ pub fn (q &DecalQueue3D) sorted_indices() []int {
     << order
 }
 
+// Instanced decal entry referencing a TextureArray3D slice (-1 = procedural untextured disc/ring/stain).
+pub struct DecalArrayItem3D {
+    pub decal Decal3D
+    pub array_layer int
+}
+
+pub struct DecalArrayQueue3D {
+    items []DecalArrayItem3D
+}
+
+pub fn new_decal_array_queue_3d() DecalArrayQueue3D {
+    << DecalArrayQueue3D{items: []DecalArrayItem3D{}}
+}
+
+pub fn (q $&DecalArrayQueue3D) clear() {
+    q.items = []DecalArrayItem3D{}
+}
+
+pub fn (q &DecalArrayQueue3D) count() int {
+    << q.items.len
+}
+
+pub fn (q $&DecalArrayQueue3D) submit(decal Decal3D, array_layer int) int {
+    if q.items.len >= MAX_DECALS {
+        >> errors.new("nexus decals 3D: DecalArrayQueue3D capacity (512) exceeded")
+    }
+    if !decal.world.is_affine() {
+        >> errors.new("nexus decals 3D: submitted decal requires affine world matrix")
+    }
+    if array_layer < -1 || array_layer >= 256 {
+        >> errors.new("nexus decals 3D: array_layer must be -1 (untextured) or 0..255")
+    }
+    idx := q.items.len
+    q.items.push(DecalArrayItem3D{decal: decal, array_layer: array_layer})
+    << idx
+}
+
+pub fn (q &DecalArrayQueue3D) sorted_indices() []int {
+    n := q.items.len
+    $order := []int{}
+    for i in 0:n { order.push(i) }
+    for i in 1:n {
+        key_idx := order[i]
+        key_sort := q.items[key_idx].decal.sort_order
+        $j := i - 1
+        while j >= 0 && q.items[order[j]].decal.sort_order > key_sort {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = key_idx
+    }
+    << order
+}
+
 pub struct DecalRenderer3D {
     owner DeviceRef3D
-    pipelines []gpu.GraphicsPipeline // [0]=HDR RGBA16F BLEND_PREMULTIPLIED + CULL_FRONT
+    pipelines []gpu.GraphicsPipeline // [0]=per-decal HDR, [1]=SSBO+Texture2DArray single-DrawCall instanced HDR
     samplers []gpu.Sampler           // [0]=nearest sampler
-    buffers []gpu.Buffer             // [0]=box VB (96B), [1]=box IB (144B), [2]=dummy probe (64B)
+    buffers []gpu.Buffer             // [0]=box VB (96B), [1]=box IB (144B), [2]=dummy probe (64B), [3]=instanced SSBO (106496B)
+    fallback_arrays []gpu.TextureArray
+    ao_bent_ref []TextureRef3D
+    ao_bent_ao_str f64
+    ao_bent_dir_str f64
+    screen_shadow_bind []ShadowBinding3D
     closed bool
 }
 
@@ -176,8 +240,9 @@ pub fn (device &Device3D) decal_renderer(program &DecalProgram3D) DecalRenderer3
         program.vertex.len == 0 || program.fragment.len == 0 {
         >> errors.new("nexus decals 3D: invalid or unsupported decal shader program")
     }
+    ssbo_bytes := MAX_DECALS * DECAL_INSTANCE_GPU_STRIDE
     stats := dev.stats() >>>
-    if stats.buffer_count + 3 > 1024 || 304 > 67108864 - stats.buffer_bytes {
+    if stats.buffer_count + 4 > 1024 || (304 + ssbo_bytes) > 67108864 - stats.buffer_bytes {
         >> errors.new("nexus decals 3D: exceeds buffer count or 64 MiB VRAM budget")
     }
 
@@ -198,6 +263,7 @@ pub fn (device &Device3D) decal_renderer(program &DecalProgram3D) DecalRenderer3
     $vb := dev.buffer(96, gpu.BUFFER_VERTEX) >>>
     $ib := dev.buffer(144, gpu.BUFFER_INDEX) >>>
     $probe := dev.buffer(64, gpu.BUFFER_GRAPHICS_STORAGE_READ) >>>
+    $inst_ssbo := dev.buffer(ssbo_bytes, gpu.BUFFER_GRAPHICS_STORAGE_READ) >>>
     $u0 := dev.upload(&vb, 0, &vb_bytes) >>>
     u0.close() >>>
     $u1 := dev.upload(&ib, 0, &ib_bytes) >>>
@@ -225,10 +291,10 @@ pub fn (device &Device3D) decal_renderer(program &DecalProgram3D) DecalRenderer3
         stage: gpu.FRAGMENT,
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 3,
+        samplers: 5,
         storage_textures: 0,
         storage_buffers: 4,
-        uniform_sizes: [224, 80, 48]
+        uniform_sizes: [224, 80, 80]
     }
     $vs := dev.shader_with_resources(&vs_desc, &program.vertex) >>>
     $fs := dev.shader_with_resources(&fs_desc, &program.fragment) >>>
@@ -243,17 +309,143 @@ pub fn (device &Device3D) decal_renderer(program &DecalProgram3D) DecalRenderer3
     pdesc.blend = gpu.BLEND_PREMULTIPLIED
     pdesc.vertex_buffers = [gpu.VertexBufferLayout{slot: 0, stride: 12, rate: gpu.PER_VERTEX}]
     pdesc.attributes = [gpu.VertexAttribute{location: 0, slot: 0, format: gpu.FLOAT3, offset: 0}]
-    $pipe := dev.graphics_pipeline(&vs, &fs, &pdesc) >>>
+    pipe := dev.graphics_pipeline(&vs, &fs, &pdesc) >>>
     vs.close() >>>
     fs.close() >>>
 
+    $pipes := [pipe]
+    if program.array_vertex.len > 0 && program.array_fragment.len > 0 {
+        vs_arr_desc := gpu.ShaderResourcesDesc{
+            stage: gpu.VERTEX,
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            samplers: 0,
+            storage_textures: 0,
+            storage_buffers: 1,
+            uniform_sizes: [64]
+        }
+        fs_arr_desc := gpu.ShaderResourcesDesc{
+            stage: gpu.FRAGMENT,
+            format: program.format,
+            entrypoint: program.entrypoint + "",
+            samplers: 5,
+            storage_textures: 0,
+            storage_buffers: 5,
+            uniform_sizes: [96, 80, 80]
+        }
+        $vs_arr := dev.shader_with_resources(&vs_arr_desc, &program.array_vertex) >>> (err) {
+            close_pipelines($&pipes)
+            >> err
+        }
+        $fs_arr := dev.shader_with_resources(&fs_arr_desc, &program.array_fragment) >>> (err) {
+            vs_arr.close() >>>
+            close_pipelines($&pipes)
+            >> err
+        }
+        pipe_arr := dev.graphics_pipeline(&vs_arr, &fs_arr, &pdesc) >>> (err) {
+            vs_arr.close() >>>
+            fs_arr.close() >>>
+            close_pipelines($&pipes)
+            >> err
+        }
+        vs_arr.close() >>>
+        fs_arr.close() >>>
+        pipes.push(pipe_arr)
+    }
+
+    $fb_arr := dev.texture_2d_array(gpu.Texture2DArrayDesc{
+        format: layout.RGBA8_UNORM,
+        width: 1,
+        height: 1,
+        layers: 1,
+        levels: 1,
+        usage: gpu.TEXTURE_SAMPLED
+    }) >>>
+    white_px := [u8(255), u8(255), u8(255), u8(255)]
+    $up_arr := dev.upload_texture_layer(&fb_arr, 0, 0, &white_px) >>>
+    up_arr.wait() >>> (err) {
+        _ := up_arr.close()
+        _ := fb_arr.close()
+        >> err
+    }
+    up_arr.close() >>>
+
     << DecalRenderer3D{
         owner: device.reference(),
-        pipelines: [pipe],
+        pipelines: pipes,
         samplers: [near_samp],
-        buffers: [vb, ib, probe],
+        buffers: [vb, ib, probe, inst_ssbo],
+        fallback_arrays: [fb_arr],
+        ao_bent_ref: []TextureRef3D{},
+        ao_bent_ao_str: 0.0,
+        ao_bent_dir_str: 0.0,
+        screen_shadow_bind: []ShadowBinding3D{},
         closed: false
     }
+}
+
+// Binds a screen-space RGBA16_FLOAT GTAO Bent-Normal texture (R=ao, GBA=bent_ws)
+// for projected decal SH GI steering and Jimenez multi-bounce diffuse AO.
+pub fn (dr $&DecalRenderer3D) set_bent_normal_occlusion(
+    ao_bent TextureRef3D,
+    ao_strength f64,
+    bent_strength f64
+) int {
+    if dr.closed {
+        >> errors.new("nexus decals 3D: closed DecalRenderer3D")
+    }
+    if !ao_bent.present {
+        >> errors.new("nexus decals 3D: bent-normal occlusion TextureRef3D must be present")
+    }
+    if !fm.finite(ao_strength) || ao_strength < 0.0 || ao_strength > 1.0 ||
+        !fm.finite(bent_strength) || bent_strength < 0.0 || bent_strength > 1.0 {
+        >> errors.new("nexus decals 3D: invalid bent-normal occlusion strength range")
+    }
+    dr.ao_bent_ref = [ao_bent]
+    dr.ao_bent_ao_str = ao_strength
+    dr.ao_bent_dir_str = bent_strength
+    << 0
+}
+
+pub fn (dr $&DecalRenderer3D) clear_bent_normal_occlusion() {
+    dr.ao_bent_ref = []TextureRef3D{}
+    dr.ao_bent_ao_str = 0.0
+    dr.ao_bent_dir_str = 0.0
+}
+
+pub fn (dr &DecalRenderer3D) has_bent_normal_occlusion() bool {
+    << dr.ao_bent_ref.len > 0 && dr.ao_bent_ref[0].present
+}
+
+// Binds a screen-space soft shadow + contact shadow mask (SHADOW_MODE_SCREEN_MASK = 5 from
+// LayeredCsm3D or HardwareDepthShadow3D) so projected alpha/stain decals accurately receive direct sun/spot shadows.
+pub fn (dr $&DecalRenderer3D) set_screen_shadow_mask(shadow &ShadowBinding3D) int {
+    if dr.closed {
+        >> errors.new("nexus decals 3D: closed DecalRenderer3D")
+    }
+    if !shadow.present || !shadow.has_gpu || !shadow.screen_space_mask {
+        >> errors.new("nexus decals 3D: set_screen_shadow_mask requires a screen-space ShadowBinding3D")
+    }
+    dr.screen_shadow_bind = [ShadowBinding3D{
+        image: shadow.image,
+        mask_sampler: shadow.mask_sampler,
+        soft_depth: shadow.soft_depth,
+        soft_res: shadow.soft_res,
+        description: shadow.description,
+        source: shadow.source,
+        present: shadow.present,
+        has_gpu: shadow.has_gpu,
+        screen_space_mask: shadow.screen_space_mask
+    }]
+    << 0
+}
+
+pub fn (dr $&DecalRenderer3D) clear_screen_shadow_mask() {
+    dr.screen_shadow_bind = []ShadowBinding3D{}
+}
+
+pub fn (dr &DecalRenderer3D) has_screen_shadow_mask() bool {
+    << dr.screen_shadow_bind.len > 0 && dr.screen_shadow_bind[0].present && dr.screen_shadow_bind[0].screen_space_mask
 }
 
 fn decal_safe_norm(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
@@ -310,6 +502,142 @@ fn build_decal_frag_bytes(
     << word_bytes(&w) >>>
 }
 
+fn append_decal_instance_words(dst $&[]int, decal &Decal3D, array_layer int) int {
+    inv_model := decal.world.affine_inverse() >>>
+    up_raw := fm.vec3(decal.world.c1.x, decal.world.c1.y, decal.world.c1.z)
+    up_unit := decal_safe_norm(up_raw, fm.vec3(0.0, 1.0, 0.0))
+
+    m_w := matrix_words(decal.world) >>>
+    for v in m_w { dst.push(v) }
+    im_w := matrix_words(inv_model) >>>
+    for v in im_w { dst.push(v) }
+
+    push_decal_word(dst, up_unit.x) >>>
+    push_decal_word(dst, up_unit.y) >>>
+    push_decal_word(dst, up_unit.z) >>>
+    push_decal_word(dst, decal.angle_fade) >>>
+
+    push_decal_word(dst, decal.albedo.x) >>>
+    push_decal_word(dst, decal.albedo.y) >>>
+    push_decal_word(dst, decal.albedo.z) >>>
+    push_decal_word(dst, decal.opacity) >>>
+
+    push_decal_word(dst, decal.emission.x) >>>
+    push_decal_word(dst, decal.emission.y) >>>
+    push_decal_word(dst, decal.emission.z) >>>
+    push_decal_word(dst, decal.roughness) >>>
+
+    push_decal_word(dst, decal.metallic) >>>
+    push_decal_word(dst, f64(decal.blend_mode)) >>>
+    push_decal_word(dst, f64(decal.shape_mode)) >>>
+    push_decal_word(dst, decal.edge_fade) >>>
+
+    push_decal_word(dst, decal.ring_inner) >>>
+    push_decal_word(dst, decal.radial_power) >>>
+    push_decal_word(dst, f64(array_layer)) >>>
+    push_decal_word(dst, 0.0) >>>
+    << 0
+}
+
+fn build_decal_batch_frag_bytes(inv_vp fm.Mat4, view fm.Mat4, width int, height int, layer_count int) []u8 {
+    $w := []int{}
+    ivp_w := matrix_words(inv_vp) >>>
+    for v in ivp_w { w.push(v) }
+    push_decal_word($&w, f64(width)) >>>
+    push_decal_word($&w, f64(height)) >>>
+    push_decal_word($&w, f64(layer_count)) >>>
+    push_decal_word($&w, 0.0) >>>
+    push_decal_word($&w, view.c0.z) >>>
+    push_decal_word($&w, view.c1.z) >>>
+    push_decal_word($&w, view.c2.z) >>>
+    push_decal_word($&w, view.c3.z) >>>
+    << word_bytes(&w) >>>
+}
+
+fn (dr &DecalRenderer3D) preflight_decal_shadow_and_ao(
+    clustered &ClusteredRenderer3D,
+    view_projection fm.Mat4
+) int {
+    if dr.ao_bent_ref.len > 0 && dr.ao_bent_ref[0].present {
+        ab := &dr.ao_bent_ref[0]
+        dr.owner.device.validate_texture(ab.image) >>>
+        dr.owner.device.validate_sampler(ab.sampler) >>>
+    }
+    if dr.screen_shadow_bind.len > 0 && dr.screen_shadow_bind[0].present {
+        sh := &dr.screen_shadow_bind[0]
+        if !sh.has_gpu || !sh.screen_space_mask {
+            >> errors.new("nexus decals 3D: decal shadow binding must be a GPU screen-space mask")
+        }
+        if sh.source < 0 || sh.source >= clustered.light_count {
+            >> errors.new("nexus decals 3D: decal shadow light index out of range")
+        }
+        dr.owner.device.validate_texture(sh.image) >>>
+        dr.owner.device.validate_sampler(sh.mask_sampler) >>>
+        sh.validate_camera(view_projection) >>>
+    }
+    << 0
+}
+
+fn (dr &DecalRenderer3D) build_decal_irr_uniform_bytes(
+    has_gi bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64
+) []u8 {
+    $words := []int{}
+    if has_gi {
+        push_decal_word($&words, irr.origin.x) >>>
+        push_decal_word($&words, irr.origin.y) >>>
+        push_decal_word($&words, irr.origin.z) >>>
+        push_decal_word($&words, f64(irr.nx)) >>>
+        push_decal_word($&words, irr.spacing.x) >>>
+        push_decal_word($&words, irr.spacing.y) >>>
+        push_decal_word($&words, irr.spacing.z) >>>
+        push_decal_word($&words, f64(irr.ny)) >>>
+        push_decal_word($&words, f64(irr.nz)) >>>
+        push_decal_word($&words, 1.0) >>>
+        push_decal_word($&words, gi_strength) >>>
+        push_decal_word($&words, 0.0) >>>
+    } else {
+        for _ in 0:12 { words.push(0) }
+    }
+    if dr.ao_bent_ref.len > 0 && dr.ao_bent_ref[0].present {
+        push_decal_word($&words, dr.ao_bent_ao_str) >>>
+        push_decal_word($&words, dr.ao_bent_dir_str) >>>
+        push_decal_word($&words, 0.0) >>>
+        push_decal_word($&words, 1.0) >>>
+    } else {
+        for _ in 0:4 { words.push(0) }
+    }
+    if dr.screen_shadow_bind.len > 0 && dr.screen_shadow_bind[0].present {
+        push_decal_word($&words, 1.0) >>>
+        push_decal_word($&words, f64(dr.screen_shadow_bind[0].source)) >>>
+        push_decal_word($&words, 0.0) >>>
+        push_decal_word($&words, 0.0) >>>
+    } else {
+        for _ in 0:4 { words.push(0) }
+    }
+    << word_bytes(&words) >>>
+}
+
+fn (dr &DecalRenderer3D) bind_decal_ao_and_shadow_slots(
+    device &Device3D,
+    pass $&gpu.RenderPass
+) int {
+    if dr.ao_bent_ref.len > 0 && dr.ao_bent_ref[0].present {
+        ab := &dr.ao_bent_ref[0]
+        pass.sampler_ref(gpu.FRAGMENT, 3, ab.image, ab.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 3, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if dr.screen_shadow_bind.len > 0 && dr.screen_shadow_bind[0].present {
+        sh := &dr.screen_shadow_bind[0]
+        pass.sampler_ref(gpu.FRAGMENT, 4, sh.image, sh.mask_sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 4, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    << 0
+}
+
 fn (dr &DecalRenderer3D) validate_and_prepare_decals(
     device &Device3D,
     hdr &HdrTarget3D,
@@ -335,9 +663,62 @@ fn (dr &DecalRenderer3D) validate_and_prepare_decals(
     if !view.is_affine() || !view_projection.is_finite() {
         >> errors.new("nexus decals 3D: invalid camera matrix")
     }
+    dr.preflight_decal_shadow_and_ao(clustered, view_projection) >>>
     for i in 0:queue.items.len {
         d := &queue.items[i]
         d.validate(device) >>>
+    }
+    << queue.items.len
+}
+
+fn (dr &DecalRenderer3D) validate_and_prepare_array_decals(
+    device &Device3D,
+    hdr &HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    use_gi bool,
+    irr &IrradianceGpu3D,
+    albedo_array TextureRef3D,
+    albedo_layer_count int,
+    queue &DecalArrayQueue3D,
+    view fm.Mat4,
+    view_projection fm.Mat4
+) int {
+    if dr.closed || !dr.owner.matches(device) {
+        >> errors.new("nexus decals 3D: closed or foreign DecalRenderer3D")
+    }
+    if dr.pipelines.len < 2 {
+        >> errors.new("nexus decals 3D: DecalProgram3D missing array_vertex/array_fragment shaders")
+    }
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus decals 3D: invalid, closed or active HdrTarget3D")
+    }
+    if clustered.closed || !clustered.owner.matches(device) || !clustered.ready {
+        >> errors.new("nexus decals 3D: requires binned ClusteredRenderer3D")
+    }
+    if use_gi && (irr.closed || !irr.owner.matches(device)) {
+        >> errors.new("nexus decals 3D: closed or foreign irradiance grid")
+    }
+    if !view.is_affine() || !view_projection.is_finite() {
+        >> errors.new("nexus decals 3D: invalid camera matrix")
+    }
+    dr.preflight_decal_shadow_and_ao(clustered, view_projection) >>>
+    if albedo_array.present {
+        if albedo_layer_count < 1 || albedo_layer_count > 256 {
+            >> errors.new("nexus decals 3D: albedo_layer_count must be in 1..256")
+        }
+        dev := device.gpu_device() >>>
+        dev_ref := dev.reference()
+        dev_ref.validate_texture(albedo_array.image) >>>
+        dev_ref.validate_sampler(albedo_array.sampler) >>>
+    }
+    for i in 0:queue.items.len {
+        it := &queue.items[i]
+        it.decal.validate(device) >>>
+        if it.array_layer >= 0 {
+            if !albedo_array.present || it.array_layer >= albedo_layer_count {
+                >> errors.new("nexus decals 3D: decal array_layer exceeds bound TextureArray3D layers")
+            }
+        }
     }
     << queue.items.len
 }
@@ -356,7 +737,7 @@ fn (dr &DecalRenderer3D) record_decal_hdr_pass(
 ) int {
     inv_vp := mat4_inverse(view_projection) >>>
     light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>
-    irr_bytes := build_terrain_irr_bytes(use_gi, irr, gi_strength) >>>
+    irr_bytes := dr.build_decal_irr_uniform_bytes(use_gi, irr, gi_strength) >>>
 
     c0 := gpu.ColorAttachment{
         view: hdr.textures[0].view(0) >>>,
@@ -388,6 +769,7 @@ fn (dr &DecalRenderer3D) record_decal_hdr_pass(
         }
         pass.sampler(gpu.FRAGMENT, 1, &hdr.textures[2], &dr.samplers[0]) >>>
         pass.sampler(gpu.FRAGMENT, 2, &hdr.textures[1], &dr.samplers[0]) >>>
+        dr.bind_decal_ao_and_shadow_slots(device, $&pass) >>>
 
         pass.uniform(gpu.VERTEX, 0, &vert_bytes) >>>
         pass.uniform(gpu.FRAGMENT, 0, &frag_bytes) >>>
@@ -400,6 +782,88 @@ fn (dr &DecalRenderer3D) record_decal_hdr_pass(
         pass.draw_indexed(36, 0, 0, 1, 0) >>>
     }
 
+    pass.end() >>>
+    hdr.ready = true
+    << order.len
+}
+
+fn (dr &DecalRenderer3D) upload_and_record_array_hdr_pass(
+    device &Device3D,
+    enc $&gpu.CommandEncoder,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    use_gi bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    albedo_array TextureRef3D,
+    albedo_layer_count int,
+    queue &DecalArrayQueue3D,
+    view fm.Mat4,
+    view_projection fm.Mat4
+) int {
+    inv_vp := mat4_inverse(view_projection) >>>
+    order := queue.sorted_indices()
+    $inst_words := []int{}
+    inst_words.reserve(order.len * 52)
+    for oi in 0:order.len {
+        idx := order[oi]
+        it := &queue.items[idx]
+        append_decal_instance_words($&inst_words, &it.decal, it.array_layer) >>>
+    }
+    inst_bytes := word_bytes(&inst_words) >>>
+
+    dev := device.gpu_device() >>>
+    $up := dev.upload(&dr.buffers[3], 0, &inst_bytes) >>>
+    up.wait() >>> (err) {
+        _ := up.close()
+        >> err
+    }
+    up.close() >>>
+
+    vp_w := matrix_words(view_projection) >>>
+    vert_bytes := word_bytes(&vp_w) >>>
+    $eff_layers := 0
+    if albedo_array.present { eff_layers = albedo_layer_count }
+    frag_bytes := build_decal_batch_frag_bytes(inv_vp, view, hdr.width, hdr.height, eff_layers) >>>
+    light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>
+    irr_bytes := dr.build_decal_irr_uniform_bytes(use_gi, irr, gi_strength) >>>
+
+    c0 := gpu.ColorAttachment{
+        view: hdr.textures[0].view(0) >>>,
+        load: gpu.LOAD,
+        store: gpu.STORE,
+        clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 0.0}
+    }
+    $pass := enc.begin_render(c0, gpu.no_depth()) >>>
+    pass.pipeline(&dr.pipelines[1]) >>>
+    pass.vertex_buffer(0, &dr.buffers[0], 0) >>>
+    pass.index_buffer(&dr.buffers[1], 0, gpu.INDEX32) >>>
+    pass.storage_buffer(gpu.VERTEX, 0, &dr.buffers[3]) >>>
+
+    if albedo_array.present {
+        pass.sampler_ref(gpu.FRAGMENT, 0, albedo_array.image, albedo_array.sampler) >>>
+    } else {
+        pass.sampler_array(gpu.FRAGMENT, 0, &dr.fallback_arrays[0], &device.white_samplers[0]) >>>
+    }
+    pass.sampler(gpu.FRAGMENT, 1, &hdr.textures[2], &dr.samplers[0]) >>>
+    pass.sampler(gpu.FRAGMENT, 2, &hdr.textures[1], &dr.samplers[0]) >>>
+    dr.bind_decal_ao_and_shadow_slots(device, $&pass) >>>
+
+    $probe_buf := &dr.buffers[2]
+    if use_gi { probe_buf = &irr.buffers[0] }
+
+    pass.uniform(gpu.VERTEX, 0, &vert_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 0, &frag_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 1, &light_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 2, &irr_bytes) >>>
+    pass.storage_buffer(gpu.FRAGMENT, 0, &dr.buffers[3]) >>>
+    pass.storage_buffer(gpu.FRAGMENT, 1, &clustered.buffers[0]) >>>
+    pass.storage_buffer(gpu.FRAGMENT, 2, &clustered.buffers[1]) >>>
+    pass.storage_buffer(gpu.FRAGMENT, 3, &clustered.buffers[2]) >>>
+    pass.storage_buffer(gpu.FRAGMENT, 4, probe_buf) >>>
+
+    // Single instanced GPU draw call for all sorted decals (up to 512).
+    pass.draw_indexed(36, 0, 0, order.len, 0) >>>
     pass.end() >>>
     hdr.ready = true
     << order.len
@@ -451,6 +915,68 @@ pub fn (dr &DecalRenderer3D) draw_into_hdr_graph(
     << drawn
 }
 
+// Single-DrawCall GPU instanced decal projection reading per-decal transforms/PBR from SSBO
+// and sampling up to 256 decal textures from a single TextureArray3D.
+pub fn (dr &DecalRenderer3D) draw_array_into_hdr(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    use_gi bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    albedo_array TextureRef3D,
+    albedo_layer_count int,
+    queue &DecalArrayQueue3D,
+    view fm.Mat4,
+    view_projection fm.Mat4
+) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus decals 3D: end Device3D frame before draw_array_into_hdr") }
+    count := dr.validate_and_prepare_array_decals(
+        device, hdr, clustered, use_gi, irr, albedo_array, albedo_layer_count, queue, view, view_projection
+    ) >>>
+    if count == 0 { << 0 }
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    drawn := dr.upload_and_record_array_hdr_pass(
+        device, $&enc, hdr, clustered, use_gi, irr, gi_strength,
+        albedo_array, albedo_layer_count, queue, view, view_projection
+    ) >>> (err) {
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    << drawn
+}
+
+pub fn (dr &DecalRenderer3D) draw_array_into_hdr_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    use_gi bool,
+    irr &IrradianceGpu3D,
+    gi_strength f64,
+    albedo_array TextureRef3D,
+    albedo_layer_count int,
+    queue &DecalArrayQueue3D,
+    view fm.Mat4,
+    view_projection fm.Mat4
+) int {
+    count := dr.validate_and_prepare_array_decals(
+        device, hdr, clustered, use_gi, irr, albedo_array, albedo_layer_count, queue, view, view_projection
+    ) >>>
+    if count == 0 { << 0 }
+    enc := acquire_graph_encoder(device) >>>
+    drawn := dr.upload_and_record_array_hdr_pass(
+        device, enc, hdr, clustered, use_gi, irr, gi_strength,
+        albedo_array, albedo_layer_count, queue, view, view_projection
+    ) >>>
+    device.graph_pass_count += 1
+    << drawn
+}
+
 pub fn (dr $&DecalRenderer3D) close() int {
     if dr.closed { << 0 }
     for i in 0:dr.pipelines.len {
@@ -465,9 +991,16 @@ pub fn (dr $&DecalRenderer3D) close() int {
         b := $&dr.buffers[i]
         b.close() >>>
     }
+    for i in 0:dr.fallback_arrays.len {
+        a := $&dr.fallback_arrays[i]
+        a.close() >>>
+    }
+    dr.ao_bent_ref = []TextureRef3D{}
+    dr.screen_shadow_bind = []ShadowBinding3D{}
     dr.pipelines = []gpu.GraphicsPipeline{}
     dr.samplers = []gpu.Sampler{}
     dr.buffers = []gpu.Buffer{}
+    dr.fallback_arrays = []gpu.TextureArray{}
     dr.closed = true
     << 0
 }

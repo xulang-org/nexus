@@ -6,7 +6,7 @@ struct SsrParams {
     float4x4 proj;
     float4x4 inv_proj;
     float4 info;  // x=width, y=height, z=max_roughness, w=max_distance
-    float4 zinfo; // x=z_near, y=z_far, z=thickness, w=enabled
+    float4 zinfo; // x=z_near, y=z_far, z=thickness, w=enabled + spec_occ_strength
 };
 
 static inline float3 reconstruct_view(float4x4 inv_proj, float2 uv, float depth) {
@@ -32,11 +32,13 @@ kernel void main0(
     texture2d<float> src_normal [[texture(1)]],
     depth2d<float> src_depth [[texture(2)]],
     texture2d<float> hiz0 [[texture(3)]],
-    texture2d<float, access::write> dst_ssr [[texture(4)]],
+    texture2d<float> src_ao_bent [[texture(4)]],
+    texture2d<float, access::write> dst_ssr [[texture(5)]],
     sampler color_sampler [[sampler(0)]],
     sampler normal_sampler [[sampler(1)]],
     sampler depth_sampler [[sampler(2)]],
     sampler hiz_sampler [[sampler(3)]],
+    sampler ao_bent_sampler [[sampler(4)]],
     constant SsrParams& params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -53,7 +55,7 @@ kernel void main0(
     float2 uv = (float2(gid) + 0.5) * inv_res;
     float d = src_depth.sample(depth_sampler, uv);
     float4 nr = src_normal.sample(normal_sampler, uv, level(0.0));
-    float roughness = nr.w;
+    float roughness = abs(nr.w);
     float nlen = length(nr.xyz);
     if (d <= 1e-6 || nlen < 1e-4 || roughness > params.info.z) {
         dst_ssr.write(float4(0.0), gid);
@@ -210,6 +212,28 @@ kernel void main0(
     float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
     float dist_fade = 1.0 - smoothstep(max_dist * 0.75, max_dist, hit_t);
     float vz_fade = 1.0 - smoothstep(0.05, 0.333, R.z);
-    float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * vz_fade, 0.0, 1.0);
+
+    // Lagarde Specular Occlusion + Jimenez Bent-Normal / GGX Specular Cone spherical-cap overlap.
+    float so_strength = clamp(params.zinfo.w - 1.0, 0.0, 1.0);
+    float spec_occ = 1.0;
+    if (so_strength > 1e-4) {
+        float4 ao_bent = src_ao_bent.sample(ao_bent_sampler, uv, level(0.0));
+        float ao = clamp(ao_bent.x, 0.0, 1.0);
+        float so_lagarde = clamp(pow(max(nv + ao, 1e-5), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        float cone_vis = 1.0;
+        float b_len = length(ao_bent.yzw);
+        if (b_len > 1e-4 && ao < 0.995) {
+            float3 B_vs = normalize((params.view * float4(ao_bent.yzw / b_len, 0.0)).xyz);
+            float theta_v = acos(sqrt(clamp(1.0 - ao, 0.0, 1.0)));
+            float theta_s = max(0.06, roughness * 1.15);
+            float theta_rb = acos(clamp(dot(R, B_vs), -1.0, 1.0));
+            float min_edge = max(0.0, theta_v - theta_s);
+            float max_edge = max(min_edge + 1e-3, theta_v + theta_s);
+            cone_vis = 1.0 - smoothstep(min_edge, max_edge, theta_rb);
+        }
+        spec_occ = mix(1.0, so_lagarde * mix(0.25, 1.0, cone_vis), so_strength);
+    }
+
+    float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * vz_fade * spec_occ, 0.0, 1.0);
     dst_ssr.write(float4(refl_color, weight), gid);
 }

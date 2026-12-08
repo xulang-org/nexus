@@ -43,6 +43,20 @@ float3 curl_noise_3d(float3 pos, float freq, float elapsed, float scroll) {
 [numthreads(64, 1, 1)]
 void main(uint3 dispatch_id : SV_DispatchThreadID) {
     uint gid = dispatch_id.x;
+    if (reserved0.x > 0.5) {
+        if (gid == 0u) {
+            counters[0] = 6u;
+            counters[1] = 0u;
+            counters[2] = 0u;
+            counters[3] = 0u;
+            counters[4] = 0u;
+            counters[5] = 0u;
+            counters[6] = 0u;
+            counters[7] = 0u;
+        }
+        return;
+    }
+
     uint cap = uint(time_counts.z);
     if (gid >= cap) return;
 

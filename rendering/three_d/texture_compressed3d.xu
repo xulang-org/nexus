@@ -1,0 +1,440 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+#gpu
+layout #gpu/layout
+#errors
+
+pub const COMPRESSED_BC1_RGBA = 14
+pub const COMPRESSED_BC1_SRGB = 15
+pub const COMPRESSED_BC3_RGBA = 16
+pub const COMPRESSED_BC3_SRGB = 17
+pub const COMPRESSED_BC5_RG = 18
+pub const COMPRESSED_BC7_RGBA = 19
+pub const COMPRESSED_BC7_SRGB = 20
+
+fn is_bcn_format_3d(format int) bool {
+    << format >= COMPRESSED_BC1_RGBA && format <= COMPRESSED_BC7_SRGB
+}
+
+fn is_bcn_srgb_3d(format int) bool {
+    << format == COMPRESSED_BC1_SRGB || format == COMPRESSED_BC3_SRGB || format == COMPRESSED_BC7_SRGB
+}
+
+fn check_user_texture_budget_3d(device &Device3D, total_bytes int, err_msg string) int {
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D: upload textures outside a frame") }
+    if device.is_gpu() {
+        dev := device.gpu_device() >>>
+        stats := dev.stats() >>>
+        $internal_bytes := device.target_width * device.target_height * 8 + 4
+        if device.render_scale == 2 {
+            internal_bytes = device.target_width * device.target_height * 36 + 4
+        }
+        user_bytes := stats.texture_bytes - internal_bytes - device_rt_texture_bytes(device)
+        user_count := stats.texture_count - device.targets.len - 1 - device_rt_texture_count(device)
+        if user_count >= 512 || total_bytes > 67108864 - user_bytes {
+            >> errors.new(err_msg)
+        }
+    } else if total_bytes > 67108864 {
+        >> errors.new(err_msg)
+    }
+    << 0
+}
+
+pub fn (device &Device3D) supports_compressed_2d(format int) bool {
+    device.alive() >>>
+    if !is_bcn_format_3d(format) { >> errors.new("nexus GPU: invalid BCn compressed texture format") }
+    if !device.is_gpu() { << true }
+    dev := device.gpu_device() >>>
+    << dev.supports_texture_2d(format, gpu.TEXTURE_SAMPLED) >>>
+}
+
+pub fn (device &Device3D) supports_compressed_2d_array(format int) bool {
+    device.alive() >>>
+    if !is_bcn_format_3d(format) { >> errors.new("nexus GPU: invalid BCn compressed texture format") }
+    if !device.is_gpu() { << true }
+    dev := device.gpu_device() >>>
+    << dev.supports_texture_2d_array(format, gpu.TEXTURE_SAMPLED) >>>
+}
+
+pub fn (device &Device3D) texture_rgba_bytes_anisotropic(
+    width int,
+    height int,
+    bytes &[]u8,
+    srgb bool,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) Texture3D {
+    sampling.validate() >>>
+    if max_anisotropy < 1 || max_anisotropy > 16 {
+        >> errors.new("nexus GPU: max_anisotropy must be in 1..16")
+    }
+    if width < 1 || height < 1 || width > 4096 || height > 4096 || width * height > 4194304 || bytes.len != width * height * 4 {
+        >> errors.new("nexus GPU: invalid 3D texture dimensions or byte length")
+    }
+    $format := layout.RGBA8_UNORM
+    if srgb { format = layout.RGBA8_SRGB }
+    $levels := 1
+    if sampling.mip_filter != MIP_NONE || max_anisotropy > 1 { levels = 0 }
+    storage := layout.texture_2d(format, width, height, levels, 1, 1) >>>
+    check_user_texture_budget_3d(device, storage.total_bytes(), "nexus 3D: texture capacity or full-chain 64 MiB budget exceeded") >>>
+
+    if !device.is_gpu() {
+        blob := gpu.soft_blob_create(device.device_id, bytes) >>>
+        << Texture3D{
+            images: []gpu.Texture{},
+            samplers: []gpu.Sampler{},
+            sampler_ref: gpu.SamplerRef{},
+            soft_blobs: [blob],
+            has_gpu: false,
+            device_id: device.device_id,
+            soft_levels: storage.level_count(),
+            soft_bytes: storage.total_bytes(),
+            linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+            repeat: sampling.repeat_u || sampling.repeat_v,
+            srgb: srgb,
+            closed: false,
+            width: width,
+            height: height
+        }
+    }
+
+    dev := device.gpu_device() >>>
+    $usage := gpu.TEXTURE_SAMPLED
+    if storage.level_count() > 1 { usage = usage | gpu.TEXTURE_COLOR_TARGET }
+    $image := dev.texture_2d(gpu.Texture2DDesc{
+        format: format,
+        width: width,
+        height: height,
+        levels: storage.level_count(),
+        usage: usage
+    }) >>>
+    $upload := dev.upload_texture(&image, 0, bytes) >>> (err) {
+        _ := close_texture($&image)
+        >> err
+    }
+    upload.wait() >>> (err) {
+        _ := upload.close()
+        _ := close_texture($&image)
+        >> err
+    }
+    upload.close() >>>
+    if storage.level_count() > 1 {
+        $mips := dev.generate_mips(&image) >>> (err) {
+            _ := close_texture($&image)
+            >> err
+        }
+        mips.wait() >>> (err) {
+            _ := mips.close()
+            _ := close_texture($&image)
+            >> err
+        }
+        mips.close() >>>
+    }
+    sref := device_cached_sampler_aniso(device, sampling, storage.level_count(), max_anisotropy) >>> (err) {
+        _ := close_texture($&image)
+        >> err
+    }
+    << Texture3D{
+        images: [image],
+        samplers: []gpu.Sampler{},
+        sampler_ref: sref,
+        soft_blobs: []gpu.SoftBlob{},
+        has_gpu: true,
+        device_id: 0,
+        soft_levels: storage.level_count(),
+        soft_bytes: storage.total_bytes(),
+        linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+        repeat: sampling.repeat_u || sampling.repeat_v,
+        srgb: srgb,
+        closed: false,
+        width: width,
+        height: height
+    }
+}
+
+pub fn (device &Device3D) texture_2d_array_rgba_bytes_anisotropic(
+    width int,
+    height int,
+    layers int,
+    layer_bytes &[][]u8,
+    srgb bool,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) TextureArray3D {
+    if max_anisotropy < 1 || max_anisotropy > 16 {
+        >> errors.new("nexus GPU: max_anisotropy must be in 1..16")
+    }
+    $eff_sampling := sampling
+    if max_anisotropy > 1 && eff_sampling.mip_filter == MIP_NONE {
+        eff_sampling.mip_filter = MIP_LINEAR
+        eff_sampling.min_linear = true
+        eff_sampling.mag_linear = true
+    }
+    $arr := create_texture_array_3d_internal(device, width, height, layers, false, layer_bytes, srgb, eff_sampling) >>>
+    if arr.has_gpu && max_anisotropy > 1 {
+        levels := arr.arrays[0].level_count()
+        sref := device_cached_sampler_aniso(device, eff_sampling, levels, max_anisotropy) >>> (err) {
+            _ := arr.close()
+            >> err
+        }
+        arr.sampler_ref = sref
+    }
+    << arr
+}
+
+// Uploads a BC1/BC3/BC5/BC7 hardware-compressed 2D texture with explicit pre-encoded mip levels.
+pub fn (device &Device3D) texture_compressed_2d(
+    width int,
+    height int,
+    format int,
+    mip_levels &[][]u8,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) Texture3D {
+    sampling.validate() >>>
+    if !is_bcn_format_3d(format) {
+        >> errors.new("nexus GPU: unsupported BCn compressed texture format")
+    }
+    if max_anisotropy < 1 || max_anisotropy > 16 {
+        >> errors.new("nexus GPU: max_anisotropy must be in 1..16")
+    }
+    if width < 1 || height < 1 || width > 4096 || height > 4096 || width * height > 4194304 || mip_levels.len < 1 {
+        >> errors.new("nexus GPU: invalid compressed 2D texture dimensions or empty mip list")
+    }
+    storage := layout.texture_2d(format, width, height, mip_levels.len, 1, 1) >>>
+    for mip in 0:mip_levels.len {
+        lv := storage.level(mip) >>>
+        if mip_levels[mip].len != lv.size_bytes {
+            >> errors.new("nexus GPU: compressed 2D mip byte length does not match BCn block layout")
+        }
+    }
+    check_user_texture_budget_3d(device, storage.total_bytes(), "nexus 3D: compressed texture capacity or 64 MiB budget exceeded") >>>
+    srgb := is_bcn_srgb_3d(format)
+
+    if !device.is_gpu() {
+        blob := gpu.soft_blob_create(device.device_id, &mip_levels[0]) >>>
+        << Texture3D{
+            images: []gpu.Texture{},
+            samplers: []gpu.Sampler{},
+            sampler_ref: gpu.SamplerRef{},
+            soft_blobs: [blob],
+            has_gpu: false,
+            device_id: device.device_id,
+            soft_levels: storage.level_count(),
+            soft_bytes: storage.total_bytes(),
+            linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+            repeat: sampling.repeat_u || sampling.repeat_v,
+            srgb: srgb,
+            closed: false,
+            width: width,
+            height: height
+        }
+    }
+
+    dev := device.gpu_device() >>>
+    if !(dev.supports_texture_2d(format, gpu.TEXTURE_SAMPLED) >>>) {
+        >> errors.new("nexus GPU: selected GPU device does not support this BCn 2D texture format")
+    }
+    $image := dev.texture_2d(gpu.Texture2DDesc{
+        format: format,
+        width: width,
+        height: height,
+        levels: storage.level_count(),
+        usage: gpu.TEXTURE_SAMPLED
+    }) >>>
+    for mip in 0:mip_levels.len {
+        $up := dev.upload_texture(&image, mip, &mip_levels[mip]) >>> (err) {
+            _ := close_texture($&image)
+            >> err
+        }
+        up.wait() >>> (err) {
+            _ := up.close()
+            _ := close_texture($&image)
+            >> err
+        }
+        up.close() >>>
+    }
+    sref := device_cached_sampler_aniso(device, sampling, storage.level_count(), max_anisotropy) >>> (err) {
+        _ := close_texture($&image)
+        >> err
+    }
+    << Texture3D{
+        images: [image],
+        samplers: []gpu.Sampler{},
+        sampler_ref: sref,
+        soft_blobs: []gpu.SoftBlob{},
+        has_gpu: true,
+        device_id: 0,
+        soft_levels: storage.level_count(),
+        soft_bytes: storage.total_bytes(),
+        linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+        repeat: sampling.repeat_u || sampling.repeat_v,
+        srgb: srgb,
+        closed: false,
+        width: width,
+        height: height
+    }
+}
+
+fn clone_bcn_bytes(src &[]u8) []u8 {
+    $out := []u8{}
+    out.resize_zero(src.len)
+    for i in 0:src.len { out[i] = src[i] }
+    << out
+}
+
+pub fn (device &Device3D) texture_compressed_2d_mip0(
+    width int,
+    height int,
+    format int,
+    mip0_bytes &[]u8,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) Texture3D {
+    mips := [clone_bcn_bytes(mip0_bytes)]
+    << device.texture_compressed_2d(width, height, format, &mips, sampling, max_anisotropy) >>>
+}
+
+// Uploads a BC1/BC3/BC5/BC7 hardware-compressed Texture2DArray with [layer][mip] block slices.
+pub fn (device &Device3D) texture_compressed_2d_array(
+    width int,
+    height int,
+    layers int,
+    format int,
+    layer_mips &[][][]u8,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) TextureArray3D {
+    sampling.validate() >>>
+    if !is_bcn_format_3d(format) {
+        >> errors.new("nexus GPU: unsupported BCn compressed texture array format")
+    }
+    if max_anisotropy < 1 || max_anisotropy > 16 {
+        >> errors.new("nexus GPU: max_anisotropy must be in 1..16")
+    }
+    if width < 1 || height < 1 || width > 4096 || height > 4096 || width * height > 4194304 {
+        >> errors.new("nexus GPU: invalid compressed texture array dimensions")
+    }
+    if layers < 1 || layers > 256 || layer_mips.len != layers || layer_mips[0].len < 1 {
+        >> errors.new("nexus GPU: invalid compressed texture array layer or mip count")
+    }
+    levels := layer_mips[0].len
+    storage := layout.texture_2d(format, width, height, levels, 1, 1) >>>
+    for layer in 0:layers {
+        if layer_mips[layer].len != levels {
+            >> errors.new("nexus GPU: every compressed texture array layer must supply identical mip count")
+        }
+        for mip in 0:levels {
+            lv := storage.level(mip) >>>
+            if layer_mips[layer][mip].len != lv.size_bytes {
+                >> errors.new("nexus GPU: compressed texture array mip byte length mismatch")
+            }
+        }
+    }
+    total_bytes := storage.total_bytes() * layers
+    check_user_texture_budget_3d(device, total_bytes, "nexus 3D: compressed texture array capacity or 64 MiB budget exceeded") >>>
+    srgb := is_bcn_srgb_3d(format)
+
+    if !device.is_gpu() {
+        $blobs := []gpu.SoftBlob{}
+        for layer in 0:layers {
+            b := gpu.soft_blob_create(device.device_id, &layer_mips[layer][0]) >>> (err) {
+                for j in 0:blobs.len {
+                    _ := close_soft_blob($&blobs[j])
+                }
+                >> err
+            }
+            blobs.push(b)
+        }
+        << TextureArray3D{
+            arrays: []gpu.TextureArray{},
+            sampler_ref: gpu.SamplerRef{},
+            soft_blobs: blobs,
+            has_gpu: false,
+            device_id: device.device_id,
+            soft_levels: levels,
+            soft_bytes: total_bytes,
+            layer_count: layers,
+            cube: false,
+            linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+            repeat: sampling.repeat_u || sampling.repeat_v,
+            srgb: srgb,
+            closed: false,
+            width: width,
+            height: height
+        }
+    }
+
+    dev := device.gpu_device() >>>
+    if !(dev.supports_texture_2d_array(format, gpu.TEXTURE_SAMPLED) >>>) {
+        >> errors.new("nexus GPU: selected GPU device does not support this BCn 2D array format")
+    }
+    $arrays := []gpu.TextureArray{}
+    arr := dev.texture_2d_array(gpu.Texture2DArrayDesc{
+        format: format,
+        width: width,
+        height: height,
+        layers: layers,
+        levels: levels,
+        usage: gpu.TEXTURE_SAMPLED
+    }) >>>
+    arrays.push(arr)
+
+    for layer in 0:layers {
+        for mip in 0:levels {
+            $up := dev.upload_texture_layer(&arrays[0], layer, mip, &layer_mips[layer][mip]) >>> (err) {
+                _ := close_texture_array($&arrays[0])
+                >> err
+            }
+            up.wait() >>> (err) {
+                _ := up.close()
+                _ := close_texture_array($&arrays[0])
+                >> err
+            }
+            up.close() >>>
+        }
+    }
+
+    sref := device_cached_sampler_aniso(device, sampling, levels, max_anisotropy) >>> (err) {
+        _ := close_texture_array($&arrays[0])
+        >> err
+    }
+
+    << TextureArray3D{
+        arrays: arrays,
+        sampler_ref: sref,
+        soft_blobs: []gpu.SoftBlob{},
+        has_gpu: true,
+        device_id: 0,
+        soft_levels: levels,
+        soft_bytes: total_bytes,
+        layer_count: layers,
+        cube: false,
+        linear: sampling.min_linear || sampling.mag_linear || max_anisotropy > 1,
+        repeat: sampling.repeat_u || sampling.repeat_v,
+        srgb: srgb,
+        closed: false,
+        width: width,
+        height: height
+    }
+}
+
+pub fn (device &Device3D) texture_compressed_2d_array_mip0(
+    width int,
+    height int,
+    layers int,
+    format int,
+    layer_mip0 &[][]u8,
+    sampling TextureSampling3D,
+    max_anisotropy int
+) TextureArray3D {
+    if layer_mip0.len != layers {
+        >> errors.new("nexus GPU: layer_mip0 length must match layer count")
+    }
+    $wrapped := [][][]u8{}
+    for i in 0:layers {
+        wrapped.push([clone_bcn_bytes(&layer_mip0[i])])
+    }
+    << device.texture_compressed_2d_array(width, height, layers, format, &wrapped, sampling, max_anisotropy) >>>
+}

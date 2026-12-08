@@ -10,6 +10,7 @@ pub const FROXEL_X = 32
 pub const FROXEL_Y = 18
 pub const FROXEL_Z = 32
 pub const FROXEL_TOTAL = 18432
+const FROXEL_SCATTER_UNIFORM_BYTES = 656
 
 pub struct AtmosphereProgram3D {
     pub format int
@@ -131,13 +132,104 @@ pub fn (cfg &AtmosphereConfig3D) validate() int {
     << 0
 }
 
+struct FroxelShadowParams3D {
+    mode f64
+    vp0 fm.Mat4
+    vp1 fm.Mat4
+    vp2 fm.Mat4
+    vp3 fm.Mat4
+    camera_plane fm.Vec4
+    splits fm.Vec4
+    bias_scales fm.Vec4
+    const_bias f64
+    slope_bias f64
+    min_dist f64
+    cascade_count f64
+    texel_size f64
+}
+
+fn empty_froxel_shadow_params_3d() FroxelShadowParams3D {
+    id := fm.identity_3d()
+    << FroxelShadowParams3D{
+        mode: 0.0,
+        vp0: id,
+        vp1: id,
+        vp2: id,
+        vp3: id,
+        camera_plane: fm.vec4(0.0, 0.0, 0.0, 0.0),
+        splits: fm.vec4(0.0, 0.0, 0.0, 0.0),
+        bias_scales: fm.vec4(1.0, 1.0, 1.0, 1.0),
+        const_bias: 0.0,
+        slope_bias: 0.0,
+        min_dist: 0.0,
+        cascade_count: 0.0,
+        texel_size: 0.0
+    }
+}
+
+fn single_2d_froxel_shadow_params_3d(sun_shadow_vp fm.Mat4, shadow_bias f64) FroxelShadowParams3D {
+    $sp := empty_froxel_shadow_params_3d()
+    sp.mode = 1.0
+    sp.vp0 = sun_shadow_vp
+    sp.const_bias = shadow_bias
+    << sp
+}
+
+fn layered_csm_froxel_shadow_params_3d(csm &LayeredCsm3D) FroxelShadowParams3D {
+    desc := &csm.description
+    cascades := desc.cascade_count()
+    $vp0 := desc.view_projection(0) >>>
+    $vp1 := fm.identity_3d()
+    $vp2 := fm.identity_3d()
+    $vp3 := fm.identity_3d()
+    if cascades > 1 { vp1 = desc.view_projection(1) >>> }
+    if cascades > 2 { vp2 = desc.view_projection(2) >>> }
+    if cascades > 3 { vp3 = desc.view_projection(3) >>> }
+
+    $r0 := desc.cascade_parameters(0) >>>
+    $r1 := fm.vec4(0.0, 0.0, 0.0, 1.0)
+    $r2 := fm.vec4(0.0, 0.0, 0.0, 1.0)
+    $r3 := fm.vec4(0.0, 0.0, 0.0, 1.0)
+    if cascades > 1 { r1 = desc.cascade_parameters(1) >>> }
+    if cascades > 2 { r2 = desc.cascade_parameters(2) >>> }
+    if cascades > 3 { r3 = desc.cascade_parameters(3) >>> }
+
+    limits := desc.cascade_limits()
+    << FroxelShadowParams3D{
+        mode: 2.0,
+        vp0: vp0,
+        vp1: vp1,
+        vp2: vp2,
+        vp3: vp3,
+        camera_plane: desc.cascade_depth_plane(),
+        splits: fm.vec4(r0.y, r1.y, r2.y, limits.y),
+        bias_scales: fm.vec4(r0.w, r1.w, r2.w, r3.w),
+        const_bias: desc.constant_bias(),
+        slope_bias: desc.slope_bias(),
+        min_dist: limits.x,
+        cascade_count: f64(cascades),
+        texel_size: 1.0 / f64(desc.resolution())
+    }
+}
+
 pub struct AtmosphereRenderer3D {
     owner DeviceRef3D
     compute []gpu.ComputePipeline // [0]=froxel_scatter, [1]=froxel_accum
     pipelines []gpu.GraphicsPipeline // [0]=atmosphere_apply (HDR RGBA16F BLEND_PREMULTIPLIED)
-    samplers []gpu.Sampler           // [0]=nearest depth sampler
-    buffers []gpu.Buffer             // [0]=froxel_scatter (294,912B), [1]=froxel_accum (294,912B)
-    textures []gpu.Texture           // [0]=1x1 dummy shadow texture
+    samplers []gpu.Sampler           // [0]=nearest depth/shadow sampler
+    buffers []gpu.Buffer             // [0..1]=ping-pong froxel_scatter (294,912B each), [2]=froxel_accum (294,912B)
+    textures []gpu.Texture           // [0]=1x1 dummy 2D shadow texture
+    arrays []gpu.TextureArray        // [0]=1x1x1 dummy R32F TextureArray for slot 1
+    prev_vp fm.Mat4
+    prev_eye fm.Vec3
+    prev_cam_fwd fm.Vec3
+    prev_fog_near f64
+    prev_fog_far f64
+    temporal_blend f64
+    temporal_enabled bool
+    history_valid bool
+    history_idx int
+    frame_index int
     closed bool
 }
 
@@ -163,20 +255,20 @@ pub fn (device &Device3D) atmosphere_renderer(program &AtmosphereProgram3D) Atmo
     internal_bytes := device_internal_texture_bytes(device)
     user_bytes := stats.texture_bytes - internal_bytes - device_rt_texture_bytes(device)
     user_count := stats.texture_count - device.targets.len - 1 - device_rt_texture_count(device)
-    if stats.buffer_count + 2 > 1024 || froxel_bytes * 2 > 67108864 - stats.buffer_bytes ||
-        user_count + 1 > 512 || 4 > 67108864 - user_bytes {
+    if stats.buffer_count + 3 > 1024 || froxel_bytes * 3 > 67108864 - stats.buffer_bytes ||
+        user_count + 2 > 512 || 8 > 67108864 - user_bytes {
         >> errors.new("nexus atmosphere 3D: exceeds buffer/texture count or 64 MiB VRAM budget")
     }
 
     c_scat_desc := gpu.ComputeResourcesDesc{
         format: program.format,
         entrypoint: program.entrypoint + "",
-        samplers: 1,
+        samplers: 2,
         read_textures: 0,
-        read_buffers: 1,
+        read_buffers: 2,
         write_textures: 0,
         write_buffers: 1,
-        uniform_sizes: [320],
+        uniform_sizes: [FROXEL_SCATTER_UNIFORM_BYTES],
         threads_x: 64,
         threads_y: 1,
         threads_z: 1
@@ -236,13 +328,17 @@ pub fn (device &Device3D) atmosphere_renderer(program &AtmosphereProgram3D) Atmo
     sdesc.mip_filter = gpu.NEAREST
     $near_samp := dev.sampler(sdesc) >>>
 
-    $b_scat := dev.buffer(froxel_bytes, gpu.BUFFER_COMPUTE_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_WRITE) >>>
+    scat_usage := gpu.BUFFER_COMPUTE_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_WRITE
+    $b_scat0 := dev.buffer(froxel_bytes, scat_usage) >>>
+    $b_scat1 := dev.buffer(froxel_bytes, scat_usage) >>>
     $b_acc := dev.buffer(froxel_bytes, gpu.BUFFER_COMPUTE_STORAGE_WRITE | gpu.BUFFER_GRAPHICS_STORAGE_READ) >>>
     zeros := zero_bytes(froxel_bytes)
-    $u0 := dev.upload(&b_scat, 0, &zeros) >>>
+    $u0 := dev.upload(&b_scat0, 0, &zeros) >>>
     u0.close() >>>
-    $u1 := dev.upload(&b_acc, 0, &zeros) >>>
+    $u1 := dev.upload(&b_scat1, 0, &zeros) >>>
     u1.close() >>>
+    $u2 := dev.upload(&b_acc, 0, &zeros) >>>
+    u2.close() >>>
 
     $dummy_shadow := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RGBA8_UNORM,
@@ -255,15 +351,61 @@ pub fn (device &Device3D) atmosphere_renderer(program &AtmosphereProgram3D) Atmo
     $dummy_up := dev.upload_texture(&dummy_shadow, 0, &dummy_px) >>>
     dummy_up.close() >>>
 
+    $dummy_arr := dev.texture_2d_array(gpu.Texture2DArrayDesc{
+        format: layout.R32_FLOAT,
+        width: 1,
+        height: 1,
+        layers: 1,
+        levels: 1,
+        usage: gpu.TEXTURE_COLOR_TARGET | gpu.TEXTURE_SAMPLED
+    }) >>>
+
     << AtmosphereRenderer3D{
         owner: device.reference(),
         compute: [c_scat, c_acc],
         pipelines: [p_apply],
         samplers: [near_samp],
-        buffers: [b_scat, b_acc],
+        buffers: [b_scat0, b_scat1, b_acc],
         textures: [dummy_shadow],
+        arrays: [dummy_arr],
+        prev_vp: fm.identity_3d(),
+        prev_eye: fm.vec3(0.0, 0.0, 0.0),
+        prev_cam_fwd: fm.vec3(0.0, 0.0, -1.0),
+        prev_fog_near: 0.5,
+        prev_fog_far: 90.0,
+        temporal_blend: 0.85,
+        temporal_enabled: false,
+        history_valid: false,
+        history_idx: 0,
+        frame_index: 0,
         closed: false
     }
+}
+
+// Configures Frostbite/UE5-style sub-froxel IGN slice jitter + 3D trilinear temporal froxel reprojection.
+pub fn (atm $&AtmosphereRenderer3D) set_temporal_reprojection(enabled bool, blend f64) int {
+    if atm.closed {
+        >> errors.new("nexus atmosphere 3D: closed AtmosphereRenderer3D")
+    }
+    if !fm.finite(blend) || blend < 0.0 || blend > 0.95 {
+        >> errors.new("nexus atmosphere 3D: temporal_blend must be in 0.0..0.95")
+    }
+    atm.temporal_enabled = enabled && blend > 0.001
+    atm.temporal_blend = blend
+    if !atm.temporal_enabled {
+        atm.history_valid = false
+        atm.frame_index = 0
+    }
+    << 0
+}
+
+pub fn (atm $&AtmosphereRenderer3D) reset_temporal_history() {
+    atm.history_valid = false
+    atm.frame_index = 0
+}
+
+pub fn (atm &AtmosphereRenderer3D) temporal_reprojection_enabled() bool {
+    << atm.temporal_enabled && atm.temporal_blend > 0.001
 }
 
 fn build_scatter_params_bytes(
@@ -274,13 +416,18 @@ fn build_scatter_params_bytes(
     sun_dir fm.Vec3,
     cfg &AtmosphereConfig3D,
     time_s f64,
-    has_shadow bool,
-    sun_shadow_vp fm.Mat4,
-    shadow_bias f64
+    sh &FroxelShadowParams3D,
+    eff_temporal_blend f64,
+    temporal_valid bool,
+    jitter_phase f64,
+    prev_vp fm.Mat4,
+    prev_eye fm.Vec3,
+    prev_cam_fwd fm.Vec3,
+    prev_fog_near f64,
+    prev_fog_far f64
 ) []u8 {
     $w := []int{}
-    ivp_w := matrix_words(inv_vp) >>>
-    for v in ivp_w { w.push(v) }
+    for v in matrix_words(inv_vp) >>> { w.push(v) }
 
     push_atm_word($&w, eye.x) >>>
     push_atm_word($&w, eye.y) >>>
@@ -329,21 +476,66 @@ fn build_scatter_params_bytes(
     push_atm_word($&w, cfg.sun_radiance.z) >>>
     push_atm_word($&w, cfg.sun_shaft_boost) >>>
 
+    // wind_vel_pad: xyz=wind_vel, w=temporal_blend
     push_atm_word($&w, cfg.wind_velocity.x) >>>
     push_atm_word($&w, cfg.wind_velocity.y) >>>
     push_atm_word($&w, cfg.wind_velocity.z) >>>
-    push_atm_word($&w, 0.0) >>>
+    push_atm_word($&w, eff_temporal_blend) >>>
 
-    for _ in 0:4 { push_atm_word($&w, 0.0) >>> }
+    // temporal_info: x=temporal_valid, y=jitter_phase, z=cascade_count, w=csm_texel_size
+    $tvalid_f := 0.0
+    if temporal_valid { tvalid_f = 1.0 }
+    push_atm_word($&w, tvalid_f) >>>
+    push_atm_word($&w, jitter_phase) >>>
+    push_atm_word($&w, sh.cascade_count) >>>
+    push_atm_word($&w, sh.texel_size) >>>
 
-    svp_w := matrix_words(sun_shadow_vp) >>>
-    for v in svp_w { w.push(v) }
-    $shadow_en := 0.0
-    if has_shadow { shadow_en = 1.0 }
-    push_atm_word($&w, shadow_en) >>>
-    push_atm_word($&w, shadow_bias) >>>
-    push_atm_word($&w, 0.0) >>>
-    push_atm_word($&w, 0.0) >>>
+    // sun_shadow_vp (cascade 0 or single 2D shadow VP)
+    for v in matrix_words(sh.vp0) >>> { w.push(v) }
+    // sun_shadow_info: x=mode, y=const_bias, z=slope_bias, w=csm_min_dist
+    push_atm_word($&w, sh.mode) >>>
+    push_atm_word($&w, sh.const_bias) >>>
+    push_atm_word($&w, sh.slope_bias) >>>
+    push_atm_word($&w, sh.min_dist) >>>
+
+    // csm_vp1..3
+    for v in matrix_words(sh.vp1) >>> { w.push(v) }
+    for v in matrix_words(sh.vp2) >>> { w.push(v) }
+    for v in matrix_words(sh.vp3) >>> { w.push(v) }
+
+    // prev_vp
+    for v in matrix_words(prev_vp) >>> { w.push(v) }
+
+    // csm_camera_plane
+    push_atm_word($&w, sh.camera_plane.x) >>>
+    push_atm_word($&w, sh.camera_plane.y) >>>
+    push_atm_word($&w, sh.camera_plane.z) >>>
+    push_atm_word($&w, sh.camera_plane.w) >>>
+
+    // csm_splits
+    push_atm_word($&w, sh.splits.x) >>>
+    push_atm_word($&w, sh.splits.y) >>>
+    push_atm_word($&w, sh.splits.z) >>>
+    push_atm_word($&w, sh.splits.w) >>>
+
+    // csm_bias_scales
+    push_atm_word($&w, sh.bias_scales.x) >>>
+    push_atm_word($&w, sh.bias_scales.y) >>>
+    push_atm_word($&w, sh.bias_scales.z) >>>
+    push_atm_word($&w, sh.bias_scales.w) >>>
+
+    // prev_eye_far
+    push_atm_word($&w, prev_eye.x) >>>
+    push_atm_word($&w, prev_eye.y) >>>
+    push_atm_word($&w, prev_eye.z) >>>
+    push_atm_word($&w, prev_fog_far) >>>
+
+    // prev_fwd_near
+    push_atm_word($&w, prev_cam_fwd.x) >>>
+    push_atm_word($&w, prev_cam_fwd.y) >>>
+    push_atm_word($&w, prev_cam_fwd.z) >>>
+    push_atm_word($&w, prev_fog_near) >>>
+
     << word_bytes(&w) >>>
 }
 
@@ -466,6 +658,16 @@ fn validate_atmosphere_common(
     << 0
 }
 
+fn validate_atmosphere_csm(atm &AtmosphereRenderer3D, device &Device3D, csm &LayeredCsm3D) int {
+    if csm.closed || !csm.ready || !csm.owner.matches(device) || csm.arrays.len < 1 || csm.samplers.len < 2 {
+        >> errors.new("nexus atmosphere 3D: LayeredCsm3D cascades must be rendered on the same Device3D before volumetric CSM pass")
+    }
+    if atm.arrays.len < 1 {
+        >> errors.new("nexus atmosphere 3D: missing dummy CSM array fallback")
+    }
+    << 0
+}
+
 fn record_froxel_passes(
     atm &AtmosphereRenderer3D,
     enc $&gpu.CommandEncoder,
@@ -475,32 +677,40 @@ fn record_froxel_passes(
     cam_fwd fm.Vec3,
     sun_dir fm.Vec3,
     cfg &AtmosphereConfig3D,
-    has_shadow bool,
     shadow_tex &gpu.Texture,
-    sun_shadow_vp fm.Mat4,
-    shadow_bias f64,
-    time_s f64
+    csm_arr &gpu.TextureArray,
+    csm_samp &gpu.Sampler,
+    sh &FroxelShadowParams3D,
+    time_s f64,
+    prev_slot int,
+    curr_slot int,
+    eff_temporal_blend f64,
+    temporal_valid bool,
+    jitter_phase f64
 ) int {
     scat_bytes := build_scatter_params_bytes(
         inv_vp, eye, cam_fwd, clustered.light_count, sun_dir, cfg,
-        time_s, has_shadow, sun_shadow_vp, shadow_bias
+        time_s, sh, eff_temporal_blend, temporal_valid, jitter_phase,
+        atm.prev_vp, atm.prev_eye, atm.prev_cam_fwd, atm.prev_fog_near, atm.prev_fog_far
     ) >>>
     acc_bytes := build_accum_params_bytes(inv_vp, eye, cam_fwd, cfg) >>>
     tw_empty := []gpu.StorageTextureWrite{}
 
-    bw_s := [gpu.write_buffer(&atm.buffers[0], false)]
+    bw_s := [gpu.write_buffer(&atm.buffers[curr_slot], false)]
     $ps := enc.begin_compute_with_resources(&tw_empty, &bw_s) >>>
     ps.pipeline(&atm.compute[0]) >>>
     ps.sampler(0, shadow_tex, &atm.samplers[0]) >>>
+    ps.sampler_array(1, csm_arr, csm_samp) >>>
     ps.read_buffer(0, &clustered.buffers[0]) >>>
+    ps.read_buffer(1, &atm.buffers[prev_slot]) >>>
     ps.uniform(0, &scat_bytes) >>>
     ps.dispatch((FROXEL_TOTAL + 63) / 64, 1, 1) >>>
     ps.end() >>>
 
-    bw_a := [gpu.write_buffer(&atm.buffers[1], false)]
+    bw_a := [gpu.write_buffer(&atm.buffers[2], false)]
     $pa := enc.begin_compute_with_resources(&tw_empty, &bw_a) >>>
     pa.pipeline(&atm.compute[1]) >>>
-    pa.read_buffer(0, &atm.buffers[0]) >>>
+    pa.read_buffer(0, &atm.buffers[curr_slot]) >>>
     pa.uniform(0, &acc_bytes) >>>
     pa.dispatch((FROXEL_X * FROXEL_Y + 63) / 64, 1, 1) >>>
     pa.end() >>>
@@ -528,10 +738,27 @@ fn record_apply_pass(
     rpass.pipeline(&atm.pipelines[0]) >>>
     rpass.sampler(gpu.FRAGMENT, 0, &hdr.textures[2], &atm.samplers[0]) >>>
     rpass.uniform(gpu.FRAGMENT, 0, &apply_bytes) >>>
-    rpass.storage_buffer(gpu.FRAGMENT, 0, &atm.buffers[1]) >>>
+    rpass.storage_buffer(gpu.FRAGMENT, 0, &atm.buffers[2]) >>>
     rpass.draw(3, 0, 1, 0) >>>
     rpass.end() >>>
     << 0
+}
+
+fn (atm $&AtmosphereRenderer3D) commit_temporal_state(
+    vp fm.Mat4,
+    eye fm.Vec3,
+    cam_fwd fm.Vec3,
+    cfg &AtmosphereConfig3D,
+    next_slot int
+) {
+    atm.prev_vp = vp
+    atm.prev_eye = eye
+    atm.prev_cam_fwd = cam_fwd
+    atm.prev_fog_near = cfg.fog_near
+    atm.prev_fog_far = cfg.fog_far
+    atm.history_idx = next_slot
+    atm.frame_index += 1
+    atm.history_valid = atm.temporal_reprojection_enabled()
 }
 
 pub fn (atmo $&AtmosphereRenderer3D) update_froxels(
@@ -551,15 +778,34 @@ pub fn (atmo $&AtmosphereRenderer3D) update_froxels(
     inv_vp := mat4_inverse(vp) >>>
     cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
     sun_dir := cfg.sun_direction.normalized() >>>
+    sh := empty_froxel_shadow_params_3d()
+
+    use_temp := atmo.temporal_reprojection_enabled()
+    prev_slot := atmo.history_idx
+    $curr_slot := atmo.history_idx
+    $blend := 0.0
+    $phase := 0.0
+    if use_temp {
+        curr_slot = 1 - prev_slot
+        blend = atmo.temporal_blend
+        phase = f64(atmo.frame_index % 64)
+    } else {
+        curr_slot = 0
+    }
+    read_prev := 1 - curr_slot
 
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     record_froxel_passes(
         atmo, $&enc, clustered, inv_vp, cam_pos, cam_fwd, sun_dir, cfg,
-        false, &atmo.textures[0], fm.identity_3d(), 0.0, time_s
+        &atmo.textures[0], &atmo.arrays[0], &atmo.samplers[0], &sh, time_s,
+        read_prev, curr_slot, blend, use_temp && atmo.history_valid, phase
     ) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
+    if use_temp {
+        atmo.commit_temporal_state(vp, cam_pos, cam_fwd, cfg, curr_slot)
+    }
     << 1
 }
 
@@ -586,15 +832,81 @@ pub fn (atmo $&AtmosphereRenderer3D) update_froxels_shadowed(
     inv_vp := mat4_inverse(vp) >>>
     cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
     sun_dir := cfg.sun_direction.normalized() >>>
+    sh := single_2d_froxel_shadow_params_3d(sun_shadow_vp, shadow_bias)
+
+    use_temp := atmo.temporal_reprojection_enabled()
+    prev_slot := atmo.history_idx
+    $curr_slot := 0
+    $blend := 0.0
+    $phase := 0.0
+    if use_temp {
+        curr_slot = 1 - prev_slot
+        blend = atmo.temporal_blend
+        phase = f64(atmo.frame_index % 64)
+    }
+    read_prev := 1 - curr_slot
 
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     record_froxel_passes(
         atmo, $&enc, clustered, inv_vp, cam_pos, cam_fwd, sun_dir, cfg,
-        true, shadow_tex, sun_shadow_vp, shadow_bias, time_s
+        shadow_tex, &atmo.arrays[0], &atmo.samplers[0], &sh, time_s,
+        read_prev, curr_slot, blend, use_temp && atmo.history_valid, phase
     ) >>>
     $fence := enc.submit() >>>
     fence.close() >>>
+    if use_temp {
+        atmo.commit_temporal_state(vp, cam_pos, cam_fwd, cfg, curr_slot)
+    }
+    << 1
+}
+
+// Updates 3D Froxel volumetric scattering & extinction attenuated across all 2..4 cascades of a LayeredCsm3D.
+pub fn (atmo $&AtmosphereRenderer3D) update_froxels_csm(
+    device &Device3D,
+    clustered &ClusteredRenderer3D,
+    csm &LayeredCsm3D,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cam_pos fm.Vec3,
+    cfg &AtmosphereConfig3D,
+    time_s f64
+) int {
+    validate_atmosphere_common(atmo, device, clustered, cam_pos, view, proj, cfg) >>>
+    validate_atmosphere_csm(atmo, device, csm) >>>
+    if !fm.finite(time_s) { >> errors.new("nexus atmosphere 3D: non-finite time_s") }
+    if !cfg.fog_enabled { << 0 }
+
+    vp := proj.multiply(view)
+    inv_vp := mat4_inverse(vp) >>>
+    cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+    sun_dir := cfg.sun_direction.normalized() >>>
+    sh := layered_csm_froxel_shadow_params_3d(csm) >>>
+
+    use_temp := atmo.temporal_reprojection_enabled()
+    prev_slot := atmo.history_idx
+    $curr_slot := 0
+    $blend := 0.0
+    $phase := 0.0
+    if use_temp {
+        curr_slot = 1 - prev_slot
+        blend = atmo.temporal_blend
+        phase = f64(atmo.frame_index % 64)
+    }
+    read_prev := 1 - curr_slot
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    record_froxel_passes(
+        atmo, $&enc, clustered, inv_vp, cam_pos, cam_fwd, sun_dir, cfg,
+        &atmo.textures[0], &csm.arrays[0], &csm.samplers[1], &sh, time_s,
+        read_prev, curr_slot, blend, use_temp && atmo.history_valid, phase
+    ) >>>
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    if use_temp {
+        atmo.commit_temporal_state(vp, cam_pos, cam_fwd, cfg, curr_slot)
+    }
     << 1
 }
 
@@ -642,10 +954,15 @@ fn record_atmosphere_hdr_passes(
     view fm.Mat4,
     proj fm.Mat4,
     cfg &AtmosphereConfig3D,
-    has_shadow bool,
     shadow_tex &gpu.Texture,
-    sun_shadow_vp fm.Mat4,
-    shadow_bias f64
+    csm_arr &gpu.TextureArray,
+    csm_samp &gpu.Sampler,
+    sh &FroxelShadowParams3D,
+    prev_slot int,
+    curr_slot int,
+    eff_temporal_blend f64,
+    temporal_valid bool,
+    jitter_phase f64
 ) int {
     vp := proj.multiply(view)
     inv_vp := mat4_inverse(vp) >>>
@@ -655,7 +972,8 @@ fn record_atmosphere_hdr_passes(
     if cfg.fog_enabled {
         record_froxel_passes(
             atm, enc, clustered, inv_vp, eye, cam_fwd, sun_dir, cfg,
-            has_shadow, shadow_tex, sun_shadow_vp, shadow_bias, cfg.time
+            shadow_tex, csm_arr, csm_samp, sh, cfg.time,
+            prev_slot, curr_slot, eff_temporal_blend, temporal_valid, jitter_phase
         ) >>>
         passes += 2
     }
@@ -687,11 +1005,16 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed(
     atm.owner.device.validate_texture(shadow_tex.reference()) >>>
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
+    sh := single_2d_froxel_shadow_params_3d(sun_shadow_vp, shadow_bias)
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     _ := record_atmosphere_hdr_passes(
         atm, $&enc, hdr, clustered, eye, view, proj, cfg,
-        true, shadow_tex, sun_shadow_vp, shadow_bias
+        shadow_tex, &atm.arrays[0], &atm.samplers[0], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
     ) >>>(err){
         discard_encoder($&enc)
         >> err
@@ -723,12 +1046,181 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_shadowed_graph(
     atm.owner.device.validate_texture(shadow_tex.reference()) >>>
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
+    sh := single_2d_froxel_shadow_params_3d(sun_shadow_vp, shadow_bias)
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
     enc := acquire_graph_encoder(device) >>>
     passes := record_atmosphere_hdr_passes(
         atm, enc, hdr, clustered, eye, view, proj, cfg,
-        true, shadow_tex, sun_shadow_vp, shadow_bias
+        shadow_tex, &atm.arrays[0], &atm.samplers[0], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
     ) >>>
     device.graph_pass_count += passes
+    << 1
+}
+
+// Evaluates 2..4 cascade LayeredCsm3D volumetric god-rays + physical sky scattering into HDR.
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_csm(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    csm &LayeredCsm3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_common(atm, device, clustered, eye, view, proj, cfg) >>>
+    validate_atmosphere_csm(atm, device, csm) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    sh := layered_csm_froxel_shadow_params_3d(csm) >>>
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    _ := record_atmosphere_hdr_passes(
+        atm, $&enc, hdr, clustered, eye, view, proj, cfg,
+        &atm.textures[0], &csm.arrays[0], &csm.samplers[1], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
+    ) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    << 1
+}
+
+pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_csm_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    csm &LayeredCsm3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_inputs(atm, device, clustered, eye, view, proj, cfg) >>>
+    validate_atmosphere_csm(atm, device, csm) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    sh := layered_csm_froxel_shadow_params_3d(csm) >>>
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
+    enc := acquire_graph_encoder(device) >>>
+    passes := record_atmosphere_hdr_passes(
+        atm, enc, hdr, clustered, eye, view, proj, cfg,
+        &atm.textures[0], &csm.arrays[0], &csm.samplers[1], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
+    ) >>>
+    device.graph_pass_count += passes
+    << 1
+}
+
+// Evaluates 2..4 cascade LayeredCsm3D volumetric god-rays + sub-froxel temporal reprojection into HDR.
+pub fn (atm $&AtmosphereRenderer3D) apply_into_hdr_csm_temporal(
+    device &Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    csm &LayeredCsm3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_common(atm, device, clustered, eye, view, proj, cfg) >>>
+    validate_atmosphere_csm(atm, device, csm) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    sh := layered_csm_froxel_shadow_params_3d(csm) >>>
+    use_temp := atm.temporal_reprojection_enabled() && cfg.fog_enabled
+    prev_slot := atm.history_idx
+    $curr_slot := 0
+    $blend := 0.0
+    $phase := 0.0
+    if use_temp {
+        curr_slot = 1 - prev_slot
+        blend = atm.temporal_blend
+        phase = f64(atm.frame_index % 64)
+    }
+    read_prev := 1 - curr_slot
+
+    dev := device.gpu_device() >>>
+    $enc := dev.command_encoder() >>>
+    _ := record_atmosphere_hdr_passes(
+        atm, $&enc, hdr, clustered, eye, view, proj, cfg,
+        &atm.textures[0], &csm.arrays[0], &csm.samplers[1], &sh,
+        read_prev, curr_slot, blend, use_temp && atm.history_valid, phase
+    ) >>>(err){
+        discard_encoder($&enc)
+        >> err
+    }
+    $fence := enc.submit() >>>
+    fence.close() >>>
+    if use_temp {
+        vp := proj.multiply(view)
+        cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+        atm.commit_temporal_state(vp, eye, cam_fwd, cfg, curr_slot)
+    }
+    << 1
+}
+
+pub fn (atm $&AtmosphereRenderer3D) apply_into_hdr_csm_temporal_graph(
+    device $&Device3D,
+    hdr $&HdrTarget3D,
+    clustered &ClusteredRenderer3D,
+    csm &LayeredCsm3D,
+    eye fm.Vec3,
+    view fm.Mat4,
+    proj fm.Mat4,
+    cfg &AtmosphereConfig3D
+) int {
+    validate_atmosphere_inputs(atm, device, clustered, eye, view, proj, cfg) >>>
+    validate_atmosphere_csm(atm, device, csm) >>>
+    if hdr.closed || hdr.active || !hdr.owner.matches(device) || hdr.textures.len < 3 {
+        >> errors.new("nexus atmosphere 3D: invalid, closed or active HdrTarget3D")
+    }
+    if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
+
+    sh := layered_csm_froxel_shadow_params_3d(csm) >>>
+    use_temp := atm.temporal_reprojection_enabled() && cfg.fog_enabled
+    prev_slot := atm.history_idx
+    $curr_slot := 0
+    $blend := 0.0
+    $phase := 0.0
+    if use_temp {
+        curr_slot = 1 - prev_slot
+        blend = atm.temporal_blend
+        phase = f64(atm.frame_index % 64)
+    }
+    read_prev := 1 - curr_slot
+
+    enc := acquire_graph_encoder(device) >>>
+    passes := record_atmosphere_hdr_passes(
+        atm, enc, hdr, clustered, eye, view, proj, cfg,
+        &atm.textures[0], &csm.arrays[0], &csm.samplers[1], &sh,
+        read_prev, curr_slot, blend, use_temp && atm.history_valid, phase
+    ) >>>
+    device.graph_pass_count += passes
+    if use_temp {
+        vp := proj.multiply(view)
+        cam_fwd := atm_safe_norm(fm.vec3(-view.c0.z, -view.c1.z, -view.c2.z), fm.vec3(0.0, 0.0, -1.0))
+        atm.commit_temporal_state(vp, eye, cam_fwd, cfg, curr_slot)
+    }
     << 1
 }
 
@@ -747,11 +1239,16 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr(
     }
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
+    sh := empty_froxel_shadow_params_3d()
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
     dev := device.gpu_device() >>>
     $enc := dev.command_encoder() >>>
     _ := record_atmosphere_hdr_passes(
         atm, $&enc, hdr, clustered, eye, view, proj, cfg,
-        false, &atm.textures[0], fm.identity_3d(), 0.0
+        &atm.textures[0], &atm.arrays[0], &atm.samplers[0], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
     ) >>>(err){
         discard_encoder($&enc)
         >> err
@@ -776,10 +1273,15 @@ pub fn (atm &AtmosphereRenderer3D) apply_into_hdr_graph(
     }
     if !cfg.sky_enabled && !cfg.fog_enabled { << 0 }
 
+    sh := empty_froxel_shadow_params_3d()
+    curr_slot := atm.history_idx
+    prev_slot := 1 - curr_slot
+
     enc := acquire_graph_encoder(device) >>>
     passes := record_atmosphere_hdr_passes(
         atm, enc, hdr, clustered, eye, view, proj, cfg,
-        false, &atm.textures[0], fm.identity_3d(), 0.0
+        &atm.textures[0], &atm.arrays[0], &atm.samplers[0], &sh,
+        prev_slot, curr_slot, 0.0, false, 0.0
     ) >>>
     device.graph_pass_count += passes
     << 1
@@ -807,11 +1309,17 @@ pub fn (atm $&AtmosphereRenderer3D) close() int {
         t := $&atm.textures[i]
         t.close() >>>
     }
+    for i in 0:atm.arrays.len {
+        a := $&atm.arrays[i]
+        a.close() >>>
+    }
     atm.compute = []gpu.ComputePipeline{}
     atm.pipelines = []gpu.GraphicsPipeline{}
     atm.samplers = []gpu.Sampler{}
     atm.buffers = []gpu.Buffer{}
     atm.textures = []gpu.Texture{}
+    atm.arrays = []gpu.TextureArray{}
+    atm.history_valid = false
     atm.closed = true
     << 0
 }

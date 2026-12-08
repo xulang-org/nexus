@@ -1,5 +1,17 @@
 # Nexus Engine 发布说明
 
+## v0.1.6
+
+GPU 驱动 VisBuffer 与水密连续 LOD 层次结构、降噪级联阴影与硬件深度阴影、Bent-Normal GI/AO、开放世界管线升级、SSSS 软 HDR 角色着色与 `face_sculpt_3d` 写实解剖/微毛孔升级，并对齐 **Xu SDK v0.18.2**。
+
+### 核心亮点
+
+- **GPU 驱动 VisBuffer 与水密连续 LOD（`MeshletVisRenderer3D`）**：新增连续 LOD 层次水密 GPU DAG 裁剪、单编码器两阶段 Hi-Z + 间接遮挡剔除压紧（disocclusion compaction），以及 8×8 Tile 分类间接 VisBuffer 着色。
+- **降噪级联阴影、硬件深度阴影与 Bent-Normal GI/AO**：新增 4 级联 `Texture2DArray` `LayeredCsm3D` 与零颜色附件 `HardwareDepthShadow3D`（16 抽样 Vogel PCSS、屏幕空间光线步进接触阴影与 SVGF 时空方差引导降噪），以及基于仅深度轮廓安全的 RGBA16F GTAO 世界空间 Bent Normals（L1 球谐/DDGI 引导、多反弹漫反射 AO 与球冠镜面锥遮蔽）。
+- **开放世界管线与核心子系统升级**：新增声明式 `FrameGraphBuilder3D` 显存别名复用、纯 Xu BC1/BC5 Mip 编码、`Texture2DArray`、16× 各向异性与硬件比较采样、mmap PNG、`simd_f32` SoA 数学、ECS/SceneTree/音频标准库升级、地形 Z+Normal 预通道与多生物群系数组地形、单次绘制实例化贴花、纯 GPU 重置 + 8 级 Hi-Z 植被剔除、4 级联 CSM + 3D 时域 Froxel 体积丁达尔光束，以及全量 56/56 跨后端 3D 着色器（MSL / GLSL 450 / HLSL SM 6.0）。
+- **SSSS 皮肤次表面散射与 `face_sculpt_3d` 全面升级**：新增屏幕空间次表面散射（`ssss_blur.comp`）、软 HDR 皮肤/眼睛/毛发着色、掠射角细节滤波，以及 MIT ICT-FaceKit 解剖基础、真实扫描毛孔/反照率迁移、发际线碎发、眼部微结构与汉服织锦细节。
+- **Xu SDK v0.18.2 对齐**：同步对齐全部 49 个 `xu.xun` 清单、工程模板（`resources/project/mod.xu`）、脚本/编译器词法迁移及 SDK 检查门禁至 **Xu SDK v0.18.2**。
+
 ## v0.1.5
 
 只读类型化 `const` 查找表优化、新增 `tetris_3d` 与 `face_sculpt_3d` 3D 示例及 2D/3D 渲染更新，并对齐 **Xu SDK v0.16.7**。
