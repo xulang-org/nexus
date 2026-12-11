@@ -216,7 +216,7 @@ invalid('function-start',lambda d:d['functions'][0].__setitem__('entry',1),'func
 invalid('function-end',lambda d:d['functions'][0].__setitem__('end',len(d['code'])+1),'function name/code range')
 invalid('function-gap',lambda d:d['functions'][1].__setitem__('entry',d['functions'][1]['entry']+1),'function name/code range',receiver_ir)
 invalid('function-kind',lambda d:d['functions'][0].__setitem__('kind',99),'function kind')
-invalid('function-id',lambda d:d['functions'][0].__setitem__('id',3),'physics function identity')
+invalid('function-id',lambda d:d['functions'][0].__setitem__('id',3),'primary function identity')
 invalid('function-empty',lambda d:d.__setitem__('functions',[]),'identity or resource')
 invalid('function-limit',lambda d:d.__setitem__('functions',d['functions']*18),'array limit')
 invalid('handler-id',lambda d:d['functions'][0].__setitem__('id',0),'handler identity',receiver_ir)
