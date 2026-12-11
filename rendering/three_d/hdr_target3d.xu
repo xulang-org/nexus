@@ -114,6 +114,10 @@ pub struct HdrTarget3D {
     passes []gpu.RenderPass
     empty_shadow_bytes []u8
     default_irr_bytes []u8
+    scratch_vert_bytes []u8
+    scratch_frag_bytes []u8
+    cached_view fm.Mat4
+    cached_view_valid bool
     ibl_tex []gpu.TextureRef
     ibl_samp []gpu.SamplerRef
     ibl_intensity f64
@@ -318,6 +322,10 @@ pub fn (device &Device3D) hdr_target(program &PostProcessProgram3D) HdrTarget3D 
         passes: []gpu.RenderPass{},
         empty_shadow_bytes: zero_bytes(416),
         default_irr_bytes: default_irr,
+        scratch_vert_bytes: zero_bytes(256),
+        scratch_frag_bytes: zero_bytes(128),
+        cached_view: fm.identity_3d(),
+        cached_view_valid: false,
         ibl_tex: []gpu.TextureRef{},
         ibl_samp: []gpu.SamplerRef{},
         ibl_intensity: 0.0,
@@ -504,6 +512,7 @@ fn (hdr $&HdrTarget3D) start_color_pass(
     hdr.ready = false
     hdr.cached_shadow_valid = false
     hdr.cached_irr_valid = false
+    hdr.cached_view_valid = false
     hdr.last_pipe_idx = -1
     hdr.bound_clustered = []gpu.BufferRef{}
     hdr.bound_shadow_mode = -1
@@ -536,6 +545,7 @@ fn (hdr $&HdrTarget3D) start_transparent_pass(enc $&gpu.CommandEncoder, owns_enc
     hdr.ready = false
     hdr.cached_shadow_valid = false
     hdr.cached_irr_valid = false
+    hdr.cached_view_valid = false
     hdr.last_pipe_idx = -1
     hdr.bound_clustered = []gpu.BufferRef{}
     hdr.bound_shadow_mode = -1
@@ -773,18 +783,22 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
     device.reference().validate_material(mesh, material) >>>
 
     mvp := view_projection.multiply(world) >>>
-    base_mats := lit_matrix_words_with_mvp(world, mvp) >>>
-    $mat_words := []int{}
-    for w in base_mats { mat_words.push(w) }
-    for w in matrix_words(view) >>> { mat_words.push(w) }
-    vert_bytes := word_bytes(&mat_words) >>>
+    need_view := !hdr.cached_view_valid ||
+        hdr.cached_view.c0.x != view.c0.x || hdr.cached_view.c0.y != view.c0.y || hdr.cached_view.c0.z != view.c0.z || hdr.cached_view.c0.w != view.c0.w ||
+        hdr.cached_view.c1.x != view.c1.x || hdr.cached_view.c1.y != view.c1.y || hdr.cached_view.c1.z != view.c1.z || hdr.cached_view.c1.w != view.c1.w ||
+        hdr.cached_view.c2.x != view.c2.x || hdr.cached_view.c2.y != view.c2.y || hdr.cached_view.c2.z != view.c2.z || hdr.cached_view.c2.w != view.c2.w ||
+        hdr.cached_view.c3.x != view.c3.x || hdr.cached_view.c3.y != view.c3.y || hdr.cached_view.c3.z != view.c3.z || hdr.cached_view.c3.w != view.c3.w
+    put_lit_matrices_with_view_into($&hdr.scratch_vert_bytes, world, mvp, view, need_view) >>>
+    if need_view {
+        hdr.cached_view = view
+        hdr.cached_view_valid = true
+    }
 
     sign := mvp.determinant_sign() >>>
     $orientation := 1.0
     if sign < 0 { orientation = -1.0 }
     dither_phase := f64(hdr.dither_frame % 16) / 16.0
-    params := material_hdr_words_phased(material, orientation, dither_phase) >>>
-    frag_bytes := word_bytes(&params) >>>
+    put_material_hdr_bytes_into($&hdr.scratch_frag_bytes, material, orientation, dither_phase) >>>
 
     $use_cached_shadow := false
     $shadow_updated := false
@@ -825,14 +839,30 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
     }
     pass.vertex_buffer_ref(0, mesh.vertices, 0) >>>
     pass.index_buffer_ref(mesh.indices, 0, gpu.INDEX32) >>>
-    maps := material.maps()
-    for i in 0:5 {
-        tex := &maps[i]
-        if tex.present {
-            pass.sampler_ref(gpu.FRAGMENT, i, tex.image, tex.sampler) >>>
-        } else {
-            pass.sampler(gpu.FRAGMENT, i, &device.whites[0], &device.white_samplers[0]) >>>
-        }
+    if material.texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 0, material.texture.image, material.texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 0, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if material.orm_texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 1, material.orm_texture.image, material.orm_texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 1, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if material.emission_texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 2, material.emission_texture.image, material.emission_texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 2, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if material.normal_texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 3, material.normal_texture.image, material.normal_texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 3, &device.whites[0], &device.white_samplers[0]) >>>
+    }
+    if material.occlusion_texture.present {
+        pass.sampler_ref(gpu.FRAGMENT, 4, material.occlusion_texture.image, material.occlusion_texture.sampler) >>>
+    } else {
+        pass.sampler(gpu.FRAGMENT, 4, &device.whites[0], &device.white_samplers[0]) >>>
     }
     if material.detail_normal_texture.present {
         pass.sampler_ref(gpu.FRAGMENT, 6, material.detail_normal_texture.image, material.detail_normal_texture.sampler) >>>
@@ -880,8 +910,8 @@ fn (hdr $&HdrTarget3D) draw_hdr_internal(
         }
         hdr.bound_shadow_mode = shadow_mode
     }
-    pass.uniform(gpu.VERTEX, 0, &vert_bytes) >>>
-    pass.uniform(gpu.FRAGMENT, 0, &frag_bytes) >>>
+    pass.uniform(gpu.VERTEX, 0, &hdr.scratch_vert_bytes) >>>
+    pass.uniform(gpu.FRAGMENT, 0, &hdr.scratch_frag_bytes) >>>
     c_ref := clustered.buffers[0].reference()
     if hdr.bound_clustered.len == 0 || !hdr.bound_clustered[0].same(c_ref) {
         light_bytes := clustered.lighting_uniform_bytes_for_size(hdr.width, hdr.height) >>>

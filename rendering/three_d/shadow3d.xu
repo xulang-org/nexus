@@ -28,11 +28,19 @@ pub fn shadow_caster_material(mesh MeshRef3D, world fm.Mat4, material &Material3
     << ShadowCaster3D{mesh: mesh, world: world, alpha_texture: material.base_texture_ref(),
         alpha_cutoff: material.alpha_cutoff(), uv_rect: material.uv_transform()}
 }
+struct SoftShadowCache3D {
+    depths []f64
+    casters []ShadowCaster3D
+    vp0 fm.Mat4
+    sres int
+    built bool
+}
+
 pub struct ShadowMap3D {
     owner DeviceRef3D
     images []gpu.Texture
     pipelines []gpu.GraphicsPipeline
-    soft_blobs []gpu.SoftBlob
+    soft_cache []chan SoftShadowCache3D
     soft_res int
     has_gpu bool
     description policy.ShadowDescription3D
@@ -44,6 +52,7 @@ pub struct ShadowBinding3D {
     image gpu.TextureRef
     mask_sampler gpu.SamplerRef
     soft_depth gpu.SoftBlobRef
+    soft_cache []chan SoftShadowCache3D
     soft_res int
     description policy.ShadowDescription3D
     source int
@@ -52,7 +61,7 @@ pub struct ShadowBinding3D {
     screen_space_mask bool
 }
 pub fn no_shadow_binding() ShadowBinding3D {
-    << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_res: 0,description: policy.default_directional(),source: -1,present: false,has_gpu: false,screen_space_mask: false}
+    << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_cache: []chan SoftShadowCache3D{},soft_res: 0,description: policy.default_directional(),source: -1,present: false,has_gpu: false,screen_space_mask: false}
 }
 pub fn (binding &ShadowBinding3D) is_screen_space_mask() bool { << binding.screen_space_mask }
 fn new_screen_space_shadow_binding_for_light(
@@ -72,6 +81,7 @@ fn new_screen_space_shadow_binding_for_light(
         image: mask_tex,
         mask_sampler: mask_samp,
         soft_depth: gpu.empty_soft_blob_ref(),
+        soft_cache: []chan SoftShadowCache3D{},
         soft_res: 0,
         description: description,
         source: light_slot,
@@ -109,7 +119,9 @@ pub fn (device &Device3D) shadow_map(description policy.ShadowDescription3D,prog
     height := size*((description.face_count()+columns-1)/columns)
     if !device.is_gpu() {
         if width*height*16>67108864 { >> errors.new("nexus shadow: shared 512-texture / 64 MiB budget exceeded") }
-        << ShadowMap3D{owner: device.reference(),images: []gpu.Texture{},pipelines: []gpu.GraphicsPipeline{},soft_blobs: []gpu.SoftBlob{},soft_res: 0,has_gpu: false,
+        sc_ch := chan SoftShadowCache3D{cap: 1}
+        sc_ch <- SoftShadowCache3D{depths: []f64{}, casters: []ShadowCaster3D{}, vp0: fm.identity_3d(), sres: 0, built: false}
+        << ShadowMap3D{owner: device.reference(),images: []gpu.Texture{},pipelines: []gpu.GraphicsPipeline{},soft_cache: [sc_ch],soft_res: 0,has_gpu: false,
             description: description,front: 0,ready: false,closed: false}
     }
     dev := device.gpu_device() >>>
@@ -141,8 +153,56 @@ pub fn (device &Device3D) shadow_map(description policy.ShadowDescription3D,prog
     pipeline := dev.graphics_pipeline(&vs,&fs,&desc) >>>
     vs.close() >>>
     fs.close() >>>
-    << ShadowMap3D{owner: device.reference(),images: images,pipelines: [pipeline],soft_blobs: []gpu.SoftBlob{},soft_res: 0,has_gpu: true,description: description,front: 0,ready: false,closed: false}
+    << ShadowMap3D{owner: device.reference(),images: images,pipelines: [pipeline],soft_cache: []chan SoftShadowCache3D{},soft_res: 0,has_gpu: true,description: description,front: 0,ready: false,closed: false}
 }
+
+fn validate_shadow_matrix_f32(matrix fm.Mat4) int {
+    if !matrix.is_finite() { >> errors.new("nexus 3D: non-finite model-view-projection") }
+    _ := scalar_word(matrix.c0.x) >>>
+    _ := scalar_word(matrix.c0.y) >>>
+    _ := scalar_word(matrix.c0.z) >>>
+    _ := scalar_word(matrix.c0.w) >>>
+    _ := scalar_word(matrix.c1.x) >>>
+    _ := scalar_word(matrix.c1.y) >>>
+    _ := scalar_word(matrix.c1.z) >>>
+    _ := scalar_word(matrix.c1.w) >>>
+    _ := scalar_word(matrix.c2.x) >>>
+    _ := scalar_word(matrix.c2.y) >>>
+    _ := scalar_word(matrix.c2.z) >>>
+    _ := scalar_word(matrix.c2.w) >>>
+    _ := scalar_word(matrix.c3.x) >>>
+    _ := scalar_word(matrix.c3.y) >>>
+    _ := scalar_word(matrix.c3.z) >>>
+    _ := scalar_word(matrix.c3.w) >>>
+    << 0
+}
+
+fn ensure_soft_shadow_built(device &Device3D, shadow &ShadowBinding3D) int {
+    if shadow.soft_cache.len == 0 || shadow.soft_res <= 0 {
+        << 0
+    }
+    $cache := <- shadow.soft_cache[0]
+    if cache.built {
+        shadow.soft_cache[0] <- cache
+        << 0
+    }
+    if cache.sres <= 0 || cache.casters.len == 0 {
+        cache.depths = []f64{}
+        cache.built = true
+        shadow.soft_cache[0] <- cache
+        << 0
+    }
+    depths := soft_rasterize_shadow_depths(device, cache.sres, cache.vp0, &cache.casters) >>> (err) {
+        shadow.soft_cache[0] <- cache
+        >> err
+    }
+    cache.depths = depths
+    cache.casters = []ShadowCaster3D{}
+    cache.built = true
+    shadow.soft_cache[0] <- cache
+    << 0
+}
+
 // All visible casters, including those outside the main camera, are supplied
 // explicitly. Double buffering publishes only a successfully submitted map.
 pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,description policy.ShadowDescription3D) int {
@@ -152,7 +212,11 @@ pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,
     if description.resolution()!=shadow.description.resolution() || description.face_count()!=shadow.description.face_count() || casters.len>16384 { >> errors.new("nexus shadow: fixed map layout/resolution or caster budget exceeded") }
     shadow_description_words(&description,0) >>>
     $cutout_bytes := [][]u8{}
-    for caster in casters {
+    if shadow.has_gpu && casters.len > 0 {
+        cutout_bytes.reserve(casters.len)
+    }
+    for ci in 0:casters.len {
+        caster := &casters[ci]
         shadow.owner.validate_mesh(caster.mesh,false) >>>
         if !caster.world.is_affine() { >> errors.new("nexus shadow: caster world must be finite affine") }
         if !fm.finite(caster.alpha_cutoff) || caster.alpha_cutoff < 0.0 || caster.alpha_cutoff > 1.0 || !caster.uv_rect.is_finite() {
@@ -171,38 +235,64 @@ pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,
             }
             has_tex = 1.0
         }
-        $cw := []int{}
-        for value in [caster.alpha_cutoff, has_tex, 0.0, 0.0, caster.uv_rect.x, caster.uv_rect.y, caster.uv_rect.z, caster.uv_rect.w] {
-            cw.push(scalar_word(value) >>>)
+        if shadow.has_gpu {
+            $cb := zero_bytes(32)
+            put_scalar_unchecked($&cb, 0, caster.alpha_cutoff) >>>
+            put_scalar_unchecked($&cb, 4, has_tex) >>>
+            put_scalar_unchecked($&cb, 16, caster.uv_rect.x) >>>
+            put_scalar_unchecked($&cb, 20, caster.uv_rect.y) >>>
+            put_scalar_unchecked($&cb, 24, caster.uv_rect.z) >>>
+            put_scalar_unchecked($&cb, 28, caster.uv_rect.w) >>>
+            cutout_bytes.push(cb)
+        } else {
+            _ := scalar_word(caster.alpha_cutoff) >>>
+            _ := scalar_word(caster.uv_rect.x) >>>
+            _ := scalar_word(caster.uv_rect.y) >>>
+            _ := scalar_word(caster.uv_rect.z) >>>
+            _ := scalar_word(caster.uv_rect.w) >>>
         }
-        cutout_bytes.push(word_bytes(&cw) >>>)
     }
     // Preflight ALL views, even for an empty update, before any GPU recording.
-    $transforms := []int{}
-    for face in 0:description.face_count() {
+    faces := description.face_count()
+    $mvp_all := zero_bytes(0)
+    if shadow.has_gpu && casters.len > 0 {
+        mvp_all = zero_bytes(faces * casters.len * 64)
+    }
+    for face in 0:faces {
         vp := description.view_projection(face) >>>
-        matrix_words(vp) >>>
-        for caster in casters {
-            words := matrix_words(vp.multiply(caster.world)) >>>
-            for value in words { transforms.push(value) }
+        validate_shadow_matrix_f32(vp) >>>
+        for ci in 0:casters.len {
+            mvp := vp.multiply(casters[ci].world)
+            if shadow.has_gpu {
+                put_matrix_into($&mvp_all, (face * casters.len + ci) * 64, mvp) >>>
+            } else {
+                validate_shadow_matrix_f32(mvp) >>>
+            }
         }
     }
     if !shadow.has_gpu {
-        for bi in 0:shadow.soft_blobs.len {
-            _ := close_soft_blob($&shadow.soft_blobs[bi])
-        }
-        shadow.soft_blobs = []gpu.SoftBlob{}
-        shadow.soft_res = 0
         $soft_tris := 0
         for i in 0:casters.len { soft_tris += casters[i].mesh.count/3 }
+        $sres := 0
+        $vp0 := fm.identity_3d()
         if description.kind() == lights.DIRECTIONAL && description.cascade_count() == 0 && casters.len > 0 {
-            $sres := description.resolution()
+            sres = description.resolution()
             if sres > 512 { sres = 512 }
-            vp0 := description.view_projection(0) >>>
-            blob := soft_rasterize_shadow_blob(shadow.owner.device_id, sres, vp0, casters) >>>
-            shadow.soft_blobs = [blob]
-            shadow.soft_res = sres
+            vp0 = description.view_projection(0) >>>
         }
+        if shadow.soft_cache.len > 0 {
+            _ := <- shadow.soft_cache[0]
+            $saved_casters := []ShadowCaster3D{}
+            if sres > 0 { saved_casters = ~casters }
+            shadow.soft_cache[0] <- SoftShadowCache3D{
+                depths: []f64{},
+                casters: saved_casters,
+                vp0: vp0,
+                sres: sres,
+                built: sres == 0
+            }
+        }
+        shadow.soft_res = sres
         shadow.description=description
         shadow.ready=true
         << soft_tris
@@ -222,7 +312,6 @@ pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,
     columns := shadow_columns(&description)
     if columns < 1 { >> errors.new("nexus shadow: invalid layout columns") }
     if casters.len > 0 {
-        order := binary.little_endian()
         $mvp_bytes := zero_bytes(64)
         $has_bound_mesh := false
         $last_vb := casters[0].mesh.vertices
@@ -230,14 +319,14 @@ pub fn (shadow $&ShadowMap3D) render(device &Device3D,casters &[]ShadowCaster3D,
         $last_sampler_kind := -1
         $last_tex := casters[0].alpha_texture.image
         $last_samp := casters[0].alpha_texture.sampler
-        for face in 0:description.face_count() {
+        for face in 0:faces {
             pass.viewport((face%columns)*size,(face/columns)*size,size,size) >>>
             pass.scissor((face%columns)*size,(face/columns)*size,size,size) >>>
             for i in 0:casters.len {
                 caster := &casters[i]
                 mesh := caster.mesh
-                base := (face*casters.len+i)*16
-                for j in 0:16 { order.put_u32_bytes($&mvp_bytes, j*4, transforms[base+j]) >>> }
+                base_b := (face*casters.len+i)*64
+                for j in 0:64 { mvp_bytes[j] = mvp_all[base_b+j] }
                 if !has_bound_mesh || !mesh.vertices.same(last_vb) {
                     pass.vertex_buffer_ref(0,mesh.vertices,0) >>>
                     last_vb = mesh.vertices
@@ -279,14 +368,12 @@ pub fn (shadow &ShadowMap3D) binding(lighting &lights.Environment3D,source int) 
     light := lighting.source(source) >>>
     if !(shadow.description.matches_source(&light) >>>) { >> errors.new("nexus shadow: bound source must match rendered projection") }
     if !shadow.has_gpu {
-        $sref := gpu.empty_soft_blob_ref()
-        if shadow.soft_blobs.len > 0 { sref = shadow.soft_blobs[0].reference() }
-        << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: sref,soft_res: shadow.soft_res,description: shadow.description,source: source,present: true,has_gpu: false,screen_space_mask: false}
+        << ShadowBinding3D{image: gpu.TextureRef{},mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_cache: ~shadow.soft_cache,soft_res: shadow.soft_res,description: shadow.description,source: source,present: true,has_gpu: false,screen_space_mask: false}
     }
     front := shadow.front
     reference := shadow.images[front].reference()
     reference.validate() >>>
-    << ShadowBinding3D{image: reference,mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_res: 0,description: shadow.description,source: source,present: true,has_gpu: true,screen_space_mask: false}
+    << ShadowBinding3D{image: reference,mask_sampler: gpu.SamplerRef{},soft_depth: gpu.empty_soft_blob_ref(),soft_cache: []chan SoftShadowCache3D{},soft_res: 0,description: shadow.description,source: source,present: true,has_gpu: true,screen_space_mask: false}
 }
 fn shadow_words(binding &ShadowBinding3D,index int) []int {
     if !binding.present { $empty := []int{}
@@ -350,11 +437,11 @@ pub fn (shadow $&ShadowMap3D) close() int {
         pipeline_error := close_shadow_pipeline(pipeline)
         if first.len==0 { first=pipeline_error }
     }
-    for bi in 0:shadow.soft_blobs.len {
-        berr := close_soft_blob($&shadow.soft_blobs[bi])
-        if first.len==0 { first=berr }
+    if shadow.soft_cache.len > 0 {
+        _ := <- shadow.soft_cache[0]
+        shadow.soft_cache[0] <- SoftShadowCache3D{depths: []f64{}, casters: []ShadowCaster3D{}, vp0: fm.identity_3d(), sres: 0, built: false}
     }
-    shadow.soft_blobs = []gpu.SoftBlob{}
+    shadow.soft_cache = []chan SoftShadowCache3D{}
     shadow.images = []gpu.Texture{}
     shadow.pipelines = []gpu.GraphicsPipeline{}
     shadow.closed=true

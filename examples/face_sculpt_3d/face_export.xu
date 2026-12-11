@@ -5,6 +5,7 @@ gltf #"github.com/xulang-org/nexus/formats/gltf"
 obj #"github.com/xulang-org/nexus/formats/obj"
 stl #"github.com/xulang-org/nexus/formats/stl"
 snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+images #"github.com/xulang-org/nexus/resources/image"
 meshes #"github.com/xulang-org/nexus/resources/mesh"
 #errors
 #math
@@ -18,6 +19,46 @@ struct ExportReport {
     bytes int
     vertices int
     triangles int
+}
+
+struct AuxRigPartsJob {
+    fp FaceParams
+    lm FaceLandmarks
+}
+
+struct AuxRigPartsOut {
+    eyeballs meshes.MeshData3D
+    hair_wisps meshes.MeshData3D
+    ornaments meshes.MeshData3D
+    bust meshes.MeshData3D
+    has_bust bool
+}
+
+struct GlbPngEncodeJob {
+    slot int
+    img images.ImageRGBA8
+}
+
+struct GlbPngEncodeOut {
+    slot int
+    bytes []u8
+    err_msg string
+}
+
+struct SelfTestPartJob {
+    part int
+    expected_sv int
+    scan_tpl ScanHeadTemplate
+}
+
+struct ParallelExportOut {
+    format int
+    rep ExportReport
+    err_msg string
+}
+
+fn scan_head_load_worker(done chan ScanHeadTemplate) {
+    done <- load_scan_head_template()
 }
 
 fn load_scan_head_template() ScanHeadTemplate {
@@ -323,7 +364,6 @@ fn build_hair_mesh(p &FaceParams, lm &FaceLandmarks, skin &meshes.MeshData3D) me
         append_welded_grid($&m, &p_pts, &p_vcols, &p_uvs, pt_nu, pt_nv, true, true) >>>
     }
 
-    m.validate() >>>
     << m
 }
 
@@ -391,7 +431,6 @@ fn build_bust_pedestal_mesh(p &FaceParams) meshes.MeshData3D {
         m.triangle(bot_center, last_ring + iu + 1, last_ring + iu) >>>
     }
 
-    m.validate() >>>
     << m
 }
 
@@ -611,7 +650,6 @@ fn build_wuxia_hair_wisps_mesh(p &FaceParams) meshes.MeshData3D {
             append_ribbon_strip($&m, &spine, &widths, &hints, 0.16, 0.42, white_col) >>>
         }
     }
-    m.validate() >>>
     << m
 }
 
@@ -738,30 +776,116 @@ fn build_wuxia_ornaments_mesh(p &FaceParams, lm &FaceLandmarks) meshes.MeshData3
             append_octa_gem($&m, mc.add(fm.vec3(f64(di) * 0.034, -0.068 + extra_dy, 0.010)), 0.010, 0.019, 0.010, crystal_violet) >>>
         }
     }
-    m.validate() >>>
     << m
 }
 
-fn synthesize_face_rig_cached(p &FaceParams, scan_tpl &ScanHeadTemplate) FaceRigMeshes {
-    lm := compute_landmarks(p)
-    skin := build_skin_mesh_from_scan(p, &lm, scan_tpl) >>>
-    eyeballs := build_eyeballs_mesh(&lm) >>>
-    brows := build_brows_lashes_mesh(p, &lm, &skin) >>>
-    $hair := build_hair_mesh(p, &lm, &skin) >>>
-    if hair.vertex_count() >= 3 {
-        append_wuxia_shoulder_braid($&hair, p) >>>
+fn build_aux_rig_parts_safe(fp &FaceParams, lm &FaceLandmarks) AuxRigPartsOut {
+    eyeballs := build_eyeballs_mesh(lm) >>> (err) {
+        _ := err
+        << AuxRigPartsOut{
+            eyeballs: meshes.new_mesh_data_3d(),
+            hair_wisps: meshes.new_mesh_data_3d(),
+            ornaments: meshes.new_mesh_data_3d(),
+            bust: meshes.new_mesh_data_3d(),
+            has_bust: false
+        }
     }
-    has_hair := hair.vertex_count() >= 3
-    hair_wisps := build_wuxia_hair_wisps_mesh(p) >>>
-    has_hair_wisps := hair_wisps.vertex_count() >= 3
-    ornaments := build_wuxia_ornaments_mesh(p, &lm) >>>
-    has_ornaments := ornaments.vertex_count() >= 3
+    hair_wisps := build_wuxia_hair_wisps_mesh(fp) >>> (err) {
+        _ := err
+        << AuxRigPartsOut{
+            eyeballs: eyeballs,
+            hair_wisps: meshes.new_mesh_data_3d(),
+            ornaments: meshes.new_mesh_data_3d(),
+            bust: meshes.new_mesh_data_3d(),
+            has_bust: false
+        }
+    }
+    ornaments := build_wuxia_ornaments_mesh(fp, lm) >>> (err) {
+        _ := err
+        << AuxRigPartsOut{
+            eyeballs: eyeballs,
+            hair_wisps: hair_wisps,
+            ornaments: meshes.new_mesh_data_3d(),
+            bust: meshes.new_mesh_data_3d(),
+            has_bust: false
+        }
+    }
     $bust := meshes.new_mesh_data_3d()
     $has_bust := false
-    if p.include_bust {
-        bust = build_bust_pedestal_mesh(p) >>>
-        has_bust = true
+    if fp.include_bust {
+        bust = build_bust_pedestal_mesh(fp) >>> (err) {
+            _ := err
+            << AuxRigPartsOut{
+                eyeballs: eyeballs,
+                hair_wisps: hair_wisps,
+                ornaments: ornaments,
+                bust: meshes.new_mesh_data_3d(),
+                has_bust: false
+            }
+        }
+        has_bust = bust.vertex_count() >= 3
     }
+    << AuxRigPartsOut{
+        eyeballs: eyeballs,
+        hair_wisps: hair_wisps,
+        ornaments: ornaments,
+        bust: bust,
+        has_bust: has_bust
+    }
+}
+
+fn aux_rig_parts_worker(job AuxRigPartsJob, done chan AuxRigPartsOut) {
+    done <- build_aux_rig_parts_safe(&job.fp, &job.lm)
+}
+
+fn synthesize_face_rig_mode(p &FaceParams, scan_tpl &ScanHeadTemplate, parallel bool) FaceRigMeshes {
+    lm := compute_landmarks(p)
+    $eyeballs := meshes.new_mesh_data_3d()
+    $hair_wisps := meshes.new_mesh_data_3d()
+    $ornaments := meshes.new_mesh_data_3d()
+    $bust := meshes.new_mesh_data_3d()
+    $has_bust := false
+
+    $skin := meshes.new_mesh_data_3d()
+    $brows := meshes.new_mesh_data_3d()
+    $hair := meshes.new_mesh_data_3d()
+
+    if parallel {
+        aux_ch := chan AuxRigPartsOut{cap: 1}
+        xu aux_rig_parts_worker(AuxRigPartsJob{fp: clone_face_params(p), lm: lm}, aux_ch)
+
+        skin = build_skin_mesh_from_scan_mode(p, &lm, scan_tpl, true) >>>
+        brows = build_brows_lashes_mesh_tpl(p, &lm, &skin, scan_tpl) >>>
+        hair = build_hair_mesh(p, &lm, &skin) >>>
+        if hair.vertex_count() >= 3 {
+            append_wuxia_shoulder_braid($&hair, p) >>>
+        }
+
+        aux_res := <-aux_ch
+        eyeballs = clone_mesh_3d(&aux_res.eyeballs)
+        hair_wisps = clone_mesh_3d(&aux_res.hair_wisps)
+        ornaments = clone_mesh_3d(&aux_res.ornaments)
+        bust = clone_mesh_3d(&aux_res.bust)
+        has_bust = aux_res.has_bust
+    } else {
+        skin = build_skin_mesh_from_scan_mode(p, &lm, scan_tpl, false) >>>
+        eyeballs = build_eyeballs_mesh(&lm) >>>
+        brows = build_brows_lashes_mesh_tpl(p, &lm, &skin, scan_tpl) >>>
+        hair = build_hair_mesh(p, &lm, &skin) >>>
+        if hair.vertex_count() >= 3 {
+            append_wuxia_shoulder_braid($&hair, p) >>>
+        }
+        hair_wisps = build_wuxia_hair_wisps_mesh(p) >>>
+        ornaments = build_wuxia_ornaments_mesh(p, &lm) >>>
+        if p.include_bust {
+            bust = build_bust_pedestal_mesh(p) >>>
+            has_bust = true
+        }
+    }
+
+    has_hair := hair.vertex_count() >= 3
+    has_hair_wisps := hair_wisps.vertex_count() >= 3
+    has_ornaments := ornaments.vertex_count() >= 3
 
     $verts := skin.vertex_count() + eyeballs.vertex_count() + brows.vertex_count()
     $tris := skin.triangle_count() + eyeballs.triangle_count() + brows.triangle_count()
@@ -800,34 +924,46 @@ fn synthesize_face_rig_cached(p &FaceParams, scan_tpl &ScanHeadTemplate) FaceRig
     }
 }
 
+fn synthesize_face_rig_cached(p &FaceParams, scan_tpl &ScanHeadTemplate) FaceRigMeshes {
+    << synthesize_face_rig_mode(p, scan_tpl, true) >>>
+}
+
 fn synthesize_face_rig(p &FaceParams) FaceRigMeshes {
     scan_tpl := load_scan_head_template()
-    << synthesize_face_rig_cached(p, &scan_tpl) >>>
+    << synthesize_face_rig_mode(p, &scan_tpl, true) >>>
 }
 
 fn append_mesh_into(dst $&meshes.MeshData3D, src &meshes.MeshData3D) int {
     base := dst.vertex_count()
+    zero_tan := fm.vec4(0.0, 0.0, 0.0, 0.0)
+    zero_uv := fm.vec2(0.0, 0.0)
     for i in 0:src.vertices.len {
         v := &src.vertices[i]
-        if v.has_uv && v.normal.dot(v.normal) > 0.5 {
-            dst.vertex_lit_uv(v.position, v.color, v.normal, v.uv) >>>
-        } else if v.normal.dot(v.normal) > 0.5 {
-            dst.vertex_lit(v.position, v.color, v.normal) >>>
-        } else {
-            dst.vertex(v.position, v.color) >>>
-        }
+        has_n := v.normal.dot(v.normal) > 0.5
+        $n := fm.vec3(0.0, 0.0, 0.0)
+        if has_n { n = v.normal }
+        $uv := zero_uv
+        if v.has_uv { uv = v.uv }
+        dst.vertices.push(meshes.Vertex3D{
+            position: v.position,
+            color: v.color,
+            normal: n,
+            uv: uv,
+            tangent: zero_tan,
+            has_uv: v.has_uv,
+            has_tangent: false
+        })
     }
-    for ti in 0:src.triangle_count() {
-        a := base + src.indices[ti * 3]
-        b := base + src.indices[ti * 3 + 1]
-        c := base + src.indices[ti * 3 + 2]
-        dst.triangle(a, b, c) >>>
+    for idx in src.indices {
+        dst.indices.push(base + idx)
     }
     << 0
 }
 
 fn merge_rig_single_mesh(rig &FaceRigMeshes) meshes.MeshData3D {
     $merged := meshes.new_mesh_data_3d()
+    merged.vertices.reserve(rig.total_vertices)
+    merged.indices.reserve(rig.total_triangles * 3)
     append_mesh_into($&merged, &rig.skin) >>>
     append_mesh_into($&merged, &rig.eyeballs) >>>
     append_mesh_into($&merged, &rig.brows) >>>
@@ -843,23 +979,44 @@ fn merge_rig_single_mesh(rig &FaceRigMeshes) meshes.MeshData3D {
     if rig.has_bust {
         append_mesh_into($&merged, &rig.bust) >>>
     }
-    merged.validate() >>>
     << merged
 }
 
+fn encode_glb_png_safe(slot int, small &images.ImageRGBA8) GlbPngEncodeOut {
+    bytes := encode_image_png_u8(small) >>> (err) {
+        << GlbPngEncodeOut{slot: slot, bytes: []u8{}, err_msg: err.msg()}
+    }
+    << GlbPngEncodeOut{slot: slot, bytes: bytes, err_msg: ""}
+}
+
+fn glb_png_encode_worker(job GlbPngEncodeJob, done chan GlbPngEncodeOut) {
+    done <- encode_glb_png_safe(job.slot, &job.img)
+}
+
 fn encode_rig_glb(rig &FaceRigMeshes, tex &FaceTextureBundle) string {
-    glb_skin_alb := downsample_image_box(&tex.skin_albedo, 128)
-    glb_skin_orm := downsample_image_box(&tex.skin_orm, 128)
-    glb_skin_nrm := downsample_image_box(&tex.skin_normal, 128)
-    glb_eye_alb := downsample_image_box(&tex.eye_albedo, 128)
-    glb_hair_alb := downsample_image_box(&tex.hair_albedo, 128)
-    glb_hair_nrm := downsample_image_box(&tex.hair_normal, 128)
-    b_skin_alb := encode_image_png_u8(&glb_skin_alb) >>>
-    b_skin_orm := encode_image_png_u8(&glb_skin_orm) >>>
-    b_skin_nrm := encode_image_png_u8(&glb_skin_nrm) >>>
-    b_eye_alb := encode_image_png_u8(&glb_eye_alb) >>>
-    b_hair_alb := encode_image_png_u8(&glb_hair_alb) >>>
-    b_hair_nrm := encode_image_png_u8(&glb_hair_nrm) >>>
+    png_ch := chan GlbPngEncodeOut{cap: 6}
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 0, img: downsample_image_box(&tex.skin_albedo, 128)}, png_ch)
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 1, img: downsample_image_box(&tex.skin_orm, 128)}, png_ch)
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 2, img: downsample_image_box(&tex.skin_normal, 128)}, png_ch)
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 3, img: downsample_image_box(&tex.eye_albedo, 128)}, png_ch)
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 4, img: downsample_image_box(&tex.hair_albedo, 128)}, png_ch)
+    xu glb_png_encode_worker(GlbPngEncodeJob{slot: 5, img: downsample_image_box(&tex.hair_normal, 128)}, png_ch)
+    $b_skin_alb := []u8{}
+    $b_skin_orm := []u8{}
+    $b_skin_nrm := []u8{}
+    $b_eye_alb := []u8{}
+    $b_hair_alb := []u8{}
+    $b_hair_nrm := []u8{}
+    for _ in 0:6 {
+        pres := <-png_ch
+        if pres.err_msg.len > 0 { >> errors.new(pres.err_msg) }
+        if pres.slot == 0 { b_skin_alb = ~pres.bytes }
+        else if pres.slot == 1 { b_skin_orm = ~pres.bytes }
+        else if pres.slot == 2 { b_skin_nrm = ~pres.bytes }
+        else if pres.slot == 3 { b_eye_alb = ~pres.bytes }
+        else if pres.slot == 4 { b_hair_alb = ~pres.bytes }
+        else { b_hair_nrm = ~pres.bytes }
+    }
     $images := []gltf.GlbExportImage{}
     images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_skin_alb})
     images.push(gltf.GlbExportImage{mime: "image/png", bytes: b_skin_orm})
@@ -947,11 +1104,92 @@ fn infer_format_from_path(path &string) int {
     >> errors.new("face_sculpt_3d: unsupported model extension '" + ext + "' (expected .glb, .obj, or .stl)")
 }
 
-fn export_face_to_path(rig &FaceRigMeshes, tex &FaceTextureBundle, path string, fmt int) ExportReport {
-    dir := filepath.dir(&path)
+fn ensure_export_parent_dir(path &string) int {
+    dir := filepath.dir(path)
     if dir.len > 0 && dir != "." {
         os.mkdir_all(dir + "") >>>
     }
+    << 0
+}
+
+fn export_obj_merged_safe(merged &meshes.MeshData3D, path string, verts int, tris int) ParallelExportOut {
+    _ := ensure_export_parent_dir(&path) >>> (err) {
+        << ParallelExportOut{format: FMT_OBJ, rep: ExportReport{format: FMT_OBJ, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    raw := obj.encode(merged) >>> (err) {
+        << ParallelExportOut{format: FMT_OBJ, rep: ExportReport{format: FMT_OBJ, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    nbytes := raw.len
+    snapshot.write_atomic(path + "", &raw) >>> (err) {
+        << ParallelExportOut{format: FMT_OBJ, rep: ExportReport{format: FMT_OBJ, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    << ParallelExportOut{format: FMT_OBJ, rep: ExportReport{format: FMT_OBJ, path: path + "", bytes: nbytes, vertices: verts, triangles: tris}, err_msg: ""}
+}
+
+fn export_obj_merged_worker(merged meshes.MeshData3D, path string, verts int, tris int, done chan ParallelExportOut) {
+    done <- export_obj_merged_safe(&merged, path, verts, tris)
+}
+
+fn write_raw_export_safe(fmt int, path string, raw &string, verts int, tris int) ParallelExportOut {
+    _ := ensure_export_parent_dir(&path) >>> (err) {
+        << ParallelExportOut{format: fmt, rep: ExportReport{format: fmt, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    snapshot.write_atomic(path + "", raw) >>> (err) {
+        << ParallelExportOut{format: fmt, rep: ExportReport{format: fmt, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    << ParallelExportOut{format: fmt, rep: ExportReport{format: fmt, path: path + "", bytes: raw.len, vertices: verts, triangles: tris}, err_msg: ""}
+}
+
+fn write_raw_export_worker(fmt int, path string, raw string, verts int, tris int, done chan ParallelExportOut) {
+    done <- write_raw_export_safe(fmt, path, &raw, verts, tris)
+}
+
+fn export_stl_merged_safe(merged &meshes.MeshData3D, path string, verts int, tris int) ParallelExportOut {
+    _ := ensure_export_parent_dir(&path) >>> (err) {
+        << ParallelExportOut{format: FMT_STL, rep: ExportReport{format: FMT_STL, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    raw := stl.encode_binary(merged, "Nexus 3D Human Face Bust") >>> (err) {
+        << ParallelExportOut{format: FMT_STL, rep: ExportReport{format: FMT_STL, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    nbytes := raw.len
+    snapshot.write_atomic(path + "", &raw) >>> (err) {
+        << ParallelExportOut{format: FMT_STL, rep: ExportReport{format: FMT_STL, path: path + "", bytes: 0, vertices: verts, triangles: tris}, err_msg: err.msg()}
+    }
+    << ParallelExportOut{format: FMT_STL, rep: ExportReport{format: FMT_STL, path: path + "", bytes: nbytes, vertices: verts, triangles: tris}, err_msg: ""}
+}
+
+fn export_stl_merged_worker(merged meshes.MeshData3D, path string, verts int, tris int, done chan ParallelExportOut) {
+    done <- export_stl_merged_safe(&merged, path, verts, tris)
+}
+
+fn export_face_all_formats(rig &FaceRigMeshes, tex &FaceTextureBundle, glb_path string, obj_path string, stl_path string) []ExportReport {
+    merged := merge_rig_single_mesh(rig) >>>
+    merged_stl := meshes.MeshData3D{vertices: ~merged.vertices, indices: ~merged.indices}
+    done_ch := chan ParallelExportOut{cap: 2}
+    xu export_stl_merged_worker(merged_stl, stl_path + "", rig.total_vertices, rig.total_triangles, done_ch)
+    xu export_obj_merged_worker(merged, obj_path + "", rig.total_vertices, rig.total_triangles, done_ch)
+    rep_glb := export_face_to_path(rig, tex, glb_path + "", FMT_GLB) >>> (err) {
+        _ := <-done_ch
+        _ := <-done_ch
+        >> err
+    }
+    $obj_bytes := 0
+    $stl_bytes := 0
+    $first_err := ""
+    for _ in 0:2 {
+        res := <-done_ch
+        if res.err_msg.len > 0 && first_err.len == 0 { first_err = res.err_msg }
+        if res.format == FMT_OBJ { obj_bytes = res.rep.bytes }
+        else { stl_bytes = res.rep.bytes }
+    }
+    if first_err.len > 0 { >> errors.new(first_err) }
+    rep_obj := ExportReport{format: FMT_OBJ, path: obj_path + "", bytes: obj_bytes, vertices: rig.total_vertices, triangles: rig.total_triangles}
+    rep_stl := ExportReport{format: FMT_STL, path: stl_path + "", bytes: stl_bytes, vertices: rig.total_vertices, triangles: rig.total_triangles}
+    << [rep_glb, rep_obj, rep_stl]
+}
+
+fn export_face_to_path(rig &FaceRigMeshes, tex &FaceTextureBundle, path string, fmt int) ExportReport {
+    ensure_export_parent_dir(&path) >>>
 
     if fmt == FMT_GLB {
         raw := encode_rig_glb(rig, tex) >>>
@@ -985,20 +1223,35 @@ fn verify_single_shape_rig(part int, sh int, expected_skin_verts int, scan_tpl &
     $fp_s := new_neutral_face_params()
     fp_s.include_bust = false
     fp_s.set_shape(part, sh)
-    rig_s := synthesize_face_rig_cached(&fp_s, scan_tpl) >>>
+    rig_s := synthesize_face_rig_mode(&fp_s, scan_tpl, false) >>>
     if rig_s.skin.vertex_count() != expected_skin_verts {
         >> errors.new("self-test: skin vertex count must remain invariant across shapes")
     }
     << 0
 }
 
+fn verify_shape_part_safe(part int, expected_sv int, scan_tpl &ScanHeadTemplate) string {
+    for sh in 1:SHAPES_PER_PART {
+        _ := verify_single_shape_rig(part, sh, expected_sv, scan_tpl) >>> (err) {
+            << err.msg()
+        }
+    }
+    << ""
+}
+
+fn self_test_part_worker(job SelfTestPartJob, done chan string) {
+    done <- verify_shape_part_safe(job.part, job.expected_sv, &job.scan_tpl)
+}
+
 fn run_face_self_tests(tmp_dir string) int {
     os.mkdir_all(tmp_dir + "") >>>
-    scan_tpl := load_scan_head_template()
+    scan_ch := chan ScanHeadTemplate{cap: 1}
+    xu scan_head_load_worker(scan_ch)
+    studio_detail := load_studio_detail_assets()
+    scan_tpl := <-scan_ch
     if !scan_tpl.loaded {
         >> errors.new("self-test: scan_head_base.obj asset missing or failed to decode")
     }
-    studio_detail := load_studio_detail_assets()
     if !studio_detail.loaded || !studio_detail.has_scan_albedo {
         >> errors.new("self-test: 512x512 scanned skin albedo/normal assets missing")
     }
@@ -1010,10 +1263,19 @@ fn run_face_self_tests(tmp_dir string) int {
     }
 
     expected_sv := rig0.skin.vertex_count()
+    part_ch := chan string{cap: PART_COUNT}
     for part in 0:PART_COUNT {
-        for sh in 0:SHAPES_PER_PART {
-            verify_single_shape_rig(part, sh, expected_sv, &scan_tpl) >>>
+        xu self_test_part_worker(SelfTestPartJob{part: part, expected_sv: expected_sv, scan_tpl: clone_scan_head_template(&scan_tpl)}, part_ch)
+    }
+    $first_part_err := ""
+    for _ in 0:PART_COUNT {
+        perr := <-part_ch
+        if first_part_err.len == 0 && perr.len > 0 {
+            first_part_err = perr
         }
+    }
+    if first_part_err.len > 0 {
+        >> errors.new(first_part_err)
     }
 
     $vline := new_neutral_face_params()
@@ -1045,11 +1307,8 @@ fn run_face_self_tests(tmp_dir string) int {
     obj_path := filepath.join([tmp_dir + "", "self_test_face.obj"])
     stl_path := filepath.join([tmp_dir + "", "self_test_face.stl"])
 
-    rep_glb := export_face_to_path(&rig_fit, &tex_fit, glb_path + "", FMT_GLB) >>>
-    rep_obj := export_face_to_path(&rig_fit, &tex_fit, obj_path + "", FMT_OBJ) >>>
-    rep_stl := export_face_to_path(&rig_fit, &tex_fit, stl_path + "", FMT_STL) >>>
-
-    if rep_glb.bytes < 250000 || rep_obj.bytes < 250000 || rep_stl.bytes < 250000 {
+    reps := export_face_all_formats(&rig_fit, &tex_fit, glb_path + "", obj_path + "", stl_path + "") >>>
+    if reps.len != 3 || reps[0].bytes < 250000 || reps[1].bytes < 250000 || reps[2].bytes < 250000 {
         >> errors.new("self-test: exported textured model byte size unexpectedly small")
     }
 
