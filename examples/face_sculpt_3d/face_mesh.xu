@@ -208,9 +208,7 @@ struct SkinVtxAssembleJob {
     bi int
     pos []fm.Vec3
     col []int
-    nx []f64
-    ny []f64
-    nz []f64
+    nrm []fm.Vec3
     uvs []fm.Vec2
     hints []fm.Vec3
 }
@@ -416,11 +414,18 @@ fn build_scan_head_template_from_mesh(decoded &meshes.MeshData3D) ScanHeadTempla
     $welded_vf_cnt := []int{}
     $welded_fallback_vf := []f64{}
     $welded_rear := []bool{}
-    $pos_map := map[int]int{}
+    $ht_cap := 32768
+    while ht_cap < vcount * 2 { ht_cap = ht_cap << 1 }
+    ht_mask := ht_cap - 1
+    $ht_keys := []int{}
+    $ht_vals := []int{}
+    ht_keys.resize_zero(ht_cap)
+    ht_vals.resize_zero(ht_cap)
 
     positions.reserve(vcount)
     uvs.reserve(vcount)
     weld_rep.reserve(vcount)
+    welded_pos.reserve(vcount)
 
     for i in 0:vcount {
         v := &decoded.vertices[i]
@@ -434,12 +439,24 @@ fn build_scan_head_template_from_mesh(decoded &meshes.MeshData3D) ScanHeadTempla
         kz := int(math.round(p.z * 100000.0)) + 1048576
         key := ((kx & 2097151) << 42) | ((ky & 2097151) << 21) | (kz & 2097151)
 
-        $widx := 0
-        if pos_map.has(key) {
-            widx = pos_map[key]
-        } else {
-            widx = welded_pos.len
-            pos_map[key] = widx
+        $slot_h := ((key * 7046029254386353131) >> 47) & ht_mask
+        if slot_h < 0 { slot_h = slot_h & ht_mask }
+        $widx := -1
+        while true {
+            ev := ht_vals[slot_h]
+            if ev == 0 {
+                widx = welded_pos.len
+                ht_keys[slot_h] = key
+                ht_vals[slot_h] = widx + 1
+                <-
+            }
+            if ht_keys[slot_h] == key {
+                widx = ev - 1
+                <-
+            }
+            slot_h = (slot_h + 1) & ht_mask
+        }
+        if widx == welded_pos.len {
             welded_pos.push(p)
             welded_vf_sum.push(0.0)
             welded_vf_cnt.push(0)
@@ -1420,6 +1437,15 @@ fn deform_scan_welded_vertex(
     << SculptSample{pos: out_pos, shade: clamp_f(out_sh, 0.50, 1.0)}
 }
 
+fn clone_vec2_subrange(src &[]fm.Vec2, start int, end_idx int) []fm.Vec2 {
+    $lo := start
+    if lo < 0 { lo = 0 }
+    $hi := end_idx
+    if hi > src.len { hi = src.len }
+    if hi <= lo { << []fm.Vec2{} }
+    << src[lo:hi]
+}
+
 fn clone_vec3_subrange(src &[]fm.Vec3, start int, end_idx int) []fm.Vec3 {
     $lo := start
     if lo < 0 { lo = 0 }
@@ -1443,15 +1469,7 @@ fn skin_vtx_assemble_worker(job SkinVtxAssembleJob, done chan SkinVtxAssembleOut
     $verts := []meshes.Vertex3D{}
     verts.reserve(n_v)
     for i in 0:n_v {
-        nx := job.nx[i]
-        ny := job.ny[i]
-        nz := job.nz[i]
-        d2 := nx * nx + ny * ny + nz * nz
-        $un := fm.vec3(0.0, 1.0, 0.0)
-        if d2 > 1e-18 && d2 < 1e24 {
-            inv := 1.0 / math.sqrt(d2)
-            un = fm.vec3(nx * inv, ny * inv, nz * inv)
-        }
+        un := job.nrm[i]
         h := job.hints[i]
         ndoth := un.x * h.x + un.y * h.y + un.z * h.z
         tx0 := h.x - un.x * ndoth
@@ -1678,11 +1696,26 @@ fn build_skin_mesh_from_scan_mode(p &FaceParams, lm &FaceLandmarks, tpl &ScanHea
         }
     }
 
+    $w_nrm := []fm.Vec3{}
+    w_nrm.reserve(wcount)
+    for w in 0:wcount {
+        nx := w_nx[w]
+        ny := w_ny[w]
+        nz := w_nz[w]
+        d2 := nx * nx + ny * ny + nz * nz
+        if d2 > 1e-18 && d2 < 1e24 {
+            inv := 1.0 / math.sqrt(d2)
+            w_nrm.push(fm.vec3(nx * inv, ny * inv, nz * inv))
+        } else {
+            w_nrm.push(fm.vec3(0.0, 1.0, 0.0))
+        }
+    }
+
     vcount := tpl.positions.len
     m.vertices.reserve(vcount)
     if parallel && vcount >= 4096 {
-        vbands := 4
-        v_ch := chan SkinVtxAssembleOut{cap: 4}
+        vbands := 8
+        v_ch := chan SkinVtxAssembleOut{cap: 8}
         $v_active := 0
         for bi in 0:vbands {
             bv0 := (vcount * bi) / vbands
@@ -1691,31 +1724,21 @@ fn build_skin_mesh_from_scan_mode(p &FaceParams, lm &FaceLandmarks, tpl &ScanHea
             if bn <= 0 { -> }
             $b_pos := []fm.Vec3{}
             $b_col := []int{}
-            $b_nx := []f64{}
-            $b_ny := []f64{}
-            $b_nz := []f64{}
-            $b_uv := []fm.Vec2{}
-            $b_hint := []fm.Vec3{}
+            $b_nrm := []fm.Vec3{}
             b_pos.reserve(bn)
             b_col.resize_zero(bn)
-            b_nx.resize_zero(bn)
-            b_ny.resize_zero(bn)
-            b_nz.resize_zero(bn)
-            b_uv.reserve(bn)
-            b_hint.reserve(bn)
+            b_nrm.reserve(bn)
             for k in 0:bn {
                 vi := bv0 + k
                 w := tpl.weld_rep[vi]
                 b_pos.push(w_pos[w])
                 b_col[k] = w_col[w]
-                b_nx[k] = w_nx[w]
-                b_ny[k] = w_ny[w]
-                b_nz[k] = w_nz[w]
-                b_uv.push(tpl.uvs[vi])
-                b_hint.push(tpl.du_hints[vi])
+                b_nrm.push(w_nrm[w])
             }
             xu skin_vtx_assemble_worker(SkinVtxAssembleJob{
-                bi: bi, pos: b_pos, col: b_col, nx: b_nx, ny: b_ny, nz: b_nz, uvs: b_uv, hints: b_hint
+                bi: bi, pos: b_pos, col: b_col, nrm: b_nrm,
+                uvs: clone_vec2_subrange(&tpl.uvs, bv0, bv1),
+                hints: clone_vec3_subrange(&tpl.du_hints, bv0, bv1)
             }, v_ch)
             v_active += 1
         }
@@ -1735,20 +1758,6 @@ fn build_skin_mesh_from_scan_mode(p &FaceParams, lm &FaceLandmarks, tpl &ScanHea
             }
         }
     } else {
-        $w_nrm := []fm.Vec3{}
-        w_nrm.reserve(wcount)
-        for w in 0:wcount {
-            nx := w_nx[w]
-            ny := w_ny[w]
-            nz := w_nz[w]
-            d2 := nx * nx + ny * ny + nz * nz
-            if d2 > 1e-18 && d2 < 1e24 {
-                inv := 1.0 / math.sqrt(d2)
-                w_nrm.push(fm.vec3(nx * inv, ny * inv, nz * inv))
-            } else {
-                w_nrm.push(fm.vec3(0.0, 1.0, 0.0))
-            }
-        }
         for i in 0:vcount {
             w := tpl.weld_rep[i]
             n := w_nrm[w]

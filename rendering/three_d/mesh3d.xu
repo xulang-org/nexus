@@ -110,7 +110,41 @@ fn put_vertex_into(bytes $&[]u8, offset int, vertex &meshes.Vertex3D) int {
     << 64
 }
 
-fn put_soft_vertex_into(soft_v $&[]f64, vbase int, vertex &meshes.Vertex3D) int {
+struct SoftMeshPackJob3D {
+    bi int
+    v0 int
+    verts []meshes.Vertex3D
+    col_lut []f64
+}
+
+struct SoftMeshPackOut3D {
+    bi int
+    v0 int
+    vdata []f64
+    normals bool
+    uvs bool
+    tangents bool
+    err_msg string
+}
+
+fn build_u8_f32_lut_3d() []f64 {
+    $lut := []f64{}
+    lut.resize_zero(256)
+    inv255 := 1.0 / 255.0
+    lut[0] = 0.0
+    lut[255] = 1.0
+    for b in 1:255 {
+        w := scalar_word(f64(b) * inv255) >>> (err) {
+            _ := err
+            lut[b] = f64(b) * inv255
+            ->
+        }
+        lut[b] = math.float32_from_bits(w)
+    }
+    << lut
+}
+
+fn put_soft_vertex_into_lut(soft_v $&[]f64, vbase int, vertex &meshes.Vertex3D, col_lut &[]f64) int {
     if vbase < 0 || vbase > soft_v.len - 16 { >> errors.new("encoding/binary: out of bounds") }
     cword := vertex.color & 4294967295
     soft_v[vbase] = f32_quantize_val(vertex.position.x) >>>
@@ -122,25 +156,14 @@ fn put_soft_vertex_into(soft_v $&[]f64, vbase int, vertex &meshes.Vertex3D) int 
         soft_v[vbase + 5] = 1.0
         soft_v[vbase + 6] = 1.0
     } else {
-        inv255 := 1.0 / 255.0
         rb := (cword >> 24) & 255
         gb := (cword >> 16) & 255
         bb := (cword >> 8) & 255
         ab := cword & 255
-        qcr := f32_quantize_val(f64(rb) * inv255) >>>
-        soft_v[vbase + 3] = qcr
-        if rb == gb && rb == bb {
-            soft_v[vbase + 4] = qcr
-            soft_v[vbase + 5] = qcr
-        } else {
-            soft_v[vbase + 4] = f32_quantize_val(f64(gb) * inv255) >>>
-            soft_v[vbase + 5] = f32_quantize_val(f64(bb) * inv255) >>>
-        }
-        if ab == 255 {
-            soft_v[vbase + 6] = 1.0
-        } else {
-            soft_v[vbase + 6] = f32_quantize_val(f64(ab) * inv255) >>>
-        }
+        soft_v[vbase + 3] = col_lut[rb]
+        soft_v[vbase + 4] = col_lut[gb]
+        soft_v[vbase + 5] = col_lut[bb]
+        soft_v[vbase + 6] = col_lut[ab]
     }
     soft_v[vbase + 7] = f32_quantize_val(vertex.normal.x) >>>
     soft_v[vbase + 8] = f32_quantize_val(vertex.normal.y) >>>
@@ -152,6 +175,26 @@ fn put_soft_vertex_into(soft_v $&[]f64, vbase int, vertex &meshes.Vertex3D) int 
     soft_v[vbase + 14] = f32_quantize_val(vertex.tangent.z) >>>
     soft_v[vbase + 15] = f32_quantize_val(vertex.tangent.w) >>>
     << 16
+}
+
+fn soft_mesh_pack_worker_3d(job SoftMeshPackJob3D, done chan SoftMeshPackOut3D) {
+    n := job.verts.len
+    $vd := []f64{}
+    vd.resize_zero(n * 16)
+    $nrm_ok := true
+    $uv_ok := true
+    $tan_ok := true
+    for i in 0:n {
+        v := &job.verts[i]
+        if v.normal.x * v.normal.x + v.normal.y * v.normal.y + v.normal.z * v.normal.z == 0.0 { nrm_ok = false }
+        if !v.has_uv { uv_ok = false }
+        if !v.has_tangent { tan_ok = false }
+        _ := put_soft_vertex_into_lut($&vd, i * 16, v, &job.col_lut) >>> (err) {
+            done <- SoftMeshPackOut3D{bi: job.bi, v0: job.v0, vdata: []f64{}, normals: false, uvs: false, tangents: false, err_msg: err.msg()}
+            <<
+        }
+    }
+    done <- SoftMeshPackOut3D{bi: job.bi, v0: job.v0, vdata: vd, normals: nrm_ok, uvs: uv_ok, tangents: tan_ok, err_msg: ""}
 }
 
 pub fn (device &Device3D) upload(mesh &meshes.MeshData3D) Mesh3D {
@@ -172,16 +215,64 @@ pub fn (device &Device3D) upload(mesh &meshes.MeshData3D) Mesh3D {
     $uvs := true
     $tangents := true
     if !is_gpu {
+        vlen := mesh.vertices.len
+        col_lut := build_u8_f32_lut_3d()
         $soft_v := []f64{}
-        if mesh.vertices.len > 0 {
-            soft_v.resize_zero(mesh.vertices.len * 16)
+        if vlen > 0 {
+            soft_v.resize_zero(vlen * 16)
         }
-        for i in 0:mesh.vertices.len {
-            vertex := &mesh.vertices[i]
-            if vertex.normal.dot(vertex.normal)==0.0 { normals=false }
-            if !vertex.has_uv { uvs=false }
-            if !vertex.has_tangent { tangents=false }
-            put_soft_vertex_into($&soft_v, i * 16, vertex) >>>
+        if vlen >= 2048 {
+            pbands := 4
+            p_ch := chan SoftMeshPackOut3D{cap: 4}
+            $p_act := 0
+            for bi in 0:pbands {
+                bv0 := (vlen * bi) / pbands
+                bv1 := (vlen * (bi + 1)) / pbands
+                if bv1 <= bv0 { -> }
+                xu soft_mesh_pack_worker_3d(SoftMeshPackJob3D{
+                    bi: bi, v0: bv0, verts: mesh.vertices[bv0:bv1], col_lut: ~col_lut
+                }, p_ch)
+                p_act += 1
+            }
+            $first_err := ""
+            for _ in 0:p_act {
+                res := <-p_ch
+                if res.err_msg.len > 0 {
+                    if first_err.len == 0 { first_err = res.err_msg }
+                    ->
+                }
+                if !res.normals { normals = false }
+                if !res.uvs { uvs = false }
+                if !res.tangents { tangents = false }
+                d_off := res.v0 * 16
+                rlen := res.vdata.len
+                n8 := rlen >> 3
+                rem8 := n8 << 3
+                for k8 in 0:n8 {
+                    o := k8 << 3
+                    do := d_off + o
+                    soft_v[do] = res.vdata[o]
+                    soft_v[do + 1] = res.vdata[o + 1]
+                    soft_v[do + 2] = res.vdata[o + 2]
+                    soft_v[do + 3] = res.vdata[o + 3]
+                    soft_v[do + 4] = res.vdata[o + 4]
+                    soft_v[do + 5] = res.vdata[o + 5]
+                    soft_v[do + 6] = res.vdata[o + 6]
+                    soft_v[do + 7] = res.vdata[o + 7]
+                }
+                for k in rem8:rlen {
+                    soft_v[d_off + k] = res.vdata[k]
+                }
+            }
+            if first_err.len > 0 { >> errors.new(first_err) }
+        } else {
+            for i in 0:vlen {
+                vertex := &mesh.vertices[i]
+                if vertex.normal.dot(vertex.normal)==0.0 { normals=false }
+                if !vertex.has_uv { uvs=false }
+                if !vertex.has_tangent { tangents=false }
+                put_soft_vertex_into_lut($&soft_v, i * 16, vertex, &col_lut) >>>
+            }
         }
         $soft_i := []int{}
         if mesh.indices.len > 0 {
