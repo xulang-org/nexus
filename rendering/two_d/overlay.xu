@@ -322,28 +322,11 @@ pub fn (overlay $&Overlay2D) submit_text(batch &canvas.Batch2D) int {
 }
 
 fn clone_batch(src &canvas.Batch2D) canvas.Batch2D {
-    $out := canvas.new_batch()
-    count := src.triangle_count()
-    for t in 0:count {
-        base := t * 3
-        v0 := src.vertex_at(base) >>> (err) { << out }
-        v1 := src.vertex_at(base + 1) >>> (err) { << out }
-        v2 := src.vertex_at(base + 2) >>> (err) { << out }
-        out.triangle_uv(v0.point, v1.point, v2.point,
-            v0.color, v1.color, v2.color,
-            v0.uv, v1.uv, v2.uv) >>> (err) { << out }
-    }
-    << out
+    << src.clone()
 }
 
 fn clone_sdf_batch(src &canvas.SdfBatch) canvas.SdfBatch {
-    $out := canvas.new_sdf_batch()
-    count := src.rect_count()
-    for i in 0:count {
-        r := src.rect_at(i) >>> (err) { << out }
-        out.rounded_rect(r.bounds, r.radius, r.fill_color, r.border_width, r.border_color) >>> (err) { << out }
-    }
-    << out
+    << src.clone()
 }
 
 fn resolve_clip(cmd &OverlayCmd, width int, height int) []int {
@@ -410,12 +393,29 @@ fn (overlay $&Overlay2D) stage_gpu_vertices(device &gpu.Device, width int, heigh
     if overlay.prepared_ready && overlay.prepared_w == width && overlay.prepared_h == height {
         << 0
     }
+    ncmds := overlay.cmds.len
+    $est_bytes := 0
+    for i in 0:ncmds {
+        c := overlay.cmds[i]
+        if c.kind == OVERLAY_CMD_BATCH || c.kind == OVERLAY_CMD_TEXT {
+            est_bytes = align_transfer_offset(est_bytes) + overlay.batches[c.index].vertex_count() * 24
+        } else {
+            est_bytes = align_transfer_offset(est_bytes) + overlay.sdfs[c.index].rect_count() * 240
+        }
+    }
     $combined := []u8{}
     $offsets := []int{}
     $vcounts := []int{}
     $clips := [][]int{}
     $kinds := []int{}
-    for i in 0:overlay.cmds.len {
+    if est_bytes > 0 { combined.reserve(est_bytes) }
+    if ncmds > 0 {
+        offsets.reserve(ncmds)
+        vcounts.reserve(ncmds)
+        clips.reserve(ncmds)
+        kinds.reserve(ncmds)
+    }
+    for i in 0:ncmds {
         cmd := overlay.cmds[i]
         idx := cmd.index
         $vb := []u8{}
@@ -697,4 +697,127 @@ pub fn (overlay $&Overlay2D) close() int {
 
 fn (overlay $&Overlay2D) drop() {
     overlay.close() >>> (err) { << }
+}
+
+// SoftOverlayCache2D caches a premultiplied RGBA8 software overlay layer along
+// with compact non-zero-alpha spans so static 2D HUDs composite in sub-millisecond time.
+pub struct SoftOverlayCache2D {
+    width int
+    height int
+    key string
+    valid bool
+    rgba []u8
+    span_off []int
+    span_len []int
+}
+
+pub fn new_soft_overlay_cache() SoftOverlayCache2D {
+    << SoftOverlayCache2D{
+        width: 0,
+        height: 0,
+        key: "",
+        valid: false,
+        rgba: []u8{},
+        span_off: []int{},
+        span_len: []int{}
+    }
+}
+
+pub fn (cache &SoftOverlayCache2D) matches(width int, height int, key &string) bool {
+    << cache.valid && cache.width == width && cache.height == height && cache.key == *key
+}
+
+pub fn (cache $&SoftOverlayCache2D) invalidate() {
+    cache.valid = false
+    cache.key = ""
+}
+
+pub fn (overlay $&Overlay2D) build_soft_cache(cache $&SoftOverlayCache2D, width int, height int, key string) int {
+    overlay.alive() >>>
+    if width <= 0 || height <= 0 {
+        >> errors.new("nexus canvas: invalid software overlay cache dimensions")
+    }
+    pbytes := width * height * 4
+    if cache.rgba.len != pbytes {
+        cache.rgba.resize_zero(pbytes)
+    } else {
+        for s in 0:cache.span_off.len {
+            off0 := cache.span_off[s]
+            end0 := off0 + cache.span_len[s] * 4
+            for bi in off0:end0 {
+                cache.rgba[bi] = u8(0)
+            }
+        }
+    }
+    overlay.flush_software($&cache.rgba, width, height, false, 0) >>>
+    $offs := []int{}
+    $lens := []int{}
+    for y in 0:height {
+        row_px := y * width
+        $x := 0
+        while x < width {
+            a0 := int(cache.rgba[(row_px + x) * 4 + 3])
+            if a0 == 0 {
+                x += 1
+                ->
+            }
+            start_x := x
+            x += 1
+            while x < width && int(cache.rgba[(row_px + x) * 4 + 3]) != 0 {
+                x += 1
+            }
+            offs.push((row_px + start_x) * 4)
+            lens.push(x - start_x)
+        }
+    }
+    cache.width = width
+    cache.height = height
+    cache.key = key
+    cache.span_off = offs
+    cache.span_len = lens
+    cache.valid = true
+    << 0
+}
+
+pub fn (cache &SoftOverlayCache2D) composite_onto(pixels $&[]u8, width int, height int) int {
+    if !cache.valid || cache.width != width || cache.height != height {
+        >> errors.new("nexus canvas: software overlay cache mismatch")
+    }
+    if pixels.len != width * height * 4 {
+        >> errors.new("nexus canvas: software buffer length mismatch")
+    }
+    nspans := cache.span_off.len
+    for s in 0:nspans {
+        base := cache.span_off[s]
+        count := cache.span_len[s]
+        for k in 0:count {
+            idx := base + k * 4
+            sa := int(cache.rgba[idx + 3])
+            if sa >= 255 {
+                pixels[idx] = cache.rgba[idx]
+                pixels[idx + 1] = cache.rgba[idx + 1]
+                pixels[idx + 2] = cache.rgba[idx + 2]
+                pixels[idx + 3] = u8(255)
+            } else if sa > 0 {
+                inv := 255 - sa
+                tr := int(pixels[idx]) * inv + 128
+                tg := int(pixels[idx + 1]) * inv + 128
+                tb := int(pixels[idx + 2]) * inv + 128
+                ta := int(pixels[idx + 3]) * inv + 128
+                $nr := int(cache.rgba[idx]) + (((tr >> 8) + tr) >> 8)
+                $ng := int(cache.rgba[idx + 1]) + (((tg >> 8) + tg) >> 8)
+                $nb := int(cache.rgba[idx + 2]) + (((tb >> 8) + tb) >> 8)
+                $na := sa + (((ta >> 8) + ta) >> 8)
+                if nr > 255 { nr = 255 }
+                if ng > 255 { ng = 255 }
+                if nb > 255 { nb = 255 }
+                if na > 255 { na = 255 }
+                pixels[idx] = u8(nr)
+                pixels[idx + 1] = u8(ng)
+                pixels[idx + 2] = u8(nb)
+                pixels[idx + 3] = u8(na)
+            }
+        }
+    }
+    << 0
 }

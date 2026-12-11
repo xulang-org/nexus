@@ -67,6 +67,21 @@ struct GizmoAxisEnd {
     pub col draw.Color
 }
 
+struct VpMeshCacheEntry {
+    pub scene_source string
+    pub scene_rev int
+    pub node_count int
+    pub node_idx int
+    pub has_mesh bool
+    pub mesh rm.EditableMesh
+    pub edges []rm.PolyEdge
+    pub info NodeModelingInfo
+}
+
+struct VpMeshCacheBox {
+    pub entries []VpMeshCacheEntry
+}
+
 pub struct Viewport3DState {
     pub center fm.Vec3
     pub distance f64
@@ -116,6 +131,7 @@ pub struct Viewport3DState {
     pub render_seq int
     pub in_flight bool
     pub dirty_render bool
+    pub rendered_low_res bool
     pub pending_pick bool
     pub pick_additive bool
     pub pick_down_additive bool
@@ -123,9 +139,14 @@ pub struct Viewport3DState {
     pub pick_y f64
     pub pending_capture_3d string
     pub pending_capture_done string
+    pub cache_source string
+    pub cache_rev int
+    mesh_cache chan VpMeshCacheBox
 }
 
 pub fn default_viewport_3d() Viewport3DState {
+    mc := chan VpMeshCacheBox{cap: 1}
+    mc <- VpMeshCacheBox{entries: []VpMeshCacheEntry{}}
     << Viewport3DState{
         center: fm.vec3(0.0, 0.4, 0.0),
         distance: 6.5,
@@ -171,14 +192,133 @@ pub fn default_viewport_3d() Viewport3DState {
         render_seq: 0,
         in_flight: false,
         dirty_render: false,
+        rendered_low_res: false,
         pending_pick: false,
         pick_additive: false,
         pick_down_additive: false,
         pick_x: 0.0,
         pick_y: 0.0,
         pending_capture_3d: "",
-        pending_capture_done: ""
+        pending_capture_done: "",
+        cache_source: "",
+        cache_rev: -1,
+        mesh_cache: mc
     }
+}
+
+pub fn (vp $&Viewport3DState) sync_cache_context(source &string, rev int) {
+    if vp.cache_rev != rev || vp.cache_source != *source {
+        vp.cache_source = *source + ""
+        vp.cache_rev = rev
+        _ := <- vp.mesh_cache
+        vp.mesh_cache <- VpMeshCacheBox{entries: []VpMeshCacheEntry{}}
+    }
+}
+
+fn clone_node_modeling_info(info &NodeModelingInfo) NodeModelingInfo {
+    << NodeModelingInfo{
+        has_editable: info.has_editable,
+        has_csg: info.has_csg,
+        brush_count: info.brush_count,
+        verts: info.verts,
+        edges: info.edges,
+        faces: info.faces,
+        tris: info.tris,
+        has_mat: info.has_mat,
+        mat: clone_material_asset(&info.mat)
+    }
+}
+
+fn build_vp_mesh_cache_entry(doc &resource.Document, node_idx int, src &string, rev int) VpMeshCacheEntry {
+    nc := doc.node_count()
+    $info := NodeModelingInfo{
+        has_editable: false,
+        has_csg: false,
+        brush_count: 0,
+        verts: 0,
+        edges: 0,
+        faces: 0,
+        tris: 0,
+        has_mat: false,
+        mat: default_studio_material()
+    }
+    if node_idx < 0 || node_idx >= nc {
+        << VpMeshCacheEntry{
+            scene_source: *src + "", scene_rev: rev, node_count: nc, node_idx: node_idx,
+            has_mesh: false, mesh: rm.new_editable_mesh("empty"), edges: []rm.PolyEdge{}, info: info
+        }
+    }
+    info.has_mat = node_has_material_override(doc, node_idx, 0)
+    info.mat = find_node_material_override(doc, node_idx, 0)
+    info.has_editable = node_has_editable_mesh(doc, node_idx)
+    for i in 0:doc.csg_tree_count() {
+        cs := doc.csg_tree(i) >>> (err) {
+            _ := err
+            ->
+        }
+        if cs.node == node_idx {
+            info.has_csg = true
+            info.brush_count = cs.tree.brushes.len
+            <-
+        }
+    }
+    meshes := extract_node_editable_mesh(doc, node_idx)
+    if meshes.len == 0 {
+        << VpMeshCacheEntry{
+            scene_source: *src + "", scene_rev: rev, node_count: nc, node_idx: node_idx,
+            has_mesh: false, mesh: rm.new_editable_mesh("empty"), edges: []rm.PolyEdge{}, info: info
+        }
+    }
+    m := meshes[0].clone()
+    edges := m.build_edges()
+    info.verts = m.vertices.len
+    info.edges = edges.len
+    info.faces = m.faces.len
+    $tris := 0
+    for fi in 0:m.faces.len {
+        c := m.faces[fi].corners.len
+        if c >= 3 { tris = tris + (c - 2) }
+    }
+    info.tris = tris
+    << VpMeshCacheEntry{
+        scene_source: *src + "", scene_rev: rev, node_count: nc, node_idx: node_idx,
+        has_mesh: true, mesh: m, edges: edges, info: info
+    }
+}
+
+fn vp_pop_mesh_cache(ch chan VpMeshCacheBox) VpMeshCacheBox {
+    box := <- ch
+    << box
+}
+
+fn vp_push_mesh_cache(ch chan VpMeshCacheBox, box VpMeshCacheBox) {
+    ch <- box
+}
+
+fn vp_ensure_mesh_cache_idx(box $&VpMeshCacheBox, vp &Viewport3DState, doc &resource.Document, node_idx int) int {
+    nc := doc.node_count()
+    for i in 0:box.entries.len {
+        e := &box.entries[i]
+        if e.node_idx == node_idx && e.scene_rev == vp.cache_rev && e.node_count == nc && e.scene_source == vp.cache_source {
+            << i
+        }
+    }
+    if box.entries.len >= 12 {
+        box.entries = []VpMeshCacheEntry{}
+    }
+    box.entries.push(build_vp_mesh_cache_entry(doc, node_idx, &vp.cache_source, vp.cache_rev))
+    << box.entries.len - 1
+}
+
+pub fn vp_cached_modeling_info(vp &Viewport3DState, doc &resource.Document, node_idx int) NodeModelingInfo {
+    if vp.cache_rev < 0 {
+        << inspect_node_modeling(doc, node_idx)
+    }
+    $box := vp_pop_mesh_cache(vp.mesh_cache)
+    idx := vp_ensure_mesh_cache_idx($&box, vp, doc, node_idx)
+    out := clone_node_modeling_info(&box.entries[idx].info)
+    vp_push_mesh_cache(vp.mesh_cache, box)
+    << out
 }
 
 pub fn (vp $&Viewport3DState) dispose() {
@@ -412,6 +552,21 @@ fn (cam &VpCamera) project_unclipped(world fm.Vec3, rect VpPaneRect) VpProjPt {
     << VpProjPt{pos: pt, visible: fm.finite(pt.x) && fm.finite(pt.y)}
 }
 
+fn clip_test_axis(p f64, q f64, t0 $&f64, t1 $&f64) bool {
+    if math.abs(p) < 1e-9 {
+        << q >= 0.0
+    }
+    r := q / p
+    if p < 0.0 {
+        if r > *t1 { << false }
+        if r > *t0 { *t0 = r }
+    } else {
+        if r < *t0 { << false }
+        if r < *t1 { *t1 = r }
+    }
+    << true
+}
+
 fn draw_vp_clipped_segment(
     frame $&draw.Frame,
     cam &VpCamera,
@@ -430,24 +585,10 @@ fn draw_vp_clipped_segment(
     dy := pb.pos.y - y0
     $t0 := 0.0
     $t1 := 1.0
-    ps := [-dx, dx, -dy, dy]
-    qs := [x0 - rect.x, rect.x + rect.w - x0, y0 - rect.y, rect.y + rect.h - y0]
-    for i in 0:4 {
-        p := ps[i]
-        q := qs[i]
-        if math.abs(p) < 1e-9 {
-            if q < 0.0 { << 0 }
-        } else {
-            r := q / p
-            if p < 0.0 {
-                if r > t1 { << 0 }
-                if r > t0 { t0 = r }
-            } else {
-                if r < t0 { << 0 }
-                if r < t1 { t1 = r }
-            }
-        }
-    }
+    if !clip_test_axis(-dx, x0 - rect.x, $&t0, $&t1) { << 0 }
+    if !clip_test_axis(dx, rect.x + rect.w - x0, $&t0, $&t1) { << 0 }
+    if !clip_test_axis(-dy, y0 - rect.y, $&t0, $&t1) { << 0 }
+    if !clip_test_axis(dy, rect.y + rect.h - y0, $&t0, $&t1) { << 0 }
     if t0 > t1 { << 0 }
     frame.line(x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, col, width) >>>
     << 0
@@ -586,12 +727,105 @@ fn draw_vp_mesh_overlay(
 ) int {
     if node_idx < 0 || node_idx >= doc.node_count() { << 0 }
     if !vp.show_wire && vp.sub_mode == SUB_MODE_OBJ && !fallback_mode && vp.gizmo_drag_axis == 0 { << 0 }
-    meshes := extract_node_editable_mesh(doc, node_idx)
+    world := node_world_matrix_3d(doc, node_idx)
+    $has_mesh := false
+    $wire_pts := []fm.Vec3{}
+    $wire_sel := []bool{}
+    $face_pts := []fm.Vec3{}
+    $vert_pts := []fm.Vec3{}
+    if vp.cache_rev >= 0 {
+        $box := vp_pop_mesh_cache(vp.mesh_cache)
+        cidx := vp_ensure_mesh_cache_idx($&box, vp, doc, node_idx)
+        entry := &box.entries[cidx]
+        if entry.has_mesh {
+            has_mesh = true
+            m := &entry.mesh
+            $lim := entry.edges.len
+            if lim > 360 { lim = 360 }
+            wire_pts.reserve(lim * 2)
+            wire_sel.reserve(lim)
+            for ei in 0:lim {
+                edg := &entry.edges[ei]
+                wire_pts.push(vp_eval_overlay_pt(&world, m, vp, edg.v0))
+                wire_pts.push(vp_eval_overlay_pt(&world, m, vp, edg.v1))
+                is_sel_edge := vp.sub_mode == SUB_MODE_EDGE &&
+                    ((edg.v0 == vp.selected_e0 && edg.v1 == vp.selected_e1) || (edg.v0 == vp.selected_e1 && edg.v1 == vp.selected_e0))
+                wire_sel.push(is_sel_edge)
+            }
+            if vp.sub_mode == SUB_MODE_FACE && vp.selected_face >= 0 && vp.selected_face < m.faces.len {
+                sface := vp.selected_face
+                fc := &m.faces[sface]
+                nc := fc.corners.len
+                if nc >= 2 {
+                    face_pts.reserve(nc * 2)
+                    for k in 0:nc {
+                        $nxt := k + 1
+                        if nxt >= nc { nxt = 0 }
+                        c0 := fc.corners[k]
+                        c1 := fc.corners[nxt]
+                        face_pts.push(vp_eval_overlay_pt(&world, m, vp, m.corners[c0].vertex))
+                        face_pts.push(vp_eval_overlay_pt(&world, m, vp, m.corners[c1].vertex))
+                    }
+                }
+            }
+            if vp.sub_mode == SUB_MODE_VERT {
+                $vlim := m.vertices.len
+                if vlim > 240 { vlim = 240 }
+                vert_pts.reserve(vlim)
+                for vi in 0:vlim {
+                    vert_pts.push(vp_eval_overlay_pt(&world, m, vp, vi))
+                }
+            }
+        }
+        vp_push_mesh_cache(vp.mesh_cache, box)
+    } else {
+        meshes := extract_node_editable_mesh(doc, node_idx)
+        if meshes.len > 0 {
+            has_mesh = true
+            m := &meshes[0]
+            edges := m.build_edges()
+            $lim := edges.len
+            if lim > 360 { lim = 360 }
+            wire_pts.reserve(lim * 2)
+            wire_sel.reserve(lim)
+            for ei in 0:lim {
+                edg := &edges[ei]
+                wire_pts.push(vp_eval_overlay_pt(&world, m, vp, edg.v0))
+                wire_pts.push(vp_eval_overlay_pt(&world, m, vp, edg.v1))
+                is_sel_edge := vp.sub_mode == SUB_MODE_EDGE &&
+                    ((edg.v0 == vp.selected_e0 && edg.v1 == vp.selected_e1) || (edg.v0 == vp.selected_e1 && edg.v1 == vp.selected_e0))
+                wire_sel.push(is_sel_edge)
+            }
+            if vp.sub_mode == SUB_MODE_FACE && vp.selected_face >= 0 && vp.selected_face < m.faces.len {
+                sface := vp.selected_face
+                fc := &m.faces[sface]
+                nc := fc.corners.len
+                if nc >= 2 {
+                    face_pts.reserve(nc * 2)
+                    for k in 0:nc {
+                        $nxt := k + 1
+                        if nxt >= nc { nxt = 0 }
+                        c0 := fc.corners[k]
+                        c1 := fc.corners[nxt]
+                        face_pts.push(vp_eval_overlay_pt(&world, m, vp, m.corners[c0].vertex))
+                        face_pts.push(vp_eval_overlay_pt(&world, m, vp, m.corners[c1].vertex))
+                    }
+                }
+            }
+            if vp.sub_mode == SUB_MODE_VERT {
+                $vlim := m.vertices.len
+                if vlim > 240 { vlim = 240 }
+                vert_pts.reserve(vlim)
+                for vi in 0:vlim {
+                    vert_pts.push(vp_eval_overlay_pt(&world, m, vp, vi))
+                }
+            }
+        }
+    }
     off := vp.gizmo_delta
-    if meshes.len == 0 {
+    if !has_mesh {
         if node_idx <= 0 { << 0 }
         // Crisp oriented 3D corner selection brackets around selected GLB / non-editable 3D nodes
-        world := node_world_matrix_3d(doc, node_idx)
         e := 0.56
         ls := [
             fm.vec3(-e, -e, -e), fm.vec3(e, -e, -e),
@@ -621,53 +855,27 @@ fn draw_vp_mesh_overlay(
         }
         << 0
     }
-    m := &meshes[0]
-    world := node_world_matrix_3d(doc, node_idx)
-    edges := m.build_edges()
     wire_col := draw.rgba(40, 35, 41, 150)
-    $lim := edges.len
-    if lim > 360 { lim = 360 }
-    for ei in 0:lim {
-        edg := &edges[ei]
-        pa := vp_eval_overlay_pt(&world, m, vp, edg.v0)
-        pb := vp_eval_overlay_pt(&world, m, vp, edg.v1)
-        is_sel_edge := vp.sub_mode == SUB_MODE_EDGE &&
-            ((edg.v0 == vp.selected_e0 && edg.v1 == vp.selected_e1) || (edg.v0 == vp.selected_e1 && edg.v1 == vp.selected_e0))
-        if is_sel_edge {
+    for ei in 0:wire_sel.len {
+        pa := wire_pts[ei * 2]
+        pb := wire_pts[ei * 2 + 1]
+        if wire_sel[ei] {
             draw_vp_clipped_segment(frame, cam, rect, pa, pb, pal.brand, 2.4) >>>
         } else {
             draw_vp_clipped_segment(frame, cam, rect, pa, pb, wire_col, 1.0) >>>
         }
     }
-    if vp.sub_mode == SUB_MODE_FACE && vp.selected_face >= 0 && vp.selected_face < m.faces.len {
-        sface := vp.selected_face
-        fc := &m.faces[sface]
-        nc := fc.corners.len
-        if nc >= 2 {
-            for k in 0:nc {
-                $nxt := k + 1
-                if nxt >= nc { nxt = 0 }
-                c0 := fc.corners[k]
-                c1 := fc.corners[nxt]
-                pa := vp_eval_overlay_pt(&world, m, vp, m.corners[c0].vertex)
-                pb := vp_eval_overlay_pt(&world, m, vp, m.corners[c1].vertex)
-                draw_vp_clipped_segment(frame, cam, rect, pa, pb, pal.brand, 2.5) >>>
-            }
-        }
+    for fi in 0:(face_pts.len / 2) {
+        draw_vp_clipped_segment(frame, cam, rect, face_pts[fi * 2], face_pts[fi * 2 + 1], pal.brand, 2.5) >>>
     }
-    if vp.sub_mode == SUB_MODE_VERT {
-        $vlim := m.vertices.len
-        if vlim > 240 { vlim = 240 }
-        for vi in 0:vlim {
-            wp := vp_eval_overlay_pt(&world, m, vp, vi)
-            pt := cam.project_unclipped(wp, rect)
-            if pt.visible && rect.contains(pt.pos.x, pt.pos.y) {
-                if vi == vp.selected_vert {
-                    frame.fill_circle(pt.pos.x, pt.pos.y, 4.2, pal.brand) >>>
-                    frame.stroke_circle(pt.pos.x, pt.pos.y, 4.2, pal.surface, 1.2) >>>
-                } else {
-                    frame.fill_circle(pt.pos.x, pt.pos.y, 2.6, pal.focus) >>>
-                }
+    for vi in 0:vert_pts.len {
+        pt := cam.project_unclipped(vert_pts[vi], rect)
+        if pt.visible && rect.contains(pt.pos.x, pt.pos.y) {
+            if vi == vp.selected_vert {
+                frame.fill_circle(pt.pos.x, pt.pos.y, 4.2, pal.brand) >>>
+                frame.stroke_circle(pt.pos.x, pt.pos.y, 4.2, pal.surface, 1.2) >>>
+            } else {
+                frame.fill_circle(pt.pos.x, pt.pos.y, 2.6, pal.focus) >>>
             }
         }
     }
@@ -717,13 +925,7 @@ fn vp_pt_seg_dist(px f64, py f64, ax f64, ay f64, bx f64, by f64) f64 {
     << math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 }
 
-pub fn vp_gizmo_anchor(doc &resource.Document, selected_node int, vp &Viewport3DState) fm.Vec3 {
-    world := node_world_matrix_3d(doc, selected_node)
-    base := world.c3.xyz()
-    if vp.sub_mode == SUB_MODE_OBJ { << base }
-    meshes := extract_node_editable_mesh(doc, selected_node)
-    if meshes.len == 0 { << base }
-    m := &meshes[0]
+fn vp_eval_sub_gizmo_anchor(m &rm.EditableMesh, world &fm.Mat4, base fm.Vec3, vp &Viewport3DState) fm.Vec3 {
     if vp.sub_mode == SUB_MODE_VERT && vp.selected_vert >= 0 && vp.selected_vert < m.vertices.len {
         v := m.vertices[vp.selected_vert].position
         << world.transform(fm.vec4(v.x, v.y, v.z, 1.0)).xyz()
@@ -745,6 +947,25 @@ pub fn vp_gizmo_anchor(doc &resource.Document, selected_node int, vp &Viewport3D
         << world.transform(fm.vec4(fc.x, fc.y, fc.z, 1.0)).xyz()
     }
     << base
+}
+
+pub fn vp_gizmo_anchor(doc &resource.Document, selected_node int, vp &Viewport3DState) fm.Vec3 {
+    world := node_world_matrix_3d(doc, selected_node)
+    base := world.c3.xyz()
+    if vp.sub_mode == SUB_MODE_OBJ { << base }
+    if vp.cache_rev >= 0 {
+        $box := vp_pop_mesh_cache(vp.mesh_cache)
+        cidx := vp_ensure_mesh_cache_idx($&box, vp, doc, selected_node)
+        $res := base
+        if box.entries[cidx].has_mesh {
+            res = vp_eval_sub_gizmo_anchor(&box.entries[cidx].mesh, &world, base, vp)
+        }
+        vp_push_mesh_cache(vp.mesh_cache, box)
+        << res
+    }
+    meshes := extract_node_editable_mesh(doc, selected_node)
+    if meshes.len == 0 { << base }
+    << vp_eval_sub_gizmo_anchor(&meshes[0], &world, base, vp)
 }
 
 pub fn vp_multi_gizmo_anchor(

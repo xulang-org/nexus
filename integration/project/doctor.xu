@@ -9,6 +9,7 @@ inp #"github.com/xulang-org/nexus/input"
 resource #"github.com/xulang-org/nexus/resources/scene"
 scene_fmt #"github.com/xulang-org/nexus/formats/scene"
 snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
 #encoding/json
 #os
 #os/exec
@@ -232,34 +233,36 @@ fn try_check_input(resolved &string) string {
 
 fn try_check_perf_budgets(resolved &string, has_switch bool, template &string, warns $&[]string) string {
     raw := snapshot.read(*resolved + "", 1048576) >>> (err) { << err.msg() }
-    _ := rp.validate_perf_budgets_json(&raw) >>> (err) { << err.msg() }
+    if raw.len < 2 || raw.len > 1048576 { << "nexus perf_budgets: JSON size out of bounds" }
     doc := json.parse_max(&raw, 1048576)
-    if doc.ok() {
-        root := doc.root()
-        if doc.has(root, "profiles") {
-            profs := doc.get(root, "profiles")
-            keys := doc.dict_keys(profs)
-            $has_switch_prof := false
-            $has_desktop_prof := false
-            for i in 0:keys.len {
-                k := strings.to_lower(&keys[i])
-                if strings.contains(&k, "switch") { has_switch_prof = true }
-                if strings.contains(&k, "desktop") || strings.contains(&k, "60fps") { has_desktop_prof = true }
-            }
-            if has_switch && !has_switch_prof {
-                warns.push("Switch target is configured but perf_budgets.json has no Switch profile")
-            }
-            if (*template == rp.TEMPLATE_3D || *template == rp.TEMPLATE_25D) && !has_desktop_prof {
-                warns.push("3D/25D project perf_budgets.json has no desktop/60fps baseline profile")
-            }
+    _ := rp.validate_perf_budgets_doc(&doc) >>> (err) { << err.msg() }
+    root := doc.root()
+    if doc.has(root, "profiles") {
+        profs := doc.get(root, "profiles")
+        keys := doc.dict_keys(profs)
+        $has_switch_prof := false
+        $has_desktop_prof := false
+        for i in 0:keys.len {
+            k := strings.to_lower(&keys[i])
+            if strings.contains(&k, "switch") { has_switch_prof = true }
+            if strings.contains(&k, "desktop") || strings.contains(&k, "60fps") { has_desktop_prof = true }
+        }
+        if has_switch && !has_switch_prof {
+            warns.push("Switch target is configured but perf_budgets.json has no Switch profile")
+        }
+        if (*template == rp.TEMPLATE_3D || *template == rp.TEMPLATE_25D) && !has_desktop_prof {
+            warns.push("3D/25D project perf_budgets.json has no desktop/60fps baseline profile")
         }
     }
     << ""
 }
 
-fn try_check_platform_mapping(resolved &string) string {
+fn try_check_platform_mapping_raw(resolved &string, out_raw $&string) string {
     raw := snapshot.read(*resolved + "", 1048576) >>> (err) { << err.msg() }
-    _ := rp.validate_platform_mapping_json(&raw) >>> (err) { << err.msg() }
+    *out_raw = raw + ""
+    if raw.len < 2 || raw.len > 1048576 { << "nexus platform_mapping: JSON size out of bounds" }
+    doc := json.parse_max(&raw, 1048576)
+    _ := rp.validate_platform_mapping_doc(&doc) >>> (err) { << err.msg() }
     << ""
 }
 
@@ -527,11 +530,55 @@ fn try_resolve_unverified(dir &string, rel &string) string {
     }
 }
 
-fn try_sha256_or_empty(path &string) string {
-    << sha256_file(*path + "") >>> (err) {
-        _ := err.msg()
-        << ""
+struct AssetFileProbe {
+    size int
+    hdr string
+    sha string
+}
+
+fn inspect_asset_file(path &string) AssetFileProbe {
+    $f := os.open(*path + "") >>> (err) {
+        _ := err
+        << AssetFileProbe{size: -1, hdr: "", sha: ""}
     }
+    first := f.read(65536) >>> (err) {
+        _ := err
+        _ := f.close()
+        << AssetFileProbe{size: -1, hdr: "", sha: ""}
+    }
+    if first.len == 0 {
+        _ := f.close()
+        << AssetFileProbe{size: 0, hdr: "", sha: ""}
+    }
+    $hlen := first.len
+    if hlen > 16 { hlen = 16 }
+    hdr := first[0:hlen] + ""
+    $digest := sha256.new()
+    digest.write(&first)
+    $total := first.len
+    if first.len < 65536 {
+        _ := f.close()
+        << AssetFileProbe{size: total, hdr: hdr, sha: digest.sum()}
+    }
+    while true {
+        chunk := f.read(65536) >>> (err) {
+            _ := err
+            _ := f.close()
+            << AssetFileProbe{size: try_stat_size(path), hdr: hdr, sha: ""}
+        }
+        if chunk.len == 0 {
+            _ := f.close()
+            << AssetFileProbe{size: total, hdr: hdr, sha: digest.sum()}
+        }
+        total += chunk.len
+        if total > MAX_HASH_DEDUP_BYTES {
+            _ := f.close()
+            << AssetFileProbe{size: try_stat_size(path), hdr: hdr, sha: ""}
+        }
+        digest.write(&chunk)
+    }
+    _ := f.close()
+    << AssetFileProbe{size: total, hdr: hdr, sha: ""}
 }
 
 fn look_path_ok(bin string) bool {
@@ -542,8 +589,8 @@ fn look_path_ok(bin string) bool {
     << true
 }
 
-fn check_platform_mapping_consistency(
-        pm_res &string,
+fn check_platform_mapping_consistency_raw(
+        pm_raw &string,
         pm_rel &string,
         has_steam bool, steam_cfg &rs.SteamAppConfig,
         has_xbox bool, xbox_cfg &rc.XboxAppConfig,
@@ -551,11 +598,8 @@ fn check_platform_mapping_consistency(
         has_switch bool, switch_cfg &rc.SwitchAppConfig,
         has_taptap bool, taptap_cfg &rt.TapTapAppConfig,
         issues $&[]DoctorIssue, errors $&int, warnings $&int) {
-    raw := snapshot.read(*pm_res + "", 1048576) >>> (err) {
-        _ := err.msg()
-        <<
-    }
-    doc := json.parse_max(&raw, 1048576)
+    if pm_raw.len == 0 { << }
+    doc := json.parse_max(pm_raw, 1048576)
     if !doc.ok() { << }
     root := doc.root()
 

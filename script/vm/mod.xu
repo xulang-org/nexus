@@ -69,7 +69,9 @@ pub fn (instance &Instance) pending_signals() int { << instance.signals.len }
 // Draining transfers committed events exactly once. The caller owns delivery.
 pub fn (instance $&Instance) drain_signals() []SignalEvent {
     if instance.epoch < 1 { >> errors.new("XuScript: uninitialized VM instance") }
+    if instance.signals.len == 0 { << []SignalEvent{} }
     $out := []SignalEvent{}
+    out.reserve(instance.signals.len)
     for event in instance.signals { out.push(event) }
     instance.signals = []SignalEvent{}
     << out
@@ -278,31 +280,120 @@ fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64
     for i in 0:state_len {
         instance.scratch_state[i] = instance.values[i]
     }
+    code := instance.program.code_slice()
+    consts := instance.program.constants_slice()
+    fn_entry := function.entry
+    fn_end := function.end
     $signals := []SignalEvent{}
-    $pc := function.entry
+    $pc := fn_entry
     $remaining := budget
     while true {
-        if pc < function.entry || pc >= function.end { >> errors.new("XuScript: callback escaped function range") }
-        instruction := instance.program.instruction(pc) >>>
+        if pc < fn_entry || pc >= fn_end { >> errors.new("XuScript: callback escaped function range") }
+        instruction := code[pc]
         if remaining <= 0 { >> errors.new(failure(&instance.program, instruction, "instruction budget exhausted")) }
-        remaining = remaining - 1
-        pc = pc + 1
+        remaining -= 1
+        pc += 1
         op := instruction.op
-        if op == bc.JUMP { pc = instruction.dst
-            -> }
+        if op == bc.CONSTANT {
+            dst := instruction.dst
+            instance.scratch_regs[dst] = consts[instruction.a]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.LOAD_FIELD {
+            dst := instruction.dst
+            instance.scratch_regs[dst] = instance.scratch_state[instruction.a]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.STORE_FIELD {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            instance.scratch_state[instruction.dst] = instance.scratch_regs[ra]
+            ->
+        }
+        if op == bc.MOVE {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = instance.scratch_regs[ra]
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op >= bc.ADD && op <= bc.DIVIDE {
+            ra := instruction.a
+            rb := instruction.b
+            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
+                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
+            }
+            a := instance.scratch_regs[ra]
+            b := instance.scratch_regs[rb]
+            $val := 0.0
+            if op == bc.ADD {
+                val = a + b
+            } else if op == bc.SUBTRACT {
+                val = a - b
+            } else if op == bc.MULTIPLY {
+                val = a * b
+            } else {
+                if b == 0.0 { >> errors.new(failure(&instance.program, instruction, "division by zero")) }
+                val = a / b
+            }
+            if !(val >= -1000000000.0 && val <= 1000000000.0) {
+                >> errors.new(failure(&instance.program, instruction, "non-finite or out-of-range scalar result"))
+            }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = val
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op >= bc.EQUAL && op <= bc.GREATER_EQUAL {
+            ra := instruction.a
+            rb := instruction.b
+            if instance.scratch_stamps[ra] != stamp || instance.scratch_stamps[rb] != stamp {
+                >> errors.new(failure(&instance.program, instruction, "read of uninitialized register"))
+            }
+            a := instance.scratch_regs[ra]
+            b := instance.scratch_regs[rb]
+            $cv := 0.0
+            if op == bc.LESS {
+                if a < b { cv = 1.0 }
+            } else if op == bc.GREATER {
+                if a > b { cv = 1.0 }
+            } else if op == bc.LESS_EQUAL {
+                if a <= b { cv = 1.0 }
+            } else if op == bc.GREATER_EQUAL {
+                if a >= b { cv = 1.0 }
+            } else if op == bc.EQUAL {
+                if a == b { cv = 1.0 }
+            } else {
+                if a != b { cv = 1.0 }
+            }
+            dst := instruction.dst
+            instance.scratch_regs[dst] = cv
+            instance.scratch_stamps[dst] = stamp
+            ->
+        }
+        if op == bc.JUMP {
+            pc = instruction.dst
+            ->
+        }
         if op == bc.BRANCH_FALSE {
-            condition := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            if condition == 0.0 { pc = instruction.dst }
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            if instance.scratch_regs[ra] == 0.0 { pc = instruction.dst }
             ->
         }
         if op == bc.RETURN {
-            result := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            if !bc.valid_scalar(result) || math.abs(result) > result_limit {
+            ra := instruction.a
+            if instance.scratch_stamps[ra] != stamp { >> errors.new(failure(&instance.program, instruction, "read of uninitialized register")) }
+            result := instance.scratch_regs[ra]
+            if !(result >= -1000000000.0 && result <= 1000000000.0) || math.abs(result) > result_limit {
                 >> errors.new(failure(&instance.program, instruction, "callback result outside host bound"))
             }
             if instance.calls >= 9223372036854775806 { >> errors.new("XuScript: callback counter exhausted") }
             for i in 0:state_len { instance.values[i] = instance.scratch_state[i] }
-            instance.calls = instance.calls + 1
+            instance.calls += 1
             for event in signals { instance.signals.push(event) }
             << result
         }
@@ -313,11 +404,6 @@ fn (instance $&Instance) execute_entry(index int, argument_a f64, argument_b f64
             value := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
             signal := instance.program.signal(instruction.dst) >>>
             signals.push(SignalEvent{id: signal.id, value: value, epoch: instance.epoch, call: instance.calls + 1})
-            ->
-        }
-        if op == bc.STORE_FIELD {
-            value := read_stamped(&instance.scratch_regs, &instance.scratch_stamps, stamp, instruction.a, &instance.program, instruction) >>>
-            instance.scratch_state[instruction.dst] = value
             ->
         }
         value := eval_alu_op(&instance.program, instruction, &instance.scratch_regs, &instance.scratch_stamps, stamp, &instance.scratch_state) >>>

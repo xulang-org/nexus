@@ -26,6 +26,8 @@ struct NodeSlot {
     previous int
     next int
     free_next int
+    child_count int
+    child_map_id int
     name string
     kind int
     spatial int
@@ -37,6 +39,9 @@ pub struct SceneTree {
     slots []NodeSlot
     free_head int
     capacity int
+    live_count int
+    child_maps []map[string]int
+    free_child_maps []int
     spatial_2d []Spatial2D
     spatial_3d []Spatial3D
     world_2d []fm.Transform2D
@@ -83,6 +88,7 @@ pub struct Node2D {
 fn new_slot(name string, parent int, generation int) NodeSlot {
     << NodeSlot{generation: generation, alive: true, pending_free: false, ready: false,
         parent: parent, first_child: -1, last_child: -1, previous: -1, next: -1, free_next: -1,
+        child_count: 0, child_map_id: -1,
         name: name, kind: NODE_GROUP, spatial: -1, visible: true, process_mode: PROCESS_INHERIT}
 }
 fn valid_name(name &string) bool {
@@ -104,7 +110,8 @@ fn make_scene_tree(name string, capacity int, root_kind int) SceneTree {
     }
     $slots := []NodeSlot{}
     slots.push(new_slot(name, -1, 0))
-    $tree := SceneTree{slots: slots, free_head: -1, capacity: capacity, paused: false,
+    $tree := SceneTree{slots: slots, free_head: -1, capacity: capacity, live_count: 1,
+        child_maps: []map[string]int{}, free_child_maps: []int{}, paused: false,
         spatial_2d: []Spatial2D{}, spatial_3d: []Spatial3D{},
         world_2d: []fm.Transform2D{}, dirty_2d: []bool{},
         world_3d: []fm.Mat4{}, dirty_3d: []bool{},
@@ -173,6 +180,17 @@ pub fn (tree &SceneTree) find_child(parent_id int, name string) int {
 }
 pub fn (tree &SceneTree) find_child_view(parent_id int, src &string, name_view strings.ByteView) int {
     parent := tree.index(parent_id) >>>
+    mid := tree.slots[parent].child_map_id
+    if mid >= 0 {
+        cm := &tree.child_maps[mid]
+        if name_view.off == 0 && name_view.len == src.len {
+            if cm.has(*src) { << tree.node_id(cm[*src]) }
+            << 0
+        }
+        seg := (*src)[name_view.off : name_view.off + name_view.len]
+        if cm.has(seg) { << tree.node_id(cm[seg]) }
+        << 0
+    }
     $child := tree.slots[parent].first_child
     while child >= 0 {
         cname := &tree.slots[child].name
@@ -251,6 +269,14 @@ pub fn (tree &SceneTree) find_node(from int, path string) int {
 }
 fn (tree &SceneTree) check_name(parent int, name &string, except int) int {
     if !valid_name(name) { >> errors.new("nexus: invalid node name") }
+    mid := tree.slots[parent].child_map_id
+    if mid >= 0 {
+        cm := &tree.child_maps[mid]
+        if cm.has(*name) && cm[*name] != except {
+            >> errors.new("nexus: duplicate sibling name")
+        }
+        << 0
+    }
     $child := tree.slots[parent].first_child
     while child >= 0 {
         if child != except && tree.slots[child].name == *name { >> errors.new("nexus: duplicate sibling name") }
@@ -265,6 +291,28 @@ fn (tree $&SceneTree) attach(index int, parent int) {
     tree.slots[index].next = -1
     if last >= 0 { tree.slots[last].next = index } else { tree.slots[parent].first_child = index }
     tree.slots[parent].last_child = index
+    new_count := tree.slots[parent].child_count + 1
+    tree.slots[parent].child_count = new_count
+    mid0 := tree.slots[parent].child_map_id
+    if mid0 >= 0 {
+        tree.child_maps[mid0][tree.slots[index].name] = index
+    } else if new_count == 16 {
+        $mid := -1
+        if tree.free_child_maps.len > 0 {
+            last_f := tree.free_child_maps.len - 1
+            mid = tree.free_child_maps[last_f]
+            tree.free_child_maps.resize_zero(last_f)
+        } else {
+            mid = tree.child_maps.len
+            tree.child_maps.push(map[string]int{})
+        }
+        tree.slots[parent].child_map_id = mid
+        $c := tree.slots[parent].first_child
+        while c >= 0 {
+            tree.child_maps[mid][tree.slots[c].name] = c
+            c = tree.slots[c].next
+        }
+    }
 }
 fn (tree $&SceneTree) detach(index int) {
     parent := tree.slots[index].parent
@@ -272,6 +320,21 @@ fn (tree $&SceneTree) detach(index int) {
     next := tree.slots[index].next
     if previous >= 0 { tree.slots[previous].next = next } else { tree.slots[parent].first_child = next }
     if next >= 0 { tree.slots[next].previous = previous } else { tree.slots[parent].last_child = previous }
+    mid := tree.slots[parent].child_map_id
+    if mid >= 0 {
+        cm := $&tree.child_maps[mid]
+        if cm.has(tree.slots[index].name) { cm.delete(tree.slots[index].name) }
+    }
+    rem := tree.slots[parent].child_count - 1
+    tree.slots[parent].child_count = rem
+    if rem <= 0 {
+        tree.slots[parent].child_count = 0
+        if mid >= 0 {
+            tree.child_maps[mid] = map[string]int{}
+            tree.free_child_maps.push(mid)
+            tree.slots[parent].child_map_id = -1
+        }
+    }
 }
 pub fn (tree $&SceneTree) add_child(parent_id int, name string) int {
     << tree.add_typed_child(parent_id, name, NODE_2D) >>>
@@ -282,9 +345,19 @@ pub fn (tree $&SceneTree) add_child_3d(parent_id int, name string) int {
 pub fn (tree $&SceneTree) add_group(parent_id int, name string) int {
     << tree.add_typed_child(parent_id, name, NODE_GROUP) >>>
 }
-fn (tree $&SceneTree) add_typed_child(parent_id int, name string, kind int) int {
-    parent := tree.editable(parent_id) >>>
-    tree.check_name(parent, &name, -1) >>>
+pub fn (tree $&SceneTree) reserve_nodes(extra int) {
+    if extra <= 0 || tree.free_head >= 0 { << }
+    target := tree.slots.len + extra
+    tree.slots.reserve(target)
+    tree.slot_groups.reserve(target)
+    tree.slot_meta_keys.reserve(target)
+    tree.slot_meta_kinds.reserve(target)
+    tree.slot_meta_strs.reserve(target)
+    tree.slot_meta_ints.reserve(target)
+    tree.slot_meta_f64s.reserve(target)
+    tree.slot_meta_bools.reserve(target)
+}
+fn (tree $&SceneTree) alloc_raw_child_slot(parent int, name string, kind int) int {
     $index := tree.free_head
     if index >= 0 {
         generation := tree.slots[index].generation
@@ -293,7 +366,6 @@ fn (tree $&SceneTree) add_typed_child(parent_id int, name string, kind int) int 
         tree.slot_groups[index] = []string{}
         tree.clear_slot_meta(index)
     } else {
-        if tree.slots.len >= tree.capacity { >> errors.new("nexus: scene node capacity exceeded") }
         index = tree.slots.len
         tree.slots.push(new_slot(name, parent, 0))
         tree.slot_groups.push([]string{})
@@ -304,10 +376,20 @@ fn (tree $&SceneTree) add_typed_child(parent_id int, name string, kind int) int 
         tree.slot_meta_f64s.push([]f64{})
         tree.slot_meta_bools.push([]bool{})
     }
+    tree.live_count += 1
     tree.allocate_spatial(index, kind)
     tree.attach(index, parent)
     if kind == NODE_2D || kind == NODE_3D { tree.transforms_dirty = true }
     tree.topology_epoch += 1
+    << index
+}
+fn (tree $&SceneTree) add_typed_child(parent_id int, name string, kind int) int {
+    parent := tree.editable(parent_id) >>>
+    tree.check_name(parent, &name, -1) >>>
+    if tree.free_head < 0 && tree.slots.len >= tree.capacity {
+        >> errors.new("nexus: scene node capacity exceeded")
+    }
+    index := tree.alloc_raw_child_slot(parent, name, kind)
     << tree.node_id(index)
 }
 pub fn (tree &SceneTree) topology_epoch() int { << tree.topology_epoch }
@@ -511,12 +593,20 @@ pub fn (tree $&SceneTree) flush_free() []int {
             tree.detach(index)
             tree.release_spatial(index)
             tree.slots[index].alive = false
+            tree.slots[index].child_count = 0
+            old_mid := tree.slots[index].child_map_id
+            if old_mid >= 0 {
+                tree.child_maps[old_mid] = map[string]int{}
+                tree.free_child_maps.push(old_mid)
+                tree.slots[index].child_map_id = -1
+            }
             tree.slots[index].generation = tree.slots[index].generation + 1
             tree.slots[index].name = ""
             tree.slot_groups[index] = []string{}
             tree.clear_slot_meta(index)
             tree.slots[index].free_next = tree.free_head
             tree.free_head = index
+            tree.live_count -= 1
             freed.push(id)
         }
     }

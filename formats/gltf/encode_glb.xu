@@ -121,6 +121,23 @@ struct EncodedPrimJson {
     mat_idx int
 }
 
+fn encode_scalar_in_range(v f64, lo f64, hi f64) bool {
+    << fm.finite(v) && v >= lo && v <= hi
+}
+
+fn encode_valid_image_magic(bytes &[]u8, mime &string) bool {
+    if bytes.len < 8 { << false }
+    if *mime == "image/jpeg" {
+        << int(bytes[0]) == 255 && int(bytes[1]) == 216 && int(bytes[2]) == 255
+    }
+    << int(bytes[0]) == 137 && int(bytes[1]) == 80 && int(bytes[2]) == 78 && int(bytes[3]) == 71 &&
+        int(bytes[4]) == 13 && int(bytes[5]) == 10 && int(bytes[6]) == 26 && int(bytes[7]) == 10
+}
+
+fn encode_valid_col3(col fm.Vec4) bool {
+    << math.abs(col.x) <= 1000000000.0 && math.abs(col.y) <= 1000000000.0 && math.abs(col.z) <= 1000000000.0
+}
+
 // Encodes a full GlbExportSpec into a binary GLB 2.0 stream compatible with decode_glb_geometry.
 pub fn encode_glb(spec &GlbExportSpec) string {
     if spec.meshes.len < 1 || spec.meshes.len > 256 {
@@ -131,6 +148,14 @@ pub fn encode_glb(spec &GlbExportSpec) string {
     }
     if spec.materials.len > 128 || spec.images.len > 32 || spec.textures.len > 64 || spec.samplers.len > 64 {
         >> errors.new("nexus GLB encode: material/image/texture/sampler count exceeds profile")
+    }
+    for sp in spec.samplers {
+        mag_ok := sp.mag_filter == 9728 || sp.mag_filter == 9729
+        min_ok := sp.min_filter == 9728 || sp.min_filter == 9729 || (sp.min_filter >= 9984 && sp.min_filter <= 9987)
+        wrap_ok := (sp.wrap_u == 10497 || sp.wrap_u == 33071) && (sp.wrap_v == 10497 || sp.wrap_v == 33071)
+        if !mag_ok || !min_ok || !wrap_ok {
+            >> errors.new("nexus GLB encode: unsupported sampler filter or wrap mode")
+        }
     }
     for tx in spec.textures {
         if tx.image < 0 || tx.image >= spec.images.len || tx.sampler < -1 || tx.sampler >= spec.samplers.len {
@@ -144,6 +169,19 @@ pub fn encode_glb(spec &GlbExportSpec) string {
             mt.occlusion_texture < -1 || mt.occlusion_texture >= spec.textures.len ||
             mt.emission_texture < -1 || mt.emission_texture >= spec.textures.len {
             >> errors.new("nexus GLB encode: material references out-of-range texture")
+        }
+        if !encode_scalar_in_range(mt.base.x, 0.0, 1.0) || !encode_scalar_in_range(mt.base.y, 0.0, 1.0) ||
+            !encode_scalar_in_range(mt.base.z, 0.0, 1.0) || !encode_scalar_in_range(mt.alpha, 0.0, 1.0) ||
+            !encode_scalar_in_range(mt.metallic, 0.0, 1.0) || !encode_scalar_in_range(mt.roughness, 0.0, 1.0) ||
+            !encode_scalar_in_range(mt.emission.x, 0.0, 1.0) || !encode_scalar_in_range(mt.emission.y, 0.0, 1.0) ||
+            !encode_scalar_in_range(mt.emission.z, 0.0, 1.0) {
+            >> errors.new("nexus GLB encode: material scalar factor outside 0..1")
+        }
+        if mt.normal_texture >= 0 && !encode_scalar_in_range(mt.normal_scale, 0.0, 8.0) {
+            >> errors.new("nexus GLB encode: normalTexture scale outside 0..8")
+        }
+        if mt.occlusion_texture >= 0 && !encode_scalar_in_range(mt.occlusion_strength, 0.0, 1.0) {
+            >> errors.new("nexus GLB encode: occlusionTexture strength outside 0..1")
         }
     }
 
@@ -333,8 +371,11 @@ pub fn encode_glb(spec &GlbExportSpec) string {
         if img.mime != "image/png" && img.mime != "image/jpeg" {
             >> errors.new("nexus GLB encode: image mime must be image/png or image/jpeg")
         }
-        if img.bytes.len < 1 || img.bytes.len > 8388608 - img_bytes {
+        if img.bytes.len < 8 || img.bytes.len > 8388608 - img_bytes {
             >> errors.new("nexus GLB encode: embedded image empty or exceeds 8 MiB budget")
+        }
+        if !encode_valid_image_magic(&img.bytes, &img.mime) {
+            >> errors.new("nexus GLB encode: image signature does not match MIME")
         }
         img_bytes += img.bytes.len
         pad_4_zero($&bin)
@@ -376,9 +417,49 @@ pub fn encode_glb(spec &GlbExportSpec) string {
         if !nd.translation.is_finite() || !nd.scale.is_finite() || !nd.rotation.is_finite() || math.abs(qlen - 1.0) > 0.0001 {
             >> errors.new("nexus GLB encode: invalid node TRS")
         }
+        rot_m := fm.quaternion(nd.rotation.x, nd.rotation.y, nd.rotation.z, nd.rotation.w).rotation_matrix() >>>
+        local_m := fm.translation_3d(nd.translation).multiply(rot_m).multiply(fm.scale_3d(nd.scale))
+        if !local_m.is_affine() || !encode_valid_col3(local_m.c0) || !encode_valid_col3(local_m.c1) ||
+            !encode_valid_col3(local_m.c2) || !encode_valid_col3(local_m.c3) {
+            >> errors.new("nexus GLB encode: node TRS matrix outside +/-1e9")
+        }
     }
     if roots.len == 0 {
         >> errors.new("nexus GLB encode: node hierarchy requires at least one root")
+    }
+    $visited := []bool{}
+    visited.resize_zero(spec.nodes.len)
+    $bfs_nodes := []int{}
+    $bfs_depths := []int{}
+    bfs_nodes.reserve(spec.nodes.len)
+    bfs_depths.reserve(spec.nodes.len)
+    for ri in 0:roots.len {
+        r := roots[ri]
+        visited[r] = true
+        bfs_nodes.push(r)
+        bfs_depths.push(0)
+    }
+    $qhead := 0
+    while qhead < bfs_nodes.len {
+        cur := bfs_nodes[qhead]
+        d := bfs_depths[qhead]
+        qhead += 1
+        if d > 64 {
+            >> errors.new("nexus GLB encode: node hierarchy depth exceeds 64")
+        }
+        ch := &children_by_node[cur]
+        for ci in 0:ch.len {
+            child := ch[ci]
+            if visited[child] {
+                >> errors.new("nexus GLB encode: cycle in node hierarchy")
+            }
+            visited[child] = true
+            bfs_nodes.push(child)
+            bfs_depths.push(d + 1)
+        }
+    }
+    if bfs_nodes.len != spec.nodes.len {
+        >> errors.new("nexus GLB encode: cycle in node hierarchy")
     }
 
     // Construct glTF 2.0 JSON chunk
@@ -554,10 +635,7 @@ pub fn encode_glb(spec &GlbExportSpec) string {
     write_u32_le($&bin_hdr, bin.len)
     write_u32_le($&bin_hdr, 5130562) // "BIN\0"
 
-    raw := hdr.to_string() + js.to_string() + bin_hdr.to_string() + bin.to_string()
-    // Verify encoded artifact passes Nexus strict GLB decoder before returning.
-    _ := decode_glb_geometry(&raw) >>>
-    << raw
+    << strings.join([hdr.to_string(), js.to_string(), bin_hdr.to_string(), bin.to_string()], "")
 }
 
 pub fn encode_mesh_glb(name string, m &meshes.MeshData3D, material MaterialDescription) string {

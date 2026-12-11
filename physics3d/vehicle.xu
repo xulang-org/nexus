@@ -17,16 +17,19 @@ fn veh_safe_norm(v fm.Vec3, fallback fm.Vec3) fm.Vec3 {
     << v.normalized() >>> (err) { << fallback }
 }
 
-pub fn (world &JointedWorld3D) raycast_static(
+fn raycast_static_fields_with_scratch(
+    static_boxes &[]fm.Aabb3,
+    static_box_layers &[]int,
+    box_bvh &StaticBvh3D,
+    static_triangles &[]StaticTriangle3D,
+    tri_bvh &StaticBvh3D,
     origin fm.Vec3,
-    dir fm.Vec3,
+    ndir fm.Vec3,
     max_dist f64,
-    mask int
+    mask int,
+    stack $&[]int,
+    hits $&[]int
 ) StaticRayHit3D {
-    if !valid_point(origin) || !dir.is_finite() || !fm.finite(max_dist) || max_dist <= 0.0 {
-        >> errors.new("nexus vehicle: invalid raycast_static arguments")
-    }
-    ndir := dir.normalized() >>>
     motion := ndir.scaled(max_dist)
     $best := StaticRayHit3D{
         hit: false,
@@ -37,11 +40,26 @@ pub fn (world &JointedWorld3D) raycast_static(
         index: -1
     }
 
-    if world.static_boxes.len > 0 {
-        bhits := world.box_bvh.query_ray(origin, motion)
-        for bi in bhits {
-            if (world.static_box_layers[bi] & mask) == 0 { -> }
-            rh := raycast_aabb_norm(origin, ndir, best.distance, world.static_boxes[bi])
+    if static_boxes.len == 1 {
+        if (static_box_layers[0] & mask) != 0 {
+            rh := raycast_aabb_norm(origin, ndir, best.distance, static_boxes[0])
+            if rh.hit && rh.distance < best.distance {
+                best = StaticRayHit3D{
+                    hit: true,
+                    distance: rh.distance,
+                    point: rh.point,
+                    normal: rh.normal,
+                    is_triangle: false,
+                    index: 0
+                }
+            }
+        }
+    } else if static_boxes.len > 1 {
+        bcount := box_bvh.query_ray_into(origin, motion, stack, hits)
+        for hi in 0:bcount {
+            bi := hits[hi]
+            if (static_box_layers[bi] & mask) == 0 { -> }
+            rh := raycast_aabb_norm(origin, ndir, best.distance, static_boxes[bi])
             if rh.hit && rh.distance < best.distance {
                 best = StaticRayHit3D{
                     hit: true,
@@ -55,10 +73,11 @@ pub fn (world &JointedWorld3D) raycast_static(
         }
     }
 
-    if world.static_triangles.len > 0 {
-        thits := world.tri_bvh.query_ray(origin, motion)
-        for ti in thits {
-            tri := world.static_triangles[ti]
+    if static_triangles.len > 0 {
+        tcount := tri_bvh.query_ray_into(origin, motion, stack, hits)
+        for hi in 0:tcount {
+            ti := hits[hi]
+            tri := static_triangles[ti]
             if (tri.layer & mask) == 0 { -> }
             rh := raycast_triangle_norm(origin, ndir, best.distance, tri)
             if rh.hit && rh.distance < best.distance {
@@ -74,6 +93,32 @@ pub fn (world &JointedWorld3D) raycast_static(
         }
     }
     << best
+}
+
+pub fn (world &JointedWorld3D) raycast_static(
+    origin fm.Vec3,
+    dir fm.Vec3,
+    max_dist f64,
+    mask int
+) StaticRayHit3D {
+    ox := origin.x
+    oy := origin.y
+    oz := origin.z
+    dx := dir.x
+    dy := dir.y
+    dz := dir.z
+    if !valid_point(fm.vec3(ox, oy, oz)) || !fm.vec3(dx, dy, dz).is_finite() || !fm.finite(max_dist) || max_dist <= 0.0 {
+        >> errors.new("nexus vehicle: invalid raycast_static arguments")
+    }
+    orig := fm.vec3(ox, oy, oz)
+    ndir := fm.vec3(dx, dy, dz).normalized() >>>
+    $stack := []int{}
+    $hits := []int{}
+    << raycast_static_fields_with_scratch(
+        &world.static_boxes, &world.static_box_layers, &world.box_bvh,
+        &world.static_triangles, &world.tri_bvh,
+        orig, ndir, max_dist, mask, $&stack, $&hits
+    )
 }
 
 pub struct WheelConfig3D {
@@ -265,19 +310,27 @@ pub fn (veh $&RaycastVehicle3D) step(
 
     c_pos := world.positions[id]
     c_quat := world.orientations[id]
-    c_right := q_rotate(c_quat, fm.vec3(1.0, 0.0, 0.0))
-    c_up := q_rotate(c_quat, fm.vec3(0.0, 1.0, 0.0))
-    c_fwd := q_rotate(c_quat, fm.vec3(0.0, 0.0, -1.0))
+    c_ua := obb_axes_from_quaternion(c_quat)
+    c_inv_iw := jointed_body_inv_inertia_mat(&c_ua, world.inv_inertia[id])
+    c_right := c_ua.a0
+    c_up := c_ua.a1
+    c_fwd := c_ua.a2.scaled(-1.0)
     down_dir := c_up.scaled(-1.0)
 
-    $susp_forces := []f64{}
-    $comps := []f64{}
-    $comp_vels := []f64{}
-    $k_ns := []f64{}
-    $n_aligns := []f64{}
+    if world.scratch.veh_susp.len < wcount {
+        world.scratch.veh_susp.resize_zero(wcount)
+        world.scratch.veh_comp.resize_zero(wcount)
+        world.scratch.veh_cvel.resize_zero(wcount)
+        world.scratch.veh_kn.resize_zero(wcount)
+        world.scratch.veh_nalign.resize_zero(wcount)
+    }
     $driven_count := 0
     $handbrake_count := 0
     $grounded_cnt := 0
+
+    down_len := down_dir.length()
+    $down_unit := fm.vec3(0.0, -1.0, 0.0)
+    if down_len > 1e-12 { down_unit = down_dir.scaled(1.0 / down_len) }
 
     // Pass 1: Raycast each wheel (with upward probe fallback for bottomed-out hardpoints),
     // compute suspension compression, instantaneous hardpoint velocity & Ackermann steering angle.
@@ -296,14 +349,24 @@ pub fn (veh $&RaycastVehicle3D) step(
             st.steer_angle = compute_ackermann_angles(steer_input, veh.max_steer_angle, veh.wheelbase, veh.track_width, is_left)
         }
 
-        r_hp := q_rotate(c_quat, cfg.chassis_offset)
+        r_hp := obb_rotate_local(&c_ua, cfg.chassis_offset)
         hardpoint := c_pos.add(r_hp)
         ray_len := cfg.rest_length + cfg.wheel_radius
-        $rh := world.raycast_static(hardpoint, down_dir, ray_len, veh.collision_mask) >>>
+        $rh := raycast_static_fields_with_scratch(
+            &world.static_boxes, &world.static_box_layers, &world.box_bvh,
+            &world.static_triangles, &world.tri_bvh,
+            hardpoint, down_unit, ray_len, veh.collision_mask,
+            $&world.scratch.bvh_stack, $&world.scratch.ray_hits
+        )
         if !rh.hit {
             probe_offset := math.max(cfg.rest_length, cfg.wheel_radius)
             probe_origin := hardpoint.add(c_up.scaled(probe_offset))
-            probe_rh := world.raycast_static(probe_origin, down_dir, probe_offset + 1e-4, veh.collision_mask) >>>
+            probe_rh := raycast_static_fields_with_scratch(
+                &world.static_boxes, &world.static_box_layers, &world.box_bvh,
+                &world.static_triangles, &world.tri_bvh,
+                probe_origin, down_unit, probe_offset + 1e-4, veh.collision_mask,
+                $&world.scratch.bvh_stack, $&world.scratch.ray_hits
+            )
             if probe_rh.hit && probe_rh.normal.dot(c_up) > 0.0 {
                 rh = StaticRayHit3D{
                     hit: true,
@@ -327,7 +390,6 @@ pub fn (veh $&RaycastVehicle3D) step(
             st.contact_point = rh.point
             st.contact_normal = rh.normal
             st.world_center = hardpoint.add(down_dir.scaled(rh.distance - cfg.wheel_radius))
-            // Instantaneous hardpoint velocity preserves bump-stop damping even when comp clamps at rest_length.
             v_hp := world.lin_vels[id].add(world.ang_vels[id].cross(r_hp))
             comp_vel = -v_hp.dot(c_up)
             if !was_grounded {
@@ -335,17 +397,17 @@ pub fn (veh $&RaycastVehicle3D) step(
             }
             r_c := rh.point.sub(c_pos)
             r_cross_n := r_c.cross(rh.normal)
-            k_n = im + r_cross_n.dot(jointed_inv_inertia_mul(world, id, r_cross_n))
+            k_n = im + r_cross_n.dot(sym3_mul(c_inv_iw, r_cross_n))
             n_align = math.max(0.0, c_up.dot(rh.normal))
             comp_val = comp
         } else {
             st.world_center = hardpoint.add(down_dir.scaled(cfg.rest_length))
         }
-        comps.push(comp_val)
-        comp_vels.push(comp_vel)
-        k_ns.push(k_n)
-        n_aligns.push(n_align)
-        susp_forces.push(0.0)
+        world.scratch.veh_comp[wi] = comp_val
+        world.scratch.veh_cvel[wi] = comp_vel
+        world.scratch.veh_kn[wi] = k_n
+        world.scratch.veh_nalign[wi] = n_align
+        world.scratch.veh_susp[wi] = 0.0
         veh.states[wi] = st
     }
 
@@ -354,13 +416,14 @@ pub fn (veh $&RaycastVehicle3D) step(
         for wi in 0:wcount {
             if !veh.states[wi].grounded { -> }
             cfg := veh.wheels[wi]
-            m_susp_eff := math.min(1.0 / math.max(k_ns[wi], 1e-9), mass / f64(grounded_cnt))
-            k_al := cfg.suspension_stiffness * n_aligns[wi]
-            c_al := cfg.suspension_damping * n_aligns[wi]
+            m_susp_eff := math.min(1.0 / math.max(world.scratch.veh_kn[wi], 1e-9), mass / f64(grounded_cnt))
+            n_al := world.scratch.veh_nalign[wi]
+            k_al := cfg.suspension_stiffness * n_al
+            c_al := cfg.suspension_damping * n_al
             denom := 1.0 + (c_al * dt + k_al * dt * dt) / math.max(m_susp_eff, 1e-9)
-            raw_f := (k_al * comps[wi] + (c_al + k_al * dt) * comp_vels[wi]) / denom
+            raw_f := (k_al * world.scratch.veh_comp[wi] + (c_al + k_al * dt) * world.scratch.veh_cvel[wi]) / denom
             fn_val := clamp_value(raw_f, 0.0, cfg.max_suspension_force)
-            susp_forces[wi] = fn_val
+            world.scratch.veh_susp[wi] = fn_val
             veh.states[wi].suspension_force = fn_val
         }
     }
@@ -380,13 +443,13 @@ pub fn (veh $&RaycastVehicle3D) step(
                 if rg { travel_r = veh.states[rw].compression }
                 delta_f := arb.stiffness * (travel_l - travel_r)
                 if lg {
-                    fl_new := clamp_value(susp_forces[lw] + delta_f, 0.0, veh.wheels[lw].max_suspension_force)
-                    susp_forces[lw] = fl_new
+                    fl_new := clamp_value(world.scratch.veh_susp[lw] + delta_f, 0.0, veh.wheels[lw].max_suspension_force)
+                    world.scratch.veh_susp[lw] = fl_new
                     veh.states[lw].suspension_force = fl_new
                 }
                 if rg {
-                    fr_new := clamp_value(susp_forces[rw] - delta_f, 0.0, veh.wheels[rw].max_suspension_force)
-                    susp_forces[rw] = fr_new
+                    fr_new := clamp_value(world.scratch.veh_susp[rw] - delta_f, 0.0, veh.wheels[rw].max_suspension_force)
+                    world.scratch.veh_susp[rw] = fr_new
                     veh.states[rw].suspension_force = fr_new
                 }
             }
@@ -396,6 +459,10 @@ pub fn (veh $&RaycastVehicle3D) step(
     // Pass 3: Suspension normal + Pacejka tire friction impulses & wheel spin integration.
     lin_v := world.lin_vels[id]
     ang_v := world.ang_vels[id]
+    $sum_imp := fm.vec3(0.0, 0.0, 0.0)
+    $sum_tau := fm.vec3(0.0, 0.0, 0.0)
+    air_spin_decay := math.exp(-0.5 * dt)
+    road_spin_decay := math.exp(-30.0 * dt)
 
     for wi in 0:wcount {
         cfg := veh.wheels[wi]
@@ -415,7 +482,7 @@ pub fn (veh $&RaycastVehicle3D) step(
             if handbrake && cfg.handbrake_affected && veh.handbrake_force > 0.0 {
                 omega = 0.0
             } else {
-                omega = omega * math.exp(-0.5 * dt) + (f_drive * r_w / i_wheel) * dt
+                omega = omega * air_spin_decay + (f_drive * r_w / i_wheel) * dt
                 if total_brk > 0.0 {
                     d_brk := (total_brk * r_w / i_wheel) * dt
                     if math.abs(omega) <= d_brk {
@@ -432,7 +499,7 @@ pub fn (veh $&RaycastVehicle3D) step(
             ->
         }
 
-        fn_val := susp_forces[wi]
+        fn_val := world.scratch.veh_susp[wi]
         if fn_val <= 0.0 {
             if handbrake && cfg.handbrake_affected && veh.handbrake_force > 0.0 {
                 omega = 0.0
@@ -444,9 +511,15 @@ pub fn (veh $&RaycastVehicle3D) step(
 
         c_pt := veh.states[wi].contact_point
         n_hit := veh.states[wi].contact_normal
+        r_c := c_pt.sub(c_pos)
 
         // Normal suspension impulse at contact point.
-        world.apply_impulse_at_point(id, n_hit.scaled(fn_val * dt), c_pt) >>>
+        susp_imp := n_hit.scaled(fn_val * dt)
+        if !susp_imp.is_finite() || !valid_point(c_pt) {
+            >> errors.new("nexus joints: invalid body impulse parameters")
+        }
+        sum_imp = sum_imp.add(susp_imp)
+        sum_tau = sum_tau.add(r_c.cross(susp_imp))
 
         // Steered wheel basis projected onto road contact plane (orthonormal on slopes).
         ang := veh.states[wi].steer_angle
@@ -456,23 +529,22 @@ pub fn (veh $&RaycastVehicle3D) step(
         fwd_w := veh_safe_norm(raw_fwd.sub(n_hit.scaled(raw_fwd.dot(n_hit))), c_fwd)
         right_w := veh_safe_norm(fwd_w.cross(n_hit), c_right)
 
-        r_c := c_pt.sub(c_pos)
         v_c := lin_v.add(ang_v.cross(r_c))
         v_long := v_c.dot(fwd_w)
         v_lat := v_c.dot(right_w)
 
         // Attenuate vertical lever arm via roll_influence while preserving full yaw moment arm.
         roll_infl := clamp_value(cfg.roll_influence, 0.0, 1.0)
-        up_arm := c_pos.sub(c_pt).dot(c_up)
+        up_arm := -r_c.dot(c_up)
         tire_app_pt := c_pt.add(c_up.scaled(up_arm * (1.0 - roll_infl)))
         r_app := tire_app_pt.sub(c_pos)
 
         // Directional rotational effective mass at the actual tire impulse application point.
         r_cross_lat := r_app.cross(right_w)
-        k_lat := im + r_cross_lat.dot(jointed_inv_inertia_mul(world, id, r_cross_lat))
+        k_lat := im + r_cross_lat.dot(sym3_mul(c_inv_iw, r_cross_lat))
         m_lat_eff := (1.0 / math.max(k_lat, 1e-9)) / f64(grounded_cnt)
         r_cross_long := r_app.cross(fwd_w)
-        k_long := im + r_cross_long.dot(jointed_inv_inertia_mul(world, id, r_cross_long))
+        k_long := im + r_cross_long.dot(sym3_mul(c_inv_iw, r_cross_long))
         m_long_eff := (1.0 / math.max(k_long, 1e-9)) / f64(grounded_cnt)
 
         // Smooth lateral Pacejka cornering force + low-speed lateral stabilization blend.
@@ -511,7 +583,11 @@ pub fn (veh $&RaycastVehicle3D) step(
         }
 
         tire_imp := fwd_w.scaled(f_long * dt).add(right_w.scaled(f_lat * dt))
-        world.apply_impulse_at_point(id, tire_imp, tire_app_pt) >>>
+        if !tire_imp.is_finite() || !valid_point(tire_app_pt) {
+            >> errors.new("nexus joints: invalid body impulse parameters")
+        }
+        sum_imp = sum_imp.add(tire_imp)
+        sum_tau = sum_tau.add(r_app.cross(tire_imp))
 
         // Integrate wheel spin angular velocity omega with drive/brake/handbrake torque.
         if handbrake && cfg.handbrake_affected && veh.handbrake_force > 0.0 {
@@ -533,7 +609,7 @@ pub fn (veh $&RaycastVehicle3D) step(
             if cfg.is_driven && math.abs(f_drive) > math.abs(f_long) {
                 tau_excess = (f_drive - f_long) * r_w
             }
-            omega = omega_free + (omega - omega_free) * math.exp(-30.0 * dt) + (tau_excess / i_wheel) * dt
+            omega = omega_free + (omega - omega_free) * road_spin_decay + (tau_excess / i_wheel) * dt
         }
 
         veh.states[wi].slip_angle = slip_ang
@@ -542,6 +618,8 @@ pub fn (veh $&RaycastVehicle3D) step(
         veh.states[wi].angular_velocity = omega
         veh.states[wi].spin_angle += omega * dt
     }
+    world.lin_vels[id] = lin_v.add(sum_imp.scaled(im))
+    world.ang_vels[id] = ang_v.add(sym3_mul(c_inv_iw, sum_tau))
     << grounded_cnt
 }
 
