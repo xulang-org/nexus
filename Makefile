@@ -1,6 +1,15 @@
 XU ?= xu
+XU_BUILD_FLAGS ?=
+XU_JOBS ?= 8
 PYTHON ?= python3
 export XU
+
+.PHONY: check-fast test-fast
+check-fast: layers native canvas-shaders mesh-shaders
+	$(PYTHON) tools/ci_run.py --xu "$(XU)" --modes check -j $(XU_JOBS)
+
+test-fast: layers native canvas-shaders mesh-shaders
+	$(PYTHON) tools/ci_run.py --xu "$(XU)" --modes test --fast -j $(XU_JOBS)
 
 .PHONY: release-identity-check developer-systems-r4-test developer-systems-r3-test developer-systems-r2-test modeling-test developer-ergonomics-test detail-optimizations-r3-test detail-optimizations-r2-test detail-optimizations-test gameplay-test gameplay-components-test gameplay-integration-test effects-detail-test combined-audio-effects-test combined-2d-25d-effects-gpu-test combined-3d-effects-gpu-test combined-gameplay-effects-test project-scaffold-test spatial-audio-test gamepad-test i18n-test anim-serialize-budget-test taptap-data-test taptap-test taptap-native-test native-taptap console-data-test console-test console-native-test native-console steam-data-test steam-test steam-native-test native-steam prefab-runtime-test ai-bt-nav-test input-replay-timing-test timeline-test project-bundle-cli-test ui-tree-test profiler-test bundle-test shader-cross-backend-test scene-v9-test scene-soa-test ecs-parallel-test navigation-test networking-test audio-dsp-test script-aot-test script-host-coroutines-test physics3d-joints-ragdoll-test physics3d-advanced-test gpu-skinning-test skeletal-animation-test particles-vfx-gpu-test terrain-foliage-gpu-test decals-atmosphere-gpu-test ddgi-gi-gpu-test engine-integration-gpu-test all-modern-tests clustered-lighting-gpu-test indirect-cull-hiz-gpu-test hdr-postprocess-gpu-test meshlet-visbuffer-gpu-test transparent-pbr-gpu-test streaming-lru-gpu-test xacp-test lighting-demo-test demo-lighting lighting-core-test lighting-gpu-test gpu-failure-test present-fallback-test text-2d-test ui-hud-test demo-ui-hud mesh-shaders canvas-shaders native-image window-input-smoke gpu-surface-smoke sdk gpu-compute-smoke native-probe gpu-offscreen-smoke gpu-transfer-smoke check-core test-core mesh-core-test audio-core-test audio-device-test native native-audio audio-fixtures audio-test audio-smoke demo-audio demo-audio-stream demo-audio-seek check layers test demo demo2d demo3d demo-glb demo-script demo-materials demo-textures3d demo-mipmaps3d demo-material-maps demo-normal_maps demo-generated-tangents demo-glb-materials smoke gpu-smoke gpu3d-smoke image-fixtures glb-fixtures script-tool script-fixtures script-live-smoke glb-material-fixtures scene-fixtures demo-scene-file scene-asset-fixtures demo-scene-assets scene-audio-fixtures demo-scene-audio demo-scene-av scene-script-assets scene-script-fixtures demo-scene-scripts
 xacp-test: sdk
@@ -1233,12 +1242,19 @@ tetris-3d-test: tetris-3d
 face-sculpt-3d: mesh-shaders canvas-shaders
 	mkdir -p build
 	$(PYTHON) tools/build_face_studio_assets.py
-	$(XU) build examples/face_sculpt_3d -o build/nexus-face-sculpt-3d
+	$(XU) build $(XU_BUILD_FLAGS) examples/face_sculpt_3d -o build/nexus-face-sculpt-3d
 	$(PYTHON) tools/package_face_studio_app.py
 
 demo-face-sculpt-3d: face-sculpt-3d
 	./build/nexus-face-sculpt-3d
 
-face-sculpt-3d-test: face-sculpt-3d
-	$(XU) build tests/face_sculpt_3d_checks.xu -o build/face-sculpt-3d-checks
+face-sculpt-3d-test: mesh-shaders canvas-shaders
+	mkdir -p build
+	$(PYTHON) tools/build_face_studio_assets.py
+	$(XU) build $(XU_BUILD_FLAGS) examples/face_sculpt_3d -o build/nexus-face-sculpt-3d & \
+	p1=$$!; \
+	$(XU) build $(XU_BUILD_FLAGS) tests/face_sculpt_3d_checks.xu -o build/face-sculpt-3d-checks & \
+	p2=$$!; \
+	wait $$p1 && wait $$p2
+	$(PYTHON) tools/package_face_studio_app.py
 	./build/face-sculpt-3d-checks build/nexus-face-sculpt-3d

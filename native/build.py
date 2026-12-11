@@ -49,10 +49,51 @@ def existing_slices(package, directory, replace):
     return result
 
 
+def package_has_valid_slice(package: Path, target: str) -> bool:
+    if not package.exists():
+        return False
+    try:
+        data = package.read_bytes()
+        if data[:7] != b'XULIB\x01\0' or len(data) < 19:
+            return False
+        pos = 15 + struct.unpack_from('<I', data, 11)[0]
+        count, = struct.unpack_from('<I', data, pos)
+        pos += 4
+        if count > 32:
+            return False
+        for _ in range(count):
+            length, = struct.unpack_from('<H', data, pos)
+            pos += 2
+            slice_target = data[pos:pos+length].decode('ascii')
+            pos += length
+            kind_length = data[pos]
+            pos += 1
+            kind = data[pos:pos+kind_length]
+            pos += kind_length
+            offset, size = struct.unpack_from('<QQ', data, pos)
+            pos += 16
+            digest = data[pos:pos+32]
+            pos += 32
+            if slice_target == target:
+                raw = data[offset:offset+size]
+                return kind == b'archive' and len(raw) == size and hashlib.sha256(raw).digest() == digest
+    except Exception:
+        return False
+    return False
+
+
+def is_up_to_date(destination: Path, target: str, inputs: list[Path]) -> bool:
+    if not package_has_valid_slice(destination, target):
+        return False
+    dst_mtime = destination.stat().st_mtime
+    return all(inp.exists() and inp.stat().st_mtime <= dst_mtime for inp in inputs)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xu', default=os.environ.get('XU', 'xu'))
     parser.add_argument('--sdl-include', type=Path, help='directory containing SDL3/SDL.h')
+    parser.add_argument('--force', action='store_true', help='rebuild even when .xulib slice is up-to-date')
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--only-audio', action='store_true', help='build audio without GPU/shader tools')
     selection.add_argument('--only-image', action='store_true', help='build CPU PNG codec without GPU/audio/shaders')
@@ -72,6 +113,8 @@ def main():
     executable = shutil.which(args.xu)
     if not executable:
         raise SystemExit('Xu product SDK not found; set XU or pass --xu')
+    exe_path = Path(executable).resolve()
+    header_deps = list(HERE.glob('*.h')) + [Path(__file__).resolve(), exe_path]
     available = [
         ('audio.json', 'audio.c', 'nexus_audio'),
         ('image.json', 'image.c', 'nexus_image'),
@@ -87,7 +130,15 @@ def main():
         else 'nexus_taptap' if args.only_taptap
         else None
     )
-    modules = [entry for entry in available if selected is None or entry[2] == selected]
+    candidates = [entry for entry in available if selected is None or entry[2] == selected]
+    modules = []
+    for manifest, source, name in candidates:
+        destination = HERE / (name + '.xulib')
+        if not args.force and is_up_to_date(destination, target, [HERE / manifest, HERE / source, *header_deps]):
+            continue
+        modules.append((manifest, source, name))
+    if not modules:
+        return
     needs_sdl = any(entry[2] in ('nexus_audio', 'nexus_image') for entry in modules)
     sdl_flags = []
     if needs_sdl:

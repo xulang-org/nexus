@@ -70,6 +70,11 @@ def bump_xu_version(version: str, dry_run: bool) -> list[str]:
         readme_updated,
     )
     readme_updated = re.sub(
+        rf"\*\*Xu SDK v{ver_pat}\*\*",
+        f"**Xu SDK v{version}**",
+        readme_updated,
+    )
+    readme_updated = re.sub(
         rf"Xu {ver_pat} SDK",
         f"Xu {version} SDK",
         readme_updated,
