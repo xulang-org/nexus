@@ -12,8 +12,7 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-headless-') as temporary:
     shutil.copyfile(ROOT / 'xu.xun', target / 'xu.xun')
     for name in ('foundation', 'formats', 'resources', 'internal'):
         shutil.copytree(ROOT / name, target / name)
-    for name in ('bytecode', 'vm'):
-        shutil.copytree(ROOT / 'script' / name, target / 'script' / name)
+    shutil.copytree(ROOT / 'script/abi', target / 'script/abi')
     check = target / 'checks/main.xu'
     check.parent.mkdir()
     sdk = next(line for line in (ROOT / 'xu.xun').read_text().splitlines() if line.startswith('xu:'))

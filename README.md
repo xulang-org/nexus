@@ -245,9 +245,9 @@ make webgl-3d-test
 | `audio/mixer`、`audio` | 纯 Xu 混音/空间参数、PCM 环形缓冲与淡化，以及独立设备输出/有界补队列 |
 | `integration/audio_stream` | 连接 WAV 文件读取与 PCM 缓冲，不依赖场景、设备或 GPU |
 | `integration/audio` | 节点生命周期、暂停和显式 2D/3D 声源/监听者更新 |
-| `script/bytecode`、`script/vm` | 纯数据验证与受预算执行；无场景/GPU/编译前端依赖 |
-| `script/host` | 节点身份、脚本调度、信号、内存重载；无文件轮询或编译器依赖 |
-| `script/development`、`script/compiler` | 分离的开发轮询与编译工具链；不被 VM/host 导入 |
+| Xu 标准库 `script/bytecode`、`script/vm`、`script/compiler`、`script/aot` | 领域无关 XuScript 字节码验证、零分配寄存器复用标量 VM、协程 Fiber、双轨 C99/Xu AOT 与可扩展 `HostIntrinsic` 编译前端 |
+| `script/abi`、`script/host` | 引擎宿主本征调用 ID（`101..704`）、节点身份、脚本/协程调度、信号与内存热重载；无文件轮询或编译器依赖 |
+| `script/development`、`script/profile` | 分离的开发轮询与 Nexus 宿主本征编译配置（向标准库 `#script/compiler` 注册 `physics_process` 与 34 项引擎 API）；不被 VM/host 导入 |
 
 `scene` 保存节点树、PackedScene 与相机；`input`、`timing`、`physics2d` / `physics3d`、`animation/sprite` 分别提供动作、固定时钟、运动碰撞和图集动画。
 2D/3D 都直接使用 `foundation/math` 的数学类型。`assets/gltf` 读取标准格式数据并实例化场景，没有重复拥有的格式包装。
@@ -1689,7 +1689,7 @@ fn (self $&Player) physics_process(delta f64, axis f64) f64 {
 
 每源码/元数据最多 16 KiB，最多 8,192 token / 4,096 AST 节点 / 64 层编译嵌套；
 每模块最多 32 个字段、32 个信号、17 个回调、合计 256 个寄存器/常量、2,048 条指令、128 KiB 编译产物。
-产物采用 `XUNEXUS-SCRIPT-1` 头和严格 JSON 寄存器指令，是便于检查的可移植文本格式，尚未承诺稳定发布 ABI。
+产物采用标准 `XUSCRIPT-1` 头（解码兼容旧版 `XUNEXUS-SCRIPT-1` 头）和严格 JSON 寄存器指令，是便于检查的可移植文本格式，尚未承诺稳定发布 ABI。
 字节码格式固定为 1，包含函数范围和稳定处理函数身份；不读取开发中间格式。运行 `make demo-script` 可构建工具、游戏和产物。
 装载器校验格式/profile/API、字段、全部指令和操作数类型/范围、跳转、保留字和源码位置；不依赖“工具输出一定正确”。
 函数范围须完整、连续、无重叠地覆盖代码，每个函数以 return 结束，跳转不能越过本函数范围。
@@ -1761,9 +1761,8 @@ report := scripts.dispatch(&tree, host.DEFAULT_DISPATCH_LIMIT) >>>
 生产内容分发、签名/反重放、A/B 持久恢复、源映射调试器和资源热替换仍待实现。
 `.xus` 与元数据是源码；`.xubc`、临时文件、测试和截图保持忽略。
 
-分包：`script/compiler` 只用于工具；`script/bytecode` / `script/vm` 不依赖前端或 GPU，
-`script/host` 绑定场景暂停/删除与节点信号；`script/development` 单独负责开发态文件更新。通用有限 f64 位解码、文件有界快照/原子发布各自隔离在 `internal/`，
-继续作为标准库/基础包候选，本批没有修改 Xu 编译器或标准库。
+分包：领域无关的 `#script/bytecode`、`#script/vm`、`#script/compiler` 与 `#script/aot` 已提升入 Xu 标准库（其中 `#script/compiler` 与 `#script/aot` 仅限引擎 `toolchain` 层导入）；
+引擎侧保留 `script/abi`（宿主调用 ABI 常量）、`script/host`（绑定场景暂停/删除、协同协程与节点信号）、`script/development`（开发态文件轮询更新）与 `script/profile`（引擎专属 `HostIntrinsic` 注册表）。文件有界快照与原子发布隔离在 `internal/file_snapshot`。
 
 ## 与 Xu 标准库的边界
 
@@ -1772,7 +1771,7 @@ report := scripts.dispatch(&tree, host.DEFAULT_DISPATCH_LIMIT) >>>
 | 标量数学、字节序、文件、时钟、序列化、哈希 | 直接复用 Xu 已有公开标准库 |
 | IEEE 浮点位转换、二进制浮点读写 | 优先提出标准库扩展；当前私有适配器不依赖 `ui/internal` |
 | 通用向量、矩阵、四元数 | 先验证为独立基础数学包，接口成熟且有跨领域使用后再评估入标准库 |
-| 文件监听、通用 GPU/RHI、着色器工具、通用脚本 VM | 优先独立包/工具；需要跨平台与生命周期契约，不能因引擎需要就直接入标准库 |
+| 通用 XuScript 字节码、标量 VM、协程 Fiber、双轨 AOT 与可扩展编译前端 | 已收敛至 Xu 标准库 `#script/{bytecode,vm,compiler,aot}`，通过 `HostIntrinsic` 注册表与具体宿主领域解耦 |
 | 相机、Reverse-Z、场景、材质、glTF、动画、物理、编辑器、节点脚本与热更新迁移策略 | 游戏引擎负责 |
 
 标准库不得反向依赖本引擎或 SDL。本批只在 `nexus` 内落地与隔离能力，未修改 Xu 编译器或标准库。

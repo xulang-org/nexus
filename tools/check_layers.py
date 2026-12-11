@@ -88,7 +88,7 @@ def audit(units: list[Unit], policy: dict) -> tuple[list[str], dict[str, set[str
                     target_layer = policy['packages'][target].get('layer')
                     if source_layer != target_layer and target_layer not in policy['layers'].get(source_layer, ()):
                         errors.append(f'{unit.path}: forbidden layer dependency: {source_layer} -> {target_layer}')
-                if target == 'script/compiler' and not (rule.get('toolchain') or rule.get('layer') == 'toolchain'):
+                if target in ('script/profile', 'script/compiler') and not (rule.get('toolchain') or rule.get('layer') == 'toolchain'):
                     errors.append(f'{unit.path}: runtime/application cannot import script compiler')
             else:
                 if imported not in rule['external']:
@@ -96,6 +96,8 @@ def audit(units: list[Unit], policy: dict) -> tuple[list[str], dict[str, set[str
                 boundary = policy['native_modules'].get(imported)
                 if boundary and key != boundary['owner']:
                     errors.append(f'{unit.path}: native {boundary["label"]} import must stay in {boundary["owner"]}')
+                if imported in ('script/compiler', 'script/aot') and not (rule.get('toolchain') or rule.get('layer') == 'toolchain'):
+                    errors.append(f'{unit.path}: runtime/application cannot import script compiler')
                 if imported.startswith('xu/') and rule.get('layer') != 'toolchain':
                     errors.append(f'{unit.path}: Xu frontend import belongs to toolchain')
     for source, targets in graph.items():
@@ -152,7 +154,7 @@ def scene_constants(root: Path) -> list[str]:
     scene_script = dict(numeric.findall((root / 'resources/scene/scripts.xu').read_text()))
     host = dict(numeric.findall((root / 'script/host/scene_scripts.xu').read_text()))
     host.update(numeric.findall((root / 'script/host/signals.xu').read_text()))
-    bytecode = dict(numeric.findall((root / 'script/bytecode/mod.xu').read_text()))
+    bytecode = dict(numeric.findall((root / 'script/abi/mod.xu').read_text()))
     for declared, actual, owner in [('MAX_SCENE_SCRIPTS', 'MAX_SCRIPTS', host), ('MAX_SCRIPT_CONNECTIONS', 'MAX_CONNECTIONS', host),
             ('MAX_SCRIPT_INITIALS', 'MAX_FIELDS', bytecode), ('MAX_SCRIPT_SCALAR', 'MAX_SCALAR', bytecode)]:
         if scene_script.get(declared) != owner.get(actual):
