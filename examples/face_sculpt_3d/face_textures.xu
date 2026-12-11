@@ -20,6 +20,7 @@ const BROW_TEX_H = 256
 const PHOTO_PROJ_SIZE = 192
 const PHOTO_THUMB_SIZE = 32
 const TEX_WORKER_BANDS = 8
+const STATIC_SUB_BANDS = 16
 
 struct PhotoProjectionMap {
     active bool
@@ -51,15 +52,17 @@ struct FaceTextureBundle {
 
 struct StudioStaticTexCache {
     ready bool
-    skin_scan_rgb []f64
-    skin_micro_v []f64
-    skin_melanin []f64
-    skin_base_orm []int
+    skin_scan_r_bands [][]f64
+    skin_scan_g_bands [][]f64
+    skin_scan_b_bands [][]f64
+    skin_micro_bands [][]f64
+    skin_mel_bands [][]f64
+    skin_orm_bands [][]int
     skin_base_normal []int
     skin_fused_u_lut []f64
     skin_detail images.ImageRGBA8
-    hair_mult []f64
-    hair_alpha []int
+    hair_mult_bands [][]f64
+    hair_alpha_bands [][]int
     hair_normal images.ImageRGBA8
     brow_sh []f64
     brow_alpha_b []int
@@ -102,27 +105,36 @@ struct StudioDetailAssets {
 }
 
 struct SkinStaticBandJob {
+    band_idx int
     y0 int
     y1 int
+    scan_valid_rows int
     has_scan_albedo bool
     scan_w int
     scan_h int
     scan_y_off int
     scan_rows []int
+    scan_x0 []int
+    scan_x1 []int
+    scan_tx []f64
     srgb_to_lin []f64
     u_lut []f64
 }
 
 struct SkinStaticBandOut {
+    band_idx int
     y0 int
     y1 int
-    scan_rgb []f64
+    scan_r []f64
+    scan_g []f64
+    scan_b []f64
     micro_v []f64
     melanin []f64
     orm []int
 }
 
 struct HairStaticBandJob {
+    band_idx int
     y0 int
     y1 int
     edge_u_pow []f64
@@ -131,6 +143,7 @@ struct HairStaticBandJob {
 }
 
 struct HairStaticBandOut {
+    band_idx int
     y0 int
     y1 int
     mult_band []f64
@@ -163,7 +176,9 @@ struct SkinAlbedoBandJob {
     proj_pixels []int
     srgb_to_lin []f64
     lin_to_srgb_u8 []int
-    scan_rgb_band []f64
+    scan_r_band []f64
+    scan_g_band []f64
+    scan_b_band []f64
     micro_band []f64
     mel_band []f64
 }
@@ -199,7 +214,9 @@ struct SkinFusedBandJob {
     proj_pixels []int
     srgb_to_lin []f64
     lin_to_srgb_u8 []int
-    scan_rgb_band []f64
+    scan_r_band []f64
+    scan_g_band []f64
+    scan_b_band []f64
     micro_band []f64
     mel_band []f64
     orm_band []int
@@ -323,15 +340,17 @@ fn sample_proj_raw_linear_lut(pw int, ph int, ppx &[]int, u f64, v f64, srgb_lut
 fn empty_studio_static_tex_cache() StudioStaticTexCache {
     << StudioStaticTexCache{
         ready: false,
-        skin_scan_rgb: []f64{},
-        skin_micro_v: []f64{},
-        skin_melanin: []f64{},
-        skin_base_orm: []int{},
+        skin_scan_r_bands: [][]f64{},
+        skin_scan_g_bands: [][]f64{},
+        skin_scan_b_bands: [][]f64{},
+        skin_micro_bands: [][]f64{},
+        skin_mel_bands: [][]f64{},
+        skin_orm_bands: [][]int{},
         skin_base_normal: []int{},
         skin_fused_u_lut: []f64{},
         skin_detail: images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]},
-        hair_mult: []f64{},
-        hair_alpha: []int{},
+        hair_mult_bands: [][]f64{},
+        hair_alpha_bands: [][]int{},
         hair_normal: images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]},
         brow_sh: []f64{},
         brow_alpha_b: []int{},
@@ -919,9 +938,14 @@ fn build_skin_static_u_lut(has_scan_albedo bool) []f64 {
 fn skin_static_band_worker(job SkinStaticBandJob, done chan SkinStaticBandOut) {
     rows := job.y1 - job.y0
     count := rows * SKIN_TEX_SIZE
-    $scan_rgb := []f64{}
-    if job.has_scan_albedo {
-        scan_rgb.resize_zero(count * 3)
+    $scan_r := []f64{}
+    $scan_g := []f64{}
+    $scan_b := []f64{}
+    if job.has_scan_albedo && job.scan_valid_rows > 0 {
+        sc_cnt := job.scan_valid_rows * SKIN_TEX_SIZE
+        scan_r.resize_zero(sc_cnt)
+        scan_g.resize_zero(sc_cnt)
+        scan_b.resize_zero(sc_cnt)
     }
     $micro_arr := []f64{}
     micro_arr.resize_zero(count)
@@ -931,6 +955,7 @@ fn skin_static_band_worker(job SkinStaticBandJob, done chan SkinStaticBandOut) {
     orm_arr.resize_zero(count)
     inv_n := 1.0 / f64(SKIN_TEX_SIZE - 1)
     ulut := &job.u_lut
+    srgb_lut := &job.srgb_to_lin
     $tbl_mic := []f64{}
     $tbl_mlo := []f64{}
     $tbl_mmd := []f64{}
@@ -943,6 +968,12 @@ fn skin_static_band_worker(job SkinStaticBandJob, done chan SkinStaticBandOut) {
     if job.has_scan_albedo {
         mic_amp = 0.016
     }
+    $safe_sw := job.scan_w
+    if safe_sw < 1 { safe_sw = 1 }
+    max_srow := (job.scan_rows.len / safe_sw) - 1
+    fsh1 := f64(job.scan_h - 1)
+    scan_end_iy := job.y0 + job.scan_valid_rows
+    can_fast_scan := job.has_scan_albedo && job.scan_w >= 2 && job.scan_h >= 2 && job.scan_rows.len > 0 && srgb_lut.len == 256 && job.scan_x0.len == SKIN_TEX_SIZE
     oral_bg_orm := pack_rgba_bytes(42, 142, 0, 255)
     for iy in job.y0:job.y1 {
         v := f64(iy) * inv_n
@@ -1003,28 +1034,58 @@ fn skin_static_band_worker(job SkinStaticBandJob, done chan SkinStaticBandOut) {
         fill_row_value_noise_1d($&tbl_mmd, 2, 45, v * 42.0 - 1.7, 641)
         fill_row_value_noise_1d($&tbl_mhi, 0, 127, v * 124.0, 997)
 
-        exact_scan_row := job.has_scan_albedo && job.scan_w == SKIN_TEX_SIZE && job.scan_h == SKIN_TEX_SIZE &&
-            iy >= job.scan_y_off && ((iy - job.scan_y_off + 1) * SKIN_TEX_SIZE) <= job.scan_rows.len
-        scan_row_base := (iy - job.scan_y_off) * SKIN_TEX_SIZE
+        need_row_scan := job.has_scan_albedo && iy < scan_end_iy
+        if need_row_scan {
+            exact_scan_row := job.scan_w == SKIN_TEX_SIZE && job.scan_h == SKIN_TEX_SIZE &&
+                iy >= job.scan_y_off && ((iy - job.scan_y_off + 1) * SKIN_TEX_SIZE) <= job.scan_rows.len
+            if exact_scan_row {
+                scan_row_base := (iy - job.scan_y_off) * SKIN_TEX_SIZE
+                for ix in 0:SKIN_TEX_SIZE {
+                    p_sc := job.scan_rows[scan_row_base + ix]
+                    lidx := row_off + ix
+                    scan_r[lidx] = srgb_lut[(p_sc >> 24) & 255]
+                    scan_g[lidx] = srgb_lut[(p_sc >> 16) & 255]
+                    scan_b[lidx] = srgb_lut[(p_sc >> 8) & 255]
+                }
+            } else if can_fast_scan {
+                pv := clamp_f(v, 0.0, 1.0) * fsh1
+                sy0 := clamp_int(int(pv), 0, job.scan_h - 1)
+                sy1 := clamp_int(sy0 + 1, 0, job.scan_h - 1)
+                ty := pv - f64(sy0)
+                omty := 1.0 - ty
+                ry0_off := clamp_int(sy0 - job.scan_y_off, 0, max_srow) * job.scan_w
+                ry1_off := clamp_int(sy1 - job.scan_y_off, 0, max_srow) * job.scan_w
+                for ix in 0:SKIN_TEX_SIZE {
+                    x0 := job.scan_x0[ix]
+                    x1 := job.scan_x1[ix]
+                    tx := job.scan_tx[ix]
+                    omtx := 1.0 - tx
+                    p00 := job.scan_rows[ry0_off + x0]
+                    p10 := job.scan_rows[ry0_off + x1]
+                    p01 := job.scan_rows[ry1_off + x0]
+                    p11 := job.scan_rows[ry1_off + x1]
+                    lidx := row_off + ix
+                    scan_r[lidx] = (srgb_lut[(p00 >> 24) & 255] * omtx + srgb_lut[(p10 >> 24) & 255] * tx) * omty +
+                        (srgb_lut[(p01 >> 24) & 255] * omtx + srgb_lut[(p11 >> 24) & 255] * tx) * ty
+                    scan_g[lidx] = (srgb_lut[(p00 >> 16) & 255] * omtx + srgb_lut[(p10 >> 16) & 255] * tx) * omty +
+                        (srgb_lut[(p01 >> 16) & 255] * omtx + srgb_lut[(p11 >> 16) & 255] * tx) * ty
+                    scan_b[lidx] = (srgb_lut[(p00 >> 8) & 255] * omtx + srgb_lut[(p10 >> 8) & 255] * tx) * omty +
+                        (srgb_lut[(p01 >> 8) & 255] * omtx + srgb_lut[(p11 >> 8) & 255] * tx) * ty
+                }
+            } else {
+                for ix in 0:SKIN_TEX_SIZE {
+                    sl := sample_scan_subimage_linear_uv(job.scan_w, job.scan_h, job.scan_y_off, &job.scan_rows, ulut[ix * 25], v, srgb_lut)
+                    lidx := row_off + ix
+                    scan_r[lidx] = sl.x
+                    scan_g[lidx] = sl.y
+                    scan_b[lidx] = sl.z
+                }
+            }
+        }
         for ix in 0:SKIN_TEX_SIZE {
             lidx := row_off + ix
             ub := ix * 25
-            u := ulut[ub]
             front_w := ulut[ub + 1]
-            if job.has_scan_albedo {
-                so := lidx * 3
-                if exact_scan_row {
-                    p_sc := job.scan_rows[scan_row_base + ix]
-                    scan_rgb[so] = job.srgb_to_lin[(p_sc >> 24) & 255]
-                    scan_rgb[so + 1] = job.srgb_to_lin[(p_sc >> 16) & 255]
-                    scan_rgb[so + 2] = job.srgb_to_lin[(p_sc >> 8) & 255]
-                } else {
-                    sl := sample_scan_subimage_linear_uv(job.scan_w, job.scan_h, job.scan_y_off, &job.scan_rows, u, v, &job.srgb_to_lin)
-                    scan_rgb[so] = sl.x
-                    scan_rgb[so + 1] = sl.y
-                    scan_rgb[so + 2] = sl.z
-                }
-            }
             im_k := int(ulut[ub + 17])
             vm0 := tbl_mic[im_k]
             micro_arr[lidx] = (vm0 + (tbl_mic[im_k + 1] - vm0) * ulut[ub + 18] - 0.5) * mic_amp
@@ -1069,9 +1130,12 @@ fn skin_static_band_worker(job SkinStaticBandJob, done chan SkinStaticBandOut) {
         }
     }
     done <- SkinStaticBandOut{
+        band_idx: job.band_idx,
         y0: job.y0,
         y1: job.y1,
-        scan_rgb: scan_rgb,
+        scan_r: scan_r,
+        scan_g: scan_g,
+        scan_b: scan_b,
         micro_v: micro_arr,
         melanin: mel_arr,
         orm: orm_arr
@@ -1082,28 +1146,59 @@ fn spawn_skin_static_workers(detail &StudioDetailAssets, done_ch chan SkinStatic
     sw := detail.skin_albedo_scan.width
     sh := detail.skin_albedo_scan.height
     static_ulut := build_skin_static_u_lut(detail.has_scan_albedo)
+    $sx0_lut := []int{}
+    $sx1_lut := []int{}
+    $stx_lut := []f64{}
+    if detail.has_scan_albedo && sw >= 2 && sh >= 2 {
+        sx0_lut.resize_zero(SKIN_TEX_SIZE)
+        sx1_lut.resize_zero(SKIN_TEX_SIZE)
+        stx_lut.resize_zero(SKIN_TEX_SIZE)
+        inv_n := 1.0 / f64(SKIN_TEX_SIZE - 1)
+        fsw1 := f64(sw - 1)
+        for ix in 0:SKIN_TEX_SIZE {
+            pu := clamp_f(f64(ix) * inv_n, 0.0, 1.0) * fsw1
+            x0 := clamp_int(int(pu), 0, sw - 1)
+            x1 := clamp_int(x0 + 1, 0, sw - 1)
+            sx0_lut[ix] = x0
+            sx1_lut[ix] = x1
+            stx_lut[ix] = pu - f64(x0)
+        }
+    }
     $active := 0
-    for bi in 0:TEX_WORKER_BANDS {
-        by0 := (SKIN_TEX_SIZE * bi) / TEX_WORKER_BANDS
-        by1 := (SKIN_TEX_SIZE * (bi + 1)) / TEX_WORKER_BANDS
+    for bi in 0:STATIC_SUB_BANDS {
+        by0 := (SKIN_TEX_SIZE * bi) / STATIC_SUB_BANDS
+        by1 := (SKIN_TEX_SIZE * (bi + 1)) / STATIC_SUB_BANDS
         if by1 <= by0 { -> }
+        scan_end_y := min_int(by1, 524)
+        scan_vrows := max_int(0, scan_end_y - by0)
         $sy_off := 0
         $srows := []int{}
-        if detail.has_scan_albedo && sw >= 2 && sh >= 2 {
+        $bx0 := []int{}
+        $bx1 := []int{}
+        $btx := []f64{}
+        if detail.has_scan_albedo && scan_vrows > 0 && sw >= 2 && sh >= 2 {
             v0 := f64(by0) / f64(SKIN_TEX_SIZE - 1)
-            v1 := f64(by1 - 1) / f64(SKIN_TEX_SIZE - 1)
+            v1 := f64(scan_end_y - 1) / f64(SKIN_TEX_SIZE - 1)
             sy_off = clamp_int(int(math.floor(v0 * f64(sh - 1))) - 1, 0, sh - 1)
             sy_end := clamp_int(int(math.ceil(v1 * f64(sh - 1))) + 2, sy_off + 1, sh)
             srows = clone_int_subrange(&detail.skin_albedo_scan.pixels, sy_off * sw, sy_end * sw)
+            bx0 = ~sx0_lut
+            bx1 = ~sx1_lut
+            btx = ~stx_lut
         }
         job := SkinStaticBandJob{
+            band_idx: bi,
             y0: by0,
             y1: by1,
+            scan_valid_rows: scan_vrows,
             has_scan_albedo: detail.has_scan_albedo,
             scan_w: sw,
             scan_h: sh,
             scan_y_off: sy_off,
             scan_rows: srows,
+            scan_x0: bx0,
+            scan_x1: bx1,
+            scan_tx: btx,
             srgb_to_lin: ~detail.srgb_to_lin,
             u_lut: ~static_ulut
         }
@@ -1114,76 +1209,45 @@ fn spawn_skin_static_workers(detail &StudioDetailAssets, done_ch chan SkinStatic
 }
 
 fn collect_skin_static_workers(has_scan_albedo bool, active int, done_ch chan SkinStaticBandOut, sc $&StudioStaticTexCache) {
-    total := SKIN_TEX_SIZE * SKIN_TEX_SIZE
-    $scan_rgb := []f64{}
-    if has_scan_albedo {
-        scan_rgb.resize_zero(total * 3)
+    $sr_bands := [][]f64{}
+    $sg_bands := [][]f64{}
+    $sb_bands := [][]f64{}
+    $mic_bands := [][]f64{}
+    $mel_bands := [][]f64{}
+    $orm_bands := [][]int{}
+    for _ in 0:STATIC_SUB_BANDS {
+        sr_bands.push([]f64{})
+        sg_bands.push([]f64{})
+        sb_bands.push([]f64{})
+        mic_bands.push([]f64{})
+        mel_bands.push([]f64{})
+        orm_bands.push([]int{})
     }
-    $micro_arr := []f64{}
-    micro_arr.resize_zero(total)
-    $mel_arr := []f64{}
-    mel_arr.resize_zero(total)
-    $orm_arr := []int{}
-    orm_arr.resize_zero(total)
     for _ in 0:active {
         res := <-done_ch
-        off := res.y0 * SKIN_TEX_SIZE
-        blen := res.orm.len
-        n4 := blen >> 2
-        rem4 := n4 << 2
-        for k4 in 0:n4 {
-            i0 := k4 << 2
-            d0 := off + i0
-            micro_arr[d0] = res.micro_v[i0]
-            micro_arr[d0 + 1] = res.micro_v[i0 + 1]
-            micro_arr[d0 + 2] = res.micro_v[i0 + 2]
-            micro_arr[d0 + 3] = res.micro_v[i0 + 3]
-            mel_arr[d0] = res.melanin[i0]
-            mel_arr[d0 + 1] = res.melanin[i0 + 1]
-            mel_arr[d0 + 2] = res.melanin[i0 + 2]
-            mel_arr[d0 + 3] = res.melanin[i0 + 3]
-            orm_arr[d0] = res.orm[i0]
-            orm_arr[d0 + 1] = res.orm[i0 + 1]
-            orm_arr[d0 + 2] = res.orm[i0 + 2]
-            orm_arr[d0 + 3] = res.orm[i0 + 3]
-        }
-        for i in rem4:blen {
-            micro_arr[off + i] = res.micro_v[i]
-            mel_arr[off + i] = res.melanin[i]
-            orm_arr[off + i] = res.orm[i]
-        }
-        if has_scan_albedo {
-            soff := off * 3
-            slen := res.scan_rgb.len
-            ns8 := slen >> 3
-            rems8 := ns8 << 3
-            for k8 in 0:ns8 {
-                i0 := k8 << 3
-                d0 := soff + i0
-                scan_rgb[d0] = res.scan_rgb[i0]
-                scan_rgb[d0 + 1] = res.scan_rgb[i0 + 1]
-                scan_rgb[d0 + 2] = res.scan_rgb[i0 + 2]
-                scan_rgb[d0 + 3] = res.scan_rgb[i0 + 3]
-                scan_rgb[d0 + 4] = res.scan_rgb[i0 + 4]
-                scan_rgb[d0 + 5] = res.scan_rgb[i0 + 5]
-                scan_rgb[d0 + 6] = res.scan_rgb[i0 + 6]
-                scan_rgb[d0 + 7] = res.scan_rgb[i0 + 7]
-            }
-            for i in rems8:slen {
-                scan_rgb[soff + i] = res.scan_rgb[i]
+        bi := res.band_idx
+        if bi >= 0 && bi < STATIC_SUB_BANDS {
+            mic_bands[bi] = ~res.micro_v
+            mel_bands[bi] = ~res.melanin
+            orm_bands[bi] = ~res.orm
+            if has_scan_albedo && res.scan_r.len > 0 {
+                sr_bands[bi] = ~res.scan_r
+                sg_bands[bi] = ~res.scan_g
+                sb_bands[bi] = ~res.scan_b
             }
         }
     }
-    sc.skin_scan_rgb = scan_rgb
-    sc.skin_micro_v = micro_arr
-    sc.skin_melanin = mel_arr
-    sc.skin_base_orm = orm_arr
+    sc.skin_scan_r_bands = sr_bands
+    sc.skin_scan_g_bands = sg_bands
+    sc.skin_scan_b_bands = sb_bands
+    sc.skin_micro_bands = mic_bands
+    sc.skin_mel_bands = mel_bands
+    sc.skin_orm_bands = orm_bands
 }
 
 fn ensure_skin_static_grids(detail &StudioDetailAssets, sc $&StudioStaticTexCache) {
-    total := SKIN_TEX_SIZE * SKIN_TEX_SIZE
-    if sc.skin_base_orm.len == total { << }
-    done_ch := chan SkinStaticBandOut{cap: TEX_WORKER_BANDS}
+    if sc.skin_orm_bands.len == STATIC_SUB_BANDS { << }
+    done_ch := chan SkinStaticBandOut{cap: STATIC_SUB_BANDS}
     active := spawn_skin_static_workers(detail, done_ch)
     collect_skin_static_workers(detail.has_scan_albedo, active, done_ch, sc)
 }
@@ -1275,9 +1339,8 @@ fn skin_albedo_band_worker(job SkinAlbedoBandJob, done chan IntBandOut) {
 
             $col := job.base_skin
             $lip_zone := 0.0
-            if job.has_scan_albedo {
-                so := lidx * 3
-                scan_lin := fm.vec3(job.scan_rgb_band[so], job.scan_rgb_band[so + 1], job.scan_rgb_band[so + 2])
+            if job.has_scan_albedo && lidx < job.scan_r_band.len {
+                scan_lin := fm.vec3(job.scan_r_band[lidx], job.scan_g_band[lidx], job.scan_b_band[lidx])
                 $rear_pocket := 0.0
                 if rear_v > 0.01 {
                     rear_pocket = rear_v * rear_u_arr[ix]
@@ -1419,17 +1482,19 @@ fn fill_skin_pbr_pixels_mode(
     total := SKIN_TEX_SIZE * SKIN_TEX_SIZE
     oral_packed := pack_rgba_srgb_from_linear_lut(fm.vec3(0.036, 0.014, 0.016), &detail.lin_to_srgb_u8)
 
-    done_ch := chan IntBandOut{cap: TEX_WORKER_BANDS}
+    done_ch := chan IntBandOut{cap: STATIC_SUB_BANDS}
     $active := 0
-    for bi in 0:TEX_WORKER_BANDS {
-        by0 := (SKIN_TEX_SIZE * bi) / TEX_WORKER_BANDS
-        by1 := (SKIN_TEX_SIZE * (bi + 1)) / TEX_WORKER_BANDS
+    for bi in 0:STATIC_SUB_BANDS {
+        by0 := (SKIN_TEX_SIZE * bi) / STATIC_SUB_BANDS
+        by1 := (SKIN_TEX_SIZE * (bi + 1)) / STATIC_SUB_BANDS
         if by1 <= by0 { -> }
-        p0 := by0 * SKIN_TEX_SIZE
-        p1 := by1 * SKIN_TEX_SIZE
-        $scan_b := []f64{}
-        if detail.has_scan_albedo {
-            scan_b = clone_f64_subrange(&sc.skin_scan_rgb, p0 * 3, p1 * 3)
+        $sr_b := []f64{}
+        $sg_b := []f64{}
+        $sb_b := []f64{}
+        if detail.has_scan_albedo && bi < sc.skin_scan_r_bands.len && sc.skin_scan_r_bands[bi].len > 0 {
+            sr_b = ~sc.skin_scan_r_bands[bi]
+            sg_b = ~sc.skin_scan_g_bands[bi]
+            sb_b = ~sc.skin_scan_b_bands[bi]
         }
         $proj_px := []int{}
         $srgb_lut := []f64{}
@@ -1456,9 +1521,11 @@ fn fill_skin_pbr_pixels_mode(
             proj_pixels: proj_px,
             srgb_to_lin: srgb_lut,
             lin_to_srgb_u8: ~detail.lin_to_srgb_u8,
-            scan_rgb_band: scan_b,
-            micro_band: clone_f64_subrange(&sc.skin_micro_v, p0, p1),
-            mel_band: clone_f64_subrange(&sc.skin_melanin, p0, p1)
+            scan_r_band: sr_b,
+            scan_g_band: sg_b,
+            scan_b_band: sb_b,
+            micro_band: ~sc.skin_micro_bands[bi],
+            mel_band: ~sc.skin_mel_bands[bi]
         }
         xu skin_albedo_band_worker(job, done_ch)
         active += 1
@@ -1466,8 +1533,12 @@ fn fill_skin_pbr_pixels_mode(
 
     if copy_orm {
         orm_px.resize_zero(total)
-        for i in 0:total {
-            orm_px[i] = sc.skin_base_orm[i]
+        for bi in 0:sc.skin_orm_bands.len {
+            off_o := ((SKIN_TEX_SIZE * bi) / STATIC_SUB_BANDS) * SKIN_TEX_SIZE
+            ob := &sc.skin_orm_bands[bi]
+            for i in 0:ob.len {
+                orm_px[off_o + i] = ob[i]
+            }
         }
     }
     albedo_px.resize_zero(total)
@@ -1530,9 +1601,10 @@ fn eye_tex_band_worker(job EyeBandJob, done chan IntBandOut) {
     iris_outer_r := 0.86
 
     $px := []int{}
-    px.reserve((job.y1 - job.y0) * EYE_TEX_SIZE)
+    px.resize_zero((job.y1 - job.y0) * EYE_TEX_SIZE)
 
     for iy in job.y0:job.y1 {
+        row_off_e := (iy - job.y0) * EYE_TEX_SIZE
         ny := (0.5 - f64(iy) / f64(EYE_TEX_SIZE - 1)) * 2.0
         for ix in 0:EYE_TEX_SIZE {
             nx := (f64(ix) / f64(EYE_TEX_SIZE - 1) - 0.5) * 2.0
@@ -1590,7 +1662,7 @@ fn eye_tex_band_worker(job EyeBandJob, done chan IntBandOut) {
             upper_lid_ao := smoothstep_f(-0.08, 0.36, ny) * 0.68 + smoothstep_f(-0.44, -0.86, ny) * 0.22
             col = col.scaled(1.0 - upper_lid_ao)
 
-            px.push(pack_rgba_srgb_from_linear_lut(col, &job.lin_to_srgb_u8))
+            px[row_off_e + ix] = pack_rgba_srgb_from_linear_lut(col, &job.lin_to_srgb_u8)
         }
     }
     done <- IntBandOut{y0: job.y0, y1: job.y1, pixels: px}
@@ -1629,7 +1701,22 @@ fn collect_eye_tex_workers(active int, done_ch chan IntBandOut) images.ImageRGBA
     for _ in 0:active {
         res := <-done_ch
         off := res.y0 * EYE_TEX_SIZE
-        for i in 0:res.pixels.len {
+        blen := res.pixels.len
+        n8 := blen >> 3
+        rem8 := n8 << 3
+        for k8 in 0:n8 {
+            i0 := k8 << 3
+            d0 := off + i0
+            px[d0] = res.pixels[i0]
+            px[d0 + 1] = res.pixels[i0 + 1]
+            px[d0 + 2] = res.pixels[i0 + 2]
+            px[d0 + 3] = res.pixels[i0 + 3]
+            px[d0 + 4] = res.pixels[i0 + 4]
+            px[d0 + 5] = res.pixels[i0 + 5]
+            px[d0 + 6] = res.pixels[i0 + 6]
+            px[d0 + 7] = res.pixels[i0 + 7]
+        }
+        for i in rem8:blen {
             px[off + i] = res.pixels[i]
         }
     }
@@ -1700,14 +1787,14 @@ fn brow_tex_worker(job BrowTexJob, done chan images.ImageRGBA8) {
     total := BROW_TEX_W * BROW_TEX_H
     half_px := (BROW_TEX_H / 2) * BROW_TEX_W
     $px := []int{}
-    px.reserve(total)
+    px.resize_zero(total)
     for i in 0:half_px {
         col := brow_base.scaled(0.50 + 0.45 * job.brow_sh[i])
-        px.push(pack_rgba_srgb_alpha_lut(col, job.brow_alpha_b[i], &job.lin_to_srgb_u8))
+        px[i] = pack_rgba_srgb_alpha_lut(col, job.brow_alpha_b[i], &job.lin_to_srgb_u8)
     }
     for i in half_px:total {
         col := lash_base.scaled(0.50 + 0.35 * job.brow_sh[i])
-        px.push(pack_rgba_srgb_alpha_lut(col, job.brow_alpha_b[i], &job.lin_to_srgb_u8))
+        px[i] = pack_rgba_srgb_alpha_lut(col, job.brow_alpha_b[i], &job.lin_to_srgb_u8)
     }
     done <- images.ImageRGBA8{width: BROW_TEX_W, height: BROW_TEX_H, pixels: px}
 }
@@ -1860,7 +1947,7 @@ fn hair_static_band_worker(job HairStaticBandJob, done chan HairStaticBandOut) {
             nrm_band[out_row + ix] = (nr_b << 24) | (ng_b << 16) | (nb_b << 8) | 255
         }
     }
-    done <- HairStaticBandOut{y0: job.y0, y1: job.y1, mult_band: mult_band, alpha_band: alpha_band, nrm_band: nrm_band}
+    done <- HairStaticBandOut{band_idx: job.band_idx, y0: job.y0, y1: job.y1, mult_band: mult_band, alpha_band: alpha_band, nrm_band: nrm_band}
 }
 
 fn spawn_hair_static_workers(done_ch chan HairStaticBandOut) int {
@@ -1886,13 +1973,13 @@ fn spawn_hair_static_workers(done_ch chan HairStaticBandOut) int {
     for si in 0:4096 {
         sin_lut[si] = math.sin(f64(si) * step_rad)
     }
-    hair_bands := TEX_WORKER_BANDS
+    hair_bands := STATIC_SUB_BANDS
     $active := 0
     for bi in 0:hair_bands {
         by0 := (HAIR_TEX_SIZE * bi) / hair_bands
         by1 := (HAIR_TEX_SIZE * (bi + 1)) / hair_bands
         if by1 <= by0 { -> }
-        job := HairStaticBandJob{y0: by0, y1: by1, edge_u_pow: ~edge_u_pow, u_wave_lut: ~u_wave_lut, sin_lut: ~sin_lut}
+        job := HairStaticBandJob{band_idx: bi, y0: by0, y1: by1, edge_u_pow: ~edge_u_pow, u_wave_lut: ~u_wave_lut, sin_lut: ~sin_lut}
         xu hair_static_band_worker(job, done_ch)
         active += 1
     }
@@ -1934,49 +2021,49 @@ fn hair_normal_band_worker(job HairNormalBandJob, done chan IntBandOut) {
 
 fn collect_hair_static_workers(active int, done_ch chan HairStaticBandOut, sc $&StudioStaticTexCache) {
     total := HAIR_TEX_SIZE * HAIR_TEX_SIZE
-    $mult_arr := []f64{}
-    $alpha_arr := []int{}
+    $mult_bands := [][]f64{}
+    $alpha_bands := [][]int{}
+    for _ in 0:STATIC_SUB_BANDS {
+        mult_bands.push([]f64{})
+        alpha_bands.push([]int{})
+    }
     $nrm_px := []int{}
-    mult_arr.resize_zero(total)
-    alpha_arr.resize_zero(total)
     nrm_px.resize_zero(total)
     for _ in 0:active {
         res := <-done_ch
+        bi := res.band_idx
+        if bi >= 0 && bi < STATIC_SUB_BANDS {
+            mult_bands[bi] = ~res.mult_band
+            alpha_bands[bi] = ~res.alpha_band
+        }
         off := res.y0 * HAIR_TEX_SIZE
-        blen := res.alpha_band.len
-        n4 := blen >> 2
-        rem4 := n4 << 2
-        for k4 in 0:n4 {
-            i0 := k4 << 2
+        blen := res.nrm_band.len
+        n8 := blen >> 3
+        rem8 := n8 << 3
+        for k8 in 0:n8 {
+            i0 := k8 << 3
             d0 := off + i0
-            mult_arr[d0] = res.mult_band[i0]
-            mult_arr[d0 + 1] = res.mult_band[i0 + 1]
-            mult_arr[d0 + 2] = res.mult_band[i0 + 2]
-            mult_arr[d0 + 3] = res.mult_band[i0 + 3]
-            alpha_arr[d0] = res.alpha_band[i0]
-            alpha_arr[d0 + 1] = res.alpha_band[i0 + 1]
-            alpha_arr[d0 + 2] = res.alpha_band[i0 + 2]
-            alpha_arr[d0 + 3] = res.alpha_band[i0 + 3]
             nrm_px[d0] = res.nrm_band[i0]
             nrm_px[d0 + 1] = res.nrm_band[i0 + 1]
             nrm_px[d0 + 2] = res.nrm_band[i0 + 2]
             nrm_px[d0 + 3] = res.nrm_band[i0 + 3]
+            nrm_px[d0 + 4] = res.nrm_band[i0 + 4]
+            nrm_px[d0 + 5] = res.nrm_band[i0 + 5]
+            nrm_px[d0 + 6] = res.nrm_band[i0 + 6]
+            nrm_px[d0 + 7] = res.nrm_band[i0 + 7]
         }
-        for i in rem4:blen {
-            mult_arr[off + i] = res.mult_band[i]
-            alpha_arr[off + i] = res.alpha_band[i]
+        for i in rem8:blen {
             nrm_px[off + i] = res.nrm_band[i]
         }
     }
-    sc.hair_mult = mult_arr
-    sc.hair_alpha = alpha_arr
+    sc.hair_mult_bands = mult_bands
+    sc.hair_alpha_bands = alpha_bands
     sc.hair_normal = images.ImageRGBA8{width: HAIR_TEX_SIZE, height: HAIR_TEX_SIZE, pixels: nrm_px}
 }
 
 fn ensure_hair_static_grids(sc $&StudioStaticTexCache) {
-    total := HAIR_TEX_SIZE * HAIR_TEX_SIZE
-    if sc.hair_mult.len == total && sc.hair_alpha.len == total { << }
-    done_ch := chan HairStaticBandOut{cap: 16}
+    if sc.hair_mult_bands.len == STATIC_SUB_BANDS && sc.hair_alpha_bands.len == STATIC_SUB_BANDS { << }
+    done_ch := chan HairStaticBandOut{cap: STATIC_SUB_BANDS}
     active := spawn_hair_static_workers(done_ch)
     collect_hair_static_workers(active, done_ch, sc)
 }
@@ -2010,20 +2097,18 @@ fn hair_albedo_band_worker(job HairAlbedoBandJob, done chan IntBandOut) {
 
 fn spawn_hair_albedo_workers(fp &FaceParams, detail &StudioDetailAssets, sc &StudioStaticTexCache, done_ch chan IntBandOut) int {
     hair_base := fp.effective_hair_linear()
-    bands := TEX_WORKER_BANDS
+    bands := STATIC_SUB_BANDS
     $active := 0
     for bi in 0:bands {
         by0 := (HAIR_TEX_SIZE * bi) / bands
         by1 := (HAIR_TEX_SIZE * (bi + 1)) / bands
         if by1 <= by0 { -> }
-        p0 := by0 * HAIR_TEX_SIZE
-        p1 := by1 * HAIR_TEX_SIZE
         job := HairAlbedoBandJob{
             y0: by0,
             y1: by1,
             hair_base: hair_base,
-            mult_band: clone_f64_subrange(&sc.hair_mult, p0, p1),
-            alpha_band: clone_int_subrange(&sc.hair_alpha, p0, p1),
+            mult_band: ~sc.hair_mult_bands[bi],
+            alpha_band: ~sc.hair_alpha_bands[bi],
             lin_to_srgb_u8: ~detail.lin_to_srgb_u8
         }
         xu hair_albedo_band_worker(job, done_ch)
@@ -2061,7 +2146,7 @@ fn collect_hair_albedo_workers(active int, done_ch chan IntBandOut) images.Image
 }
 
 fn build_hair_albedo_from_cache(fp &FaceParams, detail &StudioDetailAssets, sc &StudioStaticTexCache) images.ImageRGBA8 {
-    done_ch := chan IntBandOut{cap: TEX_WORKER_BANDS}
+    done_ch := chan IntBandOut{cap: STATIC_SUB_BANDS}
     active := spawn_hair_albedo_workers(fp, detail, sc, done_ch)
     << collect_hair_albedo_workers(active, done_ch)
 }
@@ -2317,9 +2402,9 @@ fn brow_static_worker(loaded bool, brow_px []int, done chan BrowStaticOut) {
 
 fn ensure_studio_static_tex_ready(detail &StudioDetailAssets, sc $&StudioStaticTexCache) {
     if sc.ready { << }
-    skin_static_ch := chan SkinStaticBandOut{cap: TEX_WORKER_BANDS}
+    skin_static_ch := chan SkinStaticBandOut{cap: STATIC_SUB_BANDS}
     skin_static_n := spawn_skin_static_workers(detail, skin_static_ch)
-    hair_static_ch := chan HairStaticBandOut{cap: 16}
+    hair_static_ch := chan HairStaticBandOut{cap: STATIC_SUB_BANDS}
     hair_static_n := spawn_hair_static_workers(hair_static_ch)
 
     bust_ch := chan BustStaticOut{cap: 1}
@@ -2570,7 +2655,7 @@ fn skin_fused_band_worker(job_in SkinFusedBandJob, done chan SkinFusedBandOut) {
         hc_x := job.hair_c.x
         hc_y := job.hair_c.y
         hc_z := job.hair_c.z
-        use_scan_row := job.has_scan_albedo && v < 0.512 && job.scan_rgb_band.len > 0
+        use_scan_row := job.has_scan_albedo && v < 0.512 && local_row_off < job.scan_r_band.len
         has_beard_v := beard_v > 0.0
         has_mucosa_v := mucosa_v > 0.01
         has_rear_v := rear_v > 0.01
@@ -2615,10 +2700,9 @@ fn skin_fused_band_worker(job_in SkinFusedBandJob, done chan SkinFusedBandOut) {
             $cb := bs_z
             $lip_zone := 0.0
             if use_scan_row {
-                so := lidx * 3
-                sl_x := job.scan_rgb_band[so]
-                sl_y := job.scan_rgb_band[so + 1]
-                sl_z := job.scan_rgb_band[so + 2]
+                sl_x := job.scan_r_band[lidx]
+                sl_y := job.scan_g_band[lidx]
+                sl_z := job.scan_b_band[lidx]
                 $rs_x := sl_x * job.gain_r
                 if rs_x > 0.97 { rs_x = 0.97 } else if rs_x < 0.0 { rs_x = 0.0 }
                 $rs_y := sl_y * job.gain_g
@@ -2853,18 +2937,20 @@ fn synthesize_skin_maps_into(
     } else {
         fused_ulut_ref = build_skin_fused_u_lut()
     }
-    fused_bands := 16
-    done_ch := chan SkinFusedBandOut{cap: 16}
+    fused_bands := STATIC_SUB_BANDS
+    done_ch := chan SkinFusedBandOut{cap: STATIC_SUB_BANDS}
     $active := 0
     for bi in 0:fused_bands {
         by0 := (SKIN_TEX_SIZE * bi) / fused_bands
         by1 := (SKIN_TEX_SIZE * (bi + 1)) / fused_bands
         if by1 <= by0 { -> }
-        p0 := by0 * SKIN_TEX_SIZE
-        p1 := by1 * SKIN_TEX_SIZE
-        $scan_b := []f64{}
-        if detail.has_scan_albedo && f64(by0) / f64(SKIN_TEX_SIZE - 1) < 0.512 {
-            scan_b = clone_f64_subrange(&sc.skin_scan_rgb, p0 * 3, p1 * 3)
+        $sr_b := []f64{}
+        $sg_b := []f64{}
+        $sb_b := []f64{}
+        if detail.has_scan_albedo && bi < sc.skin_scan_r_bands.len && sc.skin_scan_r_bands[bi].len > 0 {
+            sr_b = ~sc.skin_scan_r_bands[bi]
+            sg_b = ~sc.skin_scan_g_bands[bi]
+            sb_b = ~sc.skin_scan_b_bands[bi]
         }
         $proj_px := []int{}
         $srgb_lut := []f64{}
@@ -2874,7 +2960,7 @@ fn synthesize_skin_maps_into(
         }
         $orm_b := []int{}
         if need_surf {
-            orm_b = clone_int_subrange(&sc.skin_base_orm, p0, p1)
+            orm_b = ~sc.skin_orm_bands[bi]
         }
         job := SkinFusedBandJob{
             y0: by0,
@@ -2907,9 +2993,11 @@ fn synthesize_skin_maps_into(
             proj_pixels: proj_px,
             srgb_to_lin: srgb_lut,
             lin_to_srgb_u8: ~detail.lin_to_srgb_u8,
-            scan_rgb_band: scan_b,
-            micro_band: clone_f64_subrange(&sc.skin_micro_v, p0, p1),
-            mel_band: clone_f64_subrange(&sc.skin_melanin, p0, p1),
+            scan_r_band: sr_b,
+            scan_g_band: sg_b,
+            scan_b_band: sb_b,
+            micro_band: ~sc.skin_micro_bands[bi],
+            mel_band: ~sc.skin_mel_bands[bi],
             orm_band: orm_b,
             u_lut: ~fused_ulut_ref
         }
@@ -3074,7 +3162,7 @@ fn build_face_texture_bundle_incremental(
         eye_n = spawn_eye_tex_workers(fp, detail, eye_ch)
     }
 
-    hair_ch := chan IntBandOut{cap: TEX_WORKER_BANDS}
+    hair_ch := chan IntBandOut{cap: STATIC_SUB_BANDS}
     $hair_n := 0
     brow_ch := chan images.ImageRGBA8{cap: 1}
     if need_hair && hair_hit < 0 {
@@ -3193,7 +3281,7 @@ fn build_face_texture_bundle_cached(
         eye_n = spawn_eye_tex_workers(fp, detail, eye_ch)
     }
 
-    hair_ch := chan IntBandOut{cap: TEX_WORKER_BANDS}
+    hair_ch := chan IntBandOut{cap: STATIC_SUB_BANDS}
     $hair_n := 0
     brow_ch := chan images.ImageRGBA8{cap: 1}
     if hair_hit < 0 {
