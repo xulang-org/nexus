@@ -1989,7 +1989,16 @@ fn hair_static_band_eval(
             if is_body {
                 lidx := out_off + ix
                 mult_band[lidx] = ao_vt * (0.64 + 0.66 * strand_h)
-                tip_taper := 1.0 - smoothstep_f(0.50 + 0.32 * s_clump, 0.96, v)
+                $tip_taper := 1.0
+                if v >= 0.96 {
+                    tip_taper = 0.0
+                } else if v > 0.50 {
+                    tp_e0 := 0.50 + 0.32 * s_clump
+                    if v > tp_e0 {
+                        tp_t := (v - tp_e0) / (0.96 - tp_e0)
+                        tip_taper = 1.0 - tp_t * tp_t * (3.0 - 2.0 * tp_t)
+                    }
+                }
                 strand_density := 0.30 + 0.70 * (0.46 * s_med + 0.36 * s_fine + 0.18 * filament)
                 $wisp_a := edge_u_pow[ix] * rf_scale * tip_taper * strand_density
                 if wisp_a < 0.0 { wisp_a = 0.0 }
@@ -2408,6 +2417,67 @@ fn fill_hanfu_bust_pbr_pixels(detail &StudioDetailAssets, alb_px $&[]int, nrm_px
     }
 }
 
+struct SkinBaseNrmBandJob {
+    y0 int
+    y1 int
+    sw int
+    sh int
+    sy_off int
+    spx []int
+    x0_arr []int
+    x1_arr []int
+    tx_arr []f64
+}
+
+fn skin_base_nrm_band_worker(job SkinBaseNrmBandJob, done chan IntBandOut) {
+    rows := job.y1 - job.y0
+    $out := []int{}
+    out.resize_zero(rows * SKIN_TEX_SIZE)
+    inv_dst := 1.0 / f64(SKIN_TEX_SIZE - 1)
+    fsh1 := f64(job.sh - 1)
+    sw := job.sw
+    sh := job.sh
+    for iy in job.y0:job.y1 {
+        pv := f64(iy) * inv_dst * fsh1
+        $y0 := int(pv)
+        if y0 < 0 { y0 = 0 }
+        if y0 >= sh { y0 = sh - 1 }
+        $y1 := y0 + 1
+        if y1 >= sh { y1 = sh - 1 }
+        ty := pv - f64(y0)
+        omty := 1.0 - ty
+        r0_off := (y0 - job.sy_off) * sw
+        r1_off := (y1 - job.sy_off) * sw
+        dst_off := (iy - job.y0) * SKIN_TEX_SIZE
+        for ix in 0:SKIN_TEX_SIZE {
+            x0 := job.x0_arr[ix]
+            x1 := job.x1_arr[ix]
+            p00 := job.spx[r0_off + x0]
+            p10 := job.spx[r0_off + x1]
+            p01 := job.spx[r1_off + x0]
+            p11 := job.spx[r1_off + x1]
+            if (((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) & -256) == 0 {
+                out[dst_off + ix] = (p00 & -256) | 255
+            } else {
+                tx := job.tx_arr[ix]
+                omtx := 1.0 - tx
+                w00 := omtx * omty
+                w10 := tx * omty
+                w01 := omtx * ty
+                w11 := tx * ty
+                r := f64((p00 >> 24) & 255) * w00 + f64((p10 >> 24) & 255) * w10 + f64((p01 >> 24) & 255) * w01 + f64((p11 >> 24) & 255) * w11
+                g := f64((p00 >> 16) & 255) * w00 + f64((p10 >> 16) & 255) * w10 + f64((p01 >> 16) & 255) * w01 + f64((p11 >> 16) & 255) * w11
+                b := f64((p00 >> 8) & 255) * w00 + f64((p10 >> 8) & 255) * w10 + f64((p01 >> 8) & 255) * w01 + f64((p11 >> 8) & 255) * w11
+                ri := clamp_int(int(math.round(r)), 0, 255)
+                gi := clamp_int(int(math.round(g)), 0, 255)
+                bi := clamp_int(int(math.round(b)), 0, 255)
+                out[dst_off + ix] = (ri << 24) | (gi << 16) | (bi << 8) | 255
+            }
+        }
+    }
+    done <- IntBandOut{y0: job.y0, y1: job.y1, pixels: out}
+}
+
 fn ensure_skin_base_normal(detail &StudioDetailAssets, sc $&StudioStaticTexCache) {
     total := SKIN_TEX_SIZE * SKIN_TEX_SIZE
     if sc.skin_base_normal.len == total { << }
@@ -2438,45 +2508,42 @@ fn ensure_skin_base_normal(detail &StudioDetailAssets, sc $&StudioStaticTexCache
             x1_arr[ix] = x1
             tx_arr[ix] = pu - f64(x0)
         }
+        bn_ch := chan IntBandOut{cap: TEX_WORKER_BANDS}
+        $bn_active := 0
+        for bi in 0:TEX_WORKER_BANDS {
+            by0 := (SKIN_TEX_SIZE * bi) / TEX_WORKER_BANDS
+            by1 := (SKIN_TEX_SIZE * (bi + 1)) / TEX_WORKER_BANDS
+            if by1 <= by0 { -> }
+            sy_lo := clamp_int(int(f64(by0) * inv_dst * fsh1), 0, sh - 1)
+            sy_hi := clamp_int(int(f64(by1 - 1) * inv_dst * fsh1) + 2, sy_lo + 1, sh)
+            xu skin_base_nrm_band_worker(SkinBaseNrmBandJob{
+                y0: by0, y1: by1, sw: sw, sh: sh, sy_off: sy_lo,
+                spx: clone_int_subrange(spx, sy_lo * sw, sy_hi * sw),
+                x0_arr: ~x0_arr, x1_arr: ~x1_arr, tx_arr: ~tx_arr
+            }, bn_ch)
+            bn_active += 1
+        }
         base_nrm.resize_zero(total)
-        for iy in 0:SKIN_TEX_SIZE {
-            pv := f64(iy) * inv_dst * fsh1
-            $y0 := int(pv)
-            if y0 < 0 { y0 = 0 }
-            if y0 >= sh { y0 = sh - 1 }
-            $y1 := y0 + 1
-            if y1 >= sh { y1 = sh - 1 }
-            ty := pv - f64(y0)
-            omty := 1.0 - ty
-            r0_off := y0 * sw
-            r1_off := y1 * sw
-            dst_off := iy * SKIN_TEX_SIZE
-            for ix in 0:SKIN_TEX_SIZE {
-                x0 := x0_arr[ix]
-                x1 := x1_arr[ix]
-                p00 := spx[r0_off + x0]
-                p10 := spx[r0_off + x1]
-                p01 := spx[r1_off + x0]
-                p11 := spx[r1_off + x1]
-                if (((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) & -256) == 0 {
-                    base_nrm[dst_off + ix] = (p00 & -256) | 255
-                } else {
-                    tx := tx_arr[ix]
-                    omtx := 1.0 - tx
-                    w00 := omtx * omty
-                    w10 := tx * omty
-                    w01 := omtx * ty
-                    w11 := tx * ty
-                    r := f64((p00 >> 24) & 255) * w00 + f64((p10 >> 24) & 255) * w10 + f64((p01 >> 24) & 255) * w01 + f64((p11 >> 24) & 255) * w11
-                    g := f64((p00 >> 16) & 255) * w00 + f64((p10 >> 16) & 255) * w10 + f64((p01 >> 16) & 255) * w01 + f64((p11 >> 16) & 255) * w11
-                    b := f64((p00 >> 8) & 255) * w00 + f64((p10 >> 8) & 255) * w10 + f64((p01 >> 8) & 255) * w01 + f64((p11 >> 8) & 255) * w11
-                    base_nrm[dst_off + ix] = pack_rgba_bytes(
-                        clamp_int(int(math.round(r)), 0, 255),
-                        clamp_int(int(math.round(g)), 0, 255),
-                        clamp_int(int(math.round(b)), 0, 255),
-                        255
-                    )
-                }
+        for _ in 0:bn_active {
+            res := <-bn_ch
+            off := res.y0 * SKIN_TEX_SIZE
+            blen := res.pixels.len
+            n8 := blen >> 3
+            rem8 := n8 << 3
+            for k8 in 0:n8 {
+                i0 := k8 << 3
+                d0 := off + i0
+                base_nrm[d0] = res.pixels[i0]
+                base_nrm[d0 + 1] = res.pixels[i0 + 1]
+                base_nrm[d0 + 2] = res.pixels[i0 + 2]
+                base_nrm[d0 + 3] = res.pixels[i0 + 3]
+                base_nrm[d0 + 4] = res.pixels[i0 + 4]
+                base_nrm[d0 + 5] = res.pixels[i0 + 5]
+                base_nrm[d0 + 6] = res.pixels[i0 + 6]
+                base_nrm[d0 + 7] = res.pixels[i0 + 7]
+            }
+            for i in rem8:blen {
+                base_nrm[off + i] = res.pixels[i]
             }
         }
     } else {
@@ -2494,9 +2561,25 @@ fn dummy_rgba_1x1() images.ImageRGBA8 {
     << images.ImageRGBA8{width: 1, height: 1, pixels: [0x8080ffff]}
 }
 
+fn minimal_worker_detail_assets(loaded bool, brow_px []int, lin_to_srgb_u8 []int) StudioDetailAssets {
+    ch := chan StudioStaticTexCache{cap: 1}
+    << StudioDetailAssets{
+        loaded: loaded,
+        has_scan_albedo: false,
+        has_micro_detail: false,
+        skin_albedo_scan: dummy_rgba_1x1(),
+        skin_normal: dummy_rgba_1x1(),
+        skin_detail_micro: dummy_rgba_1x1(),
+        iris_detail: dummy_rgba_1x1(),
+        brow_alpha: images.ImageRGBA8{width: BROW_TEX_W, height: BROW_TEX_H, pixels: brow_px},
+        srgb_to_lin: []f64{},
+        lin_to_srgb_u8: lin_to_srgb_u8,
+        cache: ch
+    }
+}
+
 fn bust_static_worker(lin_to_srgb_u8 []int, done chan BustStaticOut) {
-    $tmp_det := empty_studio_detail_assets()
-    tmp_det.lin_to_srgb_u8 = lin_to_srgb_u8
+    tmp_det := minimal_worker_detail_assets(false, []int{}, lin_to_srgb_u8)
     $bust_alb_px := []int{}
     $bust_nrm_px := []int{}
     fill_hanfu_bust_pbr_pixels(&tmp_det, $&bust_alb_px, $&bust_nrm_px)
@@ -2504,9 +2587,7 @@ fn bust_static_worker(lin_to_srgb_u8 []int, done chan BustStaticOut) {
 }
 
 fn brow_static_worker(loaded bool, brow_px []int, done chan BrowStaticOut) {
-    $tmp_det := empty_studio_detail_assets()
-    tmp_det.loaded = loaded
-    tmp_det.brow_alpha = images.ImageRGBA8{width: BROW_TEX_W, height: BROW_TEX_H, pixels: brow_px}
+    tmp_det := minimal_worker_detail_assets(loaded, brow_px, []int{})
     $tmp_sc := empty_studio_static_tex_cache()
     ensure_brow_static_grids(&tmp_det, $&tmp_sc)
     done <- BrowStaticOut{sh: ~tmp_sc.brow_sh, alpha_b: ~tmp_sc.brow_alpha_b}
@@ -2796,6 +2877,11 @@ fn skin_fused_band_eval(
         has_fgold_v := gv_fgold > 0.005
         has_jaw_v := jaw_v > 0.005
         lip_mix_c := clamp_f(job.lip_mix_amt, 0.0, 1.0)
+        bc_lat := clamp_f(beard_v, 0.0, 1.0)
+        jo_lat := clamp_f(jaw_v, 0.0, 1.0)
+        jo_lat_r := 0.06 * jo_lat
+        jo_lat_g := 0.03 * jo_lat
+        jo_lat_b := 0.04 * jo_lat
 
         if !use_scan_row && job.has_scan_albedo && !in_photo_v && !in_blem_v && !has_fgold_v && !has_hemo_v {
             jo_t := clamp_f(jaw_v, 0.0, 1.0)
@@ -2832,8 +2918,56 @@ fn skin_fused_band_eval(
         for ix in 0:SKIN_TEX_SIZE {
             lidx := local_row_off + ix
             ub := ix * 30
-            u := ulut[ub]
             du := ulut[ub + 1]
+            if use_scan_row && du >= 0.24 && (!in_ear_v || du >= 0.325) {
+                $cr_l := job.scan_r_band[lidx] * job.gain_r
+                if cr_l > 0.97 { cr_l = 0.97 } else if cr_l < 0.0 { cr_l = 0.0 }
+                $cg_l := job.scan_g_band[lidx] * job.gain_g
+                if cg_l > 0.94 { cg_l = 0.94 } else if cg_l < 0.0 { cg_l = 0.0 }
+                $cb_l := job.scan_b_band[lidx] * job.gain_b
+                if cb_l > 0.92 { cb_l = 0.92 } else if cb_l < 0.0 { cb_l = 0.0 }
+                if has_beard_v {
+                    mic_l := 1.0 + job.micro_band[lidx]
+                    cr_l = cr_l + (bs_x * mic_l - cr_l) * bc_lat
+                    cg_l = cg_l + (bs_y * mic_l - cg_l) * bc_lat
+                    cb_l = cb_l + (bs_z * mic_l - cb_l) * bc_lat
+                }
+                if has_rear_v {
+                    rp_l := rear_v * ulut[ub + 3]
+                    if rp_l > 0.01 {
+                        $rt_l := rp_l
+                        if rt_l > 1.0 { rt_l = 1.0 }
+                        cr_l += (bs_x - cr_l) * rt_l
+                        cg_l += (bs_y - cg_l) * rt_l
+                        cb_l += (bs_z - cb_l) * rt_l
+                    }
+                }
+                mel_l := job.mel_band[lidx]
+                cr_l = cr_l * (1.0 + mel_l * 0.75)
+                if cr_l > 0.96 { cr_l = 0.96 } else if cr_l < 0.0 { cr_l = 0.0 }
+                cg_l = cg_l * (1.0 + mel_l * 1.05)
+                if cg_l > 0.94 { cg_l = 0.94 } else if cg_l < 0.0 { cg_l = 0.0 }
+                cb_l = cb_l * (1.0 + mel_l * 1.25)
+                if cb_l > 0.92 { cb_l = 0.92 } else if cb_l < 0.0 { cb_l = 0.0 }
+                if has_jaw_v {
+                    cr_l -= cr_l * jo_lat_r
+                    cg_l -= cg_l * jo_lat_g
+                    cb_l -= cb_l * jo_lat_b
+                }
+                if has_lut4097 {
+                    $ri_l := 0
+                    if cr_l >= 1.0 { ri_l = 255 } else if cr_l > 0.0 { ri_l = lin_srgb_lut[int(cr_l * 4096.0 + 0.5)] & 255 }
+                    $gi_l := 0
+                    if cg_l >= 1.0 { gi_l = 255 } else if cg_l > 0.0 { gi_l = lin_srgb_lut[int(cg_l * 4096.0 + 0.5)] & 255 }
+                    $bi_l := 0
+                    if cb_l >= 1.0 { bi_l = 255 } else if cb_l > 0.0 { bi_l = lin_srgb_lut[int(cb_l * 4096.0 + 0.5)] & 255 }
+                    band_px[lidx] = (ri_l << 24) | (gi_l << 16) | (bi_l << 8) | 255
+                } else {
+                    band_px[lidx] = pack_rgb_srgb_lut_fast(cr_l, cg_l, cb_l, lin_srgb_lut)
+                }
+                ->
+            }
+            u := ulut[ub]
             front_w := ulut[ub + 2]
 
             $cr := bs_x
