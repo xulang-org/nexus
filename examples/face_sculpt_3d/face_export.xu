@@ -51,6 +51,19 @@ struct SelfTestPartJob {
     scan_tpl ScanHeadTemplate
 }
 
+struct SelfTestPhotoDnaOut {
+    reloaded_fp FaceParams
+    fit_proj PhotoProjectionMap
+    fallback_png string
+    dna_path string
+    err_msg string
+}
+
+struct SelfTestRigFitOut {
+    rig FaceRigMeshes
+    err_msg string
+}
+
 struct ParallelExportOut {
     format int
     rep ExportReport
@@ -1268,22 +1281,34 @@ fn remove_temp_file(path string) {
     }
 }
 
-fn verify_single_shape_rig(part int, sh int, expected_skin_verts int, scan_tpl &ScanHeadTemplate) int {
+fn verify_single_shape_rig(part int, sh int, expected_skin_verts int, scan_tpl &ScanHeadTemplate) f64 {
     $fp_s := new_neutral_face_params()
     fp_s.include_bust = false
     fp_s.set_shape(part, sh)
-    rig_s := synthesize_face_rig_mode(&fp_s, scan_tpl, false) >>>
-    if rig_s.skin.vertex_count() != expected_skin_verts {
-        >> errors.new("self-test: skin vertex count must remain invariant across shapes")
+    if sh == 1 {
+        rig_s := synthesize_face_rig_mode(&fp_s, scan_tpl, false) >>>
+        if rig_s.skin.vertex_count() != expected_skin_verts {
+            >> errors.new("self-test: skin vertex count must remain invariant across shapes")
+        }
+        << rig_s.landmarks.jaw_sx
     }
-    << 0
+    << verify_skin_shape_deformation_fast(&fp_s, scan_tpl, expected_skin_verts) >>>
 }
 
 fn verify_shape_part_safe(part int, expected_sv int, scan_tpl &ScanHeadTemplate) string {
+    $jaw_v := 0.0
+    $jaw_sq := 0.0
     for sh in 1:SHAPES_PER_PART {
-        _ := verify_single_shape_rig(part, sh, expected_sv, scan_tpl) >>> (err) {
+        jaw_cur := verify_single_shape_rig(part, sh, expected_sv, scan_tpl) >>> (err) {
             << err.msg()
         }
+        if part == PART_FACE {
+            if sh == 1 { jaw_v = jaw_cur }
+            else if sh == 2 { jaw_sq = jaw_cur }
+        }
+    }
+    if part == PART_FACE && math.abs(jaw_v - jaw_sq) < 0.08 {
+        << "self-test: V-Line vs Square face shapes failed to deform mandible"
     }
     << ""
 }
@@ -1292,22 +1317,75 @@ fn self_test_part_worker(job SelfTestPartJob, done chan string) {
     done <- verify_shape_part_safe(job.part, job.expected_sv, &job.scan_tpl)
 }
 
+fn run_self_test_photo_dna_safe(tmp_dir string) SelfTestPhotoDnaOut {
+    fallback_png := filepath.join([tmp_dir + "", "self_test_portrait.png"])
+    dna_path := filepath.join([tmp_dir + "", "self_test_dna.json"])
+    sample_png := resolve_demo_portrait_path(0, fallback_png + "") >>> (err) {
+        << SelfTestPhotoDnaOut{reloaded_fp: new_neutral_face_params(), fit_proj: empty_photo_projection(), fallback_png: fallback_png, dna_path: dna_path, err_msg: err.msg()}
+    }
+    $fit_fp := new_neutral_face_params()
+    $fit_proj := empty_photo_projection()
+    _ := reconstruct_from_photo_path(sample_png + "", true, $&fit_fp, $&fit_proj) >>> (err) {
+        << SelfTestPhotoDnaOut{reloaded_fp: new_neutral_face_params(), fit_proj: empty_photo_projection(), fallback_png: fallback_png, dna_path: dna_path, err_msg: err.msg()}
+    }
+    _ := save_face_dna_file(dna_path + "", &fit_fp, &sample_png) >>> (err) {
+        << SelfTestPhotoDnaOut{reloaded_fp: new_neutral_face_params(), fit_proj: empty_photo_projection(), fallback_png: fallback_png, dna_path: dna_path, err_msg: err.msg()}
+    }
+    reloaded_fp := load_face_dna_file(dna_path + "") >>> (err) {
+        << SelfTestPhotoDnaOut{reloaded_fp: new_neutral_face_params(), fit_proj: empty_photo_projection(), fallback_png: fallback_png, dna_path: dna_path, err_msg: err.msg()}
+    }
+    if reloaded_fp.shape_of(PART_FACE) != fit_fp.shape_of(PART_FACE) || !reloaded_fp.custom_skin {
+        << SelfTestPhotoDnaOut{reloaded_fp: reloaded_fp, fit_proj: fit_proj, fallback_png: fallback_png, dna_path: dna_path, err_msg: "self-test: FaceDNA JSON round-trip mismatch"}
+    }
+    << SelfTestPhotoDnaOut{reloaded_fp: reloaded_fp, fit_proj: fit_proj, fallback_png: fallback_png, dna_path: dna_path, err_msg: ""}
+}
+
+fn self_test_photo_dna_worker(tmp_dir string, done chan SelfTestPhotoDnaOut) {
+    done <- run_self_test_photo_dna_safe(tmp_dir)
+}
+
+fn self_test_rig_fit_worker(fp FaceParams, tpl ScanHeadTemplate, done chan SelfTestRigFitOut) {
+    rig := synthesize_face_rig_cached(&fp, &tpl) >>> (err) {
+        done <- SelfTestRigFitOut{rig: FaceRigMeshes{
+            skin: meshes.new_mesh_data_3d(), eyeballs: meshes.new_mesh_data_3d(), brows: meshes.new_mesh_data_3d(),
+            hair: meshes.new_mesh_data_3d(), has_hair: false, hair_wisps: meshes.new_mesh_data_3d(), has_hair_wisps: false,
+            ornaments: meshes.new_mesh_data_3d(), has_ornaments: false, bust: meshes.new_mesh_data_3d(), has_bust: false,
+            landmarks: compute_landmarks(&fp), total_vertices: 0, total_triangles: 0
+        }, err_msg: err.msg()}
+        <<
+    }
+    done <- SelfTestRigFitOut{rig: rig, err_msg: ""}
+}
+
 fn run_face_self_tests(tmp_dir string) int {
     os.mkdir_all(tmp_dir + "") >>>
+    photo_ch := chan SelfTestPhotoDnaOut{cap: 1}
+    xu self_test_photo_dna_worker(tmp_dir + "", photo_ch)
     scan_ch := chan ScanHeadTemplate{cap: 1}
     xu scan_head_load_worker(scan_ch)
     studio_detail := load_studio_detail_assets()
+    if !studio_detail.loaded || !studio_detail.has_scan_albedo {
+        _ := <-scan_ch
+        _ := <-photo_ch
+        >> errors.new("self-test: 512x512 scanned skin albedo/normal assets missing")
+    }
+    $sc_warm := <-studio_detail.cache
+    ensure_studio_static_tex_ready(&studio_detail, $&sc_warm)
+    studio_detail.cache <- sc_warm
+
     scan_tpl := <-scan_ch
     if !scan_tpl.loaded {
+        _ := <-photo_ch
         >> errors.new("self-test: scan_head_base.obj asset missing or failed to decode")
-    }
-    if !studio_detail.loaded || !studio_detail.has_scan_albedo {
-        >> errors.new("self-test: 512x512 scanned skin albedo/normal assets missing")
     }
 
     neutral := new_neutral_face_params()
-    rig0 := synthesize_face_rig_cached(&neutral, &scan_tpl) >>>
+    rig0 := synthesize_face_rig_cached(&neutral, &scan_tpl) >>> (err) {
+        _ := <-photo_ch
+        >> err
+    }
     if rig0.total_vertices < 10000 || rig0.total_triangles < 19000 {
+        _ := <-photo_ch
         >> errors.new("self-test: scanned 3D face rig resolution unexpectedly low")
     }
 
@@ -1316,6 +1394,8 @@ fn run_face_self_tests(tmp_dir string) int {
     for part in 0:PART_COUNT {
         xu self_test_part_worker(SelfTestPartJob{part: part, expected_sv: expected_sv, scan_tpl: clone_scan_head_template(&scan_tpl)}, part_ch)
     }
+
+    pd_out := <-photo_ch
     $first_part_err := ""
     for _ in 0:PART_COUNT {
         perr := <-part_ch
@@ -1324,47 +1404,39 @@ fn run_face_self_tests(tmp_dir string) int {
         }
     }
     if first_part_err.len > 0 {
+        remove_temp_file(pd_out.fallback_png + "")
+        remove_temp_file(pd_out.dna_path + "")
         >> errors.new(first_part_err)
     }
-
-    $vline := new_neutral_face_params()
-    vline.set_shape(PART_FACE, 1)
-    $square := new_neutral_face_params()
-    square.set_shape(PART_FACE, 2)
-    rig_v := synthesize_face_rig_cached(&vline, &scan_tpl) >>>
-    rig_sq := synthesize_face_rig_cached(&square, &scan_tpl) >>>
-    if math.abs(rig_v.landmarks.jaw_sx - rig_sq.landmarks.jaw_sx) < 0.08 {
-        >> errors.new("self-test: V-Line vs Square face shapes failed to deform mandible")
+    if pd_out.err_msg.len > 0 {
+        remove_temp_file(pd_out.fallback_png + "")
+        remove_temp_file(pd_out.dna_path + "")
+        >> errors.new(pd_out.err_msg)
     }
 
-    fallback_png := filepath.join([tmp_dir + "", "self_test_portrait.png"])
-    sample_png := resolve_demo_portrait_path(0, fallback_png + "") >>>
-    $fit_fp := new_neutral_face_params()
-    $fit_proj := empty_photo_projection()
-    _ := reconstruct_from_photo_path(sample_png + "", true, $&fit_fp, $&fit_proj) >>>
-    dna_path := filepath.join([tmp_dir + "", "self_test_dna.json"])
-    _ := save_face_dna_file(dna_path + "", &fit_fp, &sample_png) >>>
-    reloaded_fp := load_face_dna_file(dna_path + "") >>>
-    if reloaded_fp.shape_of(PART_FACE) != fit_fp.shape_of(PART_FACE) || !reloaded_fp.custom_skin {
-        >> errors.new("self-test: FaceDNA JSON round-trip mismatch")
+    rig_fit_ch := chan SelfTestRigFitOut{cap: 1}
+    xu self_test_rig_fit_worker(clone_face_params(&pd_out.reloaded_fp), clone_scan_head_template(&scan_tpl), rig_fit_ch)
+    tex_fit := build_face_texture_bundle_cached(&pd_out.reloaded_fp, &pd_out.fit_proj, &studio_detail)
+    rf_out := <-rig_fit_ch
+    if rf_out.err_msg.len > 0 {
+        remove_temp_file(pd_out.fallback_png + "")
+        remove_temp_file(pd_out.dna_path + "")
+        >> errors.new(rf_out.err_msg)
     }
-
-    rig_fit := synthesize_face_rig_cached(&reloaded_fp, &scan_tpl) >>>
-    tex_fit := build_face_texture_bundle_cached(&reloaded_fp, &fit_proj, &studio_detail)
 
     glb_path := filepath.join([tmp_dir + "", "self_test_face.glb"])
     obj_path := filepath.join([tmp_dir + "", "self_test_face.obj"])
     stl_path := filepath.join([tmp_dir + "", "self_test_face.stl"])
 
-    reps := export_face_all_formats(&rig_fit, &tex_fit, glb_path + "", obj_path + "", stl_path + "") >>>
+    reps := export_face_all_formats(&rf_out.rig, &tex_fit, glb_path + "", obj_path + "", stl_path + "") >>>
     if reps.len != 3 || reps[0].bytes < 250000 || reps[1].bytes < 250000 || reps[2].bytes < 250000 {
         >> errors.new("self-test: exported textured model byte size unexpectedly small")
     }
 
-    remove_temp_file(fallback_png + "")
-    remove_temp_file(dna_path + "")
+    remove_temp_file(pd_out.fallback_png + "")
+    remove_temp_file(pd_out.dna_path + "")
     remove_temp_file(glb_path + "")
     remove_temp_file(obj_path + "")
     remove_temp_file(stl_path + "")
-    << rig_fit.total_triangles
+    << rf_out.rig.total_triangles
 }
