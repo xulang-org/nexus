@@ -204,6 +204,22 @@ struct SkinDeformBandOut {
     col []int
 }
 
+struct SkinVtxAssembleJob {
+    bi int
+    pos []fm.Vec3
+    col []int
+    nx []f64
+    ny []f64
+    nz []f64
+    uvs []fm.Vec2
+    hints []fm.Vec3
+}
+
+struct SkinVtxAssembleOut {
+    bi int
+    verts []meshes.Vertex3D
+}
+
 fn empty_scan_head_template() ScanHeadTemplate {
     << ScanHeadTemplate{
         loaded: false,
@@ -1392,6 +1408,46 @@ fn clone_bool_subrange(src &[]bool, start int, end_idx int) []bool {
     << src[lo:hi]
 }
 
+fn skin_vtx_assemble_worker(job SkinVtxAssembleJob, done chan SkinVtxAssembleOut) {
+    n_v := job.pos.len
+    $verts := []meshes.Vertex3D{}
+    verts.reserve(n_v)
+    for i in 0:n_v {
+        nx := job.nx[i]
+        ny := job.ny[i]
+        nz := job.nz[i]
+        d2 := nx * nx + ny * ny + nz * nz
+        $un := fm.vec3(0.0, 1.0, 0.0)
+        if d2 > 1e-18 && d2 < 1e24 {
+            inv := 1.0 / math.sqrt(d2)
+            un = fm.vec3(nx * inv, ny * inv, nz * inv)
+        }
+        h := job.hints[i]
+        ndoth := un.x * h.x + un.y * h.y + un.z * h.z
+        tx0 := h.x - un.x * ndoth
+        ty0 := h.y - un.y * ndoth
+        tz0 := h.z - un.z * ndoth
+        td2 := tx0 * tx0 + ty0 * ty0 + tz0 * tz0
+        $tan := fm.vec4(1.0, 0.0, 0.0, 1.0)
+        if td2 > 1e-16 {
+            inv_t := 1.0 / math.sqrt(td2)
+            tan = fm.vec4(tx0 * inv_t, ty0 * inv_t, tz0 * inv_t, 1.0)
+        } else {
+            tan = orthonormal_tangent_unit_n(un, h)
+        }
+        verts.push(meshes.Vertex3D{
+            position: job.pos[i],
+            color: job.col[i],
+            normal: un,
+            uv: job.uvs[i],
+            tangent: tan,
+            has_uv: true,
+            has_tangent: true
+        })
+    }
+    done <- SkinVtxAssembleOut{bi: job.bi, verts: verts}
+}
+
 fn skin_deform_band_worker(job SkinDeformBandJob, done chan SkinDeformBandOut) {
     n := job.w1 - job.w0
     $pos := []fm.Vec3{}
@@ -1538,48 +1594,103 @@ fn build_skin_mesh_from_scan_mode(p &FaceParams, lm &FaceLandmarks, tpl &ScanHea
         }
     }
 
-    $w_nrm := []fm.Vec3{}
-    w_nrm.reserve(wcount)
-    for w in 0:wcount {
-        nx := w_nx[w]
-        ny := w_ny[w]
-        nz := w_nz[w]
-        d2 := nx * nx + ny * ny + nz * nz
-        if d2 > 1e-18 && d2 < 1e24 {
-            inv := 1.0 / math.sqrt(d2)
-            w_nrm.push(fm.vec3(nx * inv, ny * inv, nz * inv))
-        } else {
-            w_nrm.push(fm.vec3(0.0, 1.0, 0.0))
-        }
-    }
-
     vcount := tpl.positions.len
     m.vertices.reserve(vcount)
-    for i in 0:vcount {
-        w := tpl.weld_rep[i]
-        n := w_nrm[w]
-        h := tpl.du_hints[i]
-        ndoth := n.x * h.x + n.y * h.y + n.z * h.z
-        tx0 := h.x - n.x * ndoth
-        ty0 := h.y - n.y * ndoth
-        tz0 := h.z - n.z * ndoth
-        td2 := tx0 * tx0 + ty0 * ty0 + tz0 * tz0
-        $tan := fm.vec4(1.0, 0.0, 0.0, 1.0)
-        if td2 > 1e-16 {
-            inv_t := 1.0 / math.sqrt(td2)
-            tan = fm.vec4(tx0 * inv_t, ty0 * inv_t, tz0 * inv_t, 1.0)
-        } else {
-            tan = orthonormal_tangent_unit_n(n, h)
+    if parallel && vcount >= 4096 {
+        vbands := 4
+        v_ch := chan SkinVtxAssembleOut{cap: 4}
+        $v_active := 0
+        for bi in 0:vbands {
+            bv0 := (vcount * bi) / vbands
+            bv1 := (vcount * (bi + 1)) / vbands
+            bn := bv1 - bv0
+            if bn <= 0 { -> }
+            $b_pos := []fm.Vec3{}
+            $b_col := []int{}
+            $b_nx := []f64{}
+            $b_ny := []f64{}
+            $b_nz := []f64{}
+            $b_uv := []fm.Vec2{}
+            $b_hint := []fm.Vec3{}
+            b_pos.reserve(bn)
+            b_col.resize_zero(bn)
+            b_nx.resize_zero(bn)
+            b_ny.resize_zero(bn)
+            b_nz.resize_zero(bn)
+            b_uv.reserve(bn)
+            b_hint.reserve(bn)
+            for k in 0:bn {
+                vi := bv0 + k
+                w := tpl.weld_rep[vi]
+                b_pos.push(w_pos[w])
+                b_col[k] = w_col[w]
+                b_nx[k] = w_nx[w]
+                b_ny[k] = w_ny[w]
+                b_nz[k] = w_nz[w]
+                b_uv.push(tpl.uvs[vi])
+                b_hint.push(tpl.du_hints[vi])
+            }
+            xu skin_vtx_assemble_worker(SkinVtxAssembleJob{
+                bi: bi, pos: b_pos, col: b_col, nx: b_nx, ny: b_ny, nz: b_nz, uvs: b_uv, hints: b_hint
+            }, v_ch)
+            v_active += 1
         }
-        m.vertices.push(meshes.Vertex3D{
-            position: w_pos[w],
-            color: w_col[w],
-            normal: n,
-            uv: tpl.uvs[i],
-            tangent: tan,
-            has_uv: true,
-            has_tangent: true
-        })
+        $outs := []SkinVtxAssembleOut{}
+        outs.reserve(v_active)
+        for _ in 0:v_active {
+            outs.push(<-v_ch)
+        }
+        for obi in 0:vbands {
+            for oi in 0:outs.len {
+                if outs[oi].bi == obi {
+                    vs := &outs[oi].verts
+                    for i in 0:vs.len {
+                        m.vertices.push(vs[i])
+                    }
+                }
+            }
+        }
+    } else {
+        $w_nrm := []fm.Vec3{}
+        w_nrm.reserve(wcount)
+        for w in 0:wcount {
+            nx := w_nx[w]
+            ny := w_ny[w]
+            nz := w_nz[w]
+            d2 := nx * nx + ny * ny + nz * nz
+            if d2 > 1e-18 && d2 < 1e24 {
+                inv := 1.0 / math.sqrt(d2)
+                w_nrm.push(fm.vec3(nx * inv, ny * inv, nz * inv))
+            } else {
+                w_nrm.push(fm.vec3(0.0, 1.0, 0.0))
+            }
+        }
+        for i in 0:vcount {
+            w := tpl.weld_rep[i]
+            n := w_nrm[w]
+            h := tpl.du_hints[i]
+            ndoth := n.x * h.x + n.y * h.y + n.z * h.z
+            tx0 := h.x - n.x * ndoth
+            ty0 := h.y - n.y * ndoth
+            tz0 := h.z - n.z * ndoth
+            td2 := tx0 * tx0 + ty0 * ty0 + tz0 * tz0
+            $tan := fm.vec4(1.0, 0.0, 0.0, 1.0)
+            if td2 > 1e-16 {
+                inv_t := 1.0 / math.sqrt(td2)
+                tan = fm.vec4(tx0 * inv_t, ty0 * inv_t, tz0 * inv_t, 1.0)
+            } else {
+                tan = orthonormal_tangent_unit_n(n, h)
+            }
+            m.vertices.push(meshes.Vertex3D{
+                position: w_pos[w],
+                color: w_col[w],
+                normal: n,
+                uv: tpl.uvs[i],
+                tangent: tan,
+                has_uv: true,
+                has_tangent: true
+            })
+        }
     }
     << m
 }
@@ -1608,22 +1719,26 @@ fn append_welded_grid_masked(
         >> errors.new("face_sculpt_3d: grid buffer dimension mismatch")
     }
 
-    $norms := []fm.Vec3{}
-    norms.reserve(count)
-    for _ in 0:count {
-        norms.push(fm.vec3(0.0, 0.0, 0.0))
-    }
+    $gnx := []f64{}
+    $gny := []f64{}
+    $gnz := []f64{}
+    gnx.resize_zero(count)
+    gny.resize_zero(count)
+    gnz.resize_zero(count)
 
     base_v := dst.vertex_count()
     dst.vertices.reserve(base_v + count)
     dst.indices.reserve(dst.indices.len + nu * nv * 6)
 
     for iv in 0:nv {
+        r0 := iv * cols
+        r1 := r0 + cols
+        m_row := iv * nu
         for iu in 0:nu {
-            if has_mask && !quad_active[iv * nu + iu] { -> }
-            i00 := iv * cols + iu
+            if has_mask && !quad_active[m_row + iu] { -> }
+            i00 := r0 + iu
             i10 := i00 + 1
-            i01 := (iv + 1) * cols + iu
+            i01 := r1 + iu
             i11 := i01 + 1
 
             p00 := positions[i00]
@@ -1631,62 +1746,120 @@ fn append_welded_grid_masked(
             p01 := positions[i01]
             p11 := positions[i11]
 
-            d01 := p01.sub(p00)
-            d11 := p11.sub(p00)
-            d10 := p10.sub(p00)
+            d01x := p01.x - p00.x
+            d01y := p01.y - p00.y
+            d01z := p01.z - p00.z
+            d11x := p11.x - p00.x
+            d11y := p11.y - p00.y
+            d11z := p11.z - p00.z
+            d10x := p10.x - p00.x
+            d10y := p10.y - p00.y
+            d10z := p10.z - p00.z
 
-            fn1 := d01.cross(d11)
-            norms[i00] = norms[i00].add(fn1)
-            norms[i01] = norms[i01].add(fn1)
-            norms[i11] = norms[i11].add(fn1)
-            if fn1.dot(fn1) > 1e-12 {
+            fn1x := d01y * d11z - d01z * d11y
+            fn1y := d01z * d11x - d01x * d11z
+            fn1z := d01x * d11y - d01y * d11x
+            if fn1x * fn1x + fn1y * fn1y + fn1z * fn1z > 1e-12 {
                 dst.indices.push(base_v + i00)
                 dst.indices.push(base_v + i01)
                 dst.indices.push(base_v + i11)
             }
 
-            fn2 := d11.cross(d10)
-            norms[i00] = norms[i00].add(fn2)
-            norms[i11] = norms[i11].add(fn2)
-            norms[i10] = norms[i10].add(fn2)
-            if fn2.dot(fn2) > 1e-12 {
+            fn2x := d11y * d10z - d11z * d10y
+            fn2y := d11z * d10x - d11x * d10z
+            fn2z := d11x * d10y - d11y * d10x
+            if fn2x * fn2x + fn2y * fn2y + fn2z * fn2z > 1e-12 {
                 dst.indices.push(base_v + i00)
                 dst.indices.push(base_v + i11)
                 dst.indices.push(base_v + i10)
             }
+
+            f12x := fn1x + fn2x
+            f12y := fn1y + fn2y
+            f12z := fn1z + fn2z
+            gnx[i00] += f12x
+            gny[i00] += f12y
+            gnz[i00] += f12z
+            gnx[i01] += fn1x
+            gny[i01] += fn1y
+            gnz[i01] += fn1z
+            gnx[i11] += f12x
+            gny[i11] += f12y
+            gnz[i11] += f12z
+            gnx[i10] += fn2x
+            gny[i10] += fn2y
+            gnz[i10] += fn2z
         }
     }
 
     if weld_u_seam {
         for iv in 0:rows {
             i_left := iv * cols
-            i_right := iv * cols + nu
-            merged := norms[i_left].add(norms[i_right])
-            norms[i_left] = merged
-            norms[i_right] = merged
+            i_right := i_left + nu
+            mx := gnx[i_left] + gnx[i_right]
+            my := gny[i_left] + gny[i_right]
+            mz := gnz[i_left] + gnz[i_right]
+            gnx[i_left] = mx
+            gny[i_left] = my
+            gnz[i_left] = mz
+            gnx[i_right] = mx
+            gny[i_right] = my
+            gnz[i_right] = mz
         }
     }
 
     if average_top_pole {
-        $pole_sum := fm.vec3(0.0, 0.0, 0.0)
+        $psx := 0.0
+        $psy := 0.0
+        $psz := 0.0
         for iu in 0:cols {
-            pole_sum = pole_sum.add(norms[iu])
+            psx += gnx[iu]
+            psy += gny[iu]
+            psz += gnz[iu]
         }
         for iu in 0:cols {
-            norms[iu] = pole_sum
+            gnx[iu] = psx
+            gny[iu] = psy
+            gnz[iu] = psz
         }
     }
 
     zero_tan := fm.vec4(0.0, 0.0, 0.0, 0.0)
     for iv in 0:rows {
+        r_off := iv * cols
         for iu in 0:cols {
-            idx := iv * cols + iu
-            n := safe_unit_normal(norms[idx])
+            idx := r_off + iu
+            nx_g := gnx[idx]
+            ny_g := gny[idx]
+            nz_g := gnz[idx]
+            d2_g := nx_g * nx_g + ny_g * ny_g + nz_g * nz_g
+            $n := fm.vec3(0.0, 1.0, 0.0)
+            if d2_g > 1e-18 && d2_g < 1e24 {
+                inv_g := 1.0 / math.sqrt(d2_g)
+                n = fm.vec3(nx_g * inv_g, ny_g * inv_g, nz_g * inv_g)
+            }
             if emit_tangents {
-                iu_prev := max_int(0, iu - 1)
-                iu_next := min_int(nu, iu + 1)
-                du_vec := positions[iv * cols + iu_next].sub(positions[iv * cols + iu_prev])
-                tan := orthonormal_tangent_unit_n(n, du_vec)
+                $iu_prev := iu - 1
+                if iu_prev < 0 { iu_prev = 0 }
+                $iu_next := iu + 1
+                if iu_next > nu { iu_next = nu }
+                p_prev := positions[r_off + iu_prev]
+                p_next := positions[r_off + iu_next]
+                hx := p_next.x - p_prev.x
+                hy := p_next.y - p_prev.y
+                hz := p_next.z - p_prev.z
+                ndh := n.x * hx + n.y * hy + n.z * hz
+                tx_g := hx - n.x * ndh
+                ty_g := hy - n.y * ndh
+                tz_g := hz - n.z * ndh
+                td2_g := tx_g * tx_g + ty_g * ty_g + tz_g * tz_g
+                $tan := fm.vec4(1.0, 0.0, 0.0, 1.0)
+                if td2_g > 1e-16 {
+                    inv_tg := 1.0 / math.sqrt(td2_g)
+                    tan = fm.vec4(tx_g * inv_tg, ty_g * inv_tg, tz_g * inv_tg, 1.0)
+                } else {
+                    tan = orthonormal_tangent_unit_n(n, fm.vec3(hx, hy, hz))
+                }
                 dst.vertices.push(meshes.Vertex3D{
                     position: positions[idx],
                     color: colors[idx],
