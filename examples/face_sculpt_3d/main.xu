@@ -418,17 +418,16 @@ fn sync_face_gpu_meshes(
     << 0
 }
 
-fn sync_scenic_backdrop_mesh(
+fn upload_scenic_backdrop_cpu(
     dev &ren3.Device3D,
     tree &nexus.SceneTree,
     scene $&scene_render.Scene3D,
     gset $&FaceGpuSet,
-    scene_idx int
+    env_cpu &meshes.MeshData3D
 ) int {
     _ := scene.detach_mesh(gset.backdrop_node) >>>
     close_slot_mesh($&gset.backdrop_mesh)
-    env_cpu := build_scenic_environment_mesh(scene_idx)
-    env_gpu := dev.upload(&env_cpu) >>>
+    env_gpu := dev.upload(env_cpu) >>>
     scene.attach_mesh(tree, gset.backdrop_node, &env_gpu) >>>
     env_mat := ren3.material_3d(fm.vec3(1.0, 1.0, 1.0), 0.14, 0.56, fm.vec3(0.0, 0.0, 0.0)) >>>
     scene.set_material(tree, gset.backdrop_node, env_mat) >>>
@@ -436,13 +435,24 @@ fn sync_scenic_backdrop_mesh(
     << 0
 }
 
-fn init_face_gpu_scene(
+fn sync_scenic_backdrop_mesh(
+    dev &ren3.Device3D,
+    tree &nexus.SceneTree,
+    scene $&scene_render.Scene3D,
+    gset $&FaceGpuSet,
+    scene_idx int
+) int {
+    env_cpu := build_scenic_environment_mesh(scene_idx)
+    << upload_scenic_backdrop_cpu(dev, tree, scene, gset, &env_cpu) >>>
+}
+
+fn init_face_gpu_scene_prebuilt(
     dev &ren3.Device3D,
     tree $&nexus.SceneTree,
     scene $&scene_render.Scene3D,
     rig &FaceRigMeshes,
     tex &FaceTextureBundle,
-    scene_idx int,
+    env_cpu &meshes.MeshData3D,
     preview_mode int
 ) FaceGpuSet {
     root := tree.root()
@@ -472,10 +482,23 @@ fn init_face_gpu_scene(
         skin_albedo_sig: "", skin_surf_sig: "",
         eye_sig: "", hair_sig: ""
     }
-    sync_scenic_backdrop_mesh(dev, tree, scene, $&gset, scene_idx) >>>
+    upload_scenic_backdrop_cpu(dev, tree, scene, $&gset, env_cpu) >>>
     sync_face_gpu_textures(dev, $&gset, tex) >>>
     sync_face_gpu_meshes(dev, tree, scene, $&gset, rig, preview_mode) >>>
     << gset
+}
+
+fn init_face_gpu_scene(
+    dev &ren3.Device3D,
+    tree $&nexus.SceneTree,
+    scene $&scene_render.Scene3D,
+    rig &FaceRigMeshes,
+    tex &FaceTextureBundle,
+    scene_idx int,
+    preview_mode int
+) FaceGpuSet {
+    env_cpu := build_scenic_environment_mesh(scene_idx)
+    << init_face_gpu_scene_prebuilt(dev, tree, scene, rig, tex, &env_cpu, preview_mode) >>>
 }
 
 fn close_face_gpu_set(gset $&FaceGpuSet) {
@@ -576,11 +599,53 @@ fn startup_detail_worker(prewarm_static bool, out chan StudioDetailAssets) {
     out <- detail
 }
 
-fn startup_tex_worker(fp FaceParams, proj PhotoProjectionMap, det_ch chan StudioDetailAssets, det_out chan StudioDetailAssets, tex_out chan FaceTextureBundle) {
+fn startup_tex_worker(fp FaceParams, proj PhotoProjectionMap, save_ring bool, det_ch chan StudioDetailAssets, det_out chan StudioDetailAssets, tex_out chan FaceTextureBundle) {
     detail := <-det_ch
-    bundle := build_face_texture_bundle_cached(&fp, &proj, &detail)
+    bundle := build_face_texture_bundle_mode(&fp, &proj, &detail, save_ring, false)
     det_out <- detail
     tex_out <- bundle
+}
+
+fn empty_studio_mesh_prog() ren3.ShaderProgram3D {
+    << ren3.ShaderProgram3D{
+        format: 0,
+        entrypoint: "",
+        vertex: []u8{},
+        fragment: []u8{},
+        present_vertex: []u8{},
+        present_fragment: []u8{}
+    }
+}
+
+fn empty_studio_shadow_prog() ren3.ShadowProgram3D {
+    << ren3.ShadowProgram3D{
+        format: 0,
+        entrypoint: "",
+        vertex: []u8{},
+        fragment: []u8{}
+    }
+}
+
+fn close_early_studio_handles(
+    mp_slot $&StudioMpBox,
+    mgpu $&StudioModernGpu,
+    overlay $&ren2.Overlay2D,
+    shadow_map $&ren3.ShadowMap3D,
+    dev $&ren3.Device3D
+) {
+    close_studio_modern_gpu(mp_slot, mgpu)
+    _ := overlay.close() >>> (e) {
+        _ := e
+        <<
+    }
+    _ := shadow_map.close() >>> (e) {
+        _ := e
+        <<
+    }
+    _ := dev.close() >>> (e) {
+        _ := e
+        <<
+    }
 }
 
 fn run() int {
@@ -640,71 +705,34 @@ fn run() int {
     rig_err_ch := chan string{cap: 1}
     xu startup_rig_worker(clone_face_params(&fp), scan_ch, scan_ready_ch, rig_ready_ch, rig_err_ch)
 
+    save_ring_init := opts.autoplay || opts.frames <= 0
     det_ready_ch := chan StudioDetailAssets{cap: 1}
     tex_ready_ch := chan FaceTextureBundle{cap: 1}
-    xu startup_tex_worker(clone_face_params(&fp), clone_photo_projection(&photo_proj), det_ch, det_ready_ch, tex_ready_ch)
+    xu startup_tex_worker(clone_face_params(&fp), clone_photo_projection(&photo_proj), save_ring_init, det_ch, det_ready_ch, tex_ready_ch)
 
-    $export_serial := 1
-    $export_count := 0
-    $last_export := ExportReport{format: FMT_GLB, path: "", bytes: 0, vertices: 0, triangles: 0}
-    need_early_export := opts.export_path.len > 0 || opts.export_all
-
-    if need_early_export {
-        r_err := <-rig_err_ch
-        if r_err.len > 0 { >> errors.new(r_err) }
-        r_early := <-rig_ready_ch
-        t_early := <-tex_ready_ch
-        if opts.export_path.len > 0 {
-            efmt := infer_format_from_path(&opts.export_path) >>>
-            last_export = export_face_to_path(&r_early, &t_early, opts.export_path + "", efmt) >>>
-            export_count = export_count + 1
-            println("EXPORTED: format=" + export_format_name(last_export.format) + " path=" + last_export.path +
-                " bytes=" + str(last_export.bytes) + " vertices=" + str(last_export.vertices) + " triangles=" + str(last_export.triangles))
-        }
-        if opts.export_all {
-            glb_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_GLB)])
-            obj_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_OBJ)])
-            stl_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_STL)])
-            reps := export_face_all_formats(&r_early, &t_early, glb_ep, obj_ep, stl_ep) >>>
-            for ri in 0:reps.len {
-                last_export = reps[ri]
-                export_count = export_count + 1
-                println("EXPORTED: format=" + export_format_name(last_export.format) + " path=" + last_export.path +
-                    " bytes=" + str(last_export.bytes) + " vertices=" + str(last_export.vertices) + " triangles=" + str(last_export.triangles))
-            }
-        }
-        rig_ready_ch <- r_early
-        tex_ready_ch <- t_early
-        rig_err_ch <- ""
+    pure_soft_req := opts.backend == "headless" || opts.backend == "software"
+    $mesh_prog := empty_studio_mesh_prog()
+    if !pure_soft_req {
+        mesh_prog = shd3.load_mesh(opts.mesh_shaders + "") >>>
     }
-
-    mesh_prog := shd3.load_mesh(opts.mesh_shaders + "") >>>
-    shadow_prog := shd3.load_shadow(opts.mesh_shaders + "") >>>
-    canvas_prog := shd2.load_canvas(opts.canvas_shaders + "") >>>
-    sdf_prog := shd2.load_ui_sdf(opts.canvas_shaders + "") >>>
-    text_prog := shd2.load_ui_text(opts.canvas_shaders + "") >>>
-
     $dev := open_studio_device(&opts, &mesh_prog) >>>
-    $overlay := ren2.open_overlay(dev.present_session() >>>, &canvas_prog, &sdf_prog) >>>
-    overlay.enable_text(dev.present_session() >>>, &text_prog) >>>
-
+    $overlay := ren2.open_overlay_software()
+    $shadow_prog := empty_studio_shadow_prog()
+    if dev.is_gpu() {
+        shadow_prog = shd3.load_shadow(opts.mesh_shaders + "") >>>
+        canvas_prog := shd2.load_canvas(opts.canvas_shaders + "") >>>
+        sdf_prog := shd2.load_ui_sdf(opts.canvas_shaders + "") >>>
+        text_prog := shd2.load_ui_text(opts.canvas_shaders + "") >>>
+        overlay = ren2.open_overlay(dev.present_session() >>>, &canvas_prog, &sdf_prog) >>>
+        overlay.enable_text(dev.present_session() >>>, &text_prog) >>>
+    }
     init_ls := eval_scenic_lighting(opts.scene_idx, opts.time_hour, opts.preview_mode)
     init_sdesc := build_tight_face_shadow_desc(init_ls.key_dir, opts.scene_idx) >>>
     $shadow_map := dev.shadow_map(init_sdesc, &shadow_prog) >>>
-
-    r_err_final := <-rig_err_ch
-    if r_err_final.len > 0 { >> errors.new(r_err_final) }
-    scan_tpl := <-scan_ready_ch
-    $rig := <-rig_ready_ch
-    studio_detail := <-det_ready_ch
-    $tex_bundle := <-tex_ready_ch
-
-    $tree := nexus.new_scene_tree_3d("FaceSculptStudioV3", 128) >>>
-    $scene := scene_render.new_scene_3d(&dev) >>>
-    $gset := init_face_gpu_scene(&dev, $&tree, $&scene, &rig, &tex_bundle, opts.scene_idx, opts.preview_mode) >>>
     $mp_slot := init_studio_mp_slot(&dev, opts.mesh_shaders + "") >>>
     $mgpu := init_studio_modern_gpu(&dev, opts.mesh_shaders + "", opts.scene_idx, opts.preview_mode) >>>
 
+    pre_env_cpu := build_scenic_environment_mesh(opts.scene_idx)
     $imap := build_studio_input_map() >>>
     styles := widgets.dark_styles()
     $hud := ui_bridge.new_ui_frame(&styles) >>>
@@ -717,8 +745,57 @@ fn run() int {
     $ui_tree := ui_bridge.new_control_tree()
     $router := ui_bridge.new_hud_router()
     $bridge := ui_bridge.default_input_bridge()
-
     ui := build_studio_ui($&ui_tree, &fp) >>>
+
+    $export_serial := 1
+    $export_count := 0
+    $last_export := ExportReport{format: FMT_GLB, path: "", bytes: 0, vertices: 0, triangles: 0}
+    need_early_export := opts.export_path.len > 0 || opts.export_all
+
+    r_err_final := <-rig_err_ch
+    if r_err_final.len > 0 {
+        close_early_studio_handles($&mp_slot, $&mgpu, $&overlay, $&shadow_map, $&dev)
+        >> errors.new(r_err_final)
+    }
+    scan_tpl := <-scan_ready_ch
+    $rig := <-rig_ready_ch
+    studio_detail := <-det_ready_ch
+    $tex_bundle := <-tex_ready_ch
+
+    if need_early_export {
+        if opts.export_path.len > 0 {
+            efmt := infer_format_from_path(&opts.export_path) >>> (err) {
+                close_early_studio_handles($&mp_slot, $&mgpu, $&overlay, $&shadow_map, $&dev)
+                >> err
+            }
+            last_export = export_face_to_path(&rig, &tex_bundle, opts.export_path + "", efmt) >>> (err) {
+                close_early_studio_handles($&mp_slot, $&mgpu, $&overlay, $&shadow_map, $&dev)
+                >> err
+            }
+            export_count = export_count + 1
+            println("EXPORTED: format=" + export_format_name(last_export.format) + " path=" + last_export.path +
+                " bytes=" + str(last_export.bytes) + " vertices=" + str(last_export.vertices) + " triangles=" + str(last_export.triangles))
+        }
+        if opts.export_all {
+            glb_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_GLB)])
+            obj_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_OBJ)])
+            stl_ep := filepath.join([opts.export_dir + "", "face_sculpt_bundle" + export_format_ext(FMT_STL)])
+            reps := export_face_all_formats(&rig, &tex_bundle, glb_ep, obj_ep, stl_ep) >>> (err) {
+                close_early_studio_handles($&mp_slot, $&mgpu, $&overlay, $&shadow_map, $&dev)
+                >> err
+            }
+            for ri in 0:reps.len {
+                last_export = reps[ri]
+                export_count = export_count + 1
+                println("EXPORTED: format=" + export_format_name(last_export.format) + " path=" + last_export.path +
+                    " bytes=" + str(last_export.bytes) + " vertices=" + str(last_export.vertices) + " triangles=" + str(last_export.triangles))
+            }
+        }
+    }
+
+    $tree := nexus.new_scene_tree_3d("FaceSculptStudioV3", 128) >>>
+    $scene := scene_render.new_scene_3d(&dev) >>>
+    $gset := init_face_gpu_scene_prebuilt(&dev, $&tree, $&scene, &rig, &tex_bundle, &pre_env_cpu, opts.preview_mode) >>>
     $active_part := opts.active_part
     $top_tab := 0
     $sym_mode := SYM_BOTH
