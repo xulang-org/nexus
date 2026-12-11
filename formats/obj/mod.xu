@@ -162,6 +162,50 @@ fn parse_span_corner(raw &string, s int, e int, positions int, uvs int, normals 
     << Corner{position: pos, uv: uv, normal: norm}
 }
 
+fn push_obj_vertex_fast(output $&mesh.MeshData3D, p fm.Vec3, n fm.Vec3, uv fm.Vec2, has_uv bool) int {
+    vidx := output.vertices.len
+    if vidx >= mesh.MAX_VERTICES {
+        >> errors.new("nexus OBJ: expanded vertex budget exceeded")
+    }
+    output.vertices.push(mesh.Vertex3D{
+        position: p,
+        color: 4294967295,
+        normal: n,
+        uv: uv,
+        tangent: fm.vec4(0.0, 0.0, 0.0, 0.0),
+        has_uv: has_uv,
+        has_tangent: false
+    })
+    << vidx
+}
+
+fn check_nondegenerate_tri_fast(a fm.Vec3, b fm.Vec3, c fm.Vec3) int {
+    ux := b.x - a.x
+    uy := b.y - a.y
+    uz := b.z - a.z
+    vx := c.x - a.x
+    vy := c.y - a.y
+    vz := c.z - a.z
+    u2 := ux * ux + uy * uy + uz * uz
+    v2 := vx * vx + vy * vy + vz * vz
+    if u2 <= 0.0 || v2 <= 0.0 {
+        >> errors.new("nexus mesh: degenerate or near-collinear face")
+    }
+    cx := uy * vz - uz * vy
+    cy := uz * vx - ux * vz
+    cz := ux * vy - uy * vx
+    c2 := cx * cx + cy * cy + cz * cz
+    uv2 := u2 * v2
+    if !fm.finite(c2) || !fm.finite(uv2) || uv2 <= 0.0 || uv2 > 1e290 {
+        _ := mesh.triangle_normal(a, b, c) >>>
+        << 0
+    }
+    if c2 < 1e-24 * uv2 {
+        >> errors.new("nexus mesh: degenerate or near-collinear face")
+    }
+    << 0
+}
+
 fn resolve_face_corner(
     output $&mesh.MeshData3D,
     item Corner,
@@ -171,35 +215,45 @@ fn resolve_face_corner(
     positions &[]fm.Vec3,
     uvs &[]fm.Vec2,
     normals &[]fm.Vec3,
+    diag_vidx $&[]int,
     corner_map $&map[int]int
 ) int {
     if (item.uv >= 0) != has_uv || (item.normal >= 0) != has_normal {
         >> errors.new("nexus OBJ: mixed attributes within one face")
     }
+    zero_uv := fm.vec2(0.0, 0.0)
     if has_normal {
-        key := (item.position << 38) | ((item.uv + 1) << 19) | (item.normal + 1)
+        p_idx := item.position
+        is_diag := item.normal == p_idx && ((!has_uv && item.uv < 0) || item.uv == p_idx)
+        if is_diag {
+            if diag_vidx.len < positions.len {
+                old_len := diag_vidx.len
+                diag_vidx.resize_zero(positions.len)
+                for k in old_len:positions.len {
+                    diag_vidx[k] = -1
+                }
+            }
+            cached := diag_vidx[p_idx]
+            if cached >= 0 { << cached }
+            $uv_d := zero_uv
+            if has_uv { uv_d = uvs[item.uv] }
+            vidx_d := push_obj_vertex_fast(output, positions[p_idx], normals[item.normal], uv_d, has_uv) >>>
+            diag_vidx[p_idx] = vidx_d
+            << vidx_d
+        }
+        key := (p_idx << 38) | ((item.uv + 1) << 19) | (item.normal + 1)
         if corner_map.has(key) {
             << corner_map[key]
         }
-        if output.vertex_count() >= mesh.MAX_VERTICES {
-            >> errors.new("nexus OBJ: expanded vertex budget exceeded")
-        }
-        normal := normals[item.normal]
-        p := positions[item.position]
-        $vidx := 0
-        if has_uv {
-            vidx = output.vertex_lit_uv(p, 4294967295, normal, uvs[item.uv]) >>>
-        } else {
-            vidx = output.vertex_lit(p, 4294967295, normal) >>>
-        }
+        $uv_m := zero_uv
+        if has_uv { uv_m = uvs[item.uv] }
+        vidx := push_obj_vertex_fast(output, positions[p_idx], normals[item.normal], uv_m, has_uv) >>>
         corner_map[key] = vidx
         << vidx
     }
-    p := positions[item.position]
-    if has_uv {
-        << output.vertex_lit_uv(p, 4294967295, face_normal, uvs[item.uv]) >>>
-    }
-    << output.vertex_lit(p, 4294967295, face_normal) >>>
+    $uv_f := zero_uv
+    if has_uv { uv_f = uvs[item.uv] }
+    << push_obj_vertex_fast(output, positions[item.position], face_normal, uv_f, has_uv) >>>
 }
 
 fn append_face_spans(
@@ -212,6 +266,7 @@ fn append_face_spans(
     uvs &[]fm.Vec2,
     normals &[]fm.Vec3,
     smoothing bool,
+    diag_vidx $&[]int,
     corner_map $&map[int]int
 ) int {
     if ntok < 4 || ntok > 5 {
@@ -225,10 +280,20 @@ fn append_face_spans(
     if is_quad {
         c3 = parse_span_corner(raw, ts[4], te[4], positions.len, uvs.len, normals.len) >>>
     }
+    has_uv := c0.uv >= 0
+    has_normal := c0.normal >= 0
+    if smoothing && !has_normal {
+        >> errors.new("nexus OBJ: smoothing groups require explicit normals")
+    }
     a := positions[c0.position]
     b := positions[c1.position]
     c := positions[c2.position]
-    face_normal := mesh.triangle_normal(a, b, c) >>>
+    $face_normal := fm.vec3(0.0, 0.0, 1.0)
+    if !is_quad && has_normal {
+        check_nondegenerate_tri_fast(a, b, c) >>>
+    } else {
+        face_normal = mesh.triangle_normal(a, b, c) >>>
+    }
     if is_quad {
         d := positions[c3.position]
         size := math.max(b.sub(a).length(), math.max(c.sub(a).length(), d.sub(a).length()))
@@ -244,25 +309,28 @@ fn append_face_spans(
             >> errors.new("nexus OBJ: concave or crossed quad")
         }
     }
-    has_uv := c0.uv >= 0
-    has_normal := c0.normal >= 0
-    if smoothing && !has_normal {
-        >> errors.new("nexus OBJ: smoothing groups require explicit normals")
-    }
-    // Only deduplicate when explicit normals are supplied; faces without vn have per-face normals
-    // and existing tests (e.g. seam.obj) expect raw un-deduplicated vertices in that case.
     $corner_count := 3
     if is_quad { corner_count = 4 }
     if !has_normal && corner_count > mesh.MAX_VERTICES - output.vertex_count() {
         >> errors.new("nexus OBJ: expanded vertex budget exceeded")
     }
-    i0 := resolve_face_corner(output, c0, has_uv, has_normal, face_normal, positions, uvs, normals, corner_map) >>>
-    i1 := resolve_face_corner(output, c1, has_uv, has_normal, face_normal, positions, uvs, normals, corner_map) >>>
-    i2 := resolve_face_corner(output, c2, has_uv, has_normal, face_normal, positions, uvs, normals, corner_map) >>>
-    output.triangle(i0, i1, i2) >>>
+    need_idx := 3
+    $total_need := need_idx
+    if is_quad { total_need = 6 }
+    if output.indices.len > mesh.MAX_INDICES - total_need {
+        >> errors.new("nexus mesh: triangle limit exceeded or malformed indices")
+    }
+    i0 := resolve_face_corner(output, c0, has_uv, has_normal, face_normal, positions, uvs, normals, diag_vidx, corner_map) >>>
+    i1 := resolve_face_corner(output, c1, has_uv, has_normal, face_normal, positions, uvs, normals, diag_vidx, corner_map) >>>
+    i2 := resolve_face_corner(output, c2, has_uv, has_normal, face_normal, positions, uvs, normals, diag_vidx, corner_map) >>>
+    output.indices.push(i0)
+    output.indices.push(i1)
+    output.indices.push(i2)
     if is_quad {
-        i3 := resolve_face_corner(output, c3, has_uv, has_normal, face_normal, positions, uvs, normals, corner_map) >>>
-        output.triangle(i0, i2, i3) >>>
+        i3 := resolve_face_corner(output, c3, has_uv, has_normal, face_normal, positions, uvs, normals, diag_vidx, corner_map) >>>
+        output.indices.push(i0)
+        output.indices.push(i2)
+        output.indices.push(i3)
     }
     << 0
 }
@@ -298,6 +366,7 @@ pub fn decode(raw &string) mesh.MeshData3D {
     $est_idx := est * 3
     if est_idx > mesh.MAX_INDICES { est_idx = mesh.MAX_INDICES }
     output.indices.reserve(est_idx)
+    $diag_vidx := []int{}
     $corner_map := map[int]int{}
     $ts := []int{}
     $te := []int{}
@@ -388,7 +457,7 @@ pub fn decode(raw &string) mesh.MeshData3D {
             if uvs.len >= mesh.MAX_VERTICES { >> errors.new("nexus OBJ: UV budget exceeded") }
             uvs.push(fm.vec2(u, v))
         } else if span_eq_1(raw, ks, ke, 102) { // "f"
-            append_face_spans($&output, raw, ntok, &ts, &te, &positions, &uvs, &normals, smoothing, $&corner_map) >>>
+            append_face_spans($&output, raw, ntok, &ts, &te, &positions, &uvs, &normals, smoothing, $&diag_vidx, $&corner_map) >>>
         } else if span_eq_1(raw, ks, ke, 115) { // "s"
             if ntok != 2 { >> errors.new("nexus OBJ: invalid smoothing group") }
             smoothing = false
