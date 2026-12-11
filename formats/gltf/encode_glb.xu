@@ -74,6 +74,13 @@ fn write_f32_le(sb $&strings.ByteBuilder, val f64) int {
     << 0
 }
 
+fn glb_f32_bits_checked(val f64) int {
+    if !fm.finite(val) || math.abs(val) > 1000000000.0 {
+        >> errors.new("nexus GLB encode: scalar value non-finite or outside +/-1e9")
+    }
+    << math.float32_bits(val)
+}
+
 fn pad_4_zero(sb $&strings.ByteBuilder) {
     while (sb.len % 4) != 0 {
         sb.write_byte(0)
@@ -185,20 +192,19 @@ pub fn encode_glb(spec &GlbExportSpec) string {
         }
     }
 
-    $bin := strings.new_byte_builder(4096)
-    $views := []EncodedView{}
-    $accessors := []EncodedAccessor{}
-    $mesh_prims := [][]EncodedPrimJson{}
+    // Pass 1: validate meshes/images and compute exact pre-sized binary chunk length (zero reallocations)
+    $prim_flags := []int{}
+    $est_bin := 0
     $total_verts := 0
     $total_indices := 0
     $total_prims := 0
-
-    for m in spec.meshes {
+    for mi in 0:spec.meshes.len {
+        m := &spec.meshes[mi]
         if m.primitives.len < 1 || m.primitives.len > MAX_PRIMITIVES {
             >> errors.new("nexus GLB encode: mesh primitive count outside 1..1024")
         }
-        $prims_json := []EncodedPrimJson{}
-        for pr in m.primitives {
+        for pi in 0:m.primitives.len {
+            pr := &m.primitives[pi]
             if total_prims >= MAX_PRIMITIVES {
                 >> errors.new("nexus GLB encode: total primitive budget exceeded")
             }
@@ -214,21 +220,87 @@ pub fn encode_glb(spec &GlbExportSpec) string {
             if pr.material >= spec.materials.len || pr.material < -1 {
                 >> errors.new("nexus GLB encode: primitive material index out of range")
             }
-
             $has_normals := true
             $has_uvs := true
             $has_tangents := true
-            for v in pr.mesh.vertices {
-                if v.normal.dot(v.normal) < 0.5 { has_normals = false }
+            verts_ref := &pr.mesh.vertices
+            for vi in 0:vc {
+                v := &verts_ref[vi]
+                if v.normal.x * v.normal.x + v.normal.y * v.normal.y + v.normal.z * v.normal.z < 0.5 { has_normals = false }
                 if !v.has_uv { has_uvs = false }
                 if !v.has_tangent { has_tangents = false }
-                if (v.color % 256) != 255 {
+                if (v.color & 255) != 255 {
                     >> errors.new("nexus GLB encode: opaque vertex alpha (255) is required")
                 }
             }
             if has_tangents && (!has_normals || !has_uvs) { has_tangents = false }
+            $pflag := 0
+            $stride := 16
+            if has_normals {
+                pflag = pflag | 1
+                stride += 12
+            }
+            if has_uvs {
+                pflag = pflag | 2
+                stride += 8
+            }
+            if has_tangents {
+                pflag = pflag | 4
+                stride += 16
+            }
+            prim_flags.push(pflag)
+            est_bin = ((est_bin + 3) & -4) + vc * stride
+            $ibytes := ic * 4
+            if vc < 65535 { ibytes = ic * 2 }
+            est_bin = ((est_bin + 3) & -4) + ibytes
+        }
+    }
 
-            // Compute stride and per-attribute offsets (all 4-byte aligned).
+    $img_bytes := 0
+    for ii in 0:spec.images.len {
+        img := &spec.images[ii]
+        if img.mime != "image/png" && img.mime != "image/jpeg" {
+            >> errors.new("nexus GLB encode: image mime must be image/png or image/jpeg")
+        }
+        if img.bytes.len < 8 || img.bytes.len > 8388608 - img_bytes {
+            >> errors.new("nexus GLB encode: embedded image empty or exceeds 8 MiB budget")
+        }
+        if !encode_valid_image_magic(&img.bytes, &img.mime) {
+            >> errors.new("nexus GLB encode: image signature does not match MIME")
+        }
+        img_bytes += img.bytes.len
+        est_bin = ((est_bin + 3) & -4) + img.bytes.len
+    }
+
+    bin_byte_length := est_bin
+    if bin_byte_length < 1 || bin_byte_length > MAX_BIN_BYTES {
+        >> errors.new("nexus GLB encode: binary chunk size outside 1..8 MiB")
+    }
+    padded_bin_len := (bin_byte_length + 3) & -4
+    if padded_bin_len > MAX_BIN_BYTES {
+        >> errors.new("nexus GLB encode: padded binary chunk exceeds 8 MiB")
+    }
+
+    $bin := make_string(padded_bin_len)
+    $bin_pos := 0
+    $views := []EncodedView{}
+    $accessors := []EncodedAccessor{}
+    $mesh_prims := [][]EncodedPrimJson{}
+    $pf_idx := 0
+
+    for mi in 0:spec.meshes.len {
+        m := &spec.meshes[mi]
+        $prims_json := []EncodedPrimJson{}
+        for pi in 0:m.primitives.len {
+            pr := &m.primitives[pi]
+            vc := pr.mesh.vertex_count()
+            ic := pr.mesh.indices.len
+            pflag := prim_flags[pf_idx]
+            pf_idx += 1
+            has_normals := (pflag & 1) != 0
+            has_uvs := (pflag & 2) != 0
+            has_tangents := (pflag & 4) != 0
+
             $off_pos := 0
             $stride := 12
             $off_norm := -1
@@ -249,11 +321,17 @@ pub fn encode_glb(spec &GlbExportSpec) string {
                 stride += 16
             }
 
-            pad_4_zero($&bin)
-            v_view_off := bin.len
-            $min_p := fm.vec3(1e30, 1e30, 1e30)
-            $max_p := fm.vec3(-1e30, -1e30, -1e30)
-            for v in pr.mesh.vertices {
+            bin_pos = (bin_pos + 3) & -4
+            v_view_off := bin_pos
+            $min_x := 1e30
+            $min_y := 1e30
+            $min_z := 1e30
+            $max_x := -1e30
+            $max_y := -1e30
+            $max_z := -1e30
+            verts_ref := &pr.mesh.vertices
+            for vi in 0:vc {
+                v := &verts_ref[vi]
                 if !fm.finite(v.position.x) || math.abs(v.position.x) > 1000000000.0 ||
                     !fm.finite(v.position.y) || math.abs(v.position.y) > 1000000000.0 ||
                     !fm.finite(v.position.z) || math.abs(v.position.z) > 1000000000.0 {
@@ -268,32 +346,93 @@ pub fn encode_glb(spec &GlbExportSpec) string {
                 if (by & 2147483647) != 0 { py = math.float32_from_bits(by) }
                 $pz := 0.0
                 if (bz & 2147483647) != 0 { pz = math.float32_from_bits(bz) }
-                min_p = fm.vec3(math.min(min_p.x, px), math.min(min_p.y, py), math.min(min_p.z, pz))
-                max_p = fm.vec3(math.max(max_p.x, px), math.max(max_p.y, py), math.max(max_p.z, pz))
-                write_u32_le($&bin, bx)
-                write_u32_le($&bin, by)
-                write_u32_le($&bin, bz)
+                if px < min_x { min_x = px }
+                if py < min_y { min_y = py }
+                if pz < min_z { min_z = pz }
+                if px > max_x { max_x = px }
+                if py > max_y { max_y = py }
+                if pz > max_z { max_z = pz }
+
+                w32_1 := bx
+                bin[bin_pos] = w32_1 & 255
+                bin[bin_pos + 1] = (w32_1 >> 8) & 255
+                bin[bin_pos + 2] = (w32_1 >> 16) & 255
+                bin[bin_pos + 3] = (w32_1 >> 24) & 255
+                w32_2 := by
+                bin[bin_pos + 4] = w32_2 & 255
+                bin[bin_pos + 4 + 1] = (w32_2 >> 8) & 255
+                bin[bin_pos + 4 + 2] = (w32_2 >> 16) & 255
+                bin[bin_pos + 4 + 3] = (w32_2 >> 24) & 255
+                w32_3 := bz
+                bin[bin_pos + 8] = w32_3 & 255
+                bin[bin_pos + 8 + 1] = (w32_3 >> 8) & 255
+                bin[bin_pos + 8 + 2] = (w32_3 >> 16) & 255
+                bin[bin_pos + 8 + 3] = (w32_3 >> 24) & 255
+                $cur_off := bin_pos + 12
                 if has_normals {
-                    write_f32_le($&bin, v.normal.x) >>>
-                    write_f32_le($&bin, v.normal.y) >>>
-                    write_f32_le($&bin, v.normal.z) >>>
+                    wf32_4 := glb_f32_bits_checked(v.normal.x) >>>
+                    bin[cur_off] = wf32_4 & 255
+                    bin[cur_off + 1] = (wf32_4 >> 8) & 255
+                    bin[cur_off + 2] = (wf32_4 >> 16) & 255
+                    bin[cur_off + 3] = (wf32_4 >> 24) & 255
+                    wf32_5 := glb_f32_bits_checked(v.normal.y) >>>
+                    bin[cur_off + 4] = wf32_5 & 255
+                    bin[cur_off + 4 + 1] = (wf32_5 >> 8) & 255
+                    bin[cur_off + 4 + 2] = (wf32_5 >> 16) & 255
+                    bin[cur_off + 4 + 3] = (wf32_5 >> 24) & 255
+                    wf32_6 := glb_f32_bits_checked(v.normal.z) >>>
+                    bin[cur_off + 8] = wf32_6 & 255
+                    bin[cur_off + 8 + 1] = (wf32_6 >> 8) & 255
+                    bin[cur_off + 8 + 2] = (wf32_6 >> 16) & 255
+                    bin[cur_off + 8 + 3] = (wf32_6 >> 24) & 255
+                    cur_off += 12
                 }
                 if has_uvs {
-                    write_f32_le($&bin, v.uv.x) >>>
-                    write_f32_le($&bin, v.uv.y) >>>
+                    wf32_7 := glb_f32_bits_checked(v.uv.x) >>>
+                    bin[cur_off] = wf32_7 & 255
+                    bin[cur_off + 1] = (wf32_7 >> 8) & 255
+                    bin[cur_off + 2] = (wf32_7 >> 16) & 255
+                    bin[cur_off + 3] = (wf32_7 >> 24) & 255
+                    wf32_8 := glb_f32_bits_checked(v.uv.y) >>>
+                    bin[cur_off + 4] = wf32_8 & 255
+                    bin[cur_off + 4 + 1] = (wf32_8 >> 8) & 255
+                    bin[cur_off + 4 + 2] = (wf32_8 >> 16) & 255
+                    bin[cur_off + 4 + 3] = (wf32_8 >> 24) & 255
+                    cur_off += 8
                 }
-                bin.write_byte((v.color >> 24) & 255)
-                bin.write_byte((v.color >> 16) & 255)
-                bin.write_byte((v.color >> 8) & 255)
-                bin.write_byte(255)
+                col := v.color
+                bin[cur_off] = (col >> 24) & 255
+                bin[cur_off + 1] = (col >> 16) & 255
+                bin[cur_off + 2] = (col >> 8) & 255
+                bin[cur_off + 3] = 255
+                cur_off += 4
                 if has_tangents {
-                    write_f32_le($&bin, v.tangent.x) >>>
-                    write_f32_le($&bin, v.tangent.y) >>>
-                    write_f32_le($&bin, v.tangent.z) >>>
-                    write_f32_le($&bin, v.tangent.w) >>>
+                    wf32_9 := glb_f32_bits_checked(v.tangent.x) >>>
+                    bin[cur_off] = wf32_9 & 255
+                    bin[cur_off + 1] = (wf32_9 >> 8) & 255
+                    bin[cur_off + 2] = (wf32_9 >> 16) & 255
+                    bin[cur_off + 3] = (wf32_9 >> 24) & 255
+                    wf32_10 := glb_f32_bits_checked(v.tangent.y) >>>
+                    bin[cur_off + 4] = wf32_10 & 255
+                    bin[cur_off + 4 + 1] = (wf32_10 >> 8) & 255
+                    bin[cur_off + 4 + 2] = (wf32_10 >> 16) & 255
+                    bin[cur_off + 4 + 3] = (wf32_10 >> 24) & 255
+                    wf32_11 := glb_f32_bits_checked(v.tangent.z) >>>
+                    bin[cur_off + 8] = wf32_11 & 255
+                    bin[cur_off + 8 + 1] = (wf32_11 >> 8) & 255
+                    bin[cur_off + 8 + 2] = (wf32_11 >> 16) & 255
+                    bin[cur_off + 8 + 3] = (wf32_11 >> 24) & 255
+                    wf32_12 := glb_f32_bits_checked(v.tangent.w) >>>
+                    bin[cur_off + 12] = wf32_12 & 255
+                    bin[cur_off + 12 + 1] = (wf32_12 >> 8) & 255
+                    bin[cur_off + 12 + 2] = (wf32_12 >> 16) & 255
+                    bin[cur_off + 12 + 3] = (wf32_12 >> 24) & 255
                 }
+                bin_pos += stride
             }
-            v_view_len := bin.len - v_view_off
+            min_p := fm.vec3(min_x, min_y, min_z)
+            max_p := fm.vec3(max_x, max_y, max_z)
+            v_view_len := bin_pos - v_view_off
             v_view_idx := views.len
             views.push(EncodedView{byte_offset: v_view_off, byte_length: v_view_len, byte_stride: stride, target: 34962})
 
@@ -333,21 +472,30 @@ pub fn encode_glb(spec &GlbExportSpec) string {
             }
 
             // Indices bufferView (stride = 0, target = 34963)
-            pad_4_zero($&bin)
-            i_view_off := bin.len
+            bin_pos = (bin_pos + 3) & -4
+            i_view_off := bin_pos
             use_u16 := vc < 65535
             $idx_comp := 5125
+            idxs_ref := &pr.mesh.indices
             if use_u16 {
                 idx_comp = 5123
-                for idx in pr.mesh.indices {
-                    write_u16_le($&bin, idx)
+                for ii in 0:ic {
+                    idx := idxs_ref[ii]
+                    bin[bin_pos] = idx & 255
+                    bin[bin_pos + 1] = (idx >> 8) & 255
+                    bin_pos += 2
                 }
             } else {
-                for idx in pr.mesh.indices {
-                    write_u32_le($&bin, idx)
+                for ii in 0:ic {
+                    w32_13 := idxs_ref[ii]
+                    bin[bin_pos] = w32_13 & 255
+                    bin[bin_pos + 1] = (w32_13 >> 8) & 255
+                    bin[bin_pos + 2] = (w32_13 >> 16) & 255
+                    bin[bin_pos + 3] = (w32_13 >> 24) & 255
+                    bin_pos += 4
                 }
             }
-            i_view_len := bin.len - i_view_off
+            i_view_len := bin_pos - i_view_off
             i_view_idx := views.len
             views.push(EncodedView{byte_offset: i_view_off, byte_length: i_view_len, byte_stride: 0, target: 34963})
             idx_acc := accessors.len
@@ -366,33 +514,19 @@ pub fn encode_glb(spec &GlbExportSpec) string {
 
     // Embedded images (stride = 0, target = 0)
     $img_views := []int{}
-    $img_bytes := 0
-    for img in spec.images {
-        if img.mime != "image/png" && img.mime != "image/jpeg" {
-            >> errors.new("nexus GLB encode: image mime must be image/png or image/jpeg")
+    for ii in 0:spec.images.len {
+        img := &spec.images[ii]
+        bin_pos = (bin_pos + 3) & -4
+        voff := bin_pos
+        ibytes := &img.bytes
+        ilen := ibytes.len
+        for bi in 0:ilen {
+            bin[bin_pos + bi] = int(ibytes[bi])
         }
-        if img.bytes.len < 8 || img.bytes.len > 8388608 - img_bytes {
-            >> errors.new("nexus GLB encode: embedded image empty or exceeds 8 MiB budget")
-        }
-        if !encode_valid_image_magic(&img.bytes, &img.mime) {
-            >> errors.new("nexus GLB encode: image signature does not match MIME")
-        }
-        img_bytes += img.bytes.len
-        pad_4_zero($&bin)
-        voff := bin.len
-        for b in img.bytes { bin.write_byte(int(b)) }
+        bin_pos += ilen
         vidx := views.len
-        views.push(EncodedView{byte_offset: voff, byte_length: img.bytes.len, byte_stride: 0, target: 0})
+        views.push(EncodedView{byte_offset: voff, byte_length: ilen, byte_stride: 0, target: 0})
         img_views.push(vidx)
-    }
-
-    bin_byte_length := bin.len
-    if bin_byte_length < 1 || bin_byte_length > MAX_BIN_BYTES {
-        >> errors.new("nexus GLB encode: binary chunk size outside 1..8 MiB")
-    }
-    pad_4_zero($&bin)
-    if bin.len > MAX_BIN_BYTES {
-        >> errors.new("nexus GLB encode: padded binary chunk exceeds 8 MiB")
     }
 
     // Build node children lists & verify parent links
@@ -624,18 +758,46 @@ pub fn encode_glb(spec &GlbExportSpec) string {
         >> errors.new("nexus GLB encode: total GLB exceeds 16 MiB limit")
     }
 
-    $hdr := strings.new_byte_builder(32)
-    write_u32_le($&hdr, 1179937895) // "glTF"
-    write_u32_le($&hdr, 2)          // version 2
-    write_u32_le($&hdr, total_len)
-    write_u32_le($&hdr, js.len)
-    write_u32_le($&hdr, 1313821514) // "JSON"
+    $hdr := make_string(20)
+    w32_101 := 1179937895
+    hdr[0] = w32_101 & 255
+    hdr[0 + 1] = (w32_101 >> 8) & 255
+    hdr[0 + 2] = (w32_101 >> 16) & 255
+    hdr[0 + 3] = (w32_101 >> 24) & 255
+    w32_102 := 2
+    hdr[4] = w32_102 & 255
+    hdr[4 + 1] = (w32_102 >> 8) & 255
+    hdr[4 + 2] = (w32_102 >> 16) & 255
+    hdr[4 + 3] = (w32_102 >> 24) & 255
+    w32_14 := total_len
+    hdr[8] = w32_14 & 255
+    hdr[8 + 1] = (w32_14 >> 8) & 255
+    hdr[8 + 2] = (w32_14 >> 16) & 255
+    hdr[8 + 3] = (w32_14 >> 24) & 255
+    w32_15 := js.len
+    hdr[12] = w32_15 & 255
+    hdr[12 + 1] = (w32_15 >> 8) & 255
+    hdr[12 + 2] = (w32_15 >> 16) & 255
+    hdr[12 + 3] = (w32_15 >> 24) & 255
+    w32_103 := 1313821514
+    hdr[16] = w32_103 & 255
+    hdr[16 + 1] = (w32_103 >> 8) & 255
+    hdr[16 + 2] = (w32_103 >> 16) & 255
+    hdr[16 + 3] = (w32_103 >> 24) & 255
 
-    $bin_hdr := strings.new_byte_builder(16)
-    write_u32_le($&bin_hdr, bin.len)
-    write_u32_le($&bin_hdr, 5130562) // "BIN\0"
+    $bin_hdr := make_string(8)
+    w32_16 := bin.len
+    bin_hdr[0] = w32_16 & 255
+    bin_hdr[0 + 1] = (w32_16 >> 8) & 255
+    bin_hdr[0 + 2] = (w32_16 >> 16) & 255
+    bin_hdr[0 + 3] = (w32_16 >> 24) & 255
+    w32_104 := 5130562
+    bin_hdr[4] = w32_104 & 255
+    bin_hdr[4 + 1] = (w32_104 >> 8) & 255
+    bin_hdr[4 + 2] = (w32_104 >> 16) & 255
+    bin_hdr[4 + 3] = (w32_104 >> 24) & 255
 
-    << strings.join([hdr.to_string(), js.to_string(), bin_hdr.to_string(), bin.to_string()], "")
+    << strings.join([hdr, js.to_string(), bin_hdr, bin], "")
 }
 
 pub fn encode_mesh_glb(name string, m &meshes.MeshData3D, material MaterialDescription) string {
