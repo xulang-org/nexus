@@ -47,6 +47,8 @@ struct SoftResourceStore3D {
     meshes []SoftMeshSlot3D
     free_mesh_slots []int
     textures []SoftTexSlot3D
+    tex_gens []int
+    next_tex_gen int
     free_tex_slots []int
 }
 struct SoftTexPixelBandJob {
@@ -293,6 +295,8 @@ fn new_soft_resource_store_chan() chan SoftResourceStore3D {
         meshes: [SoftMeshSlot3D{vdata: []f64{}, idata: []int{}}],
         free_mesh_slots: []int{},
         textures: [empty_soft_tex_slot()],
+        tex_gens: [0],
+        next_tex_gen: 1,
         free_tex_slots: []int{}
     }
     << ch
@@ -329,6 +333,8 @@ fn soft_store_free_mesh(ch chan SoftResourceStore3D, slot int) {
 
 fn soft_store_put_tex_slot(ch chan SoftResourceStore3D, built SoftTexSlot3D) int {
     $store := <- ch
+    store.next_tex_gen += 1
+    g := store.next_tex_gen
     $slot := 0
     if store.free_tex_slots.len > 0 {
         last := store.free_tex_slots.len - 1
@@ -337,11 +343,14 @@ fn soft_store_put_tex_slot(ch chan SoftResourceStore3D, built SoftTexSlot3D) int
         rem.reserve(last)
         for i in 0:last { rem.push(store.free_tex_slots[i]) }
         store.free_tex_slots = rem
+        while store.tex_gens.len <= slot { store.tex_gens.push(0) }
     } else {
         slot = store.textures.len
         store.textures.push(empty_soft_tex_slot())
+        store.tex_gens.push(0)
     }
     store.textures[slot] = built
+    store.tex_gens[slot] = g
     ch <- store
     << slot
 }
@@ -361,6 +370,7 @@ fn soft_store_free_tex(ch chan SoftResourceStore3D, slot int) {
     $store := <- ch
     if slot < store.textures.len {
         store.textures[slot] = empty_soft_tex_slot()
+        if slot < store.tex_gens.len { store.tex_gens[slot] = 0 }
         store.free_tex_slots.push(slot)
     }
     ch <- store
@@ -443,6 +453,13 @@ pub struct Device3D {
     soft_sh_gen_buf []int
     soft_sh_clip_buf []f64
     soft_sh_gen int
+    soft_sh_cache_seq int
+    soft_rw_ctrl_chs []chan SoftRasterWorkerSync
+    soft_rw_stop_ack []chan int
+    soft_rw_w_tex_gens [][]int
+    soft_rw_w_sh_uid []int
+    soft_rw_w_sh_y0 []int
+    soft_rw_w_sh_y1 []int
     soft_hdr_active bool
     pixels []u8
     viewport_active bool
@@ -683,7 +700,7 @@ fn init_3d_session(session present.Session, program &ShaderProgram3D, width int,
             surface_format: 0,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: dev_id,
             active: false,sealed: false,closed: false,cached: false,soft_frame_ready: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []int{},soft_ibl_params: []f64{},
             soft_scratch: []f64{},soft_bloom_raw: []f64{},soft_bloom_blur: []f64{},soft_srgb_lut: []f64{},soft_lin_to_srgb_lut: []f64{},soft_pow048_lut: []f64{},soft_pow22_lut: []f64{},soft_pow12_lut: []f64{},soft_exp_neg_lut: []f64{},soft_neg_ln_lut: []f64{},soft_cos256: []f64{},soft_sin256: []f64{},
-            soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,
+            soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,soft_sh_cache_seq: 0,soft_rw_ctrl_chs: []chan SoftRasterWorkerSync{},soft_rw_stop_ack: []chan int{},soft_rw_w_tex_gens: [][]int{},soft_rw_w_sh_uid: []int{},soft_rw_w_sh_y0: []int{},soft_rw_w_sh_y1: []int{},
             soft_hdr_active: false,pixels: []u8{},
             viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
         soft_resize_and_clear($&out,255) >>>
@@ -745,7 +762,7 @@ fn init_3d_session(session present.Session, program &ShaderProgram3D, width int,
         surface_format: format,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: 0,
         active: false,sealed: false,closed: false,cached: false,soft_frame_ready: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []int{},soft_ibl_params: []f64{},
         soft_scratch: []f64{},soft_bloom_raw: []f64{},soft_bloom_blur: []f64{},soft_srgb_lut: []f64{},soft_lin_to_srgb_lut: []f64{},soft_pow048_lut: []f64{},soft_pow22_lut: []f64{},soft_pow12_lut: []f64{},soft_exp_neg_lut: []f64{},soft_neg_ln_lut: []f64{},soft_cos256: []f64{},soft_sin256: []f64{},
-        soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,
+        soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,soft_sh_cache_seq: 0,soft_rw_ctrl_chs: []chan SoftRasterWorkerSync{},soft_rw_stop_ack: []chan int{},soft_rw_w_tex_gens: [][]int{},soft_rw_w_sh_uid: []int{},soft_rw_w_sh_y0: []int{},soft_rw_w_sh_y1: []int{},
         soft_hdr_active: false,pixels: []u8{},
         viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
 }
@@ -1129,6 +1146,7 @@ fn close_sampler_cache_entries(entries $&[]SamplerCacheEntry3D) {
 }
 pub fn (device $&Device3D) close() int {
     if device.closed { << 0 }
+    soft_shutdown_raster_workers(device)
     device.closed = true
     device.active = false
     device.frame_graph_active = false
@@ -1177,6 +1195,8 @@ pub fn (device $&Device3D) close() int {
         meshes: [SoftMeshSlot3D{vdata: []f64{}, idata: []int{}}],
         free_mesh_slots: []int{},
         textures: [empty_soft_tex_slot()],
+        tex_gens: [0],
+        next_tex_gen: 1,
         free_tex_slots: []int{}
     }
     close_present_vb($&device.present_vb)
