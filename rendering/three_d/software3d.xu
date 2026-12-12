@@ -167,6 +167,47 @@ struct SoftRasterBandOut {
     rgba_band []u8
 }
 
+struct SoftPrepLen3D {
+    len int
+}
+
+struct SoftVtxPrepChunkOut {
+    ci int
+    bad_idx bool
+    est_px int
+    dx0 int
+    dx1 int
+    dy0 int
+    dy1 int
+    bx0 []int
+    bx1 []int
+    tri_chunks [][]SoftPreparedTri3D
+}
+
+struct SoftVtxPrepWorkerSync {
+    stop bool
+    clear_mesh_slots []int
+    mesh_up_slot int
+    mesh_up_ch chan SoftMeshSlot3D
+    mslot int
+    vcount int
+    ti0 int
+    ti1 int
+    ci int
+    width int
+    height int
+    nb_cur int
+    vp_rect SoftViewportRect3D
+    mvp fm.Mat4
+    model fm.Mat4
+    normals fm.Mat4
+    ident_world bool
+    lit bool
+    need_tbn bool
+    cull_mode int
+    done chan SoftVtxPrepChunkOut
+}
+
 fn soft_clamp01(v f64) f64 {
     if v < 0.0 { << 0.0 }
     if v > 1.0 { << 1.0 }
@@ -5693,6 +5734,423 @@ struct SoftRasterWorkerSync {
     ibl_params []f64
 }
 
+fn soft_fanout_mesh_slot(m_in SoftMeshSlot3D, chs_in []chan SoftMeshSlot3D) {
+    $chs := chs_in
+    while chs.len > 1 {
+        mid := chs.len >> 1
+        $r_chs := []chan SoftMeshSlot3D{}
+        r_chs.reserve(chs.len - mid)
+        for i in mid:chs.len {
+            r_chs.push(chs[i])
+        }
+        m_right := clone_soft_mesh_slot(&m_in)
+        xu soft_fanout_mesh_slot(m_right, r_chs)
+        $l_chs := []chan SoftMeshSlot3D{}
+        l_chs.reserve(mid)
+        for i in 0:mid {
+            l_chs.push(chs[i])
+        }
+        chs = l_chs
+    }
+    ch0 := chs[0]
+    ch0 <- m_in
+}
+
+fn soft_ensure_vtx_proj_gen(
+    vi int,
+    pgen int,
+    vd &[]f64,
+    m0x f64, m0y f64, m0z f64, m0w f64,
+    m1x f64, m1y f64, m1z f64, m1w f64,
+    m2x f64, m2y f64, m2z f64, m2w f64,
+    m3x f64, m3y f64, m3z f64, m3w f64,
+    cx_off_c f64, half_vw_c f64, cy_off_c f64, half_vh_c f64,
+    w_proj_gen $&[]int,
+    w_ocache $&[]int,
+    w_clip $&[]f64,
+    w_proj $&[]f64
+) int {
+    if w_proj_gen[vi] == pgen { << w_ocache[vi] }
+    w_proj_gen[vi] = pgen
+    vb := vi << 4
+    px := vd[vb]
+    py := vd[vb + 1]
+    pz := vd[vb + 2]
+    cx := m0x * px + m1x * py + m2x * pz + m3x
+    cy := m0y * px + m1y * py + m2y * pz + m3y
+    cz := m0z * px + m1z * py + m2z * pz + m3z
+    cw := m0w * px + m1w * py + m2w * pz + m3w
+    cb4 := vi << 2
+    w_clip[cb4] = cx
+    w_clip[cb4 + 1] = cy
+    w_clip[cb4 + 2] = cz
+    w_clip[cb4 + 3] = cw
+    if cz >= 0.0 && cw - cz >= 0.0 && cx + cw >= 0.0 && cw - cx >= 0.0 && cy + cw >= 0.0 && cw - cy >= 0.0 {
+        w_ocache[vi] = 0
+        if cw > 1e-9 {
+            iw_v := 1.0 / cw
+            w_proj[cb4] = cx_off_c + (cx * iw_v) * half_vw_c
+            w_proj[cb4 + 1] = cy_off_c - (cy * iw_v) * half_vh_c
+            w_proj[cb4 + 2] = cz * iw_v
+            w_proj[cb4 + 3] = iw_v
+        } else {
+            w_proj[cb4 + 3] = 0.0
+        }
+        << 0
+    }
+    $code := 0
+    if cw - cz < 0.0 { code = code | 1 }
+    if cz < 0.0 { code = code | 2 }
+    if cx + cw < 0.0 { code = code | 4 }
+    if cw - cx < 0.0 { code = code | 8 }
+    if cy + cw < 0.0 { code = code | 16 }
+    if cw - cy < 0.0 { code = code | 32 }
+    w_ocache[vi] = code
+    << code
+}
+
+fn soft_vtx_prep_chunk_exec(
+    sync &SoftVtxPrepWorkerSync,
+    vd &[]f64,
+    id &[]int,
+    w_gen $&int,
+    w_proj_gen $&[]int,
+    w_ocache $&[]int,
+    w_clip $&[]f64,
+    w_proj $&[]f64,
+    w_remap $&[]int,
+    w_remap_gen $&[]int,
+    w_vpool $&[]SoftVertex3D
+) SoftVtxPrepChunkOut {
+    vcount := sync.vcount
+    ti0 := sync.ti0
+    ti1 := sync.ti1
+    nb_cur := sync.nb_cur
+    $c_bx0 := []int{}
+    $c_bx1 := []int{}
+    if nb_cur > 0 {
+        c_bx0.reserve(nb_cur)
+        c_bx1.reserve(nb_cur)
+        for _ in 0:nb_cur {
+            c_bx0.push(sync.width)
+            c_bx1.push(-1)
+        }
+    }
+    if ti1 <= ti0 || vcount <= 0 || vd.len < vcount * 16 || id.len < ti1 * 3 {
+        << SoftVtxPrepChunkOut{
+            ci: sync.ci, bad_idx: false, est_px: 0,
+            dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
+            bx0: c_bx0, bx1: c_bx1, tri_chunks: [][]SoftPreparedTri3D{}
+        }
+    }
+    need_v4 := vcount * 4
+    if w_proj_gen.len < vcount { w_proj_gen.resize_zero(vcount) }
+    if w_ocache.len < vcount { w_ocache.resize_zero(vcount) }
+    if w_clip.len < need_v4 { w_clip.resize_zero(need_v4) }
+    if w_proj.len < need_v4 { w_proj.resize_zero(need_v4) }
+    if w_remap.len < vcount { w_remap.resize_zero(vcount) }
+    if w_remap_gen.len < vcount { w_remap_gen.resize_zero(vcount) }
+    *w_gen = *w_gen + 1
+    if *w_gen <= 0 {
+        for gi in 0:w_proj_gen.len { w_proj_gen[gi] = 0 }
+        for gi2 in 0:w_remap_gen.len { w_remap_gen[gi2] = 0 }
+        *w_gen = 1
+    }
+    pgen := *w_gen
+    $vpool_len := 0
+    est_tris := ti1 - ti0
+    if w_vpool.len < est_tris + 64 {
+        w_vpool.reserve(soft_min_i(vcount, est_tris + 64))
+    }
+
+    vp_rect := &sync.vp_rect
+    half_vw_c := vp_rect.fvw * 0.5
+    cx_off_c := vp_rect.fvx0 + half_vw_c
+    half_vh_c := vp_rect.fvh * 0.5
+    cy_off_c := vp_rect.fvy0 + half_vh_c
+    sc_x0_v := vp_rect.sc_x0
+    sc_y0_v := vp_rect.sc_y0
+    sc_x1_v := vp_rect.sc_x1
+    sc_y1_v := vp_rect.sc_y1
+
+    mvp := &sync.mvp
+    model := &sync.model
+    normals := &sync.normals
+    ident_world := sync.ident_world
+    lit := sync.lit
+    need_tbn := sync.need_tbn
+    cull_mode := sync.cull_mode
+
+    m0x := mvp.c0.x
+    m0y := mvp.c0.y
+    m0z := mvp.c0.z
+    m0w := mvp.c0.w
+    m1x := mvp.c1.x
+    m1y := mvp.c1.y
+    m1z := mvp.c1.z
+    m1w := mvp.c1.w
+    m2x := mvp.c2.x
+    m2y := mvp.c2.y
+    m2z := mvp.c2.z
+    m2w := mvp.c2.w
+    m3x := mvp.c3.x
+    m3y := mvp.c3.y
+    m3z := mvp.c3.z
+    m3w := mvp.c3.w
+
+    $tri_chunks := [][]SoftPreparedTri3D{}
+    $first_ck := []SoftPreparedTri3D{}
+    first_ck.reserve(soft_min_i(1024, est_tris))
+    tri_chunks.push(first_ck)
+    $est_px := 0
+    $c_dx0 := sync.width
+    $c_dx1 := -1
+    $c_dy0 := sync.height
+    $c_dy1 := 0
+
+    for ti in ti0:ti1 {
+        ioff := ti * 3
+        i0 := id[ioff]
+        i1 := id[ioff + 1]
+        i2 := id[ioff + 2]
+        if i0 < 0 || i0 >= vcount || i1 < 0 || i1 >= vcount || i2 < 0 || i2 >= vcount {
+            << SoftVtxPrepChunkOut{
+                ci: sync.ci, bad_idx: true, est_px: 0,
+                dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
+                bx0: []int{}, bx1: []int{}, tri_chunks: [][]SoftPreparedTri3D{}
+            }
+        }
+        ca := soft_ensure_vtx_proj_gen(i0, pgen, vd, m0x, m0y, m0z, m0w, m1x, m1y, m1z, m1w, m2x, m2y, m2z, m2w, m3x, m3y, m3z, m3w, cx_off_c, half_vw_c, cy_off_c, half_vh_c, w_proj_gen, w_ocache, w_clip, w_proj)
+        cb := soft_ensure_vtx_proj_gen(i1, pgen, vd, m0x, m0y, m0z, m0w, m1x, m1y, m1z, m1w, m2x, m2y, m2z, m2w, m3x, m3y, m3z, m3w, cx_off_c, half_vw_c, cy_off_c, half_vh_c, w_proj_gen, w_ocache, w_clip, w_proj)
+        cc := soft_ensure_vtx_proj_gen(i2, pgen, vd, m0x, m0y, m0z, m0w, m1x, m1y, m1z, m1w, m2x, m2y, m2z, m2w, m3x, m3y, m3z, m3w, cx_off_c, half_vw_c, cy_off_c, half_vh_c, w_proj_gen, w_ocache, w_clip, w_proj)
+        if (ca & cb & cc) != 0 { -> }
+        any_clip := ca | cb | cc
+        last_ci0 := tri_chunks.len - 1
+        if tri_chunks[last_ci0].len >= 1024 {
+            $nck := []SoftPreparedTri3D{}
+            nck.reserve(1024)
+            tri_chunks.push(nck)
+        }
+        cur_ci := tri_chunks.len - 1
+        cur_tris := $&tri_chunks[cur_ci]
+        prev_len := cur_tris.len
+        if any_clip == 0 {
+            c0_b := i0 << 2
+            c1_b := i1 << 2
+            c2_b := i2 << 2
+            iw0 := w_proj[c0_b + 3]
+            iw1 := w_proj[c1_b + 3]
+            iw2 := w_proj[c2_b + 3]
+            if iw0 <= 0.0 || iw1 <= 0.0 || iw2 <= 0.0 { -> }
+            sx0 := w_proj[c0_b]
+            sy0 := w_proj[c0_b + 1]
+            sx1 := w_proj[c1_b]
+            sy1 := w_proj[c1_b + 1]
+            sx2 := w_proj[c2_b]
+            sy2 := w_proj[c2_b + 1]
+            area := (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+            if area > -1e-9 && area < 1e-9 { -> }
+            is_ccw := area < 0.0
+            if (cull_mode == 1 && !is_ccw) || (cull_mode == 2 && is_ccw) { -> }
+            $mn_x := sx0
+            if sx1 < mn_x { mn_x = sx1 }
+            if sx2 < mn_x { mn_x = sx2 }
+            $mx_x := sx0
+            if sx1 > mx_x { mx_x = sx1 }
+            if sx2 > mx_x { mx_x = sx2 }
+            $mn_y := sy0
+            if sy1 < mn_y { mn_y = sy1 }
+            if sy2 < mn_y { mn_y = sy2 }
+            $mx_y := sy0
+            if sy1 > mx_y { mx_y = sy1 }
+            if sy2 > mx_y { mx_y = sy2 }
+            $min_x := int(mn_x)
+            if f64(min_x) > mn_x { min_x -= 1 }
+            $max_xc := int(mx_x)
+            if f64(max_xc) < mx_x { max_xc += 1 }
+            $max_x := max_xc - 1
+            $min_y := int(mn_y)
+            if f64(min_y) > mn_y { min_y -= 1 }
+            $max_yc := int(mx_y)
+            if f64(max_yc) < mx_y { max_yc += 1 }
+            $max_y := max_yc - 1
+            if min_x < sc_x0_v { min_x = sc_x0_v }
+            if min_y < sc_y0_v { min_y = sc_y0_v }
+            if max_x > sc_x1_v { max_x = sc_x1_v }
+            if max_y > sc_y1_v { max_y = sc_y1_v }
+            if min_x > max_x || min_y > max_y { -> }
+            $g0 := 0
+            if w_remap_gen[i0] == pgen {
+                g0 = w_remap[i0]
+            } else {
+                g0 = soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i0, model, normals, ident_world, lit, need_tbn)
+            }
+            $g1 := 0
+            if w_remap_gen[i1] == pgen {
+                g1 = w_remap[i1]
+            } else {
+                g1 = soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i1, model, normals, ident_world, lit, need_tbn)
+            }
+            $g2 := 0
+            if w_remap_gen[i2] == pgen {
+                g2 = w_remap[i2]
+            } else {
+                g2 = soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i2, model, normals, ident_world, lit, need_tbn)
+            }
+            est_px += soft_push_prepared_tri_preproj(
+                cur_tris,
+                &w_vpool[g0], &w_vpool[g1], &w_vpool[g2],
+                sx0, sy0, w_proj[c0_b + 2], iw0,
+                sx1, sy1, w_proj[c1_b + 2], iw1,
+                sx2, sy2, w_proj[c2_b + 2], iw2,
+                area, min_x, max_x, min_y, max_y, i0, i1, i2
+            )
+        } else {
+            g0_c := soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i0, model, normals, ident_world, lit, need_tbn)
+            g1_c := soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i1, model, normals, ident_world, lit, need_tbn)
+            g2_c := soft_get_or_build_vpool_vertex_gen(w_vpool, $&vpool_len, w_remap, w_remap_gen, pgen, vd, w_clip, i2, model, normals, ident_world, lit, need_tbn)
+            va_c := clone_soft_vertex(&w_vpool[g0_c])
+            vb_c := clone_soft_vertex(&w_vpool[g1_c])
+            vc_c := clone_soft_vertex(&w_vpool[g2_c])
+            $poly := [va_c, vb_c, vc_c]
+            for plane in 0:6 {
+                if (any_clip & (1 << plane)) != 0 {
+                    poly = soft_clip_plane(&poly, plane)
+                    if poly.len < 3 { <- }
+                }
+            }
+            if poly.len >= 3 {
+                p0 := &poly[0]
+                for k in 1:(poly.len - 1) {
+                    k_next := k + 1
+                    est_px += soft_push_prepared_tri(cur_tris, vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
+                }
+            }
+        }
+        for ni in prev_len:cur_tris.len {
+            tx_min := cur_tris[ni].min_x
+            tx_max := cur_tris[ni].max_x
+            t_min := cur_tris[ni].min_y
+            t_max_inc := cur_tris[ni].max_y
+            t_max := t_max_inc + 1
+            if tx_min < c_dx0 { c_dx0 = tx_min }
+            if tx_max > c_dx1 { c_dx1 = tx_max }
+            if t_min < c_dy0 { c_dy0 = t_min }
+            if t_max > c_dy1 { c_dy1 = t_max }
+            b0_dr := t_min >> 4
+            b1_dr := t_max_inc >> 4
+            if b0_dr >= 0 && b1_dr < nb_cur {
+                for bi_dr in b0_dr:(b1_dr + 1) {
+                    if tx_min < c_bx0[bi_dr] { c_bx0[bi_dr] = tx_min }
+                    if tx_max > c_bx1[bi_dr] { c_bx1[bi_dr] = tx_max }
+                }
+            }
+        }
+    }
+    << SoftVtxPrepChunkOut{
+        ci: sync.ci, bad_idx: false, est_px: est_px,
+        dx0: c_dx0, dx1: c_dx1, dy0: c_dy0, dy1: c_dy1,
+        bx0: c_bx0, bx1: c_bx1, tri_chunks: tri_chunks
+    }
+}
+
+fn soft_persist_vtx_worker(ctrl chan SoftVtxPrepWorkerSync, stop_ack chan int) {
+    $mesh_cache := [empty_soft_mesh_slot()]
+    $w_gen := 0
+    $w_proj_gen := []int{}
+    $w_ocache := []int{}
+    $w_clip := []f64{}
+    $w_proj := []f64{}
+    $w_remap := []int{}
+    $w_remap_gen := []int{}
+    $w_vpool := []SoftVertex3D{}
+    while true {
+        sync := <-ctrl
+        if sync.stop {
+            stop_ack <- 1
+            <-
+        }
+        for ci in 0:sync.clear_mesh_slots.len {
+            cs := sync.clear_mesh_slots[ci]
+            if cs > 0 && cs < mesh_cache.len {
+                mesh_cache[cs] = empty_soft_mesh_slot()
+            }
+        }
+        if sync.mesh_up_slot > 0 {
+            us := sync.mesh_up_slot
+            m_val := <-sync.mesh_up_ch
+            while mesh_cache.len <= us {
+                mesh_cache.push(empty_soft_mesh_slot())
+            }
+            mesh_cache[us] = m_val
+        }
+        ms := sync.mslot
+        if ms > 0 && ms < mesh_cache.len {
+            out := soft_vtx_prep_chunk_exec(
+                &sync,
+                &mesh_cache[ms].vdata,
+                &mesh_cache[ms].idata,
+                $&w_gen, $&w_proj_gen, $&w_ocache, $&w_clip, $&w_proj,
+                $&w_remap, $&w_remap_gen, $&w_vpool
+            )
+            sync.done <- out
+        } else {
+            sync.done <- SoftVtxPrepChunkOut{
+                ci: sync.ci, bad_idx: false, est_px: 0,
+                dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
+                bx0: []int{}, bx1: []int{}, tri_chunks: [][]SoftPreparedTri3D{}
+            }
+        }
+    }
+}
+
+fn soft_ensure_vtx_workers(device $&Device3D) {
+    if device.soft_vp_ctrl_chs.len == 8 { << }
+    ack := chan int{cap: 16}
+    device.soft_vp_stop_ack = [ack]
+    device.soft_vp_ctrl_chs = []chan SoftVtxPrepWorkerSync{}
+    device.soft_vp_w_mesh_gens = [][]int{}
+    for _ in 0:8 {
+        cch := chan SoftVtxPrepWorkerSync{cap: 8}
+        device.soft_vp_ctrl_chs.push(cch)
+        device.soft_vp_w_mesh_gens.push([0])
+        xu soft_persist_vtx_worker(cch, ack)
+    }
+}
+
+fn soft_shutdown_vtx_workers(device $&Device3D) {
+    nw := device.soft_vp_ctrl_chs.len
+    if nw <= 0 { << }
+    dummy_m := chan SoftMeshSlot3D{cap: 1}
+    dummy_d := chan SoftVtxPrepChunkOut{cap: 1}
+    id_m := fm.identity_3d()
+    vp_zero := SoftViewportRect3D{fvx0: 0.0, fvy0: 0.0, fvw: 0.0, fvh: 0.0, sc_x0: 0, sc_y0: 0, sc_x1: 0, sc_y1: 0}
+    for wi in 0:nw {
+        cch := device.soft_vp_ctrl_chs[wi]
+        cch <- SoftVtxPrepWorkerSync{
+            stop: true,
+            clear_mesh_slots: []int{},
+            mesh_up_slot: 0,
+            mesh_up_ch: dummy_m,
+            mslot: 0, vcount: 0, ti0: 0, ti1: 0, ci: 0,
+            width: 0, height: 0, nb_cur: 0,
+            vp_rect: vp_zero,
+            mvp: id_m, model: id_m, normals: id_m,
+            ident_world: true, lit: false, need_tbn: false, cull_mode: 0,
+            done: dummy_d
+        }
+    }
+    if device.soft_vp_stop_ack.len > 0 {
+        ach := device.soft_vp_stop_ack[0]
+        for _ in 0:nw {
+            _ := <-ach
+        }
+    }
+    device.soft_vp_ctrl_chs = []chan SoftVtxPrepWorkerSync{}
+    device.soft_vp_stop_ack = []chan int{}
+    device.soft_vp_w_mesh_gens = [][]int{}
+}
+
 fn soft_fanout_tex_slot(t_in SoftTexSlot3D, chs_in []chan SoftTexSlot3D) {
     $chs := chs_in
     while chs.len > 1 {
@@ -5971,29 +6429,189 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
 
     $shadow_vp := fm.identity_3d()
     $has_shadow_vp := false
+    $need_build_sh := false
     if device.soft_hdr_active && shadow_idx >= 0 && shadow.present && shadow.soft_res > 0 {
         has_shadow_vp = soft_try_shadow_vp(shadow, $&shadow_vp)
-        if has_shadow_vp {
-            ensure_soft_shadow_built(device, shadow) >>>
-        }
+        need_build_sh = has_shadow_vp
     }
     hdr_pre := build_soft_hdr_precomp(device, material, lighting, shadow, shadow_idx, has_shadow_vp)
     lit_pre := build_soft_lit_precomp(lit && !device.soft_hdr_active, material, lighting)
     need_tbn := lit && (lit_pre.has_norm_tex || (device.soft_hdr_active && (hdr_pre.has_norm_tex || hdr_pre.has_det_tex || hdr_pre.is_eye || hdr_pre.is_hair_cand)))
 
     ident_world := soft_is_identity_mat4(model) && soft_is_identity_mat4(normals)
-    $prepared := []SoftPreparedTri3D{}
-    $prep_cap := tri_count
-    if cull_mode != 0 && tri_count > 1024 {
-        prep_cap = (tri_count * 2) / 3 + 128
-    }
-    prepared.reserve(prep_cap)
+    $prep_len := 0
+    $serial_prep := []SoftPreparedTri3D{}
     $est_px := 0
+    $have_par_bounds := false
+    $par_dx0 := width
+    $par_dx1 := -1
+    $par_dy0 := height
+    $par_dy1 := 0
+    $par_bx0 := []int{}
+    $par_bx1 := []int{}
+    nb_cur_pre := device.soft_drawn_bx0.len
     vcount := mesh.vertex_count
     store := <- device.soft_store
     mslot := mesh.soft_slot
     has_mslot := mslot > 0 && mslot < store.meshes.len && store.meshes[mslot].idata.len >= tri_count * 3
-    if vcount > 0 {
+    $did_par_vtx := false
+    if vcount > 0 && has_mslot && tri_count >= 1536 && store.meshes[mslot].vdata.len >= vcount * 16 && mslot < store.mesh_gens.len {
+        soft_ensure_vtx_workers(device)
+        vp_workers := 8
+        cur_mgen := store.mesh_gens[mslot]
+        idle_mch := chan SoftMeshSlot3D{cap: 1}
+        $w_mclear := [][]int{}
+        $w_mups := []int{}
+        $w_mchs := []chan SoftMeshSlot3D{}
+        $need_mchs := []chan SoftMeshSlot3D{}
+        w_mclear.reserve(vp_workers)
+        w_mups.reserve(vp_workers)
+        w_mchs.reserve(vp_workers)
+        for wi in 0:vp_workers {
+            wm_gens := $&device.soft_vp_w_mesh_gens[wi]
+            $c_ms := []int{}
+            lim_mg := soft_min_i(wm_gens.len, store.mesh_gens.len)
+            for m_chk in 1:lim_mg {
+                if wm_gens[m_chk] != 0 && store.mesh_gens[m_chk] == 0 {
+                    c_ms.push(m_chk)
+                    wm_gens[m_chk] = 0
+                }
+            }
+            while wm_gens.len <= mslot {
+                wm_gens.push(0)
+            }
+            w_mclear.push(c_ms)
+            if wm_gens[mslot] != cur_mgen {
+                mch_w := chan SoftMeshSlot3D{cap: 1}
+                w_mups.push(mslot)
+                w_mchs.push(mch_w)
+                need_mchs.push(mch_w)
+                wm_gens[mslot] = cur_mgen
+            } else {
+                w_mups.push(0)
+                w_mchs.push(idle_mch)
+            }
+        }
+        if need_mchs.len == 1 {
+            mch_only := need_mchs[0]
+            mch_only <- clone_soft_mesh_slot(&store.meshes[mslot])
+        } else if need_mchs.len > 1 {
+            m_seed := clone_soft_mesh_slot(&store.meshes[mslot])
+            fan_mchs := ~need_mchs
+            xu soft_fanout_mesh_slot(m_seed, fan_mchs)
+        }
+        vp_done := chan SoftVtxPrepChunkOut{cap: 16}
+        mvp_v := fm.Mat4{c0: mvp.c0, c1: mvp.c1, c2: mvp.c2, c3: mvp.c3}
+        model_v := fm.Mat4{c0: model.c0, c1: model.c1, c2: model.c2, c3: model.c3}
+        normals_v := fm.Mat4{c0: normals.c0, c1: normals.c1, c2: normals.c2, c3: normals.c3}
+        for wi in 0:vp_workers {
+            ti0_w := (tri_count * wi) / vp_workers
+            ti1_w := (tri_count * (wi + 1)) / vp_workers
+            cch_v := device.soft_vp_ctrl_chs[wi]
+            cch_v <- SoftVtxPrepWorkerSync{
+                stop: false,
+                clear_mesh_slots: ~w_mclear[wi],
+                mesh_up_slot: w_mups[wi],
+                mesh_up_ch: w_mchs[wi],
+                mslot: mslot, vcount: vcount,
+                ti0: ti0_w, ti1: ti1_w, ci: wi,
+                width: width, height: height, nb_cur: nb_cur_pre,
+                vp_rect: vp_rect,
+                mvp: mvp_v, model: model_v, normals: normals_v,
+                ident_world: ident_world, lit: lit, need_tbn: need_tbn, cull_mode: cull_mode,
+                done: vp_done
+            }
+        }
+        if need_build_sh {
+            ensure_soft_shadow_built_with_store(device, shadow, &store) >>> (err) {
+                for _ in 0:vp_workers { _ := <-vp_done }
+                device.soft_store <- store
+                >> err
+            }
+            need_build_sh = false
+        }
+        $vp_outs := []SoftVtxPrepChunkOut{}
+        vp_outs.reserve(vp_workers)
+        $vp_order := []int{}
+        vp_order.resize_zero(vp_workers)
+        $any_bad_vp := false
+        for ri_vp in 0:vp_workers {
+            r_vp := <-vp_done
+            if r_vp.bad_idx { any_bad_vp = true }
+            r_ci := r_vp.ci
+            if r_ci >= 0 && r_ci < vp_workers {
+                vp_order[r_ci] = ri_vp
+            }
+            vp_outs.push(r_vp)
+        }
+        if !any_bad_vp {
+            did_par_vtx = true
+            $tot_prep := 0
+            for ci_c in 0:vp_workers {
+                ord_c := vp_order[ci_c]
+                est_px += vp_outs[ord_c].est_px
+                cks := &vp_outs[ord_c].tri_chunks
+                for cki in 0:cks.len {
+                    tot_prep += cks[cki].len
+                }
+            }
+            if tot_prep > 0 {
+                have_par_bounds = true
+                if nb_cur_pre > 0 {
+                    par_bx0 = ~device.soft_drawn_bx0
+                    par_bx1 = ~device.soft_drawn_bx1
+                }
+                if device.soft_prep_buf.len < tot_prep {
+                    device.soft_prep_buf.reserve(tot_prep)
+                }
+                $w_idx := 0
+                for ci_m in 0:vp_workers {
+                    ord_m := vp_order[ci_m]
+                    o_ref := &vp_outs[ord_m]
+                    if o_ref.dx1 >= o_ref.dx0 {
+                        if o_ref.dx0 < par_dx0 { par_dx0 = o_ref.dx0 }
+                        if o_ref.dx1 > par_dx1 { par_dx1 = o_ref.dx1 }
+                        if o_ref.dy0 < par_dy0 { par_dy0 = o_ref.dy0 }
+                        if o_ref.dy1 > par_dy1 { par_dy1 = o_ref.dy1 }
+                        if o_ref.bx0.len == nb_cur_pre && o_ref.bx1.len == nb_cur_pre {
+                            for bi_p in 0:nb_cur_pre {
+                                if o_ref.bx0[bi_p] < par_bx0[bi_p] { par_bx0[bi_p] = o_ref.bx0[bi_p] }
+                                if o_ref.bx1[bi_p] > par_bx1[bi_p] { par_bx1[bi_p] = o_ref.bx1[bi_p] }
+                            }
+                        }
+                    }
+                    cks_m := &o_ref.tri_chunks
+                    for cki_m in 0:cks_m.len {
+                        ck_slice := &cks_m[cki_m]
+                        for tk in 0:ck_slice.len {
+                            if w_idx < device.soft_prep_buf.len {
+                                device.soft_prep_buf[w_idx] = ck_slice[tk]
+                            } else {
+                                device.soft_prep_buf.push(ck_slice[tk])
+                            }
+                            w_idx += 1
+                        }
+                    }
+                }
+                prep_len = w_idx
+            }
+        }
+    }
+    if need_build_sh {
+        ensure_soft_shadow_built_with_store(device, shadow, &store) >>> (err) {
+            device.soft_store <- store
+            >> err
+        }
+        need_build_sh = false
+    }
+    if !did_par_vtx {
+        $prep_cap := tri_count
+        if cull_mode != 0 && tri_count > 1024 {
+            prep_cap = (tri_count * 2) / 3 + 128
+        }
+        serial_prep.reserve(prep_cap)
+    }
+    if !did_par_vtx && vcount > 0 {
         if has_mslot && store.meshes[mslot].vdata.len >= vcount * 16 {
             vd := &store.meshes[mslot].vdata
             id := &store.meshes[mslot].idata
@@ -6085,7 +6703,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                         >> err }
                     vc_f := soft_transform_vertex_fast(mesh.soft_vertices, i2, mvp, model, normals, ident_world, lit, need_tbn) >>> (err) { device.soft_store <- store
                         >> err }
-                    est_px += soft_push_prepared_tri($&prepared, &vp_rect, &va_f, &vb_f, &vc_f, cull_mode)
+                    est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, &va_f, &vb_f, &vc_f, cull_mode)
                     ->
                 }
                 ca := device.soft_vtx_ocache[i0]
@@ -6157,7 +6775,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                         g2 = soft_get_or_build_vpool_vertex_gen($&device.soft_vtx_pool, $&vpool_len, $&device.soft_vtx_remap, $&device.soft_vtx_remap_gen, vtx_gen, vd, &device.soft_vtx_clip, i2, model, normals, ident_world, lit, need_tbn)
                     }
                     est_px += soft_push_prepared_tri_preproj(
-                        $&prepared,
+                        $&serial_prep,
                         &device.soft_vtx_pool[g0], &device.soft_vtx_pool[g1], &device.soft_vtx_pool[g2],
                         sx0, sy0, device.soft_vtx_proj[c0_b + 2], iw0,
                         sx1, sy1, device.soft_vtx_proj[c1_b + 2], iw1,
@@ -6183,7 +6801,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 p0 := &poly[0]
                 for k in 1:(poly.len - 1) {
                     k_next := k + 1
-                    est_px += soft_push_prepared_tri($&prepared, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
+                    est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
                 }
             }
         } else {
@@ -6212,7 +6830,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                         >> err }
                     vc_f := soft_transform_vertex_fast(mesh.soft_vertices, i2, mvp, model, normals, ident_world, lit, need_tbn) >>> (err) { device.soft_store <- store
                         >> err }
-                    est_px += soft_push_prepared_tri($&prepared, &vp_rect, &va_f, &vb_f, &vc_f, cull_mode)
+                    est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, &va_f, &vb_f, &vc_f, cull_mode)
                     ->
                 }
                 ca := ocache[i0]
@@ -6221,7 +6839,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 if (ca & cb & cc) != 0 { -> }
                 any_clip := ca | cb | cc
                 if any_clip == 0 {
-                    est_px += soft_push_prepared_tri($&prepared, &vp_rect, &vcache[i0], &vcache[i1], &vcache[i2], cull_mode)
+                    est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, &vcache[i0], &vcache[i1], &vcache[i2], cull_mode)
                     ->
                 }
                 va_c := clone_soft_vertex(&vcache[i0])
@@ -6238,11 +6856,11 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 p0 := &poly[0]
                 for k in 1:(poly.len - 1) {
                     k_next := k + 1
-                    est_px += soft_push_prepared_tri($&prepared, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
+                    est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
                 }
             }
         }
-    } else {
+    } else if !did_par_vtx {
         for ti in 0:tri_count {
             $i0 := 0
             $i1 := 0
@@ -6283,7 +6901,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             if (ca & cb & cc) != 0 { -> }
             any_clip := ca | cb | cc
             if any_clip == 0 {
-                est_px += soft_push_prepared_tri($&prepared, &vp_rect, &va, &vb, &vc, cull_mode)
+                est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, &va, &vb, &vc, cull_mode)
                 ->
             }
             $poly := [va, vb, vc]
@@ -6297,11 +6915,27 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             p0 := &poly[0]
             for k in 1:(poly.len - 1) {
                 k_next := k + 1
-                est_px += soft_push_prepared_tri($&prepared, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
+                est_px += soft_push_prepared_tri($&serial_prep, &vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
             }
         }
     }
 
+    if !did_par_vtx {
+        prep_len = serial_prep.len
+        if prep_len > 0 {
+            if device.soft_prep_buf.len < prep_len {
+                device.soft_prep_buf.reserve(prep_len)
+            }
+            for spi in 0:prep_len {
+                if spi < device.soft_prep_buf.len {
+                    device.soft_prep_buf[spi] = serial_prep[spi]
+                } else {
+                    device.soft_prep_buf.push(serial_prep[spi])
+                }
+            }
+        }
+    }
+    prepared := SoftPrepLen3D{len: prep_len}
     if prepared.len == 0 {
         device.soft_store <- store
         << tri_count
@@ -6314,22 +6948,35 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
     nb_cur := device.soft_drawn_bx0.len
     prior_bx0 := ~device.soft_drawn_bx0
     prior_bx1 := ~device.soft_drawn_bx1
-    for pi in 0:prepared.len {
-        tx_min := prepared[pi].min_x
-        tx_max := prepared[pi].max_x
-        t_min := prepared[pi].min_y
-        t_max_inc := prepared[pi].max_y
-        t_max := t_max_inc + 1
-        if tx_min < draw_x0 { draw_x0 = tx_min }
-        if tx_max > draw_x1 { draw_x1 = tx_max }
-        if t_min < draw_y0 { draw_y0 = t_min }
-        if t_max > draw_y1 { draw_y1 = t_max }
-        b0_dr := t_min >> 4
-        b1_dr := t_max_inc >> 4
-        if b0_dr >= 0 && b1_dr < nb_cur {
-            for bi_dr in b0_dr:(b1_dr + 1) {
-                if tx_min < device.soft_drawn_bx0[bi_dr] { device.soft_drawn_bx0[bi_dr] = tx_min }
-                if tx_max > device.soft_drawn_bx1[bi_dr] { device.soft_drawn_bx1[bi_dr] = tx_max }
+    if have_par_bounds {
+        draw_x0 = par_dx0
+        draw_x1 = par_dx1
+        draw_y0 = par_dy0
+        draw_y1 = par_dy1
+        if par_bx0.len == nb_cur && par_bx1.len == nb_cur {
+            for bi_cp in 0:nb_cur {
+                device.soft_drawn_bx0[bi_cp] = par_bx0[bi_cp]
+                device.soft_drawn_bx1[bi_cp] = par_bx1[bi_cp]
+            }
+        }
+    } else {
+        for pi in 0:prepared.len {
+            tx_min := device.soft_prep_buf[pi].min_x
+            tx_max := device.soft_prep_buf[pi].max_x
+            t_min := device.soft_prep_buf[pi].min_y
+            t_max_inc := device.soft_prep_buf[pi].max_y
+            t_max := t_max_inc + 1
+            if tx_min < draw_x0 { draw_x0 = tx_min }
+            if tx_max > draw_x1 { draw_x1 = tx_max }
+            if t_min < draw_y0 { draw_y0 = t_min }
+            if t_max > draw_y1 { draw_y1 = t_max }
+            b0_dr := t_min >> 4
+            b1_dr := t_max_inc >> 4
+            if b0_dr >= 0 && b1_dr < nb_cur {
+                for bi_dr in b0_dr:(b1_dr + 1) {
+                    if tx_min < device.soft_drawn_bx0[bi_dr] { device.soft_drawn_bx0[bi_dr] = tx_min }
+                    if tx_max > device.soft_drawn_bx1[bi_dr] { device.soft_drawn_bx1[bi_dr] = tx_max }
+                }
             }
         }
     }
@@ -6544,7 +7191,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             use_prior_occ := !was_empty_frame && opaque_sparse && prior_bx0.len > 0 && prior_bx0.len == prior_bx1.len
             nb_prior := prior_bx0.len
             for pi_w in 0:prepared.len {
-                tw_ref := &prepared[pi_w]
+                tw_ref := &device.soft_prep_buf[pi_w]
                 ry0_w := soft_max_i(0, tw_ref.min_y - draw_y0)
                 ry1_w := soft_min_i(span_y, tw_ref.max_y + 1 - draw_y0)
                 if ry1_w > ry0_w {
@@ -6660,7 +7307,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         sh_ldy := hdr_pre.ldir.y
         sh_ldz := hdr_pre.ldir.z
         for pi in 0:prepared.len {
-            t_ref := $&prepared[pi]
+            t_ref := $&device.soft_prep_buf[pi]
             $tri_need_sh := false
             $tri_pos_w := true
             $tri_sv_lo := 1.0
@@ -7381,7 +8028,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 exp_lut: []f64{},
                 neg_ln_lut: []f64{},
                 tris: []SoftPreparedTri3D{},
-                tri_chunks: soft_pack_sub1mb_tri_chunks(&prepared, b_tidxs),
+                tri_chunks: soft_pack_sub1mb_tri_chunks(&device.soft_prep_buf, b_tidxs),
                 depth_band: depth_init,
                 hdr_band: []f64{},
                 alpha_band: []f64{},
@@ -8074,7 +8721,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         for pi in 0:prepared.len {
             soft_raster_tri_hdr_band(
                 $&device.soft_depth, $&device.soft_hdr_rgb, $&device.soft_norm_rough, $&empty_alpha_m,
-                0, width, 0, height, &prepared[pi],
+                0, width, 0, height, &device.soft_prep_buf[pi],
                 lit, orientation, material,
                 &store.textures, &store.textures,
                 &sh_cache_m.depths, 0, sh_rows_m,
@@ -8090,7 +8737,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         for pi in 0:prepared.len {
             soft_raster_tri_rgba_band(
                 $&device.soft_depth, $&device.soft_pixels,
-                0, width, 0, height, &prepared[pi],
+                0, width, 0, height, &device.soft_prep_buf[pi],
                 lit, need_tbn, orientation, material,
                 &store.textures,
                 &lit_pre, &device.soft_srgb_lut, &device.soft_lin_to_srgb_lut

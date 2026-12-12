@@ -846,18 +846,167 @@ fn soft_shadow_band_worker(job SoftShadowBandJob, done chan SoftShadowBandOut) {
     done <- SoftShadowBandOut{y0: job.y0, y1: job.y1, depths: depths}
 }
 
+fn soft_shadow_band_stream_worker(
+    y0 int,
+    y1 int,
+    sres int,
+    ch chan []SoftShadowTri3D,
+    tex_store []SoftTexSlot3D,
+    done chan SoftShadowBandOut
+) {
+    rows := y1 - y0
+    count := rows * sres
+    $depths := []f64{}
+    depths.resize_zero(count)
+    while true {
+        ck := <-ch
+        if ck.len == 0 { <- }
+        for ti in 0:ck.len {
+            soft_rasterize_prepared_shadow_tri_band($&depths, sres, y0, y1, &ck[ti], &tex_store)
+        }
+    }
+    done <- SoftShadowBandOut{y0: y0, y1: y1, depths: depths}
+}
+
+fn soft_drain_sh_scratch_stream(
+    scratch &[]SoftShadowTri3D,
+    sby0 &[]int,
+    sby1 &[]int,
+    cur_chs &[]chan []SoftShadowTri3D,
+    bchs &[]chan []SoftShadowTri3D,
+    cur_lens $&[]int
+) []SoftShadowTri3D {
+    bands := sby0.len
+    for bi in 0:bands {
+        by0 := sby0[bi]
+        by1 := sby1[bi]
+        if by1 <= by0 { -> }
+        ch_c := cur_chs[bi]
+        $buf := <-ch_c
+        for si in 0:scratch.len {
+            t := &scratch[si]
+            if t.max_y >= by0 && t.min_y < by1 {
+                buf.push(SoftShadowTri3D{
+                    sx0: t.sx0, sy0: t.sy0, sz0: t.sz0,
+                    sx1: t.sx1, sy1: t.sy1, sz1: t.sz1,
+                    sx2: t.sx2, sy2: t.sy2, sz2: t.sz2,
+                    inv_a: t.inv_a,
+                    dx12: t.dx12, dy12: t.dy12, dx20: t.dx20, dy20: t.dy20, dx01: t.dx01, dy01: t.dy01,
+                    inv_dy12: t.inv_dy12, inv_dy20: t.inv_dy20, inv_dy01: t.inv_dy01,
+                    min_x: t.min_x, max_x: t.max_x, min_y: t.min_y, max_y: t.max_y,
+                    has_cut: t.has_cut,
+                    u0: t.u0, v0: t.v0, u1: t.u1, v1: t.v1, u2: t.u2, v2: t.v2,
+                    uv_rect: t.uv_rect, alpha_cutoff: t.alpha_cutoff, alpha_texture: t.alpha_texture
+                })
+            }
+        }
+        cur_lens[bi] = buf.len
+        ch_c <- buf
+        if cur_lens[bi] >= 1024 {
+            full_buf := <-ch_c
+            out_ch := bchs[bi]
+            out_ch <- full_buf
+            $nb := []SoftShadowTri3D{}
+            nb.reserve(1024)
+            ch_c <- nb
+            cur_lens[bi] = 0
+        }
+    }
+    $fresh := []SoftShadowTri3D{}
+    fresh.reserve(520)
+    << fresh
+}
+
 fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters &[]ShadowCaster3D) []f64 {
+    store := <- device.soft_store
+    depths := soft_rasterize_shadow_depths_with_store(device, sres, vp, casters, &store) >>> (err) {
+        device.soft_store <- store
+        >> err
+    }
+    device.soft_store <- store
+    << depths
+}
+
+fn soft_rasterize_shadow_depths_with_store(device &Device3D, sres int, vp fm.Mat4, casters &[]ShadowCaster3D, store &SoftResourceStore3D) []f64 {
+    _ := device
     total := sres * sres
     fsres := f64(sres)
     $est_tris := 0
     for ci in 0:casters.len { est_tris += casters[ci].mesh.count / 3 }
+    direct_band := sres >= 256 && est_tris >= 64
     $sh_tris := []SoftShadowTri3D{}
-    sh_tris.reserve(est_tris)
+    if !direct_band {
+        sh_tris.reserve(est_tris)
+    } else {
+        sh_tris.reserve(520)
+    }
     $any_cutout := false
+    sh_bands := 8
+    $sby0_d := []int{}
+    $sby1_d := []int{}
+    $cur_chs_d := []chan []SoftShadowTri3D{}
+    $bchs_d := []chan []SoftShadowTri3D{}
+    $cur_lens_d := []int{}
+    done_ch_d := chan SoftShadowBandOut{cap: 8}
+    $active_d := 0
+    if direct_band {
+        $cut_slots_d := []bool{}
+        cut_slots_d.resize_zero(store.textures.len)
+        for ci_p in 0:casters.len {
+            if casters[ci_p].alpha_cutoff > 0.0 && casters[ci_p].alpha_texture.present {
+                any_cutout = true
+                ts_p := casters[ci_p].alpha_texture.soft_slot
+                if ts_p > 0 && ts_p < cut_slots_d.len { cut_slots_d[ts_p] = true }
+            }
+        }
+        $cut_tex_base := []SoftTexSlot3D{}
+        if any_cutout {
+            cut_tex_base.reserve(store.textures.len)
+            for ts_i in 0:store.textures.len {
+                if ts_i > 0 && ts_i < cut_slots_d.len && cut_slots_d[ts_i] && store.textures[ts_i].width > 0 {
+                    cut_tex_base.push(clone_soft_tex_slot(&store.textures[ts_i]))
+                } else {
+                    cut_tex_base.push(empty_soft_tex_slot())
+                }
+            }
+        }
+        sby0_d.reserve(sh_bands)
+        sby1_d.reserve(sh_bands)
+        cur_chs_d.reserve(sh_bands)
+        bchs_d.reserve(sh_bands)
+        cur_lens_d.resize_zero(sh_bands)
+        for bi_i in 0:sh_bands {
+            y0_i := (sres * bi_i) / sh_bands
+            y1_i := (sres * (bi_i + 1)) / sh_bands
+            sby0_d.push(y0_i)
+            sby1_d.push(y1_i)
+            c_ch := chan []SoftShadowTri3D{cap: 1}
+            $init_b := []SoftShadowTri3D{}
+            init_b.reserve(1024)
+            c_ch <- init_b
+            cur_chs_d.push(c_ch)
+            b_ch := chan []SoftShadowTri3D{cap: 64}
+            bchs_d.push(b_ch)
+            if y1_i > y0_i {
+                $w_tex := []SoftTexSlot3D{}
+                if any_cutout {
+                    w_tex.reserve(cut_tex_base.len)
+                    for k_t in 0:cut_tex_base.len {
+                        if cut_tex_base[k_t].width > 0 {
+                            w_tex.push(clone_soft_tex_slot(&cut_tex_base[k_t]))
+                        } else {
+                            w_tex.push(empty_soft_tex_slot())
+                        }
+                    }
+                }
+                xu soft_shadow_band_stream_worker(y0_i, y1_i, sres, b_ch, w_tex, done_ch_d)
+                active_d += 1
+            }
+        }
+    }
     $sh_sx := []f64{}
     $sh_sy := []f64{}
     $sh_sz := []f64{}
-    store := <- device.soft_store
     for ci in 0:casters.len {
         caster := &casters[ci]
         mesh := caster.mesh
@@ -914,6 +1063,7 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
                             b0 := i0 << 4
                             b1 := i1 << 4
                             b2 := i2 << 4
+                            if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
                             soft_push_shadow_tri_preproj(
                                 $&sh_tris, sres,
                                 sh_sx[i0], sh_sy[i0], sh_sz[i0],
@@ -933,6 +1083,7 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
                             i1 := id[ioff + 1]
                             i2 := id[ioff + 2]
                             if i0 < 0 || i0 >= vc || i1 < 0 || i1 >= vc || i2 < 0 || i2 >= vc { -> }
+                            if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
                             soft_push_shadow_tri_preproj(
                                 $&sh_tris, sres,
                                 sh_sx[i0], sh_sy[i0], sh_sz[i0],
@@ -983,7 +1134,10 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
                         u2 = vd[b2 + 10]
                         v2 = vd[b2 + 11]
                     }
-                    soft_push_shadow_tri($&sh_tris, sres, fsres, clips[i0], clips[i1], clips[i2], has_cut, u0, v0, u1, v1, u2, v2, caster)
+                    if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+                    if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+                if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+            soft_push_shadow_tri($&sh_tris, sres, fsres, clips[i0], clips[i1], clips[i2], has_cut, u0, v0, u1, v1, u2, v2, caster)
                 }
                 ->
             }
@@ -997,30 +1151,94 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
             }
             for vi in 0:vc {
                 base := vi * 64
-                px := mesh.soft_vertices.read_f32(base) >>> (err) { device.soft_store <- store
-                    >> err }
-                py := mesh.soft_vertices.read_f32(base + 4) >>> (err) { device.soft_store <- store
-                    >> err }
-                pz := mesh.soft_vertices.read_f32(base + 8) >>> (err) { device.soft_store <- store
-                    >> err }
+                px := mesh.soft_vertices.read_f32(base) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                py := mesh.soft_vertices.read_f32(base + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                pz := mesh.soft_vertices.read_f32(base + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
                 clips.push(mvp.transform(fm.vec4(px, py, pz, 1.0)))
                 if has_cut {
-                    uu := mesh.soft_vertices.read_f32(base + 40) >>> (err) { device.soft_store <- store
-                        >> err }
-                    vv := mesh.soft_vertices.read_f32(base + 44) >>> (err) { device.soft_store <- store
-                        >> err }
+                    uu := mesh.soft_vertices.read_f32(base + 40) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                    vv := mesh.soft_vertices.read_f32(base + 44) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
                     uvs_u.push(uu)
                     uvs_v.push(vv)
                 }
             }
             for ti in 0:tris {
                 ioff := ti * 12
-                i0 := mesh.soft_indices.read_u32(ioff) >>> (err) { device.soft_store <- store
-                    >> err }
-                i1 := mesh.soft_indices.read_u32(ioff + 4) >>> (err) { device.soft_store <- store
-                    >> err }
-                i2 := mesh.soft_indices.read_u32(ioff + 8) >>> (err) { device.soft_store <- store
-                    >> err }
+                i0 := mesh.soft_indices.read_u32(ioff) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                i1 := mesh.soft_indices.read_u32(ioff + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                i2 := mesh.soft_indices.read_u32(ioff + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
                 if i0 < 0 || i0 >= vc || i1 < 0 || i1 >= vc || i2 < 0 || i2 >= vc { -> }
                 $u0 := 0.0
                 $v0 := 0.0
@@ -1036,7 +1254,9 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
                     u2 = uvs_u[i2]
                     v2 = uvs_v[i2]
                 }
-                soft_push_shadow_tri($&sh_tris, sres, fsres, clips[i0], clips[i1], clips[i2], has_cut, u0, v0, u1, v1, u2, v2, caster)
+                if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+                if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+            soft_push_shadow_tri($&sh_tris, sres, fsres, clips[i0], clips[i1], clips[i2], has_cut, u0, v0, u1, v1, u2, v2, caster)
             }
             ->
         }
@@ -1070,39 +1290,137 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
                     u2 = vd[b2 + 10]
                     v2 = vd[b2 + 11]
                 }
-                soft_push_shadow_tri($&sh_tris, sres, fsres, c0, c1, c2, has_cut, u0, v0, u1, v1, u2, v2, caster)
+                if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+                if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
+            soft_push_shadow_tri($&sh_tris, sres, fsres, c0, c1, c2, has_cut, u0, v0, u1, v1, u2, v2, caster)
             }
             ->
         }
         for ti in 0:tris {
             ioff := ti * 12
-            i0 := mesh.soft_indices.read_u32(ioff) >>> (err) { device.soft_store <- store
-                >> err }
-            i1 := mesh.soft_indices.read_u32(ioff + 4) >>> (err) { device.soft_store <- store
-                >> err }
-            i2 := mesh.soft_indices.read_u32(ioff + 8) >>> (err) { device.soft_store <- store
-                >> err }
+            i0 := mesh.soft_indices.read_u32(ioff) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            i1 := mesh.soft_indices.read_u32(ioff + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            i2 := mesh.soft_indices.read_u32(ioff + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
             b0 := i0 * 64
             b1 := i1 * 64
             b2 := i2 * 64
-            p0x := mesh.soft_vertices.read_f32(b0) >>> (err) { device.soft_store <- store
-                >> err }
-            p0y := mesh.soft_vertices.read_f32(b0 + 4) >>> (err) { device.soft_store <- store
-                >> err }
-            p0z := mesh.soft_vertices.read_f32(b0 + 8) >>> (err) { device.soft_store <- store
-                >> err }
-            p1x := mesh.soft_vertices.read_f32(b1) >>> (err) { device.soft_store <- store
-                >> err }
-            p1y := mesh.soft_vertices.read_f32(b1 + 4) >>> (err) { device.soft_store <- store
-                >> err }
-            p1z := mesh.soft_vertices.read_f32(b1 + 8) >>> (err) { device.soft_store <- store
-                >> err }
-            p2x := mesh.soft_vertices.read_f32(b2) >>> (err) { device.soft_store <- store
-                >> err }
-            p2y := mesh.soft_vertices.read_f32(b2 + 4) >>> (err) { device.soft_store <- store
-                >> err }
-            p2z := mesh.soft_vertices.read_f32(b2 + 8) >>> (err) { device.soft_store <- store
-                >> err }
+            p0x := mesh.soft_vertices.read_f32(b0) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p0y := mesh.soft_vertices.read_f32(b0 + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p0z := mesh.soft_vertices.read_f32(b0 + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p1x := mesh.soft_vertices.read_f32(b1) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p1y := mesh.soft_vertices.read_f32(b1 + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p1z := mesh.soft_vertices.read_f32(b1 + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p2x := mesh.soft_vertices.read_f32(b2) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p2y := mesh.soft_vertices.read_f32(b2 + 4) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+            p2z := mesh.soft_vertices.read_f32(b2 + 8) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
             c0 := mvp.transform(fm.vec4(p0x, p0y, p0z, 1.0))
             c1 := mvp.transform(fm.vec4(p1x, p1y, p1z, 1.0))
             c2 := mvp.transform(fm.vec4(p2x, p2y, p2z, 1.0))
@@ -1113,107 +1431,89 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
             $u2 := 0.0
             $v2 := 0.0
             if has_cut {
-                u0 = mesh.soft_vertices.read_f32(b0 + 40) >>> (err) { device.soft_store <- store
-                    >> err }
-                v0 = mesh.soft_vertices.read_f32(b0 + 44) >>> (err) { device.soft_store <- store
-                    >> err }
-                u1 = mesh.soft_vertices.read_f32(b1 + 40) >>> (err) { device.soft_store <- store
-                    >> err }
-                v1 = mesh.soft_vertices.read_f32(b1 + 44) >>> (err) { device.soft_store <- store
-                    >> err }
-                u2 = mesh.soft_vertices.read_f32(b2 + 40) >>> (err) { device.soft_store <- store
-                    >> err }
-                v2 = mesh.soft_vertices.read_f32(b2 + 44) >>> (err) { device.soft_store <- store
-                    >> err }
+                u0 = mesh.soft_vertices.read_f32(b0 + 40) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                v0 = mesh.soft_vertices.read_f32(b0 + 44) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                u1 = mesh.soft_vertices.read_f32(b1 + 40) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                v1 = mesh.soft_vertices.read_f32(b1 + 44) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                u2 = mesh.soft_vertices.read_f32(b2 + 40) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
+                v2 = mesh.soft_vertices.read_f32(b2 + 44) >>> (err) {
+                    if direct_band {
+                        for bi_e in 0:bchs_d.len {
+                            ech := bchs_d[bi_e]
+                            ech <- []SoftShadowTri3D{}
+                        }
+                        for _ in 0:active_d { _ := <-done_ch_d }
+                    }
+                    >> err
+                }
             }
+            if direct_band && sh_tris.len >= 512 { sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d) }
             soft_push_shadow_tri($&sh_tris, sres, fsres, c0, c1, c2, has_cut, u0, v0, u1, v1, u2, v2, caster)
         }
     }
 
-    if sres >= 256 && sh_tris.len >= 64 {
-        $cut_tex_base := []SoftTexSlot3D{}
-        if any_cutout {
-            for _ in 0:store.textures.len { cut_tex_base.push(empty_soft_tex_slot()) }
-            for ti in 0:sh_tris.len {
-                if sh_tris[ti].has_cut {
-                    ts := sh_tris[ti].alpha_texture.soft_slot
-                    if ts > 0 && ts < store.textures.len && cut_tex_base[ts].width == 0 && store.textures[ts].width > 0 {
-                        cut_tex_base[ts] = clone_soft_tex_slot(&store.textures[ts])
-                    }
-                }
-            }
+    if direct_band {
+        if sh_tris.len > 0 {
+            sh_tris = soft_drain_sh_scratch_stream(&sh_tris, &sby0_d, &sby1_d, &cur_chs_d, &bchs_d, $&cur_lens_d)
         }
-        device.soft_store <- store
+        for bi_f in 0:sh_bands {
+            out_ch_f := bchs_d[bi_f]
+            if cur_lens_d[bi_f] > 0 {
+                ch_cf := cur_chs_d[bi_f]
+                rem_buf := <-ch_cf
+                out_ch_f <- rem_buf
+            }
+            out_ch_f <- []SoftShadowTri3D{}
+        }
         $depths := []f64{}
         depths.resize_zero(total)
-        bands := 8
-        $sby0 := []int{}
-        $sby1 := []int{}
-        $sb_tris := [][]SoftShadowTri3D{}
-        $sb_has_cut := []bool{}
-        sby0.reserve(bands)
-        sby1.reserve(bands)
-        sb_tris.reserve(bands)
-        sb_has_cut.reserve(bands)
-        est_sb := sh_tris.len / bands + 32
-        for bi in 0:bands {
-            sby0.push((sres * bi) / bands)
-            sby1.push((sres * (bi + 1)) / bands)
-            $bt := []SoftShadowTri3D{}
-            bt.reserve(est_sb)
-            sb_tris.push(bt)
-            sb_has_cut.push(false)
-        }
-        for ti in 0:sh_tris.len {
-            tmin_y := sh_tris[ti].min_y
-            tmax_y := sh_tris[ti].max_y
-            t_cut := sh_tris[ti].has_cut
-            $bi0 := (tmin_y * bands) / sres
-            if bi0 < 0 { bi0 = 0 }
-            if bi0 >= bands { bi0 = bands - 1 }
-            while bi0 > 0 && tmin_y < sby0[bi0] { bi0 -= 1 }
-            while bi0 + 1 < bands && tmin_y >= sby1[bi0] { bi0 += 1 }
-            for bi in bi0:bands {
-                if sby0[bi] > tmax_y { <- }
-                if sby1[bi] > sby0[bi] && tmax_y >= sby0[bi] && tmin_y < sby1[bi] {
-                    sb_tris[bi].push(sh_tris[ti])
-                    if t_cut { sb_has_cut[bi] = true }
-                }
-            }
-        }
-        done_ch := chan SoftShadowBandOut{cap: 8}
-        $active := 0
-        $slot_used := []bool{}
-        if any_cutout {
-            slot_used.resize_zero(cut_tex_base.len)
-        }
-        for bi in 0:bands {
-            y0 := sby0[bi]
-            y1 := sby1[bi]
-            if y1 <= y0 || sb_tris[bi].len == 0 { -> }
-            $w_tex := []SoftTexSlot3D{}
-            if any_cutout && sb_has_cut[bi] {
-                for ku in 0:slot_used.len { slot_used[ku] = false }
-                for ti_b in 0:sb_tris[bi].len {
-                    if sb_tris[bi][ti_b].has_cut {
-                        ts_b := sb_tris[bi][ti_b].alpha_texture.soft_slot
-                        if ts_b > 0 && ts_b < slot_used.len { slot_used[ts_b] = true }
-                    }
-                }
-                w_tex.reserve(cut_tex_base.len)
-                for k in 0:cut_tex_base.len {
-                    if slot_used[k] && cut_tex_base[k].width > 0 {
-                        w_tex.push(clone_soft_tex_slot(&cut_tex_base[k]))
-                    } else {
-                        w_tex.push(empty_soft_tex_slot())
-                    }
-                }
-            }
-            xu soft_shadow_band_worker(SoftShadowBandJob{y0: y0, y1: y1, sres: sres, tris: ~sb_tris[bi], tex_store: w_tex}, done_ch)
-            active += 1
-        }
-        for _ in 0:active {
-            res := <-done_ch
+        for _ in 0:active_d {
+            res := <-done_ch_d
             dst_off := res.y0 * sres
             n_d := res.depths.len
             n16_d := n_d >> 4
@@ -1250,7 +1550,6 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
     for ti in 0:sh_tris.len {
         soft_rasterize_prepared_shadow_tri_band($&depths, sres, 0, sres, &sh_tris[ti], &store.textures)
     }
-    device.soft_store <- store
     << depths
 }
 
