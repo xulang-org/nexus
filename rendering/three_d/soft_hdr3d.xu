@@ -864,6 +864,99 @@ fn soft_shadow_band_worker(job SoftShadowBandJob, done chan SoftShadowBandOut) {
     done <- SoftShadowBandOut{y0: job.y0, y1: job.y1, depths: depths}
 }
 
+fn soft_rasterize_prepared_shadow_tri_band_ptr(
+    band_ptr c_ptr,
+    sres int,
+    y0 int,
+    y1 int,
+    t &SoftShadowTri3D,
+    tex_store &[]SoftTexSlot3D,
+    b_min_y $&int,
+    b_max_y $&int
+) {
+    py_lo := soft_max_i(t.min_y, y0)
+    py_hi := soft_min_i(t.max_y, y1 - 1)
+    if py_lo > py_hi { << }
+    uvr := t.uv_rect
+    unsafe {
+        for py in py_lo:(py_hi + 1) {
+            cy := f64(py) + 0.5
+            span := soft_shadow_tri_row_span(t, cy)
+            if span < 0 { -> }
+            rx0 := span >> 16
+            rx1 := span & 65535
+            start_cx := f64(rx0) + 0.5
+            $e12 := t.dx12 * (cy - t.sy1) - t.dy12 * (start_cx - t.sx1)
+            $e20 := t.dx20 * (cy - t.sy2) - t.dy20 * (start_cx - t.sx2)
+            $e01 := t.dx01 * (cy - t.sy0) - t.dy01 * (start_cx - t.sx0)
+            row_off := (py - y0) * sres
+            $wrote_row := false
+            for px in rx0:(rx1 + 1) {
+                ce12 := e12
+                ce20 := e20
+                ce01 := e01
+                e12 = ce12 - t.dy12
+                e20 = ce20 - t.dy20
+                e01 = ce01 - t.dy01
+                if ce12 < 0.0 || ce20 < 0.0 || ce01 < 0.0 { -> }
+                l0 := ce12 * t.inv_a
+                l1 := ce20 * t.inv_a
+                l2 := ce01 * t.inv_a
+                z := l0 * t.sz0 + l1 * t.sz1 + l2 * t.sz2
+                if z <= 0.0 || z > 1.0 { -> }
+                off8 := (row_off + px) << 3
+                if z <= ffi.read_f64(band_ptr, off8) { -> }
+                if t.has_cut {
+                    su := uvr.x + (l0 * t.u0 + l1 * t.u1 + l2 * t.u2) * uvr.z
+                    sv := uvr.y + (l0 * t.v0 + l1 * t.v1 + l2 * t.v2) * uvr.w
+                    ta := soft_sample_bytes_alpha(tex_store, &t.alpha_texture, su, sv) >>> (err) {
+                        _ := err
+                        <<
+                    }
+                    if ta < t.alpha_cutoff { -> }
+                }
+                ffi.write_f64(band_ptr, off8, z)
+                wrote_row = true
+            }
+            if wrote_row {
+                if py < *b_min_y { *b_min_y = py }
+                if py > *b_max_y { *b_max_y = py }
+            }
+        }
+    }
+}
+
+fn soft_shadow_band_stream_worker_inplace(
+    y0 int,
+    y1 int,
+    clear_y0 int,
+    clear_y1 int,
+    sres int,
+    band_addr int,
+    ch chan []SoftShadowTri3D,
+    tex_store []SoftTexSlot3D,
+    done chan SoftShadowBandOut
+) {
+    band_ptr := ffi.offset(ffi.null(), band_addr)
+    if clear_y1 > clear_y0 {
+        c_off8 := ((clear_y0 - y0) * sres) << 3
+        c_bytes := ((clear_y1 - clear_y0) * sres) << 3
+        unsafe {
+            ffi.memset(ffi.offset(band_ptr, c_off8), 0, c_bytes)
+        }
+    }
+    $b_min_y := y1
+    $b_max_y := y0 - 1
+    while true {
+        ck := <-ch
+        if ck.len == 0 { <- }
+        for ti in 0:ck.len {
+            soft_rasterize_prepared_shadow_tri_band_ptr(band_ptr, sres, y0, y1, &ck[ti], &tex_store, $&b_min_y, $&b_max_y)
+        }
+    }
+    done <- SoftShadowBandOut{y0: b_min_y, y1: b_max_y + 1, depths: []f64{}}
+}
+
 fn soft_shadow_band_stream_worker(
     y0 int,
     y1 int,
@@ -946,8 +1039,42 @@ fn soft_rasterize_shadow_depths(device &Device3D, sres int, vp fm.Mat4, casters 
 }
 
 fn soft_rasterize_shadow_depths_with_store(device &Device3D, sres int, vp fm.Mat4, casters &[]ShadowCaster3D, store &SoftResourceStore3D) []f64 {
+    $depths := []f64{}
+    if sres > 0 {
+        depths.resize_zero(sres * sres)
+    }
+    $nz_y0 := 0
+    $nz_y1 := 0
+    soft_rasterize_shadow_depths_into(device, sres, vp, casters, store, $&depths, 0, 0, $&nz_y0, $&nz_y1) >>>
+    << depths
+}
+
+fn soft_rasterize_shadow_depths_into(
+    device &Device3D,
+    sres int,
+    vp fm.Mat4,
+    casters &[]ShadowCaster3D,
+    store &SoftResourceStore3D,
+    out_depths $&[]f64,
+    prev_nz_y0 int,
+    prev_nz_y1 int,
+    out_nz_y0 $&int,
+    out_nz_y1 $&int
+) int {
     _ := device
     total := sres * sres
+    if total <= 0 {
+        *out_nz_y0 = 0
+        *out_nz_y1 = 0
+        << 0
+    }
+    if out_depths.len != total {
+        out_depths.resize_zero(total)
+    }
+    $out_base_addr := 0
+    unsafe {
+        out_base_addr = ffi.addr(ffi.f64_mut_ptr(out_depths))
+    }
     fsres := f64(sres)
     $est_tris := 0
     for ci in 0:casters.len { est_tris += casters[ci].mesh.count / 3 }
@@ -1017,7 +1144,10 @@ fn soft_rasterize_shadow_depths_with_store(device &Device3D, sres int, vp fm.Mat
                         }
                     }
                 }
-                xu soft_shadow_band_stream_worker(y0_i, y1_i, sres, b_ch, w_tex, done_ch_d)
+                cy0_i := soft_max_i(y0_i, prev_nz_y0)
+                cy1_i := soft_min_i(y1_i, prev_nz_y1)
+                band_addr_i := out_base_addr + ((y0_i * sres) << 3)
+                xu soft_shadow_band_stream_worker_inplace(y0_i, y1_i, cy0_i, cy1_i, sres, band_addr_i, b_ch, w_tex, done_ch_d)
                 active_d += 1
             }
         }
@@ -1528,47 +1658,49 @@ fn soft_rasterize_shadow_depths_with_store(device &Device3D, sres int, vp fm.Mat
             }
             out_ch_f <- []SoftShadowTri3D{}
         }
-        $depths := []f64{}
-        depths.resize_zero(total)
+        $g_min_y := sres
+        $g_max_y := 0
         for _ in 0:active_d {
             res := <-done_ch_d
-            dst_off := res.y0 * sres
-            n_d := res.depths.len
-            n16_d := n_d >> 4
-            rem16_d := n16_d << 4
-            for k16 in 0:n16_d {
-                ko := k16 << 4
-                do := dst_off + ko
-                depths[do] = res.depths[ko]
-                depths[do + 1] = res.depths[ko + 1]
-                depths[do + 2] = res.depths[ko + 2]
-                depths[do + 3] = res.depths[ko + 3]
-                depths[do + 4] = res.depths[ko + 4]
-                depths[do + 5] = res.depths[ko + 5]
-                depths[do + 6] = res.depths[ko + 6]
-                depths[do + 7] = res.depths[ko + 7]
-                depths[do + 8] = res.depths[ko + 8]
-                depths[do + 9] = res.depths[ko + 9]
-                depths[do + 10] = res.depths[ko + 10]
-                depths[do + 11] = res.depths[ko + 11]
-                depths[do + 12] = res.depths[ko + 12]
-                depths[do + 13] = res.depths[ko + 13]
-                depths[do + 14] = res.depths[ko + 14]
-                depths[do + 15] = res.depths[ko + 15]
-            }
-            for k in rem16_d:n_d {
-                depths[dst_off + k] = res.depths[k]
+            if res.y1 > res.y0 {
+                if res.y0 < g_min_y { g_min_y = res.y0 }
+                if res.y1 > g_max_y { g_max_y = res.y1 }
             }
         }
-        << depths
+        if g_max_y > g_min_y {
+            *out_nz_y0 = g_min_y
+            *out_nz_y1 = g_max_y
+        } else {
+            *out_nz_y0 = 0
+            *out_nz_y1 = 0
+        }
+        << 0
     }
 
-    $depths := []f64{}
-    depths.resize_zero(total)
-    for ti in 0:sh_tris.len {
-        soft_rasterize_prepared_shadow_tri_band($&depths, sres, 0, sres, &sh_tris[ti], &store.textures)
+    if prev_nz_y1 > prev_nz_y0 {
+        c0_s := soft_max_i(0, prev_nz_y0)
+        c1_s := soft_min_i(sres, prev_nz_y1)
+        if c1_s > c0_s {
+            unsafe {
+                base_p_s := ffi.offset(ffi.null(), out_base_addr)
+                ffi.memset(ffi.offset(base_p_s, (c0_s * sres) << 3), 0, ((c1_s - c0_s) * sres) << 3)
+            }
+        }
     }
-    << depths
+    $s_min_y := sres
+    $s_max_y := -1
+    base_p_ser := ffi.offset(ffi.null(), out_base_addr)
+    for ti in 0:sh_tris.len {
+        soft_rasterize_prepared_shadow_tri_band_ptr(base_p_ser, sres, 0, sres, &sh_tris[ti], &store.textures, $&s_min_y, $&s_max_y)
+    }
+    if s_max_y >= s_min_y {
+        *out_nz_y0 = s_min_y
+        *out_nz_y1 = s_max_y + 1
+    } else {
+        *out_nz_y0 = 0
+        *out_nz_y1 = 0
+    }
+    << 0
 }
 
 pub fn (device $&Device3D) set_soft_ibl(
