@@ -129,6 +129,8 @@ struct SoftHdrDrawPrecomp3D {
     ss_back_r f64
     ss_back_g f64
     ss_back_b f64
+    sh_addr int
+    sh_len int
 }
 
 struct SoftShadowTri3D {
@@ -433,7 +435,8 @@ fn build_soft_hdr_precomp(
             has_shadow: false, sres: 0, fsres: 1.0,
             ldir: fm.vec3(0.0, 1.0, 0.0), const_bias_texel: 0.0, slope_bias: 0.0, rad: 0.0,
             sh_scale: 0.0, sh_exp: 0.0, sheen_lut: []f64{}, skin_inv_bl_lut: []f64{}, ca_cc: 0.0, ca2_cc: 0.0,
-            ss_back_r: 0.0, ss_back_g: 0.0, ss_back_b: 0.0
+            ss_back_r: 0.0, ss_back_g: 0.0, ss_back_b: 0.0,
+            sh_addr: 0, sh_len: 0
         }
     }
     uv_x := material.uv_transform()
@@ -565,7 +568,9 @@ fn build_soft_hdr_precomp(
         ca2_cc: (material.clearcoat_roughness * material.clearcoat_roughness) * (material.clearcoat_roughness * material.clearcoat_roughness),
         ss_back_r: 0.085 * math.max(material.subsurface, 0.65),
         ss_back_g: 0.026 * math.max(material.subsurface, 0.65),
-        ss_back_b: 0.014 * math.max(material.subsurface, 0.65)
+        ss_back_b: 0.014 * math.max(material.subsurface, 0.65),
+        sh_addr: 0,
+        sh_len: 0
     }
 }
 
@@ -2266,6 +2271,27 @@ fn soft_shadow_tap_vis(shadow_depths &[]f64, sh_row_off int, sh_rows int, sres i
     << 0.0
 }
 
+fn soft_shadow_tap_vis_ptr(sh_ptr c_ptr, sh_len int, sh_row_off int, sh_rows int, sres int, fsres f64, tu f64, tv f64, pz_bias f64) f64 {
+    if tu < 0.0 || tu > 1.0 || tv < 0.0 || tv > 1.0 { << 1.0 }
+    if sh_rows <= 0 || sh_len <= 0 { << 1.0 }
+    $ix := int(tu * fsres)
+    $iy := int(tv * fsres)
+    if ix < 0 { ix = 0 }
+    if iy < 0 { iy = 0 }
+    if ix >= sres { ix = sres - 1 }
+    if iy >= sres { iy = sres - 1 }
+    ly := iy - sh_row_off
+    if ly < 0 || ly >= sh_rows { << 1.0 }
+    idx := ly * sres + ix
+    if idx < 0 || idx >= sh_len { << 1.0 }
+    $sd := 0.0
+    unsafe {
+        sd = ffi.read_f64(sh_ptr, idx << 3)
+    }
+    if pz_bias >= sd { << 1.0 }
+    << 0.0
+}
+
 fn clone_soft_hdr_precomp(p &SoftHdrDrawPrecomp3D) SoftHdrDrawPrecomp3D {
     << SoftHdrDrawPrecomp3D{
         uv_xform: p.uv_xform,
@@ -2310,7 +2336,9 @@ fn clone_soft_hdr_precomp(p &SoftHdrDrawPrecomp3D) SoftHdrDrawPrecomp3D {
         ca2_cc: p.ca2_cc,
         ss_back_r: p.ss_back_r,
         ss_back_g: p.ss_back_g,
-        ss_back_b: p.ss_back_b
+        ss_back_b: p.ss_back_b,
+        sh_addr: p.sh_addr,
+        sh_len: p.sh_len
     }
 }
 
@@ -2353,6 +2381,20 @@ fn soft_sample_shadow_vis_clip(
     ry1 := -0.78 * sa - 0.32 * ca
     rx2 := -0.32 * ca - 0.78 * sa
     ry2 := -0.32 * sa + 0.78 * ca
+    if pre.sh_addr != 0 && pre.sh_len > 0 {
+        sh_ptr := ffi.offset(ffi.null(), pre.sh_addr)
+        sh_len := pre.sh_len
+        v0_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
+        v1_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su + rx1, sv + ry1, pz_bias)
+        v2_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su - rx1, sv - ry1, pz_bias)
+        if v0_p == v1_p && v0_p == v2_p {
+            << v0_p
+        }
+        vis_p := v0_p + v1_p + v2_p +
+            soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su + rx2, sv + ry2, pz_bias) +
+            soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su - rx2, sv - ry2, pz_bias)
+        << vis_p * 0.2
+    }
     v0 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
     v1 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su + rx1, sv + ry1, pz_bias)
     v2 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su - rx1, sv - ry1, pz_bias)
@@ -2380,7 +2422,8 @@ fn soft_sample_shadow_vis_clip_coherent(
     prev_px $&int,
     prev_vis $&f64
 ) f64 {
-    if !pre.has_shadow || sh_rows <= 0 || shadow_depths.len == 0 { << 1.0 }
+    use_sh_ptr := pre.sh_addr != 0 && pre.sh_len > 0
+    if !pre.has_shadow || sh_rows <= 0 || (!use_sh_ptr && shadow_depths.len == 0) { << 1.0 }
     $px_n := c.x
     $py_n := c.y
     $pz_n := c.z
@@ -2417,13 +2460,24 @@ fn soft_sample_shadow_vis_clip_coherent(
     $ndotl_sh := geo_n.x * pre.ldir.x + geo_n.y * pre.ldir.y + geo_n.z * pre.ldir.z
     if ndotl_sh < 0.0 { ndotl_sh = 0.0 }
     pz_bias := pz_n + pre.const_bias_texel + pre.slope_bias * (1.0 - ndotl_sh)
-    valid_grid := sres > 2 && shadow_depths.len >= sh_rows * sres
+    $eff_sh_len := shadow_depths.len
+    if use_sh_ptr { eff_sh_len = pre.sh_len }
+    sh_ptr_c := ffi.offset(ffi.null(), pre.sh_addr)
+    valid_grid := sres > 2 && eff_sh_len >= sh_rows * sres
     if valid_grid && su >= 0.0 && su < 1.0 && sv >= 0.0 && sv < 1.0 {
         ix_c := int(su * fsres)
         if ix_c >= 0 && ix_c < sres && iy_c >= 0 && iy_c < sres {
             $v0_c := 1.0
-            if ly_c >= 0 && ly_c < sh_rows && pz_bias < shadow_depths[ly_c * sres + ix_c] {
-                v0_c = 0.0
+            if ly_c >= 0 && ly_c < sh_rows {
+                $sd0_c := 0.0
+                if use_sh_ptr {
+                    unsafe { sd0_c = ffi.read_f64(sh_ptr_c, (ly_c * sres + ix_c) << 3) }
+                } else {
+                    sd0_c = shadow_depths[ly_c * sres + ix_c]
+                }
+                if pz_bias < sd0_c {
+                    v0_c = 0.0
+                }
             }
             if *prev_px == px - 1 && ((px + (py << 1)) & 3) != 0 && *prev_vis == v0_c {
                 *prev_px = px
@@ -2439,10 +2493,23 @@ fn soft_sample_shadow_vis_clip_coherent(
                     sa := sin256[aidx] * rad
                     rx1 := -0.78 * ca + 0.32 * sa
                     ry1 := -0.78 * sa - 0.32 * ca
+                    idx1_c := (int((sv + ry1) * fsres) - sh_row_off) * sres + int((su + rx1) * fsres)
+                    idx2_c := (int((sv - ry1) * fsres) - sh_row_off) * sres + int((su - rx1) * fsres)
+                    $sd1_c := 0.0
+                    $sd2_c := 0.0
+                    if use_sh_ptr {
+                        unsafe {
+                            sd1_c = ffi.read_f64(sh_ptr_c, idx1_c << 3)
+                            sd2_c = ffi.read_f64(sh_ptr_c, idx2_c << 3)
+                        }
+                    } else {
+                        sd1_c = shadow_depths[idx1_c]
+                        sd2_c = shadow_depths[idx2_c]
+                    }
                     $v1 := 0.0
-                    if pz_bias >= shadow_depths[(int((sv + ry1) * fsres) - sh_row_off) * sres + int((su + rx1) * fsres)] { v1 = 1.0 }
+                    if pz_bias >= sd1_c { v1 = 1.0 }
                     $v2 := 0.0
-                    if pz_bias >= shadow_depths[(int((sv - ry1) * fsres) - sh_row_off) * sres + int((su - rx1) * fsres)] { v2 = 1.0 }
+                    if pz_bias >= sd2_c { v2 = 1.0 }
                     if v0_c == v1 && v0_c == v2 {
                         *prev_px = px
                         *prev_vis = v0_c
@@ -2450,10 +2517,23 @@ fn soft_sample_shadow_vis_clip_coherent(
                     }
                     rx2 := -0.32 * ca - 0.78 * sa
                     ry2 := -0.32 * sa + 0.78 * ca
+                    idx3_c := (int((sv + ry2) * fsres) - sh_row_off) * sres + int((su + rx2) * fsres)
+                    idx4_c := (int((sv - ry2) * fsres) - sh_row_off) * sres + int((su - rx2) * fsres)
+                    $sd3_c := 0.0
+                    $sd4_c := 0.0
+                    if use_sh_ptr {
+                        unsafe {
+                            sd3_c = ffi.read_f64(sh_ptr_c, idx3_c << 3)
+                            sd4_c = ffi.read_f64(sh_ptr_c, idx4_c << 3)
+                        }
+                    } else {
+                        sd3_c = shadow_depths[idx3_c]
+                        sd4_c = shadow_depths[idx4_c]
+                    }
                     $v3 := 0.0
-                    if pz_bias >= shadow_depths[(int((sv + ry2) * fsres) - sh_row_off) * sres + int((su + rx2) * fsres)] { v3 = 1.0 }
+                    if pz_bias >= sd3_c { v3 = 1.0 }
                     $v4 := 0.0
-                    if pz_bias >= shadow_depths[(int((sv - ry2) * fsres) - sh_row_off) * sres + int((su - rx2) * fsres)] { v4 = 1.0 }
+                    if pz_bias >= sd4_c { v4 = 1.0 }
                     vis_in := (v0_c + v1 + v2 + v3 + v4) * 0.2
                     *prev_px = px
                     *prev_vis = vis_in
@@ -2461,6 +2541,33 @@ fn soft_sample_shadow_vis_clip_coherent(
                 }
             }
         }
+    }
+    if use_sh_ptr {
+        v0_p := soft_shadow_tap_vis_ptr(sh_ptr_c, eff_sh_len, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
+        if *prev_px == px - 1 && *prev_vis == v0_p && ((px + (py << 1)) & 3) != 0 {
+            *prev_px = px
+            << v0_p
+        }
+        aidx_p := (px * 73 + py * 197) & 255
+        ca_p := cos256[aidx_p] * rad
+        sa_p := sin256[aidx_p] * rad
+        rx1_p := -0.78 * ca_p + 0.32 * sa_p
+        ry1_p := -0.78 * sa_p - 0.32 * ca_p
+        v1_p := soft_shadow_tap_vis_ptr(sh_ptr_c, eff_sh_len, sh_row_off, sh_rows, sres, fsres, su + rx1_p, sv + ry1_p, pz_bias)
+        v2_p := soft_shadow_tap_vis_ptr(sh_ptr_c, eff_sh_len, sh_row_off, sh_rows, sres, fsres, su - rx1_p, sv - ry1_p, pz_bias)
+        if v0_p == v1_p && v0_p == v2_p {
+            *prev_px = px
+            *prev_vis = v0_p
+            << v0_p
+        }
+        rx2_p := -0.32 * ca_p - 0.78 * sa_p
+        ry2_p := -0.32 * sa_p + 0.78 * ca_p
+        vis_p := (v0_p + v1_p + v2_p +
+            soft_shadow_tap_vis_ptr(sh_ptr_c, eff_sh_len, sh_row_off, sh_rows, sres, fsres, su + rx2_p, sv + ry2_p, pz_bias) +
+            soft_shadow_tap_vis_ptr(sh_ptr_c, eff_sh_len, sh_row_off, sh_rows, sres, fsres, su - rx2_p, sv - ry2_p, pz_bias)) * 0.2
+        *prev_px = px
+        *prev_vis = vis_p
+        << vis_p
     }
     v0 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
     if *prev_px == px - 1 && *prev_vis == v0 && ((px + (py << 1)) & 3) != 0 {
@@ -4092,6 +4199,8 @@ fn soft_sample_shadow_vis_clip_bias(
     cos256 &[]f64,
     sin256 &[]f64,
     shadow_depths &[]f64,
+    sh_addr int,
+    sh_len int,
     sh_row_off int,
     sh_rows int,
     ortho_shadow bool,
@@ -4127,6 +4236,19 @@ fn soft_sample_shadow_vis_clip_bias(
     ry1 := -0.78 * sa - 0.32 * ca
     rx2 := -0.32 * ca - 0.78 * sa
     ry2 := -0.32 * sa + 0.78 * ca
+    if sh_addr != 0 && sh_len > 0 {
+        sh_ptr := ffi.offset(ffi.null(), sh_addr)
+        v0_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
+        v1_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su + rx1, sv + ry1, pz_bias)
+        v2_p := soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su - rx1, sv - ry1, pz_bias)
+        if v0_p == v1_p && v0_p == v2_p {
+            << v0_p
+        }
+        vis_p := v0_p + v1_p + v2_p +
+            soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su + rx2, sv + ry2, pz_bias) +
+            soft_shadow_tap_vis_ptr(sh_ptr, sh_len, sh_row_off, sh_rows, sres, fsres, su - rx2, sv - ry2, pz_bias)
+        << vis_p * 0.2
+    }
     v0 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su, sv, pz_bias)
     v1 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su + rx1, sv + ry1, pz_bias)
     v2 := soft_shadow_tap_vis(shadow_depths, sh_row_off, sh_rows, sres, fsres, su - rx1, sv - ry1, pz_bias)
@@ -4642,7 +4764,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                                 $scw := 1.0
                                 if !ortho_shadow { scw = scwiw_cur * inv_iw }
                                 vis = soft_sample_shadow_vis_clip_bias(
-                                    cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                                    cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                                     scxiw_cur * inv_iw, scyiw_cur * inv_iw, scziw_cur * inv_iw,
                                     scw, pre.sres, pre.fsres, bias_add, pre.rad, px, py
                                 )
@@ -4767,7 +4889,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                         $scw0 := 1.0
                         if !ortho_shadow { scw0 = scwiw_cur * inv0 }
                         vis0 = soft_sample_shadow_vis_clip_bias(
-                            cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                            cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                             scxiw_cur * inv0, scyiw_cur * inv0, scziw_cur * inv0,
                             scw0, pre.sres, pre.fsres, bias_add, pre.rad, px, py
                         )
@@ -4794,7 +4916,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                     $scw1 := 1.0
                     if !ortho_shadow { scw1 = scwiw_end * inv1 }
                     vis1 = soft_sample_shadow_vis_clip_bias(
-                        cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                        cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                         scxiw_end * inv1, scyiw_end * inv1, scziw_end * inv1,
                         scw1, pre.sres, pre.fsres, bias_add, pre.rad, px + step, py
                     )
@@ -4814,7 +4936,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                         $scwm := 1.0
                         if !ortho_shadow { scwm = (scwiw_cur + fmid * dscw_dx) * inv_m }
                         vmid := soft_sample_shadow_vis_clip_bias(
-                            cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                            cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                             (scxiw_cur + fmid * dscx_dx) * inv_m,
                             (scyiw_cur + fmid * dscy_dx) * inv_m,
                             (scziw_cur + fmid * dscz_dx) * inv_m,
@@ -4878,7 +5000,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                                 $scwk := 1.0
                                 if !ortho_shadow { scwk = (scwiw_cur + fk * dscw_dx) * invk }
                                 vk = soft_sample_shadow_vis_clip_bias(
-                                    cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                                    cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                                     (scxiw_cur + fk * dscx_dx) * invk,
                                     (scyiw_cur + fk * dscy_dx) * invk,
                                     (scziw_cur + fk * dscz_dx) * invk,
@@ -4986,7 +5108,7 @@ fn soft_raster_tri_hdr_flat_untex_band(
                         scw = sc0.w * k0 + sc1.w * k1 + sc2.w * k2
                     }
                     sh_vis = soft_sample_shadow_vis_clip_bias(
-                        cos256, sin256, shadow_depths, sh_row_off, sh_rows, ortho_shadow,
+                        cos256, sin256, shadow_depths, pre.sh_addr, pre.sh_len, sh_row_off, sh_rows, ortho_shadow,
                         sc0.x * k0 + sc1.x * k1 + sc2.x * k2,
                         sc0.y * k0 + sc1.y * k1 + sc2.y * k2,
                         sc0.z * k0 + sc1.z * k1 + sc2.z * k2,
@@ -6118,7 +6240,7 @@ fn soft_raster_tri_hdr_skin_band(
         material.detail_normal_texture.repeat && dw >= 2 && dh >= 2 && (dw & (dw - 1)) == 0 && (dh & (dh - 1)) == 0 &&
         dslot > 0 && dslot < det_tex_store.len && det_tex_store[dslot].width == dw && det_tex_store[dslot].height == dh
 
-    skip_shadow := skip_shadow_in || !pre.has_shadow || sh_rows <= 0 || shadow_depths.len == 0 ||
+    skip_shadow := skip_shadow_in || !pre.has_shadow || sh_rows <= 0 || (shadow_depths.len == 0 && pre.sh_len <= 0) ||
         shadow_idx < 0 || (active_mask & (1 << shadow_idx)) == 0
     $sh_bit_sk := 0
     if !skip_shadow { sh_bit_sk = 1 << shadow_idx }
@@ -10870,7 +10992,7 @@ fn soft_raster_tri_hdr_normal_dielectric_band(
         bn_both_tiled = tex_store[bslot].tiled && tex_store[nslot].tiled
         b_grid_w = tex_store[bslot].grid_w
     }
-    skip_shadow := skip_shadow_in || !pre.has_shadow || sh_rows <= 0 || shadow_depths.len == 0 ||
+    skip_shadow := skip_shadow_in || !pre.has_shadow || sh_rows <= 0 || (shadow_depths.len == 0 && pre.sh_len <= 0) ||
         shadow_idx < 0 || (active_mask & (1 << shadow_idx)) == 0
     $sh_bit_nd := 0
     if !skip_shadow { sh_bit_nd = 1 << shadow_idx }
