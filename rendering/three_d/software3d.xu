@@ -5677,24 +5677,64 @@ struct SoftRasterWorkerShared {
     neg_ln_lut []f64
 }
 
-struct SoftRasterTexSyncItem {
-    slot int
-    tex SoftTexSlot3D
-}
-
 struct SoftRasterWorkerSync {
     stop bool
     jobs chan SoftRasterBandJob
     done chan SoftRasterBandJob
     clear_tex_slots []int
-    tex_updates []SoftRasterTexSyncItem
+    tex_up_slots []int
+    tex_up_chs []chan SoftTexSlot3D
     update_sh bool
-    sh_depths []f64
+    sh_ch chan []f64
     sh_roff int
     sh_rows int
     hdr_pre SoftHdrDrawPrecomp3D
     lit_pre SoftLitPrecomp3D
     ibl_params []f64
+}
+
+fn soft_fanout_tex_slot(t_in SoftTexSlot3D, chs_in []chan SoftTexSlot3D) {
+    $chs := chs_in
+    while chs.len > 1 {
+        mid := chs.len >> 1
+        $r_chs := []chan SoftTexSlot3D{}
+        r_chs.reserve(chs.len - mid)
+        for i in mid:chs.len {
+            r_chs.push(chs[i])
+        }
+        t_right := clone_soft_tex_slot(&t_in)
+        xu soft_fanout_tex_slot(t_right, r_chs)
+        $l_chs := []chan SoftTexSlot3D{}
+        l_chs.reserve(mid)
+        for i in 0:mid {
+            l_chs.push(chs[i])
+        }
+        chs = l_chs
+    }
+    ch0 := chs[0]
+    ch0 <- t_in
+}
+
+fn soft_fanout_f64_slice(s_in []f64, chs_in []chan []f64) {
+    $chs := chs_in
+    while chs.len > 1 {
+        mid := chs.len >> 1
+        $r_chs := []chan []f64{}
+        r_chs.reserve(chs.len - mid)
+        for i in mid:chs.len {
+            r_chs.push(chs[i])
+        }
+        s_right := ~s_in
+        xu soft_fanout_f64_slice(s_right, r_chs)
+        $l_chs := []chan []f64{}
+        l_chs.reserve(mid)
+        for i in 0:mid {
+            l_chs.push(chs[i])
+        }
+        chs = l_chs
+    }
+    ch0 := chs[0]
+    ch0 <- s_in
 }
 
 fn soft_persist_raster_worker(
@@ -5733,17 +5773,20 @@ fn soft_persist_raster_worker(
                 tex_cache[cs] = empty_soft_tex_slot()
             }
         }
-        for ui in 0:sync.tex_updates.len {
-            us := sync.tex_updates[ui].slot
+        for ui in 0:sync.tex_up_slots.len {
+            us := sync.tex_up_slots[ui]
             if us > 0 {
+                uch := sync.tex_up_chs[ui]
+                t_val := <-uch
                 while tex_cache.len <= us {
                     tex_cache.push(empty_soft_tex_slot())
                 }
-                tex_cache[us] = clone_soft_tex_slot(&sync.tex_updates[ui].tex)
+                tex_cache[us] = t_val
             }
         }
         if sync.update_sh {
-            sh_depths = ~sync.sh_depths
+            sh_val := <-sync.sh_ch
+            sh_depths = sh_val
             sh_roff = sync.sh_roff
             sh_rows = sync.sh_rows
         }
@@ -5805,6 +5848,7 @@ fn soft_shutdown_raster_workers(device $&Device3D) {
     if nw <= 0 { << }
     dummy_j := chan SoftRasterBandJob{cap: 1}
     dummy_d := chan SoftRasterBandJob{cap: 1}
+    dummy_sh := chan []f64{cap: 1}
     for wi in 0:nw {
         cch := device.soft_rw_ctrl_chs[wi]
         cch <- SoftRasterWorkerSync{
@@ -5812,9 +5856,10 @@ fn soft_shutdown_raster_workers(device $&Device3D) {
             jobs: dummy_j,
             done: dummy_d,
             clear_tex_slots: []int{},
-            tex_updates: []SoftRasterTexSyncItem{},
+            tex_up_slots: []int{},
+            tex_up_chs: []chan SoftTexSlot3D{},
             update_sh: false,
-            sh_depths: []f64{},
+            sh_ch: dummy_sh,
             sh_roff: 0,
             sh_rows: 0,
             hdr_pre: empty_soft_hdr_precomp(),
@@ -7084,6 +7129,17 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             soft_ensure_raster_workers(device)
             sres_p := sh_cache.sres
             has_ibl_g := device.soft_hdr_active && lit && material.shaded && device.soft_ibl_params.len >= 16
+            idle_sh_ch := chan []f64{cap: 1}
+            $w_clear_slots := [][]int{}
+            $w_up_slots := [][]int{}
+            $w_up_chs := [][]chan SoftTexSlot3D{}
+            $w_upd_sh := []bool{}
+            $w_sh_chs := []chan []f64{}
+            w_clear_slots.reserve(n_workers)
+            w_up_slots.reserve(n_workers)
+            w_up_chs.reserve(n_workers)
+            w_upd_sh.reserve(n_workers)
+            w_sh_chs.reserve(n_workers)
             for wi in 0:n_workers {
                 w_gens := $&device.soft_rw_w_tex_gens[wi]
                 $clear_slots := []int{}
@@ -7094,34 +7150,56 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                         w_gens[s_chk] = 0
                     }
                 }
-                $tex_ups := []SoftRasterTexSyncItem{}
-                for ai in 0:active_slots.len {
-                    s_act := active_slots[ai]
-                    if s_act > 0 && s_act < store.textures.len && s_act < store.tex_gens.len {
-                        cur_g := store.tex_gens[s_act]
+                w_clear_slots.push(clear_slots)
+                w_up_slots.push([]int{})
+                w_up_chs.push([]chan SoftTexSlot3D{})
+                w_upd_sh.push(false)
+                w_sh_chs.push(idle_sh_ch)
+            }
+            for ai in 0:active_slots.len {
+                s_act := active_slots[ai]
+                if s_act > 0 && s_act < store.textures.len && s_act < store.tex_gens.len {
+                    cur_g := store.tex_gens[s_act]
+                    $slot_chs := []chan SoftTexSlot3D{}
+                    for wi in 0:n_workers {
+                        w_gens := $&device.soft_rw_w_tex_gens[wi]
                         while w_gens.len <= s_act {
                             w_gens.push(0)
                         }
                         if w_gens[s_act] != cur_g {
-                            tex_ups.push(SoftRasterTexSyncItem{slot: s_act, tex: clone_soft_tex_slot(&store.textures[s_act])})
+                            tch_w := chan SoftTexSlot3D{cap: 1}
+                            w_up_slots[wi].push(s_act)
+                            w_up_chs[wi].push(tch_w)
+                            slot_chs.push(tch_w)
                             w_gens[s_act] = cur_g
                         }
                     }
-                }
-                $upd_sh := false
-                $w_sh := []f64{}
-                $w_sh_roff := 0
-                $w_sh_rows := 0
-                if need_draw_sh && sh_c_y1 > sh_c_y0 {
-                    if sh_cache.uid <= 0 || device.soft_rw_w_sh_uid[wi] != sh_cache.uid || sh_c_y0 < device.soft_rw_w_sh_y0[wi] || sh_c_y1 > device.soft_rw_w_sh_y1[wi] {
-                        upd_sh = true
-                        if sh_c_y0 == 0 && sh_c_y1 == sres_p {
-                            w_sh = ~sh_cache.depths
+                    if slot_chs.len == 1 {
+                        ch_only := slot_chs[0]
+                        ch_only <- clone_soft_tex_slot(&store.textures[s_act])
+                    } else if slot_chs.len > 1 {
+                        t_src := &store.textures[s_act]
+                        if t_src.width * t_src.height >= 65536 {
+                            t_seed := clone_soft_tex_slot(t_src)
+                            fan_tchs := ~slot_chs
+                            xu soft_fanout_tex_slot(t_seed, fan_tchs)
                         } else {
-                            w_sh = soft_clone_f64_range(&sh_cache.depths, sh_c_y0 * sres_p, sh_c_y1 * sres_p)
+                            for ci in 0:slot_chs.len {
+                                ch_i := slot_chs[ci]
+                                ch_i <- clone_soft_tex_slot(t_src)
+                            }
                         }
-                        w_sh_roff = sh_c_y0
-                        w_sh_rows = sh_c_y1 - sh_c_y0
+                    }
+                }
+            }
+            if need_draw_sh && sh_c_y1 > sh_c_y0 {
+                $sh_need_chs := []chan []f64{}
+                for wi in 0:n_workers {
+                    if sh_cache.uid <= 0 || device.soft_rw_w_sh_uid[wi] != sh_cache.uid || sh_c_y0 < device.soft_rw_w_sh_y0[wi] || sh_c_y1 > device.soft_rw_w_sh_y1[wi] {
+                        sch_w := chan []f64{cap: 1}
+                        w_upd_sh[wi] = true
+                        w_sh_chs[wi] = sch_w
+                        sh_need_chs.push(sch_w)
                         if sh_cache.uid > 0 {
                             device.soft_rw_w_sh_uid[wi] = sh_cache.uid
                             device.soft_rw_w_sh_y0[wi] = sh_c_y0
@@ -7131,6 +7209,43 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                         }
                     }
                 }
+                if sh_need_chs.len == 1 {
+                    sch_only := sh_need_chs[0]
+                    if sh_c_y0 == 0 && sh_c_y1 == sres_p {
+                        sch_only <- ~sh_cache.depths
+                    } else {
+                        sch_only <- soft_clone_f64_range(&sh_cache.depths, sh_c_y0 * sres_p, sh_c_y1 * sres_p)
+                    }
+                } else if sh_need_chs.len > 1 {
+                    sh_len_est := (sh_c_y1 - sh_c_y0) * sres_p
+                    if sh_len_est * sh_need_chs.len >= 65536 {
+                        $sh_seed := []f64{}
+                        if sh_c_y0 == 0 && sh_c_y1 == sres_p {
+                            sh_seed = ~sh_cache.depths
+                        } else {
+                            sh_seed = soft_clone_f64_range(&sh_cache.depths, sh_c_y0 * sres_p, sh_c_y1 * sres_p)
+                        }
+                        fan_schs := ~sh_need_chs
+                        xu soft_fanout_f64_slice(sh_seed, fan_schs)
+                    } else {
+                        $sh_seed := []f64{}
+                        if sh_c_y0 == 0 && sh_c_y1 == sres_p {
+                            sh_seed = ~sh_cache.depths
+                        } else {
+                            sh_seed = soft_clone_f64_range(&sh_cache.depths, sh_c_y0 * sres_p, sh_c_y1 * sres_p)
+                        }
+                        for si in 1:sh_need_chs.len {
+                            sch_i := sh_need_chs[si]
+                            sch_i <- ~sh_seed
+                        }
+                        sch_0 := sh_need_chs[0]
+                        sch_0 <- sh_seed
+                    }
+                }
+            }
+            w_sh_roff_g := sh_c_y0
+            w_sh_rows_g := sh_c_y1 - sh_c_y0
+            for wi in 0:n_workers {
                 $w_hdr_p := empty_soft_hdr_precomp()
                 $w_lit_p := empty_soft_lit_precomp()
                 if device.soft_hdr_active {
@@ -7142,17 +7257,24 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 if has_ibl_g {
                     ibl_p = ~device.soft_ibl_params
                 }
+                $sh_roff_w := 0
+                $sh_rows_w := 0
+                if w_upd_sh[wi] {
+                    sh_roff_w = w_sh_roff_g
+                    sh_rows_w = w_sh_rows_g
+                }
                 cch := device.soft_rw_ctrl_chs[wi]
                 cch <- SoftRasterWorkerSync{
                     stop: false,
                     jobs: job_ch,
                     done: done_ch,
-                    clear_tex_slots: clear_slots,
-                    tex_updates: tex_ups,
-                    update_sh: upd_sh,
-                    sh_depths: w_sh,
-                    sh_roff: w_sh_roff,
-                    sh_rows: w_sh_rows,
+                    clear_tex_slots: ~w_clear_slots[wi],
+                    tex_up_slots: ~w_up_slots[wi],
+                    tex_up_chs: ~w_up_chs[wi],
+                    update_sh: w_upd_sh[wi],
+                    sh_ch: w_sh_chs[wi],
+                    sh_roff: sh_roff_w,
+                    sh_rows: sh_rows_w,
                     hdr_pre: w_hdr_p,
                     lit_pre: w_lit_p,
                     ibl_params: ibl_p
