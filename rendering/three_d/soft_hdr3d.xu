@@ -322,6 +322,21 @@ struct SoftTonemapBandOut {
     rgba []u8
 }
 
+struct SoftPostWorkerSync {
+    stop bool
+    stage int
+    n_active int
+    aces_tonemap bool
+    h_jobs chan SoftSsssHBandJob
+    h_done chan SoftSsssBandOut
+    v_jobs chan SoftSsssVBandJob
+    v_done chan SoftSsssVBandJob
+    d_jobs chan SoftDofBandJob
+    d_done chan SoftSsssBandOut
+    tm_jobs chan SoftTonemapBandJob
+    tm_done chan SoftTonemapBandOut
+}
+
 fn new_soft_scan_view_cache_mode(fine_tri bool) SoftScanViewCache3D {
     << SoftScanViewCache3D{
         fine_tri: fine_tri,
@@ -12502,16 +12517,16 @@ fn soft_fill_tonemap_bg_span_2x(
     }
     step_vx := inv_sw * 2.0
     $vx := (f64(tx_lo * 2) + 0.5) * inv_sw - 0.5
+    $xh0 := (tx_lo << 1) * 1664525
     g_scale := bg_grain_amp * (0.25 / 4095.0)
     g_bias := -0.5 * bg_grain_amp
     vig_y := 1.0 - vy2 * 0.24
     for tx in tx_lo:tx_hi {
-        x0 := tx << 1
-        x1 := x0 + 1
+        xh1 := xh0 + 1664525
         po := out_row + (tx << 2)
         vig := vig_y - (vx * vx) * 0.24
-        ghsum := ((x0 * 1664525 + yh0) & 4095) + ((x1 * 1664525 + yh0) & 4095) +
-            ((x0 * 1664525 + yh1) & 4095) + ((x1 * 1664525 + yh1) & 4095)
+        ghsum := ((xh0 + yh0) & 4095) + ((xh1 + yh0) & 4095) +
+            ((xh0 + yh1) & 4095) + ((xh1 + yh1) & 4095)
         grain := f64(ghsum) * g_scale + g_bias
         vr := bg_ar * vig + grain
         if !(vr > 0.0) { rgba[po] = u8(0) } else if vr >= 1.0 { rgba[po] = u8(255) } else { rgba[po] = u8(int(vr * 255.0 + 0.5)) }
@@ -12521,6 +12536,7 @@ fn soft_fill_tonemap_bg_span_2x(
         if !(vb > 0.0) { rgba[po + 2] = u8(0) } else if vb >= 1.0 { rgba[po + 2] = u8(255) } else { rgba[po + 2] = u8(int(vb * 255.0 + 0.5)) }
         rgba[po + 3] = u8(255)
         vx += step_vx
+        xh0 += 3329050
     }
 }
 
@@ -12531,6 +12547,113 @@ fn soft_tonemap_queue_worker(jobs chan SoftTonemapBandJob, done chan SoftTonemap
         if job.ty1 <= job.ty0 { <- }
         soft_tonemap_band_worker_exec(job, &lin_lut, &pow048_lut, $&down_depth, done)
     }
+}
+
+fn soft_persist_post_worker(
+    ctrl chan SoftPostWorkerSync,
+    stop_ack chan int,
+    exp_in []f64,
+    lin_in []f64,
+    pow048_in []f64
+) {
+    exp_lut := exp_in
+    lin_lut := lin_in
+    pow048_lut := pow048_in
+    empty_lut := []f64{}
+    $row_diff := []f64{}
+    $row_nrm := []f64{}
+    $row_valid := []u8{}
+    $valid_halo := []u8{}
+    $nrm_halo := []f64{}
+    $flat_sc := []f64{}
+    $flat_dep := []f64{}
+    $flat_nr := []int{}
+    $down_depth := []f64{}
+    while true {
+        sync := <-ctrl
+        if sync.stop {
+            stop_ack <- 1
+            <-
+        }
+        if sync.stage == 1 {
+            while true {
+                job := <-sync.h_jobs
+                if job.y1 <= job.y0 { <- }
+                soft_ssss_h_band_exec(&job, &exp_lut, sync.h_done, $&row_diff, $&row_nrm, $&row_valid)
+            }
+        } else if sync.stage == 2 {
+            while true {
+                job := <-sync.v_jobs
+                if job.y1 <= job.y0 { <- }
+                soft_ssss_v_band_exec(job, &exp_lut, sync.v_done, $&valid_halo, $&nrm_halo, $&flat_sc, $&flat_dep, $&flat_nr)
+            }
+        } else if sync.stage == 3 {
+            if sync.aces_tonemap {
+                while true {
+                    job := <-sync.tm_jobs
+                    if job.ty1 <= job.ty0 { <- }
+                    soft_tonemap_band_worker_exec(job, &lin_lut, &pow048_lut, $&down_depth, sync.tm_done)
+                }
+            } else {
+                while true {
+                    job := <-sync.tm_jobs
+                    if job.ty1 <= job.ty0 { <- }
+                    soft_tonemap_band_worker_exec(job, &lin_lut, &empty_lut, $&down_depth, sync.tm_done)
+                }
+            }
+        } else if sync.stage == 4 {
+            while true {
+                job := <-sync.d_jobs
+                if job.y1 <= job.y0 { <- }
+                soft_dof_band_worker(job, sync.d_done)
+            }
+        }
+    }
+}
+
+fn soft_ensure_post_workers(device $&Device3D) {
+    if device.soft_pp_ctrl_chs.len == 8 { << }
+    soft_ensure_color_luts(device)
+    ack := chan int{cap: 16}
+    device.soft_pp_stop_ack = [ack]
+    device.soft_pp_ctrl_chs = []chan SoftPostWorkerSync{}
+    for _ in 0:8 {
+        cch := chan SoftPostWorkerSync{cap: 8}
+        device.soft_pp_ctrl_chs.push(cch)
+        xu soft_persist_post_worker(
+            cch, ack,
+            ~device.soft_exp_neg_lut,
+            ~device.soft_lin_to_srgb_lut,
+            ~device.soft_pow048_lut
+        )
+    }
+}
+
+fn soft_shutdown_post_workers(device $&Device3D) {
+    nw := device.soft_pp_ctrl_chs.len
+    if nw <= 0 { << }
+    dh_j := chan SoftSsssHBandJob{cap: 1}
+    dh_d := chan SoftSsssBandOut{cap: 1}
+    dv_j := chan SoftSsssVBandJob{cap: 1}
+    dd_j := chan SoftDofBandJob{cap: 1}
+    dt_j := chan SoftTonemapBandJob{cap: 1}
+    dt_d := chan SoftTonemapBandOut{cap: 1}
+    for wi in 0:nw {
+        cch := device.soft_pp_ctrl_chs[wi]
+        cch <- SoftPostWorkerSync{
+            stop: true, stage: 0, n_active: 0, aces_tonemap: false,
+            h_jobs: dh_j, h_done: dh_d, v_jobs: dv_j, v_done: dv_j,
+            d_jobs: dd_j, d_done: dh_d, tm_jobs: dt_j, tm_done: dt_d
+        }
+    }
+    if device.soft_pp_stop_ack.len > 0 {
+        ach := device.soft_pp_stop_ack[0]
+        for _ in 0:nw {
+            _ := <-ach
+        }
+    }
+    device.soft_pp_ctrl_chs = []chan SoftPostWorkerSync{}
+    device.soft_pp_stop_ack = []chan int{}
 }
 
 fn soft_tonemap_band_worker(job_in SoftTonemapBandJob, lin_lut &[]f64, pow048_lut &[]f64, done chan SoftTonemapBandOut) {
@@ -13377,7 +13500,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
             if skin_rows >= 16 && skin_px >= 8192 {
                 ssss_workers := 8
                 $eff_ssss_w := soft_min_i(sw, skin_w + 8 * step_px)
-                if eff_ssss_w * 3 >= sw * 2 { eff_ssss_w = sw }
+                if eff_ssss_w * 5 >= sw * 2 { eff_ssss_w = sw }
                 max_rows_s := soft_max_i(8, 122880 / soft_max_i(1, eff_ssss_w * 3))
                 $max_ssss_b := 24
                 $ssss_div := 32
@@ -13431,10 +13554,20 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                 bands := band_ys.len - 1
                 ssss_skin_mask.resize_zero(skin_rows * skin_w)
                 has_ssss_mask = true
+                soft_ensure_post_workers(device)
                 h_job_ch := chan SoftSsssHBandJob{cap: 128}
                 h_ch := chan SoftSsssBandOut{cap: 128}
-                for _ in 0:ssss_workers {
-                    xu soft_ssss_h_queue_worker(h_job_ch, h_ch, ~device.soft_exp_neg_lut)
+                dh_vj := chan SoftSsssVBandJob{cap: 1}
+                dh_dj := chan SoftDofBandJob{cap: 1}
+                dh_tj := chan SoftTonemapBandJob{cap: 1}
+                dh_td := chan SoftTonemapBandOut{cap: 1}
+                for wi_h in 0:ssss_workers {
+                    cch_h := device.soft_pp_ctrl_chs[wi_h]
+                    cch_h <- SoftPostWorkerSync{
+                        stop: false, stage: 1, n_active: ssss_workers, aces_tonemap: false,
+                        h_jobs: h_job_ch, h_done: h_ch, v_jobs: dh_vj, v_done: dh_vj,
+                        d_jobs: dh_dj, d_done: h_ch, tm_jobs: dh_tj, tm_done: dh_td
+                    }
                 }
                 $h_inflight := 0
                 for bi in 0:bands {
@@ -13466,7 +13599,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                         h_hdr_b = soft_clone_f64_range(&device.soft_hdr_rgb, s_lo_h * 3, s_hi_h * 3)
                         h_dep_b = soft_clone_f64_range(&device.soft_depth, s_lo_h, s_hi_h)
                         h_nr_b = soft_clone_int_range(&device.soft_norm_rough, s_lo_h, s_hi_h)
-                    } else if hw_h * 3 >= sw * 2 && s_span_h * 3 <= 122880 {
+                    } else if hw_h * 5 >= sw * 2 && s_span_h * 3 <= 122880 {
                         h_stride_b = sw
                         s_lo_h := by0 * sw + hx0_h
                         s_hi_h := s_lo_h + s_span_h
@@ -13509,8 +13642,13 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                 _ := v_ch
                 v_job_ch := chan SoftSsssVBandJob{cap: 128}
                 v_out_ch := chan SoftSsssVBandJob{cap: 128}
-                for _ in 0:ssss_workers {
-                    xu soft_ssss_v_queue_worker(v_job_ch, v_out_ch, ~device.soft_exp_neg_lut)
+                for wi_v in 0:ssss_workers {
+                    cch_v := device.soft_pp_ctrl_chs[wi_v]
+                    cch_v <- SoftPostWorkerSync{
+                        stop: false, stage: 2, n_active: ssss_workers, aces_tonemap: false,
+                        h_jobs: h_job_ch, h_done: h_ch, v_jobs: v_job_ch, v_done: v_out_ch,
+                        d_jobs: dh_dj, d_done: h_ch, tm_jobs: dh_tj, tm_done: dh_td
+                    }
                 }
                 $v_inflight := 0
                 halo_pad := 4 * step_px
@@ -13559,7 +13697,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                         $sc_halo := []f64{}
                         $sc_chunks := [][]f64{}
                         $sc_stride_in := bw_v
-                        if bw_v * 3 >= skin_w * 2 {
+                        if bw_v * 3 >= skin_w * 2 || (bw_v * 2 >= skin_w && h_rows_v * skin_w * 3 <= 122880) {
                             sc_stride_in = skin_w
                             if h_rows_v * skin_w * 3 <= 122880 {
                                 sc_halo = soft_clone_f64_range(&device.soft_scratch, (hy0 - skin_y0) * skin_w * 3, (hy1 - skin_y0) * skin_w * 3)
@@ -13582,7 +13720,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                         $v_nr_h2 := []int{}
                         v_hdr_span := (by1 - 1 - by0) * sw + bw_v
                         v_halo_span := (hy1 - 1 - hy0) * sw + bw_v
-                        if bw_v * 3 >= sw * 2 && (b_rows_v > 1 || h_rows_v > 1) && bw_v < sw && v_hdr_span * 3 <= 122880 && v_halo_span <= 245760 {
+                        if (b_rows_v > 1 || h_rows_v > 1) && bw_v < sw && v_hdr_span * 3 <= 122880 && ((bw_v * 3 >= sw * 2 && v_halo_span <= 245760) || (bw_v * 9 >= sw * 5 && v_halo_span <= 122880)) {
                             v_stride_src = sw
                             v_hdr_b = soft_clone_f64_range(&device.soft_hdr_rgb, (by0 * sw + v_bx0) * 3, ((by1 - 1) * sw + v_bx0 + bw_v) * 3)
                             h_lo_v := hy0 * sw + v_bx0
@@ -14117,7 +14255,22 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                 if dof_rows >= 16 && dof_px >= 8192 {
                     $bands := soft_min_i(8, dof_rows)
                     if bands < 1 { bands = 1 }
-                    dof_ch := chan SoftSsssBandOut{cap: 8}
+                    soft_ensure_post_workers(device)
+                    dof_job_ch := chan SoftDofBandJob{cap: 16}
+                    dof_ch := chan SoftSsssBandOut{cap: 16}
+                    dof_workers := soft_min_i(8, soft_max_i(1, bands))
+                    dd_hj := chan SoftSsssHBandJob{cap: 1}
+                    dd_vj := chan SoftSsssVBandJob{cap: 1}
+                    dd_tj := chan SoftTonemapBandJob{cap: 1}
+                    dd_td := chan SoftTonemapBandOut{cap: 1}
+                    for wi_d in 0:dof_workers {
+                        cch_d := device.soft_pp_ctrl_chs[wi_d]
+                        cch_d <- SoftPostWorkerSync{
+                            stop: false, stage: 4, n_active: dof_workers, aces_tonemap: false,
+                            h_jobs: dd_hj, h_done: dof_ch, v_jobs: dd_vj, v_done: dd_vj,
+                            d_jobs: dof_job_ch, d_done: dof_ch, tm_jobs: dd_tj, tm_done: dd_td
+                        }
+                    }
                     $dof_active := 0
                     for bi in 0:bands {
                         by0 := dof_y0 + (dof_rows * bi) / bands
@@ -14139,7 +14292,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                         hx1_d := soft_min_i(sw - 1, bx1 + dof_pad)
                         hw_d := hx1_d - hx0_d + 1
                         h_rows_d := hy1 - hy0
-                        d_job := SoftDofBandJob{
+                        dof_job_ch <- SoftDofBandJob{
                             y0: by0, y1: by1, hy0: hy0, bx0: bx0, bx1: bx1, hx0: hx0_d, hw: hw_d, sw: sw, sh: sh, dof_step: dof_step,
                             fd_78: fd_78, fd_84: fd_84, inv_fd_55: inv_fd_55, max_blur_cd: max_blur_cd,
                             row_x0: soft_clone_int_range(&dof_rx0, by0 - dof_y0, by1 - dof_y0),
@@ -14147,8 +14300,14 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                             scratch_halo: soft_clone_rect_f64(&device.soft_hdr_rgb, sw, hx0_d, hy0, hw_d, h_rows_d, 3),
                             depth_halo: soft_clone_rect_f64(&device.soft_depth, sw, hx0_d, hy0, hw_d, h_rows_d, 1)
                         }
-                        xu soft_dof_band_worker(d_job, dof_ch)
                         dof_active += 1
+                    }
+                    for _ in 0:dof_workers {
+                        dof_job_ch <- SoftDofBandJob{
+                            y0: 0, y1: 0, hy0: 0, bx0: 0, bx1: -1, hx0: 0, hw: 0, sw: 0, sh: 0, dof_step: 2,
+                            fd_78: 0.0, fd_84: 0.0, inv_fd_55: 1.0, max_blur_cd: 0.0,
+                            row_x0: []int{}, row_x1: []int{}, scratch_halo: []f64{}, depth_halo: []f64{}
+                        }
                     }
                     for _ in 0:dof_active {
                         res := <-dof_ch
@@ -14273,7 +14432,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
         if est_tm_x1 > est_tm_x0 {
             est_tm_w = soft_min_i(sw, est_tm_x1 - est_tm_x0 + 4)
         }
-        if est_tm_w * 3 >= sw * 2 { est_tm_w = sw }
+        if est_tm_w * 9 >= sw * 5 { est_tm_w = sw }
         t_chunk := 40
         min_sub1mb_tm := (sh * est_tm_w * 3 + 122879) / 122880
         max_tm_bands := soft_min_i(128, soft_max_i(16, th >> 2))
@@ -14302,12 +14461,20 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
             sk_lo_g = 1
             sk_hi_g = 0
         }
+        soft_ensure_post_workers(device)
         job_ch := chan SoftTonemapBandJob{cap: 160}
         done_ch := chan SoftTonemapBandOut{cap: 160}
-        for _ in 0:tm_workers {
-            $pow048_w := []f64{}
-            if cfg.aces_tonemap { pow048_w = ~device.soft_pow048_lut }
-            xu soft_tonemap_queue_worker(job_ch, done_ch, ~device.soft_lin_to_srgb_lut, pow048_w)
+        dt_hj := chan SoftSsssHBandJob{cap: 1}
+        dt_hd := chan SoftSsssBandOut{cap: 1}
+        dt_vj := chan SoftSsssVBandJob{cap: 1}
+        dt_dj := chan SoftDofBandJob{cap: 1}
+        for wi_tm in 0:tm_workers {
+            cch_tm := device.soft_pp_ctrl_chs[wi_tm]
+            cch_tm <- SoftPostWorkerSync{
+                stop: false, stage: 3, n_active: tm_workers, aces_tonemap: cfg.aces_tonemap,
+                h_jobs: dt_hj, h_done: dt_hd, v_jobs: dt_vj, v_done: dt_vj,
+                d_jobs: dt_dj, d_done: dt_hd, tm_jobs: job_ch, tm_done: done_ch
+            }
         }
         $tm_inflight := 0
         for bi in 0:bands {
@@ -14389,7 +14556,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                 if hy1 - hy0 <= 1 || hw_tm == sw {
                     hdr_stride_tm = hw_tm
                     hdr_band = soft_clone_f64_range(&device.soft_hdr_rgb, (hy0 * sw + hx0_tm) * 3, ((hy1 - 1) * sw + hx0_tm + hw_tm) * 3)
-                } else if hw_tm * 3 >= sw * 2 && tm_hdr_span * 3 <= 122880 {
+                } else if hw_tm * 9 >= sw * 5 && tm_hdr_span * 3 <= 122880 {
                     hdr_stride_tm = sw
                     hdr_band = soft_clone_f64_range(&device.soft_hdr_rgb, (hy0 * sw + hx0_tm) * 3, ((hy1 - 1) * sw + hx0_tm + hw_tm) * 3)
                 } else {
@@ -14416,7 +14583,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                             src_dy0_2x := dy0 << 1
                             src_dh_2x := (tdy1 - dy0) << 1
                             raw_span_2x := (src_dh_2x - 1) * sw + src_dw_2x
-                            if (src_dw_2x == sw || src_dw_2x * 3 >= sw * 2) && raw_span_2x <= 122880 && src_dy0_2x + src_dh_2x <= sh && src_dx0_2x + src_dw_2x <= sw {
+                            if (src_dw_2x == sw || src_dw_2x * 3 >= sw) && raw_span_2x <= 122880 && src_dy0_2x + src_dh_2x <= sh && src_dx0_2x + src_dw_2x <= sw {
                                 depth_stride_tm = -sw
                                 s_lo_2x := src_dy0_2x * sw + src_dx0_2x
                                 depth_band = soft_clone_f64_range(&device.soft_depth, s_lo_2x, s_lo_2x + raw_span_2x)
@@ -14437,7 +14604,7 @@ pub fn (device $&Device3D) apply_soft_postprocess(proj fm.Mat4, cfg &PostProcess
                             if dy1 - dy0 <= 1 || dw_tm == sw {
                                 depth_stride_tm = dw_tm
                                 depth_band = soft_clone_f64_range(&device.soft_depth, dy0 * sw + dx0_b, (dy1 - 1) * sw + dx0_b + dw_tm)
-                            } else if dw_tm * 3 >= sw * 2 && tm_dep_span <= 122880 {
+                            } else if dw_tm * 9 >= sw * 5 && tm_dep_span <= 122880 {
                                 depth_stride_tm = sw
                                 depth_band = soft_clone_f64_range(&device.soft_depth, dy0 * sw + dx0_b, (dy1 - 1) * sw + dx0_b + dw_tm)
                             } else {
