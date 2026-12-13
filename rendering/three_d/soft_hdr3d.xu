@@ -286,6 +286,7 @@ struct SoftShadowFastCtx {
     ldir_y f64
     ldir_z f64
     sh_ptr c_ptr
+    sh_adj_ptr c_ptr
     cos_p c_ptr
     sin_p c_ptr
     rot_p c_ptr
@@ -300,7 +301,7 @@ fn soft_empty_shadow_fast_ctx() SoftShadowFastCtx {
         px_in_lo: 1.0, px_in_hi: -1.0, py_in_lo: 1.0, py_in_hi: -1.0,
         const_bias_texel: 0.0, slope_bias: 0.0,
         ldir_x: 0.0, ldir_y: 1.0, ldir_z: 0.0,
-        sh_ptr: np, cos_p: np, sin_p: np, rot_p: np
+        sh_ptr: np, sh_adj_ptr: np, cos_p: np, sin_p: np, rot_p: np
     }
 }
 
@@ -436,6 +437,13 @@ struct SoftSkinTexIblCache {
     cdg11 f64
     cdb11 f64
     cda11 f64
+    c_d_full_ok bool
+    prev_d_full_scale f64
+    c_dn2x f64
+    c_dn2y f64
+    c_dn2z f64
+    c_docc_mul f64
+    c_drough_add f64
 }
 
 fn soft_empty_skin_tex_ibl_cache() SoftSkinTexIblCache {
@@ -480,7 +488,10 @@ fn soft_empty_skin_tex_ibl_cache() SoftSkinTexIblCache {
         cdr00: 0.5, cdg00: 0.5, cdb00: 1.0, cda00: 0.5,
         cdr10: 0.5, cdg10: 0.5, cdb10: 1.0, cda10: 0.5,
         cdr01: 0.5, cdg01: 0.5, cdb01: 1.0, cda01: 0.5,
-        cdr11: 0.5, cdg11: 0.5, cdb11: 1.0, cda11: 0.5
+        cdr11: 0.5, cdg11: 0.5, cdb11: 1.0, cda11: 0.5,
+        c_d_full_ok: false, prev_d_full_scale: -1.0,
+        c_dn2x: 0.0, c_dn2y: 0.0, c_dn2z: 1.0,
+        c_docc_mul: 1.0, c_drough_add: 0.0
     }
 }
 
@@ -3455,6 +3466,7 @@ fn soft_build_shadow_fast_ctx(
     ctx.ldir_y = pre.ldir.y
     ctx.ldir_z = pre.ldir.z
     ctx.sh_ptr = ffi.offset(ffi.null(), pre.sh_addr)
+    ctx.sh_adj_ptr = ffi.offset(ctx.sh_ptr, -(ctx.sh_base_elem << 3))
     if pre.sh_rot_addr != 0 {
         ctx.rot_p = ffi.offset(ffi.null(), pre.sh_rot_addr)
         ctx.has_rot = true
@@ -3487,14 +3499,12 @@ fn soft_build_shadow_fast_ctx(
     << ctx
 }
 
-fn soft_sample_shadow_vis_ortho_coherent(
+fn soft_sample_shadow_vis_ortho_coherent_slope(
     ctx &SoftShadowFastCtx,
     px_n f64,
     py_n f64,
     pz_n f64,
-    gnx f64,
-    gny f64,
-    gnz f64,
+    slope_term f64,
     px int,
     py2 int,
     py197 int,
@@ -3506,67 +3516,110 @@ fn soft_sample_shadow_vis_ortho_coherent(
         sv_f := 0.5 - py_n * 0.5
         sres_f := ctx.sres
         fsres_f := ctx.fsres
-        sh_base_f := ctx.sh_base_elem
-        sh_ptr_f := ctx.sh_ptr
-        $ndotl_f := gnx * ctx.ldir_x + gny * ctx.ldir_y + gnz * ctx.ldir_z
-        if ndotl_f < 0.0 { ndotl_f = 0.0 }
-        pz_bias_f := pz_n + ctx.const_bias_texel + ctx.slope_bias * (1.0 - ndotl_f)
-        idx0_f := int(sv_f * fsres_f) * sres_f + int(su_f * fsres_f) - sh_base_f
+        sh_adj_f := ctx.sh_adj_ptr
+        pz_bias_f := pz_n + ctx.const_bias_texel + slope_term
+        idx0_f := int(sv_f * fsres_f) * sres_f + int(su_f * fsres_f)
         $sd0_f := 0.0
-        unsafe { sd0_f = ffi.read_f64(sh_ptr_f, idx0_f << 3) }
-        $v0_f := 1.0
-        if pz_bias_f < sd0_f { v0_f = 0.0 }
-        if *prev_px == px - 1 && ((px + py2) & 3) != 0 && *prev_vis == v0_f {
+        unsafe { sd0_f = ffi.read_f64(sh_adj_f, idx0_f << 3) }
+        if pz_bias_f >= sd0_f {
+            if *prev_px == px - 1 && ((px + py2) & 3) != 0 && *prev_vis == 1.0 {
+                *prev_px = px
+                << 1.0
+            }
+            o32_f := ((px * 73 + py197) & 255) << 5
+            rot_p_f := ctx.rot_p
+            $rx1_f := 0.0
+            $ry1_f := 0.0
+            unsafe {
+                rx1_f = ffi.read_f64(rot_p_f, o32_f)
+                ry1_f = ffi.read_f64(rot_p_f, o32_f + 8)
+            }
+            idx1_f := int((sv_f + ry1_f) * fsres_f) * sres_f + int((su_f + rx1_f) * fsres_f)
+            idx2_f := int((sv_f - ry1_f) * fsres_f) * sres_f + int((su_f - rx1_f) * fsres_f)
+            $sd1_f := 0.0
+            $sd2_f := 0.0
+            unsafe {
+                sd1_f = ffi.read_f64(sh_adj_f, idx1_f << 3)
+                sd2_f = ffi.read_f64(sh_adj_f, idx2_f << 3)
+            }
+            if pz_bias_f >= sd1_f && pz_bias_f >= sd2_f {
+                *prev_px = px
+                *prev_vis = 1.0
+                << 1.0
+            }
+            $cnt_f := 1
+            if pz_bias_f >= sd1_f { cnt_f += 1 }
+            if pz_bias_f >= sd2_f { cnt_f += 1 }
+            $rx2_f := 0.0
+            $ry2_f := 0.0
+            unsafe {
+                rx2_f = ffi.read_f64(rot_p_f, o32_f + 16)
+                ry2_f = ffi.read_f64(rot_p_f, o32_f + 24)
+            }
+            idx3_f := int((sv_f + ry2_f) * fsres_f) * sres_f + int((su_f + rx2_f) * fsres_f)
+            idx4_f := int((sv_f - ry2_f) * fsres_f) * sres_f + int((su_f - rx2_f) * fsres_f)
+            $sd3_f := 0.0
+            $sd4_f := 0.0
+            unsafe {
+                sd3_f = ffi.read_f64(sh_adj_f, idx3_f << 3)
+                sd4_f = ffi.read_f64(sh_adj_f, idx4_f << 3)
+            }
+            if pz_bias_f >= sd3_f { cnt_f += 1 }
+            if pz_bias_f >= sd4_f { cnt_f += 1 }
+            vis_f := f64(cnt_f) * 0.2
             *prev_px = px
-            << v0_f
-        }
-        o32_f := ((px * 73 + py197) & 255) << 5
-        rot_p_f := ctx.rot_p
-        $rx1_f := 0.0
-        $ry1_f := 0.0
-        unsafe {
-            rx1_f = ffi.read_f64(rot_p_f, o32_f)
-            ry1_f = ffi.read_f64(rot_p_f, o32_f + 8)
-        }
-        idx1_f := int((sv_f + ry1_f) * fsres_f) * sres_f + int((su_f + rx1_f) * fsres_f) - sh_base_f
-        idx2_f := int((sv_f - ry1_f) * fsres_f) * sres_f + int((su_f - rx1_f) * fsres_f) - sh_base_f
-        $sd1_f := 0.0
-        $sd2_f := 0.0
-        unsafe {
-            sd1_f = ffi.read_f64(sh_ptr_f, idx1_f << 3)
-            sd2_f = ffi.read_f64(sh_ptr_f, idx2_f << 3)
-        }
-        $v1_f := 0.0
-        if pz_bias_f >= sd1_f { v1_f = 1.0 }
-        $v2_f := 0.0
-        if pz_bias_f >= sd2_f { v2_f = 1.0 }
-        if v0_f == v1_f && v0_f == v2_f {
+            *prev_vis = vis_f
+            << vis_f
+        } else {
+            if *prev_px == px - 1 && ((px + py2) & 3) != 0 && *prev_vis == 0.0 {
+                *prev_px = px
+                << 0.0
+            }
+            o32_f := ((px * 73 + py197) & 255) << 5
+            rot_p_f := ctx.rot_p
+            $rx1_f := 0.0
+            $ry1_f := 0.0
+            unsafe {
+                rx1_f = ffi.read_f64(rot_p_f, o32_f)
+                ry1_f = ffi.read_f64(rot_p_f, o32_f + 8)
+            }
+            idx1_f := int((sv_f + ry1_f) * fsres_f) * sres_f + int((su_f + rx1_f) * fsres_f)
+            idx2_f := int((sv_f - ry1_f) * fsres_f) * sres_f + int((su_f - rx1_f) * fsres_f)
+            $sd1_f := 0.0
+            $sd2_f := 0.0
+            unsafe {
+                sd1_f = ffi.read_f64(sh_adj_f, idx1_f << 3)
+                sd2_f = ffi.read_f64(sh_adj_f, idx2_f << 3)
+            }
+            if pz_bias_f < sd1_f && pz_bias_f < sd2_f {
+                *prev_px = px
+                *prev_vis = 0.0
+                << 0.0
+            }
+            $cnt_f := 0
+            if pz_bias_f >= sd1_f { cnt_f += 1 }
+            if pz_bias_f >= sd2_f { cnt_f += 1 }
+            $rx2_f := 0.0
+            $ry2_f := 0.0
+            unsafe {
+                rx2_f = ffi.read_f64(rot_p_f, o32_f + 16)
+                ry2_f = ffi.read_f64(rot_p_f, o32_f + 24)
+            }
+            idx3_f := int((sv_f + ry2_f) * fsres_f) * sres_f + int((su_f + rx2_f) * fsres_f)
+            idx4_f := int((sv_f - ry2_f) * fsres_f) * sres_f + int((su_f - rx2_f) * fsres_f)
+            $sd3_f := 0.0
+            $sd4_f := 0.0
+            unsafe {
+                sd3_f = ffi.read_f64(sh_adj_f, idx3_f << 3)
+                sd4_f = ffi.read_f64(sh_adj_f, idx4_f << 3)
+            }
+            if pz_bias_f >= sd3_f { cnt_f += 1 }
+            if pz_bias_f >= sd4_f { cnt_f += 1 }
+            vis_f := f64(cnt_f) * 0.2
             *prev_px = px
-            *prev_vis = v0_f
-            << v0_f
+            *prev_vis = vis_f
+            << vis_f
         }
-        $rx2_f := 0.0
-        $ry2_f := 0.0
-        unsafe {
-            rx2_f = ffi.read_f64(rot_p_f, o32_f + 16)
-            ry2_f = ffi.read_f64(rot_p_f, o32_f + 24)
-        }
-        idx3_f := int((sv_f + ry2_f) * fsres_f) * sres_f + int((su_f + rx2_f) * fsres_f) - sh_base_f
-        idx4_f := int((sv_f - ry2_f) * fsres_f) * sres_f + int((su_f - rx2_f) * fsres_f) - sh_base_f
-        $sd3_f := 0.0
-        $sd4_f := 0.0
-        unsafe {
-            sd3_f = ffi.read_f64(sh_ptr_f, idx3_f << 3)
-            sd4_f = ffi.read_f64(sh_ptr_f, idx4_f << 3)
-        }
-        $v3_f := 0.0
-        if pz_bias_f >= sd3_f { v3_f = 1.0 }
-        $v4_f := 0.0
-        if pz_bias_f >= sd4_f { v4_f = 1.0 }
-        vis_f := (v0_f + v1_f + v2_f + v3_f + v4_f) * 0.2
-        *prev_px = px
-        *prev_vis = vis_f
-        << vis_f
     }
     if px_n < -1.0 || px_n > 1.0 || py_n < -1.0 || py_n > 1.0 || pz_n < 0.0 || pz_n > 1.0 { << 1.0 }
     su := px_n * 0.5 + 0.5
@@ -3593,9 +3646,7 @@ fn soft_sample_shadow_vis_ortho_coherent(
             << 1.0
         }
     }
-    $ndotl_sh := gnx * ctx.ldir_x + gny * ctx.ldir_y + gnz * ctx.ldir_z
-    if ndotl_sh < 0.0 { ndotl_sh = 0.0 }
-    pz_bias := pz_n + ctx.const_bias_texel + ctx.slope_bias * (1.0 - ndotl_sh)
+    pz_bias := pz_n + ctx.const_bias_texel + slope_term
     sh_ptr_c := ctx.sh_ptr
     sh_base_elem := ctx.sh_base_elem
     if su < 1.0 && sv < 1.0 {
@@ -3618,6 +3669,7 @@ fn soft_sample_shadow_vis_ortho_coherent(
                 iy_hi := int((sv + rad) * fsres) - sh_row_off
                 ix_hi := int((su + rad) * fsres)
                 if iy_lo >= 0 && iy_hi < sh_rows && ix_hi < sres {
+                    sh_adj_c := ctx.sh_adj_ptr
                     aidx := (px * 73 + py197) & 255
                     if ctx.has_rot {
                         rot_p_c := ctx.rot_p
@@ -3628,13 +3680,13 @@ fn soft_sample_shadow_vis_ortho_coherent(
                             rx1 = ffi.read_f64(rot_p_c, o32)
                             ry1 = ffi.read_f64(rot_p_c, o32 + 8)
                         }
-                        idx1_c := int((sv + ry1) * fsres) * sres + int((su + rx1) * fsres) - sh_base_elem
-                        idx2_c := int((sv - ry1) * fsres) * sres + int((su - rx1) * fsres) - sh_base_elem
+                        idx1_c := int((sv + ry1) * fsres) * sres + int((su + rx1) * fsres)
+                        idx2_c := int((sv - ry1) * fsres) * sres + int((su - rx1) * fsres)
                         $sd1_c := 0.0
                         $sd2_c := 0.0
                         unsafe {
-                            sd1_c = ffi.read_f64(sh_ptr_c, idx1_c << 3)
-                            sd2_c = ffi.read_f64(sh_ptr_c, idx2_c << 3)
+                            sd1_c = ffi.read_f64(sh_adj_c, idx1_c << 3)
+                            sd2_c = ffi.read_f64(sh_adj_c, idx2_c << 3)
                         }
                         $v1 := 0.0
                         if pz_bias >= sd1_c { v1 = 1.0 }
@@ -3651,13 +3703,13 @@ fn soft_sample_shadow_vis_ortho_coherent(
                             rx2 = ffi.read_f64(rot_p_c, o32 + 16)
                             ry2 = ffi.read_f64(rot_p_c, o32 + 24)
                         }
-                        idx3_c := int((sv + ry2) * fsres) * sres + int((su + rx2) * fsres) - sh_base_elem
-                        idx4_c := int((sv - ry2) * fsres) * sres + int((su - rx2) * fsres) - sh_base_elem
+                        idx3_c := int((sv + ry2) * fsres) * sres + int((su + rx2) * fsres)
+                        idx4_c := int((sv - ry2) * fsres) * sres + int((su - rx2) * fsres)
                         $sd3_c := 0.0
                         $sd4_c := 0.0
                         unsafe {
-                            sd3_c = ffi.read_f64(sh_ptr_c, idx3_c << 3)
-                            sd4_c = ffi.read_f64(sh_ptr_c, idx4_c << 3)
+                            sd3_c = ffi.read_f64(sh_adj_c, idx3_c << 3)
+                            sd4_c = ffi.read_f64(sh_adj_c, idx4_c << 3)
                         }
                         $v3 := 0.0
                         if pz_bias >= sd3_c { v3 = 1.0 }
@@ -3767,6 +3819,25 @@ fn soft_sample_shadow_vis_ortho_coherent(
     *prev_px = px
     *prev_vis = vis_p
     << vis_p
+}
+
+fn soft_sample_shadow_vis_ortho_coherent(
+    ctx &SoftShadowFastCtx,
+    px_n f64,
+    py_n f64,
+    pz_n f64,
+    gnx f64,
+    gny f64,
+    gnz f64,
+    px int,
+    py2 int,
+    py197 int,
+    prev_px $&int,
+    prev_vis $&f64
+) f64 {
+    $ndotl_s := gnx * ctx.ldir_x + gny * ctx.ldir_y + gnz * ctx.ldir_z
+    if ndotl_s < 0.0 { ndotl_s = 0.0 }
+    << soft_sample_shadow_vis_ortho_coherent_slope(ctx, px_n, py_n, pz_n, ctx.slope_bias * (1.0 - ndotl_s), px, py2, py197, prev_px, prev_vis)
 }
 
 fn soft_sample_shadow_vis_fast_coherent(
@@ -9480,6 +9551,8 @@ fn soft_raster_tri_hdr_skin_band(
     has_det := pre.has_det_tex
     det_scale_mat := material.detail_normal_scale
     det_uv_scale := material.detail_uv_scale
+    cav_w_full_sk := soft_clamp01(det_scale_mat * 0.52)
+    has_macro_rnm_sk := has_norm && nscale > 0.0
     f0d := pre.f0d
     one_m_f0d := 1.0 - f0d
     inv_pi_c := 1.0 / 3.14159265359
@@ -11064,13 +11137,18 @@ fn soft_raster_tri_hdr_skin_band(
             }
 
             $eff_det_scale := 0.0
+            $eff_det_full := false
+            $have_cached_dn2 := false
             $det_x := 0.5
             $det_y := 0.5
             $det_z := 1.0
             $det_w := 0.5
             if has_det {
                 geo_nv := gnx * vx + gny * vy + gnz * vz
-                if geo_nv > 0.1805 {
+                if geo_nv >= 0.6601 {
+                    eff_det_scale = det_scale_mat
+                    eff_det_full = true
+                } else if geo_nv > 0.1805 {
                     $det_fade := (geo_nv - 0.18) * (1.0 / 0.48)
                     if det_fade > 1.0 { det_fade = 1.0 }
                     eff_det_scale = det_scale_mat * det_fade
@@ -11102,6 +11180,7 @@ fn soft_raster_tri_hdr_skin_band(
                             vcache.sk_tc.prev_dkey = dkey
                             vcache.sk_tc.prev_dx0 = dx0
                             vcache.sk_tc.prev_dy0 = dy0
+                            vcache.sk_tc.c_d_full_ok = false
                             in_dx_tile := (dx0 & 31) < 31 && dx_no_wrap
                             in_dy_tile := (dy0 & 31) < 31 && dy_no_wrap
                             if dkey >= 0 && old_dkey >= 0 && dy0 == old_dy0 && d_fast_tiled_sk && in_dx_tile && in_dy_tile && dx0 == old_dx0 + 1 {
@@ -11344,9 +11423,43 @@ fn soft_raster_tri_hdr_skin_band(
                         det_z = det_v.z
                         det_w = det_v.w
                     }
-                    cav_w := soft_clamp01(eff_det_scale * 0.52)
-                    occlusion = occlusion * (1.0 + cav_w * (det_z - 1.0))
-                    roughness = roughness + (det_w - 0.5) * eff_det_scale * 0.14
+                    if det_fast && vcache.sk_tc.c_d_unif && eff_det_full {
+                        if !vcache.sk_tc.c_d_full_ok || vcache.sk_tc.prev_d_full_scale != det_scale_mat {
+                            vcache.sk_tc.prev_d_full_scale = det_scale_mat
+                            vcache.sk_tc.c_docc_mul = 1.0 + cav_w_full_sk * (det_z - 1.0)
+                            vcache.sk_tc.c_drough_add = (det_w - 0.5) * det_scale_mat * 0.14
+                            cdx := (det_x * 2.0 - 1.0) * det_scale_mat
+                            cdy := (det_y * 2.0 - 1.0) * det_scale_mat
+                            cdxy2 := cdx * cdx + cdy * cdy
+                            $cn2x := -cdx
+                            $cn2y := -cdy
+                            $cn2z := 1.0
+                            if cdxy2 <= 0.22 {
+                                cn2z = 1.0 - cdxy2 * (0.5 + cdxy2 * 0.125)
+                            } else if cdxy2 <= 0.98 {
+                                cn2z = math.sqrt(1.0 - cdxy2)
+                            } else {
+                                cinv2 := 1.0 / math.sqrt(cdxy2 + 0.02)
+                                cn2x = -cdx * cinv2
+                                cn2y = -cdy * cinv2
+                                cn2z = 0.1414213562373095 * cinv2
+                            }
+                            vcache.sk_tc.c_dn2x = cn2x
+                            vcache.sk_tc.c_dn2y = cn2y
+                            vcache.sk_tc.c_dn2z = cn2z
+                            vcache.sk_tc.c_d_full_ok = true
+                        }
+                        occlusion = occlusion * vcache.sk_tc.c_docc_mul
+                        roughness = roughness + vcache.sk_tc.c_drough_add
+                        have_cached_dn2 = true
+                    } else {
+                        $cav_w := cav_w_full_sk
+                        if !eff_det_full {
+                            cav_w = soft_clamp01(eff_det_scale * 0.52)
+                        }
+                        occlusion = occlusion * (1.0 + cav_w * (det_z - 1.0))
+                        roughness = roughness + (det_w - 0.5) * eff_det_scale * 0.14
+                    }
                     if roughness < 0.045 { roughness = 0.045 }
                     if roughness > 1.0 { roughness = 1.0 }
                 }
@@ -11356,8 +11469,6 @@ fn soft_raster_tri_hdr_skin_band(
             $sny := gny
             $snz := gnz
             if has_det && eff_det_scale > 0.001 {
-                $mscale := 0.0
-                if has_norm && !nrm_is_neutral { mscale = nscale }
                 if vcache.tbn_valid {
                     ttx := vcache.tx
                     tty := vcache.ty
@@ -11365,24 +11476,32 @@ fn soft_raster_tri_hdr_skin_band(
                     bbx := vcache.bx
                     bby := vcache.by
                     bbz := vcache.bz
-                    dx_r := (det_x * 2.0 - 1.0) * eff_det_scale
-                    dy_r := (det_y * 2.0 - 1.0) * eff_det_scale
-                    dxy2_r := dx_r * dx_r + dy_r * dy_r
-                    $n2x := -dx_r
-                    $n2y := -dy_r
+                    $n2x := 0.0
+                    $n2y := 0.0
                     $n2z := 1.0
-                    if dxy2_r <= 0.22 {
-                        n2z = 1.0 - dxy2_r * (0.5 + dxy2_r * 0.125)
-                    } else if dxy2_r <= 0.98 {
-                        n2z = math.sqrt(1.0 - dxy2_r)
+                    if have_cached_dn2 {
+                        n2x = vcache.sk_tc.c_dn2x
+                        n2y = vcache.sk_tc.c_dn2y
+                        n2z = vcache.sk_tc.c_dn2z
                     } else {
-                        inv2_r := 1.0 / math.sqrt(dxy2_r + 0.02)
-                        n2x = -dx_r * inv2_r
-                        n2y = -dy_r * inv2_r
-                        n2z = 0.1414213562373095 * inv2_r
+                        dx_r := (det_x * 2.0 - 1.0) * eff_det_scale
+                        dy_r := (det_y * 2.0 - 1.0) * eff_det_scale
+                        dxy2_r := dx_r * dx_r + dy_r * dy_r
+                        n2x = -dx_r
+                        n2y = -dy_r
+                        if dxy2_r <= 0.22 {
+                            n2z = 1.0 - dxy2_r * (0.5 + dxy2_r * 0.125)
+                        } else if dxy2_r <= 0.98 {
+                            n2z = math.sqrt(1.0 - dxy2_r)
+                        } else {
+                            inv2_r := 1.0 / math.sqrt(dxy2_r + 0.02)
+                            n2x = -dx_r * inv2_r
+                            n2y = -dy_r * inv2_r
+                            n2z = 0.1414213562373095 * inv2_r
+                        }
                     }
                     $did_rnm := false
-                    if mscale > 0.0 {
+                    if has_macro_rnm_sk && !nrm_is_neutral {
                         if trio_fast && vcache.sk_tc.c_n_unif {
                             if vcache.sk_tc.c_unif_has_r1 {
                                 h_tdot_u := (vcache.sk_tc.c_unif_n1x * n2x + vcache.sk_tc.c_unif_n1y * n2y + vcache.sk_tc.c_unif_trz * n2z) * 0.5
@@ -11412,8 +11531,8 @@ fn soft_raster_tri_hdr_skin_band(
                                 did_rnm = true
                             }
                         } else {
-                            r1x := (tnx * 2.0 - 1.0) * mscale
-                            r1y := (tny * 2.0 - 1.0) * mscale
+                            r1x := (tnx * 2.0 - 1.0) * nscale
+                            r1y := (tny * 2.0 - 1.0) * nscale
                             if !(r1x > -0.0045 && r1x < 0.0045 && r1y > -0.0045 && r1y < 0.0045 && tnz > 0.96) {
                                 r1z := tnz * 2.0 - 1.0
                                 r1d2 := r1x * r1x + r1y * r1y + r1z * r1z
@@ -11483,11 +11602,13 @@ fn soft_raster_tri_hdr_skin_band(
                         }
                     }
                 } else {
+                    $mscale_fb := 0.0
+                    if has_norm && !nrm_is_neutral { mscale_fb = nscale }
                     $adj_tan := fm.vec3(txiw * w_corr, tyiw * w_corr, tziw * w_corr)
                     if tan_flip {
                         adj_tan = fm.vec3(-adj_tan.x, -adj_tan.y, -adj_tan.z)
                     }
-                    sh_n := soft_normal_detail_rnm_cached(vcache, fm.vec3(gnx, gny, gnz), adj_tan, tri_b_sign, tnx, tny, tnz, mscale, det_x, det_y, eff_det_scale)
+                    sh_n := soft_normal_detail_rnm_cached(vcache, fm.vec3(gnx, gny, gnz), adj_tan, tri_b_sign, tnx, tny, tnz, mscale_fb, det_x, det_y, eff_det_scale)
                     snx = sh_n.x
                     sny = sh_n.y
                     snz = sh_n.z
@@ -19152,6 +19273,7 @@ fn soft_raster_tri_hdr_normal_dielectric_band(
     $dep_bp_nd := ffi.null()
     $hdr_bp_nd := ffi.null()
     $nr_bp_nd := ffi.null()
+    $tri_sh_slope_nd := 0.0
     if !skip_shadow {
         if !vcache.sh_ctx_valid || vcache.sh_ctx_addr != pre.sh_addr || vcache.sh_ctx_roff != sh_row_off || vcache.sh_ctx_rows != sh_rows {
             vcache.sh_ctx = soft_build_shadow_fast_ctx(pre, cos256, sin256, sh_row_off, sh_rows, ortho_shadow)
@@ -19161,6 +19283,11 @@ fn soft_raster_tri_hdr_normal_dielectric_band(
             vcache.sh_ctx_rows = sh_rows
         } else {
             vcache.sh_ctx.ortho = ortho_shadow
+        }
+        if flat_geo_n && vcache.sh_ctx.fast_ptr && ortho_shadow {
+            $ndotl_tri_nd := const_geo_n.x * vcache.sh_ctx.ldir_x + const_geo_n.y * vcache.sh_ctx.ldir_y + const_geo_n.z * vcache.sh_ctx.ldir_z
+            if ndotl_tri_nd < 0.0 { ndotl_tri_nd = 0.0 }
+            tri_sh_slope_nd = vcache.sh_ctx.slope_bias * (1.0 - ndotl_tri_nd)
         }
     }
     bn_fast_tiled_nd := bn_both_tiled && vcache.b_fp.valid_tiled && vcache.n_fp.valid_tiled
@@ -20666,10 +20793,17 @@ fn soft_raster_tri_hdr_normal_dielectric_band(
                 if need_sh {
                     if vcache.sh_ctx.fast_ptr {
                         if ortho_shadow {
-                            sh_vis = soft_sample_shadow_vis_ortho_coherent(
-                                &vcache.sh_ctx, scxiw * w_corr, scyiw * w_corr, scziw * w_corr,
-                                gnx, gny, gnz, px_cur, py2_nd, py197_nd, $&prev_sh_px, $&prev_sh_vis
-                            )
+                            if flat_geo_n {
+                                sh_vis = soft_sample_shadow_vis_ortho_coherent_slope(
+                                    &vcache.sh_ctx, scxiw * w_corr, scyiw * w_corr, scziw * w_corr,
+                                    tri_sh_slope_nd, px_cur, py2_nd, py197_nd, $&prev_sh_px, $&prev_sh_vis
+                                )
+                            } else {
+                                sh_vis = soft_sample_shadow_vis_ortho_coherent(
+                                    &vcache.sh_ctx, scxiw * w_corr, scyiw * w_corr, scziw * w_corr,
+                                    gnx, gny, gnz, px_cur, py2_nd, py197_nd, $&prev_sh_px, $&prev_sh_vis
+                                )
+                            }
                         } else {
                             sh_vis = soft_sample_shadow_vis_fast_coherent_py(
                                 &vcache.sh_ctx, scxiw * w_corr, scyiw * w_corr, scziw * w_corr, scwiw * w_corr,
