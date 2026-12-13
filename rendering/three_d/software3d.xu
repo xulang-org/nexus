@@ -7,6 +7,9 @@ light_data #"github.com/xulang-org/nexus/resources/lighting"
 #errors
 #math
 
+const SOFT_PREP_F64_STRIDE = 90
+const SOFT_PREP_I64_STRIDE = 8
+
 struct SoftVertex3D {
     cx f64
     cy f64
@@ -155,7 +158,9 @@ struct SoftRasterBandJob {
     shadow_rows int
     shadow_idx int
     shadow_vp fm.Mat4
-    tri_chunks [][]SoftPreparedTri3D
+    prep_f64_addr int
+    prep_i64_addr int
+    tri_idxs []int
     depth_band []f64
     hdr_band []f64
     alpha_band []f64
@@ -214,7 +219,9 @@ struct SoftVtxPrepChunkOut {
     dy1 int
     bx0 []int
     bx1 []int
-    tri_chunks [][]SoftPreparedTri3D
+    slot_base int
+    slot_count int
+    overflow_tris []SoftPreparedTri3D
 }
 
 struct SoftVtxPrepWorkerSync {
@@ -239,6 +246,10 @@ struct SoftVtxPrepWorkerSync {
     lit bool
     need_tbn bool
     cull_mode int
+    prep_f64_addr int
+    prep_i64_addr int
+    out_slot_base int
+    out_slot_cap int
     done chan SoftVtxPrepChunkOut
 }
 
@@ -5215,24 +5226,589 @@ fn soft_push_band_tri8(
     }
 }
 
-fn soft_pack_sub1mb_tri_chunks(prepared &[]SoftPreparedTri3D, tidxs &[]int) [][]SoftPreparedTri3D {
-    n := tidxs.len
-    if n <= 0 { << [][]SoftPreparedTri3D{} }
-    nchunks := (n + 1023) >> 10
-    $chunks := [][]SoftPreparedTri3D{}
-    chunks.reserve(nchunks)
-    for ci in 0:nchunks {
-        lo := ci << 10
-        $hi := lo + 1024
-        if hi > n { hi = n }
-        $chk := []SoftPreparedTri3D{}
-        chk.reserve(hi - lo)
-        for k in lo:hi {
-            chk.push(prepared[tidxs[k]])
-        }
-        chunks.push(chk)
+fn soft_write_ras_vtx_f64_ptr(fp c_ptr, off8 int, v &SoftRasVertex3D) {
+    unsafe {
+        ffi.write_f64(fp, off8, v.r)
+        ffi.write_f64(fp, off8 + 8, v.g)
+        ffi.write_f64(fp, off8 + 16, v.b)
+        ffi.write_f64(fp, off8 + 24, v.a)
+        ffi.write_f64(fp, off8 + 32, v.wx)
+        ffi.write_f64(fp, off8 + 40, v.wy)
+        ffi.write_f64(fp, off8 + 48, v.wz)
+        ffi.write_f64(fp, off8 + 56, v.nx)
+        ffi.write_f64(fp, off8 + 64, v.ny)
+        ffi.write_f64(fp, off8 + 72, v.nz)
+        ffi.write_f64(fp, off8 + 80, v.u)
+        ffi.write_f64(fp, off8 + 88, v.v)
+        ffi.write_f64(fp, off8 + 96, v.tx)
+        ffi.write_f64(fp, off8 + 104, v.ty)
+        ffi.write_f64(fp, off8 + 112, v.tz)
+        ffi.write_f64(fp, off8 + 120, v.bx)
+        ffi.write_f64(fp, off8 + 128, v.by)
+        ffi.write_f64(fp, off8 + 136, v.bz)
     }
-    << chunks
+}
+
+fn soft_read_ras_vtx_f64_ptr(fp c_ptr, off8 int) SoftRasVertex3D {
+    $r := 0.0
+    $g := 0.0
+    $b := 0.0
+    $a := 0.0
+    $wx := 0.0
+    $wy := 0.0
+    $wz := 0.0
+    $nx := 0.0
+    $ny := 0.0
+    $nz := 0.0
+    $u := 0.0
+    $v := 0.0
+    $tx := 0.0
+    $ty := 0.0
+    $tz := 0.0
+    $bx := 0.0
+    $by := 0.0
+    $bz := 0.0
+    unsafe {
+        r = ffi.read_f64(fp, off8)
+        g = ffi.read_f64(fp, off8 + 8)
+        b = ffi.read_f64(fp, off8 + 16)
+        a = ffi.read_f64(fp, off8 + 24)
+        wx = ffi.read_f64(fp, off8 + 32)
+        wy = ffi.read_f64(fp, off8 + 40)
+        wz = ffi.read_f64(fp, off8 + 48)
+        nx = ffi.read_f64(fp, off8 + 56)
+        ny = ffi.read_f64(fp, off8 + 64)
+        nz = ffi.read_f64(fp, off8 + 72)
+        u = ffi.read_f64(fp, off8 + 80)
+        v = ffi.read_f64(fp, off8 + 88)
+        tx = ffi.read_f64(fp, off8 + 96)
+        ty = ffi.read_f64(fp, off8 + 104)
+        tz = ffi.read_f64(fp, off8 + 112)
+        bx = ffi.read_f64(fp, off8 + 120)
+        by = ffi.read_f64(fp, off8 + 128)
+        bz = ffi.read_f64(fp, off8 + 136)
+    }
+    << SoftRasVertex3D{
+        r: r, g: g, b: b, a: a,
+        wx: wx, wy: wy, wz: wz,
+        nx: nx, ny: ny, nz: nz,
+        u: u, v: v,
+        tx: tx, ty: ty, tz: tz,
+        bx: bx, by: by, bz: bz
+    }
+}
+
+fn soft_store_prepared_tri_arena_ptr(f64_p c_ptr, i64_p c_ptr, slot int, t &SoftPreparedTri3D) {
+    foff8 := (slot * SOFT_PREP_F64_STRIDE) << 3
+    ioff8 := (slot * SOFT_PREP_I64_STRIDE) << 3
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8, &t.v0)
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 144, &t.v1)
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 288, &t.v2)
+    half_area_i := soft_max_i(0, int(math.abs(t.dx01 * t.dy20 - t.dy01 * t.dx20) * 0.5))
+    $flags := half_area_i << 10
+    if t.tl01 { flags = flags | 1 }
+    if t.tl12 { flags = flags | 2 }
+    if t.tl20 { flags = flags | 4 }
+    if t.is_ccw_ndc { flags = flags | 8 }
+    if t.has_sclip { flags = flags | 16 }
+    if t.skip_sclip { flags = flags | 32 }
+    if t.ortho_sclip { flags = flags | 64 }
+    unsafe {
+        ffi.write_f64(f64_p, foff8 + 432, t.px0)
+        ffi.write_f64(f64_p, foff8 + 440, t.py0)
+        ffi.write_f64(f64_p, foff8 + 448, t.pz0)
+        ffi.write_f64(f64_p, foff8 + 456, t.piw0)
+        ffi.write_f64(f64_p, foff8 + 464, t.px1)
+        ffi.write_f64(f64_p, foff8 + 472, t.py1)
+        ffi.write_f64(f64_p, foff8 + 480, t.pz1)
+        ffi.write_f64(f64_p, foff8 + 488, t.piw1)
+        ffi.write_f64(f64_p, foff8 + 496, t.px2)
+        ffi.write_f64(f64_p, foff8 + 504, t.py2)
+        ffi.write_f64(f64_p, foff8 + 512, t.pz2)
+        ffi.write_f64(f64_p, foff8 + 520, t.piw2)
+        ffi.write_f64(f64_p, foff8 + 528, t.inv_area)
+        ffi.write_f64(f64_p, foff8 + 536, t.dx12)
+        ffi.write_f64(f64_p, foff8 + 544, t.dy12)
+        ffi.write_f64(f64_p, foff8 + 552, t.inv_dy12)
+        ffi.write_f64(f64_p, foff8 + 560, t.dx20)
+        ffi.write_f64(f64_p, foff8 + 568, t.dy20)
+        ffi.write_f64(f64_p, foff8 + 576, t.inv_dy20)
+        ffi.write_f64(f64_p, foff8 + 584, t.dx01)
+        ffi.write_f64(f64_p, foff8 + 592, t.dy01)
+        ffi.write_f64(f64_p, foff8 + 600, t.inv_dy01)
+        ffi.write_f64(f64_p, foff8 + 608, t.sc0.x)
+        ffi.write_f64(f64_p, foff8 + 616, t.sc0.y)
+        ffi.write_f64(f64_p, foff8 + 624, t.sc0.z)
+        ffi.write_f64(f64_p, foff8 + 632, t.sc0.w)
+        ffi.write_f64(f64_p, foff8 + 640, t.sc1.x)
+        ffi.write_f64(f64_p, foff8 + 648, t.sc1.y)
+        ffi.write_f64(f64_p, foff8 + 656, t.sc1.z)
+        ffi.write_f64(f64_p, foff8 + 664, t.sc1.w)
+        ffi.write_f64(f64_p, foff8 + 672, t.sc2.x)
+        ffi.write_f64(f64_p, foff8 + 680, t.sc2.y)
+        ffi.write_f64(f64_p, foff8 + 688, t.sc2.z)
+        ffi.write_f64(f64_p, foff8 + 696, t.sc2.w)
+        ffi.write_f64(f64_p, foff8 + 704, 1.0)
+        ffi.write_f64(f64_p, foff8 + 712, 0.0)
+        ffi.write_i64(i64_p, ioff8, t.min_x)
+        ffi.write_i64(i64_p, ioff8 + 8, t.max_x)
+        ffi.write_i64(i64_p, ioff8 + 16, t.min_y)
+        ffi.write_i64(i64_p, ioff8 + 24, t.max_y)
+        ffi.write_i64(i64_p, ioff8 + 32, t.vi0)
+        ffi.write_i64(i64_p, ioff8 + 40, t.vi1)
+        ffi.write_i64(i64_p, ioff8 + 48, t.vi2)
+        ffi.write_i64(i64_p, ioff8 + 56, flags)
+    }
+}
+
+fn soft_write_preproj_ras_arena_ptr(
+    f64_p c_ptr,
+    i64_p c_ptr,
+    slot int,
+    a0 &SoftRasVertex3D,
+    a1 &SoftRasVertex3D,
+    a2 &SoftRasVertex3D,
+    sx0 f64,
+    sy0 f64,
+    sz0 f64,
+    iw0 f64,
+    sx1 f64,
+    sy1 f64,
+    sz1 f64,
+    iw1 f64,
+    sx2 f64,
+    sy2 f64,
+    sz2 f64,
+    iw2 f64,
+    area f64,
+    min_x int,
+    max_x int,
+    min_y int,
+    max_y int,
+    i0 int,
+    i1 int,
+    i2 int
+) int {
+    foff8 := (slot * SOFT_PREP_F64_STRIDE) << 3
+    ioff8 := (slot * SOFT_PREP_I64_STRIDE) << 3
+    if area < 0.0 {
+        pos_area := 0.0 - area
+        dx12 := sx1 - sx2
+        dy12 := sy1 - sy2
+        dx20 := sx0 - sx1
+        dy20 := sy0 - sy1
+        dx01 := sx2 - sx0
+        dy01 := sy2 - sy0
+        $inv_dy12 := 0.0
+        if dy12 > 1e-12 || dy12 < -1e-12 { inv_dy12 = 1.0 / dy12 }
+        $inv_dy20 := 0.0
+        if dy20 > 1e-12 || dy20 < -1e-12 { inv_dy20 = 1.0 / dy20 }
+        $inv_dy01 := 0.0
+        if dy01 > 1e-12 || dy01 < -1e-12 { inv_dy01 = 1.0 / dy01 }
+        soft_write_ras_vtx_f64_ptr(f64_p, foff8, a0)
+        soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 144, a2)
+        soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 288, a1)
+        half_area_i := soft_max_i(0, int(math.abs(dx01 * dy20 - dy01 * dx20) * 0.5))
+        $flags := (half_area_i << 10) | 8
+        if dy01 < 0.0 || (dy01 == 0.0 && dx01 > 0.0) { flags = flags | 1 }
+        if dy12 < 0.0 || (dy12 == 0.0 && dx12 > 0.0) { flags = flags | 2 }
+        if dy20 < 0.0 || (dy20 == 0.0 && dx20 > 0.0) { flags = flags | 4 }
+        unsafe {
+            ffi.write_f64(f64_p, foff8 + 432, sx0)
+            ffi.write_f64(f64_p, foff8 + 440, sy0)
+            ffi.write_f64(f64_p, foff8 + 448, sz0)
+            ffi.write_f64(f64_p, foff8 + 456, iw0)
+            ffi.write_f64(f64_p, foff8 + 464, sx2)
+            ffi.write_f64(f64_p, foff8 + 472, sy2)
+            ffi.write_f64(f64_p, foff8 + 480, sz2)
+            ffi.write_f64(f64_p, foff8 + 488, iw2)
+            ffi.write_f64(f64_p, foff8 + 496, sx1)
+            ffi.write_f64(f64_p, foff8 + 504, sy1)
+            ffi.write_f64(f64_p, foff8 + 512, sz1)
+            ffi.write_f64(f64_p, foff8 + 520, iw1)
+            ffi.write_f64(f64_p, foff8 + 528, 1.0 / pos_area)
+            ffi.write_f64(f64_p, foff8 + 536, dx12)
+            ffi.write_f64(f64_p, foff8 + 544, dy12)
+            ffi.write_f64(f64_p, foff8 + 552, inv_dy12)
+            ffi.write_f64(f64_p, foff8 + 560, dx20)
+            ffi.write_f64(f64_p, foff8 + 568, dy20)
+            ffi.write_f64(f64_p, foff8 + 576, inv_dy20)
+            ffi.write_f64(f64_p, foff8 + 584, dx01)
+            ffi.write_f64(f64_p, foff8 + 592, dy01)
+            ffi.write_f64(f64_p, foff8 + 600, inv_dy01)
+            ffi.write_f64(f64_p, foff8 + 608, 0.0)
+            ffi.write_f64(f64_p, foff8 + 616, 0.0)
+            ffi.write_f64(f64_p, foff8 + 624, 0.0)
+            ffi.write_f64(f64_p, foff8 + 632, 1.0)
+            ffi.write_f64(f64_p, foff8 + 640, 0.0)
+            ffi.write_f64(f64_p, foff8 + 648, 0.0)
+            ffi.write_f64(f64_p, foff8 + 656, 0.0)
+            ffi.write_f64(f64_p, foff8 + 664, 1.0)
+            ffi.write_f64(f64_p, foff8 + 672, 0.0)
+            ffi.write_f64(f64_p, foff8 + 680, 0.0)
+            ffi.write_f64(f64_p, foff8 + 688, 0.0)
+            ffi.write_f64(f64_p, foff8 + 696, 1.0)
+            ffi.write_f64(f64_p, foff8 + 704, 1.0)
+            ffi.write_f64(f64_p, foff8 + 712, 0.0)
+            ffi.write_i64(i64_p, ioff8, min_x)
+            ffi.write_i64(i64_p, ioff8 + 8, max_x)
+            ffi.write_i64(i64_p, ioff8 + 16, min_y)
+            ffi.write_i64(i64_p, ioff8 + 24, max_y)
+            ffi.write_i64(i64_p, ioff8 + 32, i0)
+            ffi.write_i64(i64_p, ioff8 + 40, i2)
+            ffi.write_i64(i64_p, ioff8 + 48, i1)
+            ffi.write_i64(i64_p, ioff8 + 56, flags)
+        }
+        box_px := (max_x - min_x + 1) * (max_y - min_y + 1)
+        true_px := int(pos_area * 0.5) + (max_y - min_y + 1)
+        << soft_min_i(box_px, soft_max_i(1, true_px))
+    }
+    dx12 := sx2 - sx1
+    dy12 := sy2 - sy1
+    dx20 := sx0 - sx2
+    dy20 := sy0 - sy2
+    dx01 := sx1 - sx0
+    dy01 := sy1 - sy0
+    $inv_dy12 := 0.0
+    if dy12 > 1e-12 || dy12 < -1e-12 { inv_dy12 = 1.0 / dy12 }
+    $inv_dy20 := 0.0
+    if dy20 > 1e-12 || dy20 < -1e-12 { inv_dy20 = 1.0 / dy20 }
+    $inv_dy01 := 0.0
+    if dy01 > 1e-12 || dy01 < -1e-12 { inv_dy01 = 1.0 / dy01 }
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8, a0)
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 144, a1)
+    soft_write_ras_vtx_f64_ptr(f64_p, foff8 + 288, a2)
+    half_area_i := soft_max_i(0, int(math.abs(dx01 * dy20 - dy01 * dx20) * 0.5))
+    $flags := half_area_i << 10
+    if dy01 < 0.0 || (dy01 == 0.0 && dx01 > 0.0) { flags = flags | 1 }
+    if dy12 < 0.0 || (dy12 == 0.0 && dx12 > 0.0) { flags = flags | 2 }
+    if dy20 < 0.0 || (dy20 == 0.0 && dx20 > 0.0) { flags = flags | 4 }
+    unsafe {
+        ffi.write_f64(f64_p, foff8 + 432, sx0)
+        ffi.write_f64(f64_p, foff8 + 440, sy0)
+        ffi.write_f64(f64_p, foff8 + 448, sz0)
+        ffi.write_f64(f64_p, foff8 + 456, iw0)
+        ffi.write_f64(f64_p, foff8 + 464, sx1)
+        ffi.write_f64(f64_p, foff8 + 472, sy1)
+        ffi.write_f64(f64_p, foff8 + 480, sz1)
+        ffi.write_f64(f64_p, foff8 + 488, iw1)
+        ffi.write_f64(f64_p, foff8 + 496, sx2)
+        ffi.write_f64(f64_p, foff8 + 504, sy2)
+        ffi.write_f64(f64_p, foff8 + 512, sz2)
+        ffi.write_f64(f64_p, foff8 + 520, iw2)
+        ffi.write_f64(f64_p, foff8 + 528, 1.0 / area)
+        ffi.write_f64(f64_p, foff8 + 536, dx12)
+        ffi.write_f64(f64_p, foff8 + 544, dy12)
+        ffi.write_f64(f64_p, foff8 + 552, inv_dy12)
+        ffi.write_f64(f64_p, foff8 + 560, dx20)
+        ffi.write_f64(f64_p, foff8 + 568, dy20)
+        ffi.write_f64(f64_p, foff8 + 576, inv_dy20)
+        ffi.write_f64(f64_p, foff8 + 584, dx01)
+        ffi.write_f64(f64_p, foff8 + 592, dy01)
+        ffi.write_f64(f64_p, foff8 + 600, inv_dy01)
+        ffi.write_f64(f64_p, foff8 + 608, 0.0)
+        ffi.write_f64(f64_p, foff8 + 616, 0.0)
+        ffi.write_f64(f64_p, foff8 + 624, 0.0)
+        ffi.write_f64(f64_p, foff8 + 632, 1.0)
+        ffi.write_f64(f64_p, foff8 + 640, 0.0)
+        ffi.write_f64(f64_p, foff8 + 648, 0.0)
+        ffi.write_f64(f64_p, foff8 + 656, 0.0)
+        ffi.write_f64(f64_p, foff8 + 664, 1.0)
+        ffi.write_f64(f64_p, foff8 + 672, 0.0)
+        ffi.write_f64(f64_p, foff8 + 680, 0.0)
+        ffi.write_f64(f64_p, foff8 + 688, 0.0)
+        ffi.write_f64(f64_p, foff8 + 696, 1.0)
+        ffi.write_f64(f64_p, foff8 + 704, 1.0)
+        ffi.write_f64(f64_p, foff8 + 712, 0.0)
+        ffi.write_i64(i64_p, ioff8, min_x)
+        ffi.write_i64(i64_p, ioff8 + 8, max_x)
+        ffi.write_i64(i64_p, ioff8 + 16, min_y)
+        ffi.write_i64(i64_p, ioff8 + 24, max_y)
+        ffi.write_i64(i64_p, ioff8 + 32, i0)
+        ffi.write_i64(i64_p, ioff8 + 40, i1)
+        ffi.write_i64(i64_p, ioff8 + 48, i2)
+        ffi.write_i64(i64_p, ioff8 + 56, flags)
+    }
+    box_px := (max_x - min_x + 1) * (max_y - min_y + 1)
+    true_px := int(area * 0.5) + (max_y - min_y + 1)
+    << soft_min_i(box_px, soft_max_i(1, true_px))
+}
+
+fn soft_load_prepared_tri_arena_ptr(f64_p c_ptr, i64_p c_ptr, slot int) SoftPreparedTri3D {
+    foff8 := (slot * SOFT_PREP_F64_STRIDE) << 3
+    ioff8 := (slot * SOFT_PREP_I64_STRIDE) << 3
+    v0 := soft_read_ras_vtx_f64_ptr(f64_p, foff8)
+    v1 := soft_read_ras_vtx_f64_ptr(f64_p, foff8 + 144)
+    v2 := soft_read_ras_vtx_f64_ptr(f64_p, foff8 + 288)
+    $px0 := 0.0
+    $py0 := 0.0
+    $pz0 := 0.0
+    $piw0 := 0.0
+    $px1 := 0.0
+    $py1 := 0.0
+    $pz1 := 0.0
+    $piw1 := 0.0
+    $px2 := 0.0
+    $py2 := 0.0
+    $pz2 := 0.0
+    $piw2 := 0.0
+    $inv_area := 0.0
+    $dx12 := 0.0
+    $dy12 := 0.0
+    $inv_dy12 := 0.0
+    $dx20 := 0.0
+    $dy20 := 0.0
+    $inv_dy20 := 0.0
+    $dx01 := 0.0
+    $dy01 := 0.0
+    $inv_dy01 := 0.0
+    $sc0x := 0.0
+    $sc0y := 0.0
+    $sc0z := 0.0
+    $sc0w := 1.0
+    $sc1x := 0.0
+    $sc1y := 0.0
+    $sc1z := 0.0
+    $sc1w := 1.0
+    $sc2x := 0.0
+    $sc2y := 0.0
+    $sc2z := 0.0
+    $sc2w := 1.0
+    $min_x := 0
+    $max_x := 0
+    $min_y := 0
+    $max_y := 0
+    $vi0 := -1
+    $vi1 := -1
+    $vi2 := -1
+    $flags := 0
+    unsafe {
+        px0 = ffi.read_f64(f64_p, foff8 + 432)
+        py0 = ffi.read_f64(f64_p, foff8 + 440)
+        pz0 = ffi.read_f64(f64_p, foff8 + 448)
+        piw0 = ffi.read_f64(f64_p, foff8 + 456)
+        px1 = ffi.read_f64(f64_p, foff8 + 464)
+        py1 = ffi.read_f64(f64_p, foff8 + 472)
+        pz1 = ffi.read_f64(f64_p, foff8 + 480)
+        piw1 = ffi.read_f64(f64_p, foff8 + 488)
+        px2 = ffi.read_f64(f64_p, foff8 + 496)
+        py2 = ffi.read_f64(f64_p, foff8 + 504)
+        pz2 = ffi.read_f64(f64_p, foff8 + 512)
+        piw2 = ffi.read_f64(f64_p, foff8 + 520)
+        inv_area = ffi.read_f64(f64_p, foff8 + 528)
+        dx12 = ffi.read_f64(f64_p, foff8 + 536)
+        dy12 = ffi.read_f64(f64_p, foff8 + 544)
+        inv_dy12 = ffi.read_f64(f64_p, foff8 + 552)
+        dx20 = ffi.read_f64(f64_p, foff8 + 560)
+        dy20 = ffi.read_f64(f64_p, foff8 + 568)
+        inv_dy20 = ffi.read_f64(f64_p, foff8 + 576)
+        dx01 = ffi.read_f64(f64_p, foff8 + 584)
+        dy01 = ffi.read_f64(f64_p, foff8 + 592)
+        inv_dy01 = ffi.read_f64(f64_p, foff8 + 600)
+        sc0x = ffi.read_f64(f64_p, foff8 + 608)
+        sc0y = ffi.read_f64(f64_p, foff8 + 616)
+        sc0z = ffi.read_f64(f64_p, foff8 + 624)
+        sc0w = ffi.read_f64(f64_p, foff8 + 632)
+        sc1x = ffi.read_f64(f64_p, foff8 + 640)
+        sc1y = ffi.read_f64(f64_p, foff8 + 648)
+        sc1z = ffi.read_f64(f64_p, foff8 + 656)
+        sc1w = ffi.read_f64(f64_p, foff8 + 664)
+        sc2x = ffi.read_f64(f64_p, foff8 + 672)
+        sc2y = ffi.read_f64(f64_p, foff8 + 680)
+        sc2z = ffi.read_f64(f64_p, foff8 + 688)
+        sc2w = ffi.read_f64(f64_p, foff8 + 696)
+        min_x = ffi.read_i64(i64_p, ioff8)
+        max_x = ffi.read_i64(i64_p, ioff8 + 8)
+        min_y = ffi.read_i64(i64_p, ioff8 + 16)
+        max_y = ffi.read_i64(i64_p, ioff8 + 24)
+        vi0 = ffi.read_i64(i64_p, ioff8 + 32)
+        vi1 = ffi.read_i64(i64_p, ioff8 + 40)
+        vi2 = ffi.read_i64(i64_p, ioff8 + 48)
+        flags = ffi.read_i64(i64_p, ioff8 + 56)
+    }
+    << SoftPreparedTri3D{
+        v0: v0, v1: v1, v2: v2,
+        px0: px0, py0: py0, pz0: pz0, piw0: piw0,
+        px1: px1, py1: py1, pz1: pz1, piw1: piw1,
+        px2: px2, py2: py2, pz2: pz2, piw2: piw2,
+        inv_area: inv_area,
+        dx12: dx12, dy12: dy12, inv_dy12: inv_dy12,
+        dx20: dx20, dy20: dy20, inv_dy20: inv_dy20,
+        dx01: dx01, dy01: dy01, inv_dy01: inv_dy01,
+        min_x: min_x, max_x: max_x, min_y: min_y, max_y: max_y,
+        tl01: (flags & 1) != 0,
+        tl12: (flags & 2) != 0,
+        tl20: (flags & 4) != 0,
+        is_ccw_ndc: (flags & 8) != 0,
+        vi0: vi0, vi1: vi1, vi2: vi2,
+        has_sclip: (flags & 16) != 0,
+        skip_sclip: (flags & 32) != 0,
+        ortho_sclip: (flags & 64) != 0,
+        sc0: fm.vec4(sc0x, sc0y, sc0z, sc0w),
+        sc1: fm.vec4(sc1x, sc1y, sc1z, sc1w),
+        sc2: fm.vec4(sc2x, sc2y, sc2z, sc2w)
+    }
+}
+
+fn soft_eval_band_ortho_sh_sv_arena_ptr(
+    f64_p c_ptr,
+    foff8 int,
+    py0 f64,
+    piw0 f64,
+    py1 f64,
+    piw1 f64,
+    py2 f64,
+    piw2 f64,
+    y_lo f64,
+    y_hi f64,
+    fallback_lo f64,
+    fallback_hi f64,
+    out_lo $&f64,
+    out_hi $&f64
+) bool {
+    $sc0x := 0.0
+    $sc0y := 0.0
+    $sc0z := 0.0
+    $sc1x := 0.0
+    $sc1y := 0.0
+    $sc1z := 0.0
+    $sc2x := 0.0
+    $sc2y := 0.0
+    $sc2z := 0.0
+    unsafe {
+        sc0x = ffi.read_f64(f64_p, foff8 + 608)
+        sc0y = ffi.read_f64(f64_p, foff8 + 616)
+        sc0z = ffi.read_f64(f64_p, foff8 + 624)
+        sc1x = ffi.read_f64(f64_p, foff8 + 640)
+        sc1y = ffi.read_f64(f64_p, foff8 + 648)
+        sc1z = ffi.read_f64(f64_p, foff8 + 656)
+        sc2x = ffi.read_f64(f64_p, foff8 + 672)
+        sc2y = ffi.read_f64(f64_p, foff8 + 680)
+        sc2z = ffi.read_f64(f64_p, foff8 + 688)
+    }
+    $cnt := 0
+    $mn_x := 1e30
+    $mx_x := -1e30
+    $mn_y := 1e30
+    $mx_y := -1e30
+    $mn_z := 1e30
+    $mx_z := -1e30
+    if py0 >= y_lo && py0 <= y_hi {
+        cnt += 1
+        if sc0x < mn_x { mn_x = sc0x }
+        if sc0x > mx_x { mx_x = sc0x }
+        if sc0y < mn_y { mn_y = sc0y }
+        if sc0y > mx_y { mx_y = sc0y }
+        if sc0z < mn_z { mn_z = sc0z }
+        if sc0z > mx_z { mx_z = sc0z }
+    }
+    if py1 >= y_lo && py1 <= y_hi {
+        cnt += 1
+        if sc1x < mn_x { mn_x = sc1x }
+        if sc1x > mx_x { mx_x = sc1x }
+        if sc1y < mn_y { mn_y = sc1y }
+        if sc1y > mx_y { mx_y = sc1y }
+        if sc1z < mn_z { mn_z = sc1z }
+        if sc1z > mx_z { mx_z = sc1z }
+    }
+    if py2 >= y_lo && py2 <= y_hi {
+        cnt += 1
+        if sc2x < mn_x { mn_x = sc2x }
+        if sc2x > mx_x { mx_x = sc2x }
+        if sc2y < mn_y { mn_y = sc2y }
+        if sc2y > mx_y { mx_y = sc2y }
+        if sc2z < mn_z { mn_z = sc2z }
+        if sc2z > mx_z { mx_z = sc2z }
+    }
+    for ei in 0:3 {
+        $ya := py0
+        $yb := py1
+        $iwa := piw0
+        $iwb := piw1
+        $sax := sc0x
+        $say := sc0y
+        $saz := sc0z
+        $sbx := sc1x
+        $sby := sc1y
+        $sbz := sc1z
+        if ei == 1 {
+            ya = py1
+            yb = py2
+            iwa = piw1
+            iwb = piw2
+            sax = sc1x
+            say = sc1y
+            saz = sc1z
+            sbx = sc2x
+            sby = sc2y
+            sbz = sc2z
+        } else if ei == 2 {
+            ya = py2
+            yb = py0
+            iwa = piw2
+            iwb = piw0
+            sax = sc2x
+            say = sc2y
+            saz = sc2z
+            sbx = sc0x
+            sby = sc0y
+            sbz = sc0z
+        }
+        dy_e := yb - ya
+        if (ya < y_lo && yb > y_lo) || (yb < y_lo && ya > y_lo) {
+            u := (y_lo - ya) / dy_e
+            w0 := (1.0 - u) * iwa
+            w1 := u * iwb
+            denom := w0 + w1
+            if denom > 1e-18 {
+                inv_d := 1.0 / denom
+                sx := (w0 * sax + w1 * sbx) * inv_d
+                sy := (w0 * say + w1 * sby) * inv_d
+                sz := (w0 * saz + w1 * sbz) * inv_d
+                cnt += 1
+                if sx < mn_x { mn_x = sx }
+                if sx > mx_x { mx_x = sx }
+                if sy < mn_y { mn_y = sy }
+                if sy > mx_y { mx_y = sy }
+                if sz < mn_z { mn_z = sz }
+                if sz > mx_z { mx_z = sz }
+            }
+        }
+        if (ya < y_hi && yb > y_hi) || (yb < y_hi && ya > y_hi) {
+            u := (y_hi - ya) / dy_e
+            w0 := (1.0 - u) * iwa
+            w1 := u * iwb
+            denom := w0 + w1
+            if denom > 1e-18 {
+                inv_d := 1.0 / denom
+                sx := (w0 * sax + w1 * sbx) * inv_d
+                sy := (w0 * say + w1 * sby) * inv_d
+                sz := (w0 * saz + w1 * sbz) * inv_d
+                cnt += 1
+                if sx < mn_x { mn_x = sx }
+                if sx > mx_x { mx_x = sx }
+                if sy < mn_y { mn_y = sy }
+                if sy > mx_y { mx_y = sy }
+                if sz < mn_z { mn_z = sz }
+                if sz > mx_z { mx_z = sz }
+            }
+        }
+    }
+    if cnt <= 0 {
+        *out_lo = fallback_lo
+        *out_hi = fallback_hi
+        << true
+    }
+    if mx_x < -1.0001 || mn_x > 1.0001 || mx_y < -1.0001 || mn_y > 1.0001 || mx_z < -0.0001 || mn_z > 1.0001 {
+        << false
+    }
+    $cy_hi := 1.0
+    if mx_y < 1.0 { cy_hi = mx_y }
+    $cy_lo := -1.0
+    if mn_y > -1.0 { cy_lo = mn_y }
+    *out_lo = 0.5 - cy_hi * 0.5
+    *out_hi = 0.5 - cy_lo * 0.5
+    << true
 }
 
 fn clone_soft_tex_store(src &[]SoftTexSlot3D) []SoftTexSlot3D {
@@ -5329,7 +5905,6 @@ fn soft_raster_band_exec(
         } else {
             job.alpha_band.resize_zero(bpx)
         }
-        $band_vcache := new_soft_scan_view_cache_mode(false)
         use_sh_shared := job.shadow_rows < 0 && (shared_sh.len > 0 || w_hdr_pre.sh_len > 0)
         $eff_sh_roff := job.shadow_row_off
         $eff_sh_rows := job.shadow_rows
@@ -5339,148 +5914,38 @@ fn soft_raster_band_exec(
         } else if eff_sh_rows < 0 {
             eff_sh_rows = 0
         }
-        det_from_shared := shared_tex.len > 1
-        if use_job_tex {
-            if use_sh_shared {
-                if det_from_shared {
-                    for ci in 0:job.tri_chunks.len {
-                        chk := &job.tri_chunks[ci]
-                        for ti in 0:chk.len {
-                            soft_raster_tri_hdr_band(
-                                $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                                job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                                job.lit, job.orientation, w_mat,
-                                &job.tex_store, shared_tex,
-                                shared_sh, eff_sh_roff, eff_sh_rows,
-                                job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                                base_kinds_w, base_dirs_w, base_rads_w,
-                                srgb_lut, ibl_params, cos256, sin256,
-                                pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                                $&band_vcache
-                            )
-                        }
-                    }
-                } else {
-                    for ci in 0:job.tri_chunks.len {
-                        chk := &job.tri_chunks[ci]
-                        for ti in 0:chk.len {
-                            soft_raster_tri_hdr_band(
-                                $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                                job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                                job.lit, job.orientation, w_mat,
-                                &job.tex_store, &job.tex_store,
-                                shared_sh, eff_sh_roff, eff_sh_rows,
-                                job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                                base_kinds_w, base_dirs_w, base_rads_w,
-                                srgb_lut, ibl_params, cos256, sin256,
-                                pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                                $&band_vcache
-                            )
-                        }
-                    }
-                }
-            } else {
-                if det_from_shared {
-                    for ci in 0:job.tri_chunks.len {
-                        chk := &job.tri_chunks[ci]
-                        for ti in 0:chk.len {
-                            soft_raster_tri_hdr_band(
-                                $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                                job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                                job.lit, job.orientation, w_mat,
-                                &job.tex_store, shared_tex,
-                                &job.shadow_depths, eff_sh_roff, eff_sh_rows,
-                                job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                                base_kinds_w, base_dirs_w, base_rads_w,
-                                srgb_lut, ibl_params, cos256, sin256,
-                                pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                                $&band_vcache
-                            )
-                        }
-                    }
-                } else {
-                    for ci in 0:job.tri_chunks.len {
-                        chk := &job.tri_chunks[ci]
-                        for ti in 0:chk.len {
-                            soft_raster_tri_hdr_band(
-                                $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                                job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                                job.lit, job.orientation, w_mat,
-                                &job.tex_store, &job.tex_store,
-                                &job.shadow_depths, eff_sh_roff, eff_sh_rows,
-                                job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                                base_kinds_w, base_dirs_w, base_rads_w,
-                                srgb_lut, ibl_params, cos256, sin256,
-                                pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                                $&band_vcache
-                            )
-                        }
-                    }
-                }
-            }
-        } else {
-            if use_sh_shared {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            shared_tex, shared_tex,
-                            shared_sh, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            } else {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            shared_tex, shared_tex,
-                            &job.shadow_depths, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            }
-        }
+        soft_run_hdr_band_chunks(
+            &job, w_mat, $&job.depth_band, $&job.hdr_band, $&job.nr_band, $&job.alpha_band,
+            shared_tex, shared_sh, eff_sh_roff, eff_sh_rows,
+            use_job_tex, use_sh_shared, w_hdr_pre,
+            base_kinds_w, base_dirs_w, base_rads_w,
+            srgb_lut, ibl_params, cos256, sin256,
+            pow22_lut, pow12_lut, exp_lut, neg_ln_lut
+        )
     } else {
         if job.opaque_sparse {
             job.rgba_band.resize_zero(bpx * 4)
         }
-        if use_job_tex {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+        if job.prep_f64_addr != 0 && job.prep_i64_addr != 0 {
+            f64_p_r := ffi.offset(ffi.null(), job.prep_f64_addr)
+            i64_p_r := ffi.offset(ffi.null(), job.prep_i64_addr)
+            if use_job_tex {
+                for ti in 0:job.tri_idxs.len {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p_r, i64_p_r, job.tri_idxs[ti])
                     soft_raster_tri_rgba_band(
                         $&job.depth_band, $&job.rgba_band,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.need_tbn, job.orientation, w_mat,
                         &job.tex_store,
                         w_lit_pre, srgb_lut, lin_lut
                     )
                 }
-            }
-        } else {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+            } else {
+                for ti in 0:job.tri_idxs.len {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p_r, i64_p_r, job.tri_idxs[ti])
                     soft_raster_tri_rgba_band(
                         $&job.depth_band, $&job.rgba_band,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.need_tbn, job.orientation, w_mat,
                         shared_tex,
                         w_lit_pre, srgb_lut, lin_lut
@@ -5543,15 +6008,25 @@ fn soft_raster_band_exec(
                 jx0_m := job.x0
                 jy0_m := job.y0
                 jy1_m := job.y1 - 1
-                for ci_m in 0:job.tri_chunks.len {
-                    chk_m := &job.tri_chunks[ci_m]
-                    for ti_m in 0:chk_m.len {
-                        tm_r := &chk_m[ti_m]
-                        ry_lo := soft_max_i(tm_r.min_y, jy0_m) - jy0_m
-                        ry_hi := soft_min_i(tm_r.max_y, jy1_m) - jy0_m
+                if job.prep_i64_addr != 0 {
+                    i64_p_m := ffi.offset(ffi.null(), job.prep_i64_addr)
+                    for ti_m in 0:job.tri_idxs.len {
+                        ioff_m := (job.tri_idxs[ti_m] * SOFT_PREP_I64_STRIDE) << 3
+                        $tm_min_x := 0
+                        $tm_max_x := 0
+                        $tm_min_y := 0
+                        $tm_max_y := 0
+                        unsafe {
+                            tm_min_x = ffi.read_i64(i64_p_m, ioff_m)
+                            tm_max_x = ffi.read_i64(i64_p_m, ioff_m + 8)
+                            tm_min_y = ffi.read_i64(i64_p_m, ioff_m + 16)
+                            tm_max_y = ffi.read_i64(i64_p_m, ioff_m + 24)
+                        }
+                        ry_lo := soft_max_i(tm_min_y, jy0_m) - jy0_m
+                        ry_hi := soft_min_i(tm_max_y, jy1_m) - jy0_m
                         if ry_lo <= ry_hi {
-                            kx_lo := soft_max_i(mk0_w, tm_r.min_x - jx0_m)
-                            kx_hi := soft_min_i(mk1_w, tm_r.max_x + 1 - jx0_m)
+                            kx_lo := soft_max_i(mk0_w, tm_min_x - jx0_m)
+                            kx_hi := soft_min_i(mk1_w, tm_max_x + 1 - jx0_m)
                             if kx_lo < kx_hi {
                                 for ry in ry_lo:(ry_hi + 1) {
                                     if kx_lo < rmx0[ry] { rmx0[ry] = kx_lo }
@@ -5781,7 +6256,7 @@ fn soft_raster_band_exec(
     job.act_ry1 = act_ry1
     job.row_mx0 = rmx0
     job.row_mx1 = rmx1
-    job.tri_chunks = [][]SoftPreparedTri3D{}
+    job.tri_idxs = []int{}
     job.shadow_depths = []f64{}
     job.tex_store = []SoftTexSlot3D{}
     done <- job
@@ -6312,7 +6787,8 @@ fn soft_vtx_prep_chunk_exec_ptr(
         << SoftVtxPrepChunkOut{
             ci: sync.ci, bad_idx: false, est_px: 0,
             dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
-            bx0: c_bx0, bx1: c_bx1, tri_chunks: [][]SoftPreparedTri3D{}
+            bx0: c_bx0, bx1: c_bx1,
+            slot_base: sync.out_slot_base, slot_count: 0, overflow_tris: []SoftPreparedTri3D{}
         }
     }
     vd_p := ffi.offset(ffi.null(), sync.vdata_addr)
@@ -6371,10 +6847,13 @@ fn soft_vtx_prep_chunk_exec_ptr(
     m3z := mvp.c3.z
     m3w := mvp.c3.w
 
-    $tri_chunks := [][]SoftPreparedTri3D{}
-    $first_ck := []SoftPreparedTri3D{}
-    first_ck.reserve(soft_min_i(1024, est_tris))
-    tri_chunks.push(first_ck)
+    has_arena := sync.prep_f64_addr != 0 && sync.prep_i64_addr != 0 && sync.out_slot_cap > 0
+    f64_p := ffi.offset(ffi.null(), sync.prep_f64_addr)
+    i64_p := ffi.offset(ffi.null(), sync.prep_i64_addr)
+    slot_base := sync.out_slot_base
+    slot_cap := sync.out_slot_cap
+    $written := 0
+    $overflow_tris := []SoftPreparedTri3D{}
     $est_px := 0
     $c_dx0 := sync.width
     $c_dx1 := -1
@@ -6395,7 +6874,8 @@ fn soft_vtx_prep_chunk_exec_ptr(
             << SoftVtxPrepChunkOut{
                 ci: sync.ci, bad_idx: true, est_px: 0,
                 dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
-                bx0: []int{}, bx1: []int{}, tri_chunks: [][]SoftPreparedTri3D{}
+                bx0: []int{}, bx1: []int{},
+                slot_base: slot_base, slot_count: 0, overflow_tris: []SoftPreparedTri3D{}
             }
         }
         ca := soft_ensure_vtx_proj_gen_ptr(i0, pgen, vd_p, m0x, m0y, m0z, m0w, m1x, m1y, m1z, m1w, m2x, m2y, m2z, m2w, m3x, m3y, m3z, m3w, cx_off_c, half_vw_c, cy_off_c, half_vh_c, w_proj_gen, w_ocache, w_proj)
@@ -6403,14 +6883,6 @@ fn soft_vtx_prep_chunk_exec_ptr(
         cc := soft_ensure_vtx_proj_gen_ptr(i2, pgen, vd_p, m0x, m0y, m0z, m0w, m1x, m1y, m1z, m1w, m2x, m2y, m2z, m2w, m3x, m3y, m3z, m3w, cx_off_c, half_vw_c, cy_off_c, half_vh_c, w_proj_gen, w_ocache, w_proj)
         if (ca & cb & cc) != 0 { -> }
         any_clip := ca | cb | cc
-        last_ci0 := tri_chunks.len - 1
-        if tri_chunks[last_ci0].len >= 1024 {
-            $nck := []SoftPreparedTri3D{}
-            nck.reserve(1024)
-            tri_chunks.push(nck)
-        }
-        cur_ci := tri_chunks.len - 1
-        cur_tris := $&tri_chunks[cur_ci]
         if any_clip == 0 {
             c0_b := i0 << 2
             c1_b := i1 << 2
@@ -6474,14 +6946,26 @@ fn soft_vtx_prep_chunk_exec_ptr(
             } else {
                 g2 = soft_get_or_build_ras_vpool_ptr(w_ras_vpool, $&ras_len, w_remap, w_remap_gen, pgen, vd_p, i2, model, normals, ident_world, lit, need_tbn)
             }
-            est_px += soft_push_prepared_tri_preproj_ras(
-                cur_tris,
-                &w_ras_vpool[g0], &w_ras_vpool[g1], &w_ras_vpool[g2],
-                sx0, sy0, w_proj[c0_b + 2], iw0,
-                sx1, sy1, w_proj[c1_b + 2], iw1,
-                sx2, sy2, w_proj[c2_b + 2], iw2,
-                area, min_x, max_x, min_y, max_y, i0, i1, i2
-            )
+            if has_arena && written < slot_cap {
+                est_px += soft_write_preproj_ras_arena_ptr(
+                    f64_p, i64_p, slot_base + written,
+                    &w_ras_vpool[g0], &w_ras_vpool[g1], &w_ras_vpool[g2],
+                    sx0, sy0, w_proj[c0_b + 2], iw0,
+                    sx1, sy1, w_proj[c1_b + 2], iw1,
+                    sx2, sy2, w_proj[c2_b + 2], iw2,
+                    area, min_x, max_x, min_y, max_y, i0, i1, i2
+                )
+                written += 1
+            } else {
+                est_px += soft_push_prepared_tri_preproj_ras(
+                    $&overflow_tris,
+                    &w_ras_vpool[g0], &w_ras_vpool[g1], &w_ras_vpool[g2],
+                    sx0, sy0, w_proj[c0_b + 2], iw0,
+                    sx1, sy1, w_proj[c1_b + 2], iw1,
+                    sx2, sy2, w_proj[c2_b + 2], iw2,
+                    area, min_x, max_x, min_y, max_y, i0, i1, i2
+                )
+            }
             t_max := max_y + 1
             if min_x < c_dx0 { c_dx0 = min_x }
             if max_x > c_dx1 { c_dx1 = max_x }
@@ -6496,7 +6980,7 @@ fn soft_vtx_prep_chunk_exec_ptr(
                 }
             }
         } else {
-            prev_len := cur_tris.len
+            $clip_scratch := []SoftPreparedTri3D{}
             va_c := soft_build_clip_vertex_ptr(vd_p, i0, mvp, model, normals, ident_world, lit, need_tbn)
             vb_c := soft_build_clip_vertex_ptr(vd_p, i1, mvp, model, normals, ident_world, lit, need_tbn)
             vc_c := soft_build_clip_vertex_ptr(vd_p, i2, mvp, model, normals, ident_world, lit, need_tbn)
@@ -6511,14 +6995,15 @@ fn soft_vtx_prep_chunk_exec_ptr(
                 p0 := &poly[0]
                 for k in 1:(poly.len - 1) {
                     k_next := k + 1
-                    est_px += soft_push_prepared_tri(cur_tris, vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
+                    est_px += soft_push_prepared_tri($&clip_scratch, vp_rect, p0, &poly[k], &poly[k_next], cull_mode)
                 }
             }
-            for ni in prev_len:cur_tris.len {
-                tx_min := cur_tris[ni].min_x
-                tx_max := cur_tris[ni].max_x
-                t_min := cur_tris[ni].min_y
-                t_max_inc := cur_tris[ni].max_y
+            for ni in 0:clip_scratch.len {
+                ct_ref := &clip_scratch[ni]
+                tx_min := ct_ref.min_x
+                tx_max := ct_ref.max_x
+                t_min := ct_ref.min_y
+                t_max_inc := ct_ref.max_y
                 t_max := t_max_inc + 1
                 if tx_min < c_dx0 { c_dx0 = tx_min }
                 if tx_max > c_dx1 { c_dx1 = tx_max }
@@ -6532,13 +7017,20 @@ fn soft_vtx_prep_chunk_exec_ptr(
                         if tx_max > c_bx1[bi_dr] { c_bx1[bi_dr] = tx_max }
                     }
                 }
+                if has_arena && written < slot_cap {
+                    soft_store_prepared_tri_arena_ptr(f64_p, i64_p, slot_base + written, ct_ref)
+                    written += 1
+                } else {
+                    overflow_tris.push(clip_scratch[ni])
+                }
             }
         }
     }
     << SoftVtxPrepChunkOut{
         ci: sync.ci, bad_idx: false, est_px: est_px,
         dx0: c_dx0, dx1: c_dx1, dy0: c_dy0, dy1: c_dy1,
-        bx0: c_bx0, bx1: c_bx1, tri_chunks: tri_chunks
+        bx0: c_bx0, bx1: c_bx1,
+        slot_base: slot_base, slot_count: written, overflow_tris: overflow_tris
     }
 }
 
@@ -6567,7 +7059,8 @@ fn soft_persist_vtx_worker(ctrl chan SoftVtxPrepWorkerSync, stop_ack chan int) {
             sync.done <- SoftVtxPrepChunkOut{
                 ci: sync.ci, bad_idx: false, est_px: 0,
                 dx0: sync.width, dx1: -1, dy0: sync.height, dy1: 0,
-                bx0: []int{}, bx1: []int{}, tri_chunks: [][]SoftPreparedTri3D{}
+                bx0: []int{}, bx1: []int{},
+                slot_base: 0, slot_count: 0, overflow_tris: []SoftPreparedTri3D{}
             }
         }
     }
@@ -6604,6 +7097,7 @@ fn soft_shutdown_vtx_workers(device $&Device3D) {
             vp_rect: vp_zero,
             mvp: id_m, model: id_m, normals: id_m,
             ident_world: true, lit: false, need_tbn: false, cull_mode: 0,
+            prep_f64_addr: 0, prep_i64_addr: 0, out_slot_base: 0, out_slot_cap: 0,
             done: dummy_d
         }
     }
@@ -6688,96 +7182,38 @@ fn soft_run_hdr_band_chunks(
     exp_lut &[]f64,
     neg_ln_lut &[]f64
 ) {
+    if job.prep_f64_addr == 0 || job.prep_i64_addr == 0 || job.tri_idxs.len <= 0 { << }
+    f64_p := ffi.offset(ffi.null(), job.prep_f64_addr)
+    i64_p := ffi.offset(ffi.null(), job.prep_i64_addr)
+    nt := job.tri_idxs.len
     $band_vcache := new_soft_scan_view_cache_mode(false)
     det_from_shared := shared_tex.len > 1
     if use_job_tex {
         if use_sh_shared {
             if det_from_shared {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            depth_b, hdr_b, nr_b, alpha_b,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            &job.tex_store, shared_tex,
-                            shared_sh, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            } else {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            depth_b, hdr_b, nr_b, alpha_b,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            &job.tex_store, &job.tex_store,
-                            shared_sh, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            }
-        } else {
-            if det_from_shared {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            depth_b, hdr_b, nr_b, alpha_b,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            &job.tex_store, shared_tex,
-                            &job.shadow_depths, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            } else {
-                for ci in 0:job.tri_chunks.len {
-                    chk := &job.tri_chunks[ci]
-                    for ti in 0:chk.len {
-                        soft_raster_tri_hdr_band(
-                            depth_b, hdr_b, nr_b, alpha_b,
-                            job.x0, job.bw, job.y0, job.y1, &chk[ti],
-                            job.lit, job.orientation, w_mat,
-                            &job.tex_store, &job.tex_store,
-                            &job.shadow_depths, eff_sh_roff, eff_sh_rows,
-                            job.shadow_idx, &job.shadow_vp, w_hdr_pre,
-                            base_kinds_w, base_dirs_w, base_rads_w,
-                            srgb_lut, ibl_params, cos256, sin256,
-                            pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
-                            $&band_vcache
-                        )
-                    }
-                }
-            }
-        }
-    } else {
-        if use_sh_shared {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+                for ti in 0:nt {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
                     soft_raster_tri_hdr_band(
                         depth_b, hdr_b, nr_b, alpha_b,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.orientation, w_mat,
-                        shared_tex, shared_tex,
+                        &job.tex_store, shared_tex,
+                        shared_sh, eff_sh_roff, eff_sh_rows,
+                        job.shadow_idx, &job.shadow_vp, w_hdr_pre,
+                        base_kinds_w, base_dirs_w, base_rads_w,
+                        srgb_lut, ibl_params, cos256, sin256,
+                        pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
+                        $&band_vcache
+                    )
+                }
+            } else {
+                for ti in 0:nt {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
+                    soft_raster_tri_hdr_band(
+                        depth_b, hdr_b, nr_b, alpha_b,
+                        job.x0, job.bw, job.y0, job.y1, &tri,
+                        job.lit, job.orientation, w_mat,
+                        &job.tex_store, &job.tex_store,
                         shared_sh, eff_sh_roff, eff_sh_rows,
                         job.shadow_idx, &job.shadow_vp, w_hdr_pre,
                         base_kinds_w, base_dirs_w, base_rads_w,
@@ -6788,14 +7224,30 @@ fn soft_run_hdr_band_chunks(
                 }
             }
         } else {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+            if det_from_shared {
+                for ti in 0:nt {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
                     soft_raster_tri_hdr_band(
                         depth_b, hdr_b, nr_b, alpha_b,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.orientation, w_mat,
-                        shared_tex, shared_tex,
+                        &job.tex_store, shared_tex,
+                        &job.shadow_depths, eff_sh_roff, eff_sh_rows,
+                        job.shadow_idx, &job.shadow_vp, w_hdr_pre,
+                        base_kinds_w, base_dirs_w, base_rads_w,
+                        srgb_lut, ibl_params, cos256, sin256,
+                        pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
+                        $&band_vcache
+                    )
+                }
+            } else {
+                for ti in 0:nt {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
+                    soft_raster_tri_hdr_band(
+                        depth_b, hdr_b, nr_b, alpha_b,
+                        job.x0, job.bw, job.y0, job.y1, &tri,
+                        job.lit, job.orientation, w_mat,
+                        &job.tex_store, &job.tex_store,
                         &job.shadow_depths, eff_sh_roff, eff_sh_rows,
                         job.shadow_idx, &job.shadow_vp, w_hdr_pre,
                         base_kinds_w, base_dirs_w, base_rads_w,
@@ -6806,9 +7258,42 @@ fn soft_run_hdr_band_chunks(
                 }
             }
         }
+    } else {
+        if use_sh_shared {
+            for ti in 0:nt {
+                tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
+                soft_raster_tri_hdr_band(
+                    depth_b, hdr_b, nr_b, alpha_b,
+                    job.x0, job.bw, job.y0, job.y1, &tri,
+                    job.lit, job.orientation, w_mat,
+                    shared_tex, shared_tex,
+                    shared_sh, eff_sh_roff, eff_sh_rows,
+                    job.shadow_idx, &job.shadow_vp, w_hdr_pre,
+                    base_kinds_w, base_dirs_w, base_rads_w,
+                    srgb_lut, ibl_params, cos256, sin256,
+                    pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
+                    $&band_vcache
+                )
+            }
+        } else {
+            for ti in 0:nt {
+                tri := soft_load_prepared_tri_arena_ptr(f64_p, i64_p, job.tri_idxs[ti])
+                soft_raster_tri_hdr_band(
+                    depth_b, hdr_b, nr_b, alpha_b,
+                    job.x0, job.bw, job.y0, job.y1, &tri,
+                    job.lit, job.orientation, w_mat,
+                    shared_tex, shared_tex,
+                    &job.shadow_depths, eff_sh_roff, eff_sh_rows,
+                    job.shadow_idx, &job.shadow_vp, w_hdr_pre,
+                    base_kinds_w, base_dirs_w, base_rads_w,
+                    srgb_lut, ibl_params, cos256, sin256,
+                    pow22_lut, pow12_lut, exp_lut, neg_ln_lut,
+                    $&band_vcache
+                )
+            }
+        }
     }
 }
-
 fn soft_merge_opaque_hdr_run_ptr(
     fb_dep_p c_ptr, fb_hdr_p c_ptr, fb_nr_p c_ptr,
     w_dep_p c_ptr, w_hdr_p c_ptr, w_nr_p c_ptr,
@@ -6869,7 +7354,7 @@ fn soft_raster_band_exec_persist(
         job.merge_bw = 0
         job.act_ry0 = 0
         job.act_ry1 = 0
-        job.tri_chunks = [][]SoftPreparedTri3D{}
+        job.tri_idxs = []int{}
         done <- job
         <<
     }
@@ -6993,26 +7478,26 @@ fn soft_raster_band_exec_persist(
                 }
             }
         }
-        if use_job_tex {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+        if job.prep_f64_addr != 0 && job.prep_i64_addr != 0 {
+            f64_p_r := ffi.offset(ffi.null(), job.prep_f64_addr)
+            i64_p_r := ffi.offset(ffi.null(), job.prep_i64_addr)
+            if use_job_tex {
+                for ti in 0:job.tri_idxs.len {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p_r, i64_p_r, job.tri_idxs[ti])
                     soft_raster_tri_rgba_band(
                         $&wbufs.depth_b, $&wbufs.rgba_b,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.need_tbn, job.orientation, w_mat,
                         &job.tex_store,
                         w_lit_pre, srgb_lut, lin_lut
                     )
                 }
-            }
-        } else {
-            for ci in 0:job.tri_chunks.len {
-                chk := &job.tri_chunks[ci]
-                for ti in 0:chk.len {
+            } else {
+                for ti in 0:job.tri_idxs.len {
+                    tri := soft_load_prepared_tri_arena_ptr(f64_p_r, i64_p_r, job.tri_idxs[ti])
                     soft_raster_tri_rgba_band(
                         $&wbufs.depth_b, $&wbufs.rgba_b,
-                        job.x0, job.bw, job.y0, job.y1, &chk[ti],
+                        job.x0, job.bw, job.y0, job.y1, &tri,
                         job.lit, job.need_tbn, job.orientation, w_mat,
                         shared_tex,
                         w_lit_pre, srgb_lut, lin_lut
@@ -7038,15 +7523,25 @@ fn soft_raster_band_exec_persist(
                 jx0_m := job.x0
                 jy0_m := job.y0
                 jy1_m := job.y1 - 1
-                for ci_m in 0:job.tri_chunks.len {
-                    chk_m := &job.tri_chunks[ci_m]
-                    for ti_m in 0:chk_m.len {
-                        tm_r := &chk_m[ti_m]
-                        ry_lo := soft_max_i(tm_r.min_y, jy0_m) - jy0_m
-                        ry_hi := soft_min_i(tm_r.max_y, jy1_m) - jy0_m
+                if job.prep_i64_addr != 0 {
+                    i64_p_m := ffi.offset(ffi.null(), job.prep_i64_addr)
+                    for ti_m in 0:job.tri_idxs.len {
+                        ioff_m := (job.tri_idxs[ti_m] * SOFT_PREP_I64_STRIDE) << 3
+                        $tm_min_x := 0
+                        $tm_max_x := 0
+                        $tm_min_y := 0
+                        $tm_max_y := 0
+                        unsafe {
+                            tm_min_x = ffi.read_i64(i64_p_m, ioff_m)
+                            tm_max_x = ffi.read_i64(i64_p_m, ioff_m + 8)
+                            tm_min_y = ffi.read_i64(i64_p_m, ioff_m + 16)
+                            tm_max_y = ffi.read_i64(i64_p_m, ioff_m + 24)
+                        }
+                        ry_lo := soft_max_i(tm_min_y, jy0_m) - jy0_m
+                        ry_hi := soft_min_i(tm_max_y, jy1_m) - jy0_m
                         if ry_lo <= ry_hi {
-                            kx_lo := soft_max_i(mk0, tm_r.min_x - jx0_m)
-                            kx_hi := soft_min_i(mk1, tm_r.max_x + 1 - jx0_m)
+                            kx_lo := soft_max_i(mk0, tm_min_x - jx0_m)
+                            kx_hi := soft_min_i(mk1, tm_max_x + 1 - jx0_m)
                             if kx_lo < kx_hi {
                                 for ry in ry_lo:(ry_hi + 1) {
                                     if kx_lo < wbufs.rmx0[ry] { wbufs.rmx0[ry] = kx_lo }
@@ -7307,7 +7802,7 @@ fn soft_raster_band_exec_persist(
     job.rgba_band = []u8{}
     job.row_mx0 = []int{}
     job.row_mx1 = []int{}
-    job.tri_chunks = [][]SoftPreparedTri3D{}
+    job.tri_idxs = []int{}
     job.shadow_depths = []f64{}
     job.tex_store = []SoftTexSlot3D{}
     done <- job
@@ -7520,6 +8015,10 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
     ident_world := soft_is_identity_mat4(model) && soft_is_identity_mat4(normals)
     $prep_len := 0
     $serial_prep := []SoftPreparedTri3D{}
+    $seg_base := []int{}
+    $seg_cnt := []int{}
+    seg_base.reserve(16)
+    seg_cnt.reserve(16)
     $est_px := 0
     $have_par_bounds := false
     $par_dx0 := width
@@ -7546,6 +8045,20 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             vd_addr_g = ffi.addr(ffi.f64_ptr(&m_ref.vdata))
             id_addr_g = ffi.addr(ffi.int_ptr(&m_ref.idata))
         }
+        slot_cap_vp := (tri_count / vp_workers) + 512
+        need_arena_vp := vp_workers * slot_cap_vp
+        if device.soft_prep_f64.len < need_arena_vp * SOFT_PREP_F64_STRIDE {
+            device.soft_prep_f64.resize_zero(need_arena_vp * SOFT_PREP_F64_STRIDE)
+        }
+        if device.soft_prep_i64.len < need_arena_vp * SOFT_PREP_I64_STRIDE {
+            device.soft_prep_i64.resize_zero(need_arena_vp * SOFT_PREP_I64_STRIDE)
+        }
+        $prep_f64_addr_vp := 0
+        $prep_i64_addr_vp := 0
+        unsafe {
+            prep_f64_addr_vp = ffi.addr(ffi.f64_mut_ptr($&device.soft_prep_f64))
+            prep_i64_addr_vp = ffi.addr(ffi.int_mut_ptr($&device.soft_prep_i64))
+        }
         vp_done := chan SoftVtxPrepChunkOut{cap: 16}
         mvp_v := fm.Mat4{c0: mvp.c0, c1: mvp.c1, c2: mvp.c2, c3: mvp.c3}
         model_v := fm.Mat4{c0: model.c0, c1: model.c1, c2: model.c2, c3: model.c3}
@@ -7564,6 +8077,8 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 vp_rect: vp_rect,
                 mvp: mvp_v, model: model_v, normals: normals_v,
                 ident_world: ident_world, lit: lit, need_tbn: need_tbn, cull_mode: cull_mode,
+                prep_f64_addr: prep_f64_addr_vp, prep_i64_addr: prep_i64_addr_vp,
+                out_slot_base: wi * slot_cap_vp, out_slot_cap: slot_cap_vp,
                 done: vp_done
             }
         }
@@ -7592,13 +8107,12 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         if !any_bad_vp {
             did_par_vtx = true
             $tot_prep := 0
+            $tot_ov := 0
             for ci_c in 0:vp_workers {
                 ord_c := vp_order[ci_c]
                 est_px += vp_outs[ord_c].est_px
-                cks := &vp_outs[ord_c].tri_chunks
-                for cki in 0:cks.len {
-                    tot_prep += cks[cki].len
-                }
+                tot_prep += vp_outs[ord_c].slot_count + vp_outs[ord_c].overflow_tris.len
+                tot_ov += vp_outs[ord_c].overflow_tris.len
             }
             if tot_prep > 0 {
                 have_par_bounds = true
@@ -7606,10 +8120,24 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                     par_bx0 = ~device.soft_drawn_bx0
                     par_bx1 = ~device.soft_drawn_bx1
                 }
-                if device.soft_prep_buf.len < tot_prep {
-                    device.soft_prep_buf.reserve(tot_prep)
+                if tot_ov > 0 {
+                    need_tot_ov := need_arena_vp + tot_ov
+                    if device.soft_prep_f64.len < need_tot_ov * SOFT_PREP_F64_STRIDE {
+                        device.soft_prep_f64.resize_zero(need_tot_ov * SOFT_PREP_F64_STRIDE)
+                    }
+                    if device.soft_prep_i64.len < need_tot_ov * SOFT_PREP_I64_STRIDE {
+                        device.soft_prep_i64.resize_zero(need_tot_ov * SOFT_PREP_I64_STRIDE)
+                    }
                 }
-                $w_idx := 0
+                $ov_f64_p := ffi.null()
+                $ov_i64_p := ffi.null()
+                if tot_ov > 0 {
+                    unsafe {
+                        ov_f64_p = ffi.f64_mut_ptr($&device.soft_prep_f64)
+                        ov_i64_p = ffi.int_mut_ptr($&device.soft_prep_i64)
+                    }
+                }
+                $ov_slot := need_arena_vp
                 for ci_m in 0:vp_workers {
                     ord_m := vp_order[ci_m]
                     o_ref := &vp_outs[ord_m]
@@ -7625,20 +8153,21 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                             }
                         }
                     }
-                    cks_m := &o_ref.tri_chunks
-                    for cki_m in 0:cks_m.len {
-                        ck_slice := &cks_m[cki_m]
-                        for tk in 0:ck_slice.len {
-                            if w_idx < device.soft_prep_buf.len {
-                                device.soft_prep_buf[w_idx] = ck_slice[tk]
-                            } else {
-                                device.soft_prep_buf.push(ck_slice[tk])
-                            }
-                            w_idx += 1
+                    if o_ref.slot_count > 0 {
+                        seg_base.push(o_ref.slot_base)
+                        seg_cnt.push(o_ref.slot_count)
+                    }
+                    if o_ref.overflow_tris.len > 0 {
+                        ov_start := ov_slot
+                        for tk in 0:o_ref.overflow_tris.len {
+                            soft_store_prepared_tri_arena_ptr(ov_f64_p, ov_i64_p, ov_slot, &o_ref.overflow_tris[tk])
+                            ov_slot += 1
                         }
+                        seg_base.push(ov_start)
+                        seg_cnt.push(o_ref.overflow_tris.len)
                     }
                 }
-                prep_len = w_idx
+                prep_len = tot_prep
             }
         }
     }
@@ -7968,16 +8497,23 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
     if !did_par_vtx {
         prep_len = serial_prep.len
         if prep_len > 0 {
-            if device.soft_prep_buf.len < prep_len {
-                device.soft_prep_buf.reserve(prep_len)
+            if device.soft_prep_f64.len < prep_len * SOFT_PREP_F64_STRIDE {
+                device.soft_prep_f64.resize_zero(prep_len * SOFT_PREP_F64_STRIDE)
+            }
+            if device.soft_prep_i64.len < prep_len * SOFT_PREP_I64_STRIDE {
+                device.soft_prep_i64.resize_zero(prep_len * SOFT_PREP_I64_STRIDE)
+            }
+            $sf_p := ffi.null()
+            $si_p := ffi.null()
+            unsafe {
+                sf_p = ffi.f64_mut_ptr($&device.soft_prep_f64)
+                si_p = ffi.int_mut_ptr($&device.soft_prep_i64)
             }
             for spi in 0:prep_len {
-                if spi < device.soft_prep_buf.len {
-                    device.soft_prep_buf[spi] = serial_prep[spi]
-                } else {
-                    device.soft_prep_buf.push(serial_prep[spi])
-                }
+                soft_store_prepared_tri_arena_ptr(sf_p, si_p, spi, &serial_prep[spi])
             }
+            seg_base.push(0)
+            seg_cnt.push(prep_len)
         }
     }
     prepared := SoftPrepLen3D{len: prep_len}
@@ -7985,6 +8521,15 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         device.soft_store <- store
         << tri_count
     }
+
+    $prep_f64_addr_g := 0
+    $prep_i64_addr_g := 0
+    unsafe {
+        prep_f64_addr_g = ffi.addr(ffi.f64_mut_ptr($&device.soft_prep_f64))
+        prep_i64_addr_g = ffi.addr(ffi.int_mut_ptr($&device.soft_prep_i64))
+    }
+    prep_f64_p := ffi.offset(ffi.null(), prep_f64_addr_g)
+    prep_i64_p := ffi.offset(ffi.null(), prep_i64_addr_g)
 
     $draw_x0 := width
     $draw_x1 := -1
@@ -8005,11 +8550,21 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             }
         }
     } else {
-        for pi in 0:prepared.len {
-            tx_min := device.soft_prep_buf[pi].min_x
-            tx_max := device.soft_prep_buf[pi].max_x
-            t_min := device.soft_prep_buf[pi].min_y
-            t_max_inc := device.soft_prep_buf[pi].max_y
+        for si_b in 0:seg_base.len {
+            sb_b := seg_base[si_b]
+            se_b := sb_b + seg_cnt[si_b]
+            for slot_b in sb_b:se_b {
+                ioff_b := (slot_b * SOFT_PREP_I64_STRIDE) << 3
+                $tx_min := 0
+                $tx_max := 0
+                $t_min := 0
+                $t_max_inc := 0
+                unsafe {
+                    tx_min = ffi.read_i64(prep_i64_p, ioff_b)
+                    tx_max = ffi.read_i64(prep_i64_p, ioff_b + 8)
+                    t_min = ffi.read_i64(prep_i64_p, ioff_b + 16)
+                    t_max_inc = ffi.read_i64(prep_i64_p, ioff_b + 24)
+                }
             t_max := t_max_inc + 1
             if tx_min < draw_x0 { draw_x0 = tx_min }
             if tx_max > draw_x1 { draw_x1 = tx_max }
@@ -8017,10 +8572,11 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             if t_max > draw_y1 { draw_y1 = t_max }
             b0_dr := t_min >> 4
             b1_dr := t_max_inc >> 4
-            if b0_dr >= 0 && b1_dr < nb_cur {
-                for bi_dr in b0_dr:(b1_dr + 1) {
-                    if tx_min < device.soft_drawn_bx0[bi_dr] { device.soft_drawn_bx0[bi_dr] = tx_min }
-                    if tx_max > device.soft_drawn_bx1[bi_dr] { device.soft_drawn_bx1[bi_dr] = tx_max }
+                if b0_dr >= 0 && b1_dr < nb_cur {
+                    for bi_dr in b0_dr:(b1_dr + 1) {
+                        if tx_min < device.soft_drawn_bx0[bi_dr] { device.soft_drawn_bx0[bi_dr] = tx_min }
+                        if tx_max > device.soft_drawn_bx1[bi_dr] { device.soft_drawn_bx1[bi_dr] = tx_max }
+                    }
                 }
             }
         }
@@ -8235,28 +8791,44 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
             row_diff.resize_zero(span_y + 1)
             use_prior_occ := !was_empty_frame && opaque_sparse && prior_bx0.len > 0 && prior_bx0.len == prior_bx1.len
             nb_prior := prior_bx0.len
-            for pi_w in 0:prepared.len {
-                tw_ref := &device.soft_prep_buf[pi_w]
-                ry0_w := soft_max_i(0, tw_ref.min_y - draw_y0)
-                ry1_w := soft_min_i(span_y, tw_ref.max_y + 1 - draw_y0)
-                if ry1_w > ry0_w {
-                    tri_h_w := ry1_w - ry0_w
-                    area2_w := math.abs(tw_ref.dx01 * tw_ref.dy20 - tw_ref.dy01 * tw_ref.dx20)
-                    box_w_max := tw_ref.max_x - tw_ref.min_x + 1
-                    $w_tri := soft_min_i(box_w_max, int(area2_w * 0.5) / tri_h_w + 2)
-                    if w_tri < 1 { w_tri = 1 }
-                    if use_prior_occ {
-                        b_mid := (tw_ref.min_y + tw_ref.max_y) >> 5
-                        if b_mid >= 0 && b_mid < nb_prior {
-                            px0_p := prior_bx0[b_mid]
-                            px1_p := prior_bx1[b_mid]
-                            if px1_p >= px0_p && tw_ref.min_x >= px0_p + 16 && tw_ref.max_x <= px1_p - 16 {
-                                w_tri = (w_tri >> 1) + 1
+            for si_w in 0:seg_base.len {
+                sb_w := seg_base[si_w]
+                se_w := sb_w + seg_cnt[si_w]
+                for slot_w in sb_w:se_w {
+                    ioff_w := (slot_w * SOFT_PREP_I64_STRIDE) << 3
+                    $tw_min_x := 0
+                    $tw_max_x := 0
+                    $tw_min_y := 0
+                    $tw_max_y := 0
+                    $tw_flags := 0
+                    unsafe {
+                        tw_min_x = ffi.read_i64(prep_i64_p, ioff_w)
+                        tw_max_x = ffi.read_i64(prep_i64_p, ioff_w + 8)
+                        tw_min_y = ffi.read_i64(prep_i64_p, ioff_w + 16)
+                        tw_max_y = ffi.read_i64(prep_i64_p, ioff_w + 24)
+                        tw_flags = ffi.read_i64(prep_i64_p, ioff_w + 56)
+                    }
+                    ry0_w := soft_max_i(0, tw_min_y - draw_y0)
+                    ry1_w := soft_min_i(span_y, tw_max_y + 1 - draw_y0)
+                    if ry1_w > ry0_w {
+                        tri_h_w := ry1_w - ry0_w
+                        half_area_w := tw_flags >> 10
+                        box_w_max := tw_max_x - tw_min_x + 1
+                        $w_tri := soft_min_i(box_w_max, half_area_w / tri_h_w + 2)
+                        if w_tri < 1 { w_tri = 1 }
+                        if use_prior_occ {
+                            b_mid := (tw_min_y + tw_max_y) >> 5
+                            if b_mid >= 0 && b_mid < nb_prior {
+                                px0_p := prior_bx0[b_mid]
+                                px1_p := prior_bx1[b_mid]
+                                if px1_p >= px0_p && tw_min_x >= px0_p + 16 && tw_max_x <= px1_p - 16 {
+                                    w_tri = (w_tri >> 1) + 1
+                                }
                             }
                         }
+                        row_diff[ry0_w] += w_tri
+                        row_diff[ry1_w] -= w_tri
                     }
-                    row_diff[ry0_w] += w_tri
-                    row_diff[ry1_w] -= w_tri
                 }
             }
             $row_cum := []int{}
@@ -8351,413 +8923,352 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         sh_ldx := hdr_pre.ldir.x
         sh_ldy := hdr_pre.ldir.y
         sh_ldz := hdr_pre.ldir.z
-        for pi in 0:prepared.len {
-            t_ref := $&device.soft_prep_buf[pi]
-            $tri_need_sh := false
-            $tri_pos_w := true
-            $tri_sv_lo := 1.0
-            $tri_sv_hi := 0.0
-            $bf_skip_sh := false
-            if can_cull_sh_bf {
-                if t_ref.v0.nx * sh_ldx + t_ref.v0.ny * sh_ldy + t_ref.v0.nz * sh_ldz <= 0.0 &&
-                    t_ref.v1.nx * sh_ldx + t_ref.v1.ny * sh_ldy + t_ref.v1.nz * sh_ldz <= 0.0 &&
-                    t_ref.v2.nx * sh_ldx + t_ref.v2.ny * sh_ldy + t_ref.v2.nz * sh_ldz <= 0.0 {
-                    t_ref.has_sclip = true
-                    t_ref.skip_sclip = true
-                    bf_skip_sh = true
+        for si_p in 0:seg_base.len {
+            sb_p := seg_base[si_p]
+            se_p := sb_p + seg_cnt[si_p]
+            for pi in sb_p:se_p {
+                foff_p := (pi * SOFT_PREP_F64_STRIDE) << 3
+                ioff_p := (pi * SOFT_PREP_I64_STRIDE) << 3
+                $tmin_x := 0
+                $tmax_x := 0
+                $tmin_y := 0
+                $tmax_y := 0
+                $vi0_s := -1
+                $vi1_s := -1
+                $vi2_s := -1
+                $t_flags := 0
+                unsafe {
+                    tmin_x = ffi.read_i64(prep_i64_p, ioff_p)
+                    tmax_x = ffi.read_i64(prep_i64_p, ioff_p + 8)
+                    tmin_y = ffi.read_i64(prep_i64_p, ioff_p + 16)
+                    tmax_y = ffi.read_i64(prep_i64_p, ioff_p + 24)
+                    vi0_s = ffi.read_i64(prep_i64_p, ioff_p + 32)
+                    vi1_s = ffi.read_i64(prep_i64_p, ioff_p + 40)
+                    vi2_s = ffi.read_i64(prep_i64_p, ioff_p + 48)
+                    t_flags = ffi.read_i64(prep_i64_p, ioff_p + 56)
                 }
-            }
-            if precomp_sh && !bf_skip_sh {
-                $sc0 := fm.vec4(0.0, 0.0, 0.0, 1.0)
-                $sc1 := fm.vec4(0.0, 0.0, 0.0, 1.0)
-                $sc2 := fm.vec4(0.0, 0.0, 0.0, 1.0)
-                vi0_s := t_ref.vi0
-                if vi0_s >= 0 && vi0_s < vcount {
-                    o0 := vi0_s << 2
-                    if device.soft_sh_gen_buf[vi0_s] != sh_gen {
-                        w0x := t_ref.v0.wx
-                        w0y := t_ref.v0.wy
-                        w0z := t_ref.v0.wz
-                        device.soft_sh_clip_buf[o0] = sm0x * w0x + sm1x * w0y + sm2x * w0z + sm3x
-                        device.soft_sh_clip_buf[o0 + 1] = sm0y * w0x + sm1y * w0y + sm2y * w0z + sm3y
-                        device.soft_sh_clip_buf[o0 + 2] = sm0z * w0x + sm1z * w0y + sm2z * w0z + sm3z
-                        if is_ortho_sh_mat {
-                            device.soft_sh_clip_buf[o0 + 3] = 1.0
-                        } else {
-                            device.soft_sh_clip_buf[o0 + 3] = sm0w * w0x + sm1w * w0y + sm2w * w0z + sm3w
-                        }
-                        device.soft_sh_gen_buf[vi0_s] = sh_gen
+                $tri_need_sh := false
+                $tri_pos_w := true
+                $tri_ortho_sc := (t_flags & 64) != 0
+                $tri_sv_lo := 1.0
+                $tri_sv_hi := 0.0
+                $bf_skip_sh := false
+                if can_cull_sh_bf {
+                    $n0x := 0.0
+                    $n0y := 0.0
+                    $n0z := 0.0
+                    $n1x := 0.0
+                    $n1y := 0.0
+                    $n1z := 0.0
+                    $n2x := 0.0
+                    $n2y := 0.0
+                    $n2z := 0.0
+                    unsafe {
+                        n0x = ffi.read_f64(prep_f64_p, foff_p + 56)
+                        n0y = ffi.read_f64(prep_f64_p, foff_p + 64)
+                        n0z = ffi.read_f64(prep_f64_p, foff_p + 72)
+                        n1x = ffi.read_f64(prep_f64_p, foff_p + 200)
+                        n1y = ffi.read_f64(prep_f64_p, foff_p + 208)
+                        n1z = ffi.read_f64(prep_f64_p, foff_p + 216)
+                        n2x = ffi.read_f64(prep_f64_p, foff_p + 344)
+                        n2y = ffi.read_f64(prep_f64_p, foff_p + 352)
+                        n2z = ffi.read_f64(prep_f64_p, foff_p + 360)
                     }
-                    sc0 = fm.vec4(device.soft_sh_clip_buf[o0], device.soft_sh_clip_buf[o0 + 1], device.soft_sh_clip_buf[o0 + 2], device.soft_sh_clip_buf[o0 + 3])
-                } else {
-                    w0x := t_ref.v0.wx
-                    w0y := t_ref.v0.wy
-                    w0z := t_ref.v0.wz
-                    $sw0 := 1.0
-                    if !is_ortho_sh_mat { sw0 = sm0w * w0x + sm1w * w0y + sm2w * w0z + sm3w }
-                    sc0 = fm.vec4(sm0x * w0x + sm1x * w0y + sm2x * w0z + sm3x, sm0y * w0x + sm1y * w0y + sm2y * w0z + sm3y, sm0z * w0x + sm1z * w0y + sm2z * w0z + sm3z, sw0)
+                    if n0x * sh_ldx + n0y * sh_ldy + n0z * sh_ldz <= 0.0 &&
+                        n1x * sh_ldx + n1y * sh_ldy + n1z * sh_ldz <= 0.0 &&
+                        n2x * sh_ldx + n2y * sh_ldy + n2z * sh_ldz <= 0.0 {
+                        t_flags = (t_flags & (-113)) | 48
+                        unsafe {
+                            ffi.write_i64(prep_i64_p, ioff_p + 56, t_flags)
+                        }
+                        bf_skip_sh = true
+                    }
                 }
-                vi1_s := t_ref.vi1
-                if vi1_s >= 0 && vi1_s < vcount {
-                    o1 := vi1_s << 2
-                    if device.soft_sh_gen_buf[vi1_s] != sh_gen {
-                        w1x := t_ref.v1.wx
-                        w1y := t_ref.v1.wy
-                        w1z := t_ref.v1.wz
-                        device.soft_sh_clip_buf[o1] = sm0x * w1x + sm1x * w1y + sm2x * w1z + sm3x
-                        device.soft_sh_clip_buf[o1 + 1] = sm0y * w1x + sm1y * w1y + sm2y * w1z + sm3y
-                        device.soft_sh_clip_buf[o1 + 2] = sm0z * w1x + sm1z * w1y + sm2z * w1z + sm3z
-                        if is_ortho_sh_mat {
-                            device.soft_sh_clip_buf[o1 + 3] = 1.0
-                        } else {
-                            device.soft_sh_clip_buf[o1 + 3] = sm0w * w1x + sm1w * w1y + sm2w * w1z + sm3w
-                        }
-                        device.soft_sh_gen_buf[vi1_s] = sh_gen
-                    }
-                    sc1 = fm.vec4(device.soft_sh_clip_buf[o1], device.soft_sh_clip_buf[o1 + 1], device.soft_sh_clip_buf[o1 + 2], device.soft_sh_clip_buf[o1 + 3])
-                } else {
-                    w1x := t_ref.v1.wx
-                    w1y := t_ref.v1.wy
-                    w1z := t_ref.v1.wz
-                    $sw1 := 1.0
-                    if !is_ortho_sh_mat { sw1 = sm0w * w1x + sm1w * w1y + sm2w * w1z + sm3w }
-                    sc1 = fm.vec4(sm0x * w1x + sm1x * w1y + sm2x * w1z + sm3x, sm0y * w1x + sm1y * w1y + sm2y * w1z + sm3y, sm0z * w1x + sm1z * w1y + sm2z * w1z + sm3z, sw1)
-                }
-                vi2_s := t_ref.vi2
-                if vi2_s >= 0 && vi2_s < vcount {
-                    o2 := vi2_s << 2
-                    if device.soft_sh_gen_buf[vi2_s] != sh_gen {
-                        w2x := t_ref.v2.wx
-                        w2y := t_ref.v2.wy
-                        w2z := t_ref.v2.wz
-                        device.soft_sh_clip_buf[o2] = sm0x * w2x + sm1x * w2y + sm2x * w2z + sm3x
-                        device.soft_sh_clip_buf[o2 + 1] = sm0y * w2x + sm1y * w2y + sm2y * w2z + sm3y
-                        device.soft_sh_clip_buf[o2 + 2] = sm0z * w2x + sm1z * w2y + sm2z * w2z + sm3z
-                        if is_ortho_sh_mat {
-                            device.soft_sh_clip_buf[o2 + 3] = 1.0
-                        } else {
-                            device.soft_sh_clip_buf[o2 + 3] = sm0w * w2x + sm1w * w2y + sm2w * w2z + sm3w
-                        }
-                        device.soft_sh_gen_buf[vi2_s] = sh_gen
-                    }
-                    sc2 = fm.vec4(device.soft_sh_clip_buf[o2], device.soft_sh_clip_buf[o2 + 1], device.soft_sh_clip_buf[o2 + 2], device.soft_sh_clip_buf[o2 + 3])
-                } else {
-                    w2x := t_ref.v2.wx
-                    w2y := t_ref.v2.wy
-                    w2z := t_ref.v2.wz
-                    $sw2 := 1.0
-                    if !is_ortho_sh_mat { sw2 = sm0w * w2x + sm1w * w2y + sm2w * w2z + sm3w }
-                    sc2 = fm.vec4(sm0x * w2x + sm1x * w2y + sm2x * w2z + sm3x, sm0y * w2x + sm1y * w2y + sm2y * w2z + sm3y, sm0z * w2x + sm1z * w2y + sm2z * w2z + sm3z, sw2)
-                }
-                $skip_sc := false
-                $ortho_sc := is_ortho_sh_mat
-                if is_ortho_sh_mat {
-                    out_x := (sc0.x < -1.0 && sc1.x < -1.0 && sc2.x < -1.0) || (sc0.x > 1.0 && sc1.x > 1.0 && sc2.x > 1.0)
-                    out_y := (sc0.y < -1.0 && sc1.y < -1.0 && sc2.y < -1.0) || (sc0.y > 1.0 && sc1.y > 1.0 && sc2.y > 1.0)
-                    out_z := (sc0.z < 0.0 && sc1.z < 0.0 && sc2.z < 0.0) || (sc0.z > 1.0 && sc1.z > 1.0 && sc2.z > 1.0)
-                    if out_x || out_y || out_z {
-                        skip_sc = true
-                    } else {
-                        tri_need_sh = true
-                        any_band_need_sh = true
-                        if has_sh_depths {
-                            sv0 := 0.5 - sc0.y * 0.5
-                            sv1 := 0.5 - sc1.y * 0.5
-                            sv2 := 0.5 - sc2.y * 0.5
-                            $sv_lo := sv0
-                            if sv1 < sv_lo { sv_lo = sv1 }
-                            if sv2 < sv_lo { sv_lo = sv2 }
-                            $sv_hi := sv0
-                            if sv1 > sv_hi { sv_hi = sv1 }
-                            if sv2 > sv_hi { sv_hi = sv2 }
-                            tri_sv_lo = sv_lo
-                            tri_sv_hi = sv_hi
-                        }
-                    }
-                } else if sc0.w > 1e-6 && sc1.w > 1e-6 && sc2.w > 1e-6 {
-                    out_x := (sc0.x < -sc0.w && sc1.x < -sc1.w && sc2.x < -sc2.w) || (sc0.x > sc0.w && sc1.x > sc1.w && sc2.x > sc2.w)
-                    out_y := (sc0.y < -sc0.w && sc1.y < -sc1.w && sc2.y < -sc2.w) || (sc0.y > sc0.w && sc1.y > sc1.w && sc2.y > sc2.w)
-                    out_z := (sc0.z < 0.0 && sc1.z < 0.0 && sc2.z < 0.0) || (sc0.z > sc0.w && sc1.z > sc1.w && sc2.z > sc2.w)
-                    if out_x || out_y || out_z {
-                        skip_sc = true
-                    } else {
-                        ortho_sc = math.abs(sc0.w - 1.0) < 1e-9 && math.abs(sc1.w - 1.0) < 1e-9 && math.abs(sc2.w - 1.0) < 1e-9
-                        tri_need_sh = true
-                        any_band_need_sh = true
-                        if has_sh_depths {
-                            $sv0 := 0.5 - sc0.y * 0.5
-                            $sv1 := 0.5 - sc1.y * 0.5
-                            $sv2 := 0.5 - sc2.y * 0.5
-                            if !ortho_sc {
-                                sv0 = 0.5 - (sc0.y / sc0.w) * 0.5
-                                sv1 = 0.5 - (sc1.y / sc1.w) * 0.5
-                                sv2 = 0.5 - (sc2.y / sc2.w) * 0.5
+                if precomp_sh && !bf_skip_sh {
+                    $sc0x := 0.0
+                    $sc0y := 0.0
+                    $sc0z := 0.0
+                    $sc0w := 1.0
+                    if vi0_s >= 0 && vi0_s < vcount {
+                        o0 := vi0_s << 2
+                        if device.soft_sh_gen_buf[vi0_s] != sh_gen {
+                            $w0x := 0.0
+                            $w0y := 0.0
+                            $w0z := 0.0
+                            unsafe {
+                                w0x = ffi.read_f64(prep_f64_p, foff_p + 32)
+                                w0y = ffi.read_f64(prep_f64_p, foff_p + 40)
+                                w0z = ffi.read_f64(prep_f64_p, foff_p + 48)
                             }
-                            $sv_lo := sv0
-                            if sv1 < sv_lo { sv_lo = sv1 }
-                            if sv2 < sv_lo { sv_lo = sv2 }
-                            $sv_hi := sv0
-                            if sv1 > sv_hi { sv_hi = sv1 }
-                            if sv2 > sv_hi { sv_hi = sv2 }
-                            tri_sv_lo = sv_lo
-                            tri_sv_hi = sv_hi
+                            device.soft_sh_clip_buf[o0] = sm0x * w0x + sm1x * w0y + sm2x * w0z + sm3x
+                            device.soft_sh_clip_buf[o0 + 1] = sm0y * w0x + sm1y * w0y + sm2y * w0z + sm3y
+                            device.soft_sh_clip_buf[o0 + 2] = sm0z * w0x + sm1z * w0y + sm2z * w0z + sm3z
+                            if is_ortho_sh_mat {
+                                device.soft_sh_clip_buf[o0 + 3] = 1.0
+                            } else {
+                                device.soft_sh_clip_buf[o0 + 3] = sm0w * w0x + sm1w * w0y + sm2w * w0z + sm3w
+                            }
+                            device.soft_sh_gen_buf[vi0_s] = sh_gen
                         }
+                        sc0x = device.soft_sh_clip_buf[o0]
+                        sc0y = device.soft_sh_clip_buf[o0 + 1]
+                        sc0z = device.soft_sh_clip_buf[o0 + 2]
+                        sc0w = device.soft_sh_clip_buf[o0 + 3]
+                    } else {
+                        $w0x := 0.0
+                        $w0y := 0.0
+                        $w0z := 0.0
+                        unsafe {
+                            w0x = ffi.read_f64(prep_f64_p, foff_p + 32)
+                            w0y = ffi.read_f64(prep_f64_p, foff_p + 40)
+                            w0z = ffi.read_f64(prep_f64_p, foff_p + 48)
+                        }
+                        if !is_ortho_sh_mat { sc0w = sm0w * w0x + sm1w * w0y + sm2w * w0z + sm3w }
+                        sc0x = sm0x * w0x + sm1x * w0y + sm2x * w0z + sm3x
+                        sc0y = sm0y * w0x + sm1y * w0y + sm2y * w0z + sm3y
+                        sc0z = sm0z * w0x + sm1z * w0y + sm2z * w0z + sm3z
                     }
-                } else {
-                    tri_need_sh = true
-                    any_band_need_sh = true
-                    tri_pos_w = false
+                    $sc1x := 0.0
+                    $sc1y := 0.0
+                    $sc1z := 0.0
+                    $sc1w := 1.0
+                    if vi1_s >= 0 && vi1_s < vcount {
+                        o1 := vi1_s << 2
+                        if device.soft_sh_gen_buf[vi1_s] != sh_gen {
+                            $w1x := 0.0
+                            $w1y := 0.0
+                            $w1z := 0.0
+                            unsafe {
+                                w1x = ffi.read_f64(prep_f64_p, foff_p + 176)
+                                w1y = ffi.read_f64(prep_f64_p, foff_p + 184)
+                                w1z = ffi.read_f64(prep_f64_p, foff_p + 192)
+                            }
+                            device.soft_sh_clip_buf[o1] = sm0x * w1x + sm1x * w1y + sm2x * w1z + sm3x
+                            device.soft_sh_clip_buf[o1 + 1] = sm0y * w1x + sm1y * w1y + sm2y * w1z + sm3y
+                            device.soft_sh_clip_buf[o1 + 2] = sm0z * w1x + sm1z * w1y + sm2z * w1z + sm3z
+                            if is_ortho_sh_mat {
+                                device.soft_sh_clip_buf[o1 + 3] = 1.0
+                            } else {
+                                device.soft_sh_clip_buf[o1 + 3] = sm0w * w1x + sm1w * w1y + sm2w * w1z + sm3w
+                            }
+                            device.soft_sh_gen_buf[vi1_s] = sh_gen
+                        }
+                        sc1x = device.soft_sh_clip_buf[o1]
+                        sc1y = device.soft_sh_clip_buf[o1 + 1]
+                        sc1z = device.soft_sh_clip_buf[o1 + 2]
+                        sc1w = device.soft_sh_clip_buf[o1 + 3]
+                    } else {
+                        $w1x := 0.0
+                        $w1y := 0.0
+                        $w1z := 0.0
+                        unsafe {
+                            w1x = ffi.read_f64(prep_f64_p, foff_p + 176)
+                            w1y = ffi.read_f64(prep_f64_p, foff_p + 184)
+                            w1z = ffi.read_f64(prep_f64_p, foff_p + 192)
+                        }
+                        if !is_ortho_sh_mat { sc1w = sm0w * w1x + sm1w * w1y + sm2w * w1z + sm3w }
+                        sc1x = sm0x * w1x + sm1x * w1y + sm2x * w1z + sm3x
+                        sc1y = sm0y * w1x + sm1y * w1y + sm2y * w1z + sm3y
+                        sc1z = sm0z * w1x + sm1z * w1y + sm2z * w1z + sm3z
+                    }
+                    $sc2x := 0.0
+                    $sc2y := 0.0
+                    $sc2z := 0.0
+                    $sc2w := 1.0
+                    if vi2_s >= 0 && vi2_s < vcount {
+                        o2 := vi2_s << 2
+                        if device.soft_sh_gen_buf[vi2_s] != sh_gen {
+                            $w2x := 0.0
+                            $w2y := 0.0
+                            $w2z := 0.0
+                            unsafe {
+                                w2x = ffi.read_f64(prep_f64_p, foff_p + 320)
+                                w2y = ffi.read_f64(prep_f64_p, foff_p + 328)
+                                w2z = ffi.read_f64(prep_f64_p, foff_p + 336)
+                            }
+                            device.soft_sh_clip_buf[o2] = sm0x * w2x + sm1x * w2y + sm2x * w2z + sm3x
+                            device.soft_sh_clip_buf[o2 + 1] = sm0y * w2x + sm1y * w2y + sm2y * w2z + sm3y
+                            device.soft_sh_clip_buf[o2 + 2] = sm0z * w2x + sm1z * w2y + sm2z * w2z + sm3z
+                            if is_ortho_sh_mat {
+                                device.soft_sh_clip_buf[o2 + 3] = 1.0
+                            } else {
+                                device.soft_sh_clip_buf[o2 + 3] = sm0w * w2x + sm1w * w2y + sm2w * w2z + sm3w
+                            }
+                            device.soft_sh_gen_buf[vi2_s] = sh_gen
+                        }
+                        sc2x = device.soft_sh_clip_buf[o2]
+                        sc2y = device.soft_sh_clip_buf[o2 + 1]
+                        sc2z = device.soft_sh_clip_buf[o2 + 2]
+                        sc2w = device.soft_sh_clip_buf[o2 + 3]
+                    } else {
+                        $w2x := 0.0
+                        $w2y := 0.0
+                        $w2z := 0.0
+                        unsafe {
+                            w2x = ffi.read_f64(prep_f64_p, foff_p + 320)
+                            w2y = ffi.read_f64(prep_f64_p, foff_p + 328)
+                            w2z = ffi.read_f64(prep_f64_p, foff_p + 336)
+                        }
+                        if !is_ortho_sh_mat { sc2w = sm0w * w2x + sm1w * w2y + sm2w * w2z + sm3w }
+                        sc2x = sm0x * w2x + sm1x * w2y + sm2x * w2z + sm3x
+                        sc2y = sm0y * w2x + sm1y * w2y + sm2y * w2z + sm3y
+                        sc2z = sm0z * w2x + sm1z * w2y + sm2z * w2z + sm3z
+                    }
+                    $skip_sc := false
+                    $ortho_sc := is_ortho_sh_mat
+                    if is_ortho_sh_mat {
+                        out_x := (sc0x < -1.0 && sc1x < -1.0 && sc2x < -1.0) || (sc0x > 1.0 && sc1x > 1.0 && sc2x > 1.0)
+                        out_y := (sc0y < -1.0 && sc1y < -1.0 && sc2y < -1.0) || (sc0y > 1.0 && sc1y > 1.0 && sc2y > 1.0)
+                        out_z := (sc0z < 0.0 && sc1z < 0.0 && sc2z < 0.0) || (sc0z > 1.0 && sc1z > 1.0 && sc2z > 1.0)
+                        if out_x || out_y || out_z {
+                            skip_sc = true
+                        } else {
+                            tri_need_sh = true
+                            any_band_need_sh = true
+                            if has_sh_depths {
+                                sv0 := 0.5 - sc0y * 0.5
+                                sv1 := 0.5 - sc1y * 0.5
+                                sv2 := 0.5 - sc2y * 0.5
+                                $sv_lo := sv0
+                                if sv1 < sv_lo { sv_lo = sv1 }
+                                if sv2 < sv_lo { sv_lo = sv2 }
+                                $sv_hi := sv0
+                                if sv1 > sv_hi { sv_hi = sv1 }
+                                if sv2 > sv_hi { sv_hi = sv2 }
+                                tri_sv_lo = sv_lo
+                                tri_sv_hi = sv_hi
+                            }
+                        }
+                    } else if sc0w > 1e-6 && sc1w > 1e-6 && sc2w > 1e-6 {
+                        out_x := (sc0x < -sc0w && sc1x < -sc1w && sc2x < -sc2w) || (sc0x > sc0w && sc1x > sc1w && sc2x > sc2w)
+                        out_y := (sc0y < -sc0w && sc1y < -sc1w && sc2y < -sc2w) || (sc0y > sc0w && sc1y > sc1w && sc2y > sc2w)
+                        out_z := (sc0z < 0.0 && sc1z < 0.0 && sc2z < 0.0) || (sc0z > sc0w && sc1z > sc1w && sc2z > sc2w)
+                        if out_x || out_y || out_z {
+                            skip_sc = true
+                        } else {
+                            ortho_sc = math.abs(sc0w - 1.0) < 1e-9 && math.abs(sc1w - 1.0) < 1e-9 && math.abs(sc2w - 1.0) < 1e-9
+                            tri_need_sh = true
+                            any_band_need_sh = true
+                            if has_sh_depths {
+                                $sv0 := 0.5 - sc0y * 0.5
+                                $sv1 := 0.5 - sc1y * 0.5
+                                $sv2 := 0.5 - sc2y * 0.5
+                                if !ortho_sc {
+                                    sv0 = 0.5 - (sc0y / sc0w) * 0.5
+                                    sv1 = 0.5 - (sc1y / sc1w) * 0.5
+                                    sv2 = 0.5 - (sc2y / sc2w) * 0.5
+                                }
+                                $sv_lo := sv0
+                                if sv1 < sv_lo { sv_lo = sv1 }
+                                if sv2 < sv_lo { sv_lo = sv2 }
+                                $sv_hi := sv0
+                                if sv1 > sv_hi { sv_hi = sv1 }
+                                if sv2 > sv_hi { sv_hi = sv2 }
+                                tri_sv_lo = sv_lo
+                                tri_sv_hi = sv_hi
+                            }
+                        }
+                    } else {
+                        tri_need_sh = true
+                        any_band_need_sh = true
+                        tri_pos_w = false
+                    }
+                    tri_ortho_sc = ortho_sc
+                    t_flags = (t_flags & (-113)) | 16
+                    if skip_sc { t_flags = t_flags | 32 }
+                    if ortho_sc { t_flags = t_flags | 64 }
+                    unsafe {
+                        ffi.write_f64(prep_f64_p, foff_p + 608, sc0x)
+                        ffi.write_f64(prep_f64_p, foff_p + 616, sc0y)
+                        ffi.write_f64(prep_f64_p, foff_p + 624, sc0z)
+                        ffi.write_f64(prep_f64_p, foff_p + 632, sc0w)
+                        ffi.write_f64(prep_f64_p, foff_p + 640, sc1x)
+                        ffi.write_f64(prep_f64_p, foff_p + 648, sc1y)
+                        ffi.write_f64(prep_f64_p, foff_p + 656, sc1z)
+                        ffi.write_f64(prep_f64_p, foff_p + 664, sc1w)
+                        ffi.write_f64(prep_f64_p, foff_p + 672, sc2x)
+                        ffi.write_f64(prep_f64_p, foff_p + 680, sc2y)
+                        ffi.write_f64(prep_f64_p, foff_p + 688, sc2z)
+                        ffi.write_f64(prep_f64_p, foff_p + 696, sc2w)
+                        ffi.write_i64(prep_i64_p, ioff_p + 56, t_flags)
+                    }
                 }
-                t_ref.has_sclip = true
-                t_ref.skip_sclip = skip_sc
-                t_ref.ortho_sclip = ortho_sc
-                t_ref.sc0 = sc0
-                t_ref.sc1 = sc1
-                t_ref.sc2 = sc2
-            }
-            $qtx0_f := 0
-            $qtx1_f := 0
-            $qty0_f := 0
-            $qty1_f := 0
-            if has_premask32 {
-                su0_m := t_ref.v0.u
-                su1_m := t_ref.v1.u
-                su2_m := t_ref.v2.u
-                sv0_m := t_ref.v0.v
-                sv1_m := t_ref.v1.v
-                sv2_m := t_ref.v2.v
-                $ulo_m := su0_m
-                if su1_m < ulo_m { ulo_m = su1_m }
-                if su2_m < ulo_m { ulo_m = su2_m }
-                $uhi_m := su0_m
-                if su1_m > uhi_m { uhi_m = su1_m }
-                if su2_m > uhi_m { uhi_m = su2_m }
-                $vlo_m := sv0_m
-                if sv1_m < vlo_m { vlo_m = sv1_m }
-                if sv2_m < vlo_m { vlo_m = sv2_m }
-                $vhi_m := sv0_m
-                if sv1_m > vhi_m { vhi_m = sv1_m }
-                if sv2_m > vhi_m { vhi_m = sv2_m }
-                if !premask_rep {
-                    if ulo_m < 0.0 { ulo_m = 0.0 }
-                    if ulo_m > 1.0 { ulo_m = 1.0 }
-                    if uhi_m < 0.0 { uhi_m = 0.0 }
-                    if uhi_m > 1.0 { uhi_m = 1.0 }
-                    if vlo_m < 0.0 { vlo_m = 0.0 }
-                    if vlo_m > 1.0 { vlo_m = 1.0 }
-                    if vhi_m < 0.0 { vhi_m = 0.0 }
-                    if vhi_m > 1.0 { vhi_m = 1.0 }
-                    fx1_m := uhi_m * 1024.0
-                    $ix1_m := int(fx1_m)
-                    if f64(ix1_m) < fx1_m { ix1_m += 1 }
-                    fy1_m := vhi_m * 1024.0
-                    $iy1_m := int(fy1_m)
-                    if f64(iy1_m) < fy1_m { iy1_m += 1 }
-                    $px0_m := int(ulo_m * 1024.0) - pad_clamp_m
-                    if px0_m < 0 { px0_m = 0 }
-                    if px0_m > 1023 { px0_m = 1023 }
-                    $px1_m := ix1_m + pad_clamp_m
-                    if px1_m > 1023 { px1_m = 1023 }
-                    $py0_m := int(vlo_m * 1024.0) - pad_clamp_m
-                    if py0_m < 0 { py0_m = 0 }
-                    if py0_m > 1023 { py0_m = 1023 }
-                    $py1_m := iy1_m + pad_clamp_m
-                    if py1_m > 1023 { py1_m = 1023 }
-                    qtx0_f = px0_m >> 5
-                    qtx1_f = px1_m >> 5
-                    qty0_f = py0_m >> 5
-                    qty1_f = py1_m >> 5
-                } else {
-                    fx0_m := ulo_m * 1024.0
-                    $ix0_m := int(fx0_m)
-                    if f64(ix0_m) > fx0_m { ix0_m -= 1 }
-                    fx1_m := uhi_m * 1024.0
-                    $ix1_m := int(fx1_m)
-                    if f64(ix1_m) < fx1_m { ix1_m += 1 }
-                    fy0_m := vlo_m * 1024.0
-                    $iy0_m := int(fy0_m)
-                    if f64(iy0_m) > fy0_m { iy0_m -= 1 }
-                    fy1_m := vhi_m * 1024.0
-                    $iy1_m := int(fy1_m)
-                    if f64(iy1_m) < fy1_m { iy1_m += 1 }
-                    qtx0_f = (ix0_m - pad_rep_m) >> 5
-                    qtx1_f = (ix1_m + pad_rep_m) >> 5
-                    qty0_f = (iy0_m - pad_rep_m) >> 5
-                    qty1_f = (iy1_m + pad_rep_m) >> 5
+                tmax_x1 := tmax_x + 1
+                $bi_start := 0
+                if mid_b_idx > 0 && tmin_y >= band_by1[mid_b_idx - 1] {
+                    bi_start = mid_b_idx
+                    if q3_b_idx > mid_b_idx && q3_b_idx < bands && tmin_y >= band_by1[q3_b_idx - 1] {
+                        bi_start = q3_b_idx
+                    }
+                } else if q1_b_idx > 0 && tmin_y >= band_by1[q1_b_idx - 1] {
+                    bi_start = q1_b_idx
                 }
-                if union_marked32 < 1024 {
-                    union_marked32 += soft_mark_premask32_rect($&union_mask32, 0, qtx0_f, qtx1_f, qty0_f, qty1_f, premask_rep)
+                while bi_start + 1 < bands && tmin_y >= band_by1[bi_start] {
+                    bi_start += 1
                 }
-            }
-            tmin_y := t_ref.min_y
-            tmax_y := t_ref.max_y
-            tmin_x := t_ref.min_x
-            tmax_x1 := t_ref.max_x + 1
-            $bi_start := 0
-            if mid_b_idx > 0 && tmin_y >= band_by1[mid_b_idx - 1] {
-                bi_start = mid_b_idx
-                if q3_b_idx > mid_b_idx && q3_b_idx < bands && tmin_y >= band_by1[q3_b_idx - 1] {
-                    bi_start = q3_b_idx
-                }
-            } else if q1_b_idx > 0 && tmin_y >= band_by1[q1_b_idx - 1] {
-                bi_start = q1_b_idx
-            }
-            while bi_start + 1 < bands && tmin_y >= band_by1[bi_start] {
-                bi_start += 1
-            }
-            for bi in bi_start:bands {
-                by0_b := band_by0[bi]
-                if by0_b > tmax_y { <- }
-                by1_b := band_by1[bi]
-                if by1_b > by0_b && tmax_y >= by0_b && tmin_y < by1_b {
-                    lo := soft_max_i(by0_b, tmin_y)
-                    hi := soft_min_i(by1_b, tmax_y + 1)
-                    if lo < band_ty0[bi] { band_ty0[bi] = lo }
-                    if hi > band_ty1[bi] { band_ty1[bi] = hi }
-                    if tmin_x < band_tx0[bi] { band_tx0[bi] = tmin_x }
-                    if tmax_x1 > band_tx1[bi] { band_tx1[bi] = tmax_x1 }
-                    if tri_need_sh {
-                        if tri_pos_w && t_ref.ortho_sclip && has_sh_depths && (tmax_y - tmin_y) >= 24 && (lo > tmin_y || hi <= tmax_y) && t_ref.piw0 > 1e-18 && t_ref.piw1 > 1e-18 && t_ref.piw2 > 1e-18 {
-                            $b_sv_lo := tri_sv_lo
-                            $b_sv_hi := tri_sv_hi
-                            if soft_eval_band_ortho_sh_sv(t_ref, f64(lo) - 0.5, f64(hi) + 0.5, tri_sv_lo, tri_sv_hi, $&b_sv_lo, $&b_sv_hi) {
+                $loaded_py_piw := false
+                $t_py0 := 0.0
+                $t_piw0 := 0.0
+                $t_py1 := 0.0
+                $t_piw1 := 0.0
+                $t_py2 := 0.0
+                $t_piw2 := 0.0
+                for bi in bi_start:bands {
+                    by0_b := band_by0[bi]
+                    if by0_b > tmax_y { <- }
+                    by1_b := band_by1[bi]
+                    if by1_b > by0_b && tmax_y >= by0_b && tmin_y < by1_b {
+                        lo := soft_max_i(by0_b, tmin_y)
+                        hi := soft_min_i(by1_b, tmax_y + 1)
+                        if lo < band_ty0[bi] { band_ty0[bi] = lo }
+                        if hi > band_ty1[bi] { band_ty1[bi] = hi }
+                        if tmin_x < band_tx0[bi] { band_tx0[bi] = tmin_x }
+                        if tmax_x1 > band_tx1[bi] { band_tx1[bi] = tmax_x1 }
+                        if tri_need_sh {
+                            if tri_pos_w && tri_ortho_sc && has_sh_depths && (tmax_y - tmin_y) >= 24 && (lo > tmin_y || hi <= tmax_y) {
+                                if !loaded_py_piw {
+                                    unsafe {
+                                        t_py0 = ffi.read_f64(prep_f64_p, foff_p + 440)
+                                        t_piw0 = ffi.read_f64(prep_f64_p, foff_p + 456)
+                                        t_py1 = ffi.read_f64(prep_f64_p, foff_p + 472)
+                                        t_piw1 = ffi.read_f64(prep_f64_p, foff_p + 488)
+                                        t_py2 = ffi.read_f64(prep_f64_p, foff_p + 504)
+                                        t_piw2 = ffi.read_f64(prep_f64_p, foff_p + 520)
+                                    }
+                                    loaded_py_piw = true
+                                }
+                                if t_piw0 > 1e-18 && t_piw1 > 1e-18 && t_piw2 > 1e-18 {
+                                    $b_sv_lo := tri_sv_lo
+                                    $b_sv_hi := tri_sv_hi
+                                    if soft_eval_band_ortho_sh_sv_arena_ptr(prep_f64_p, foff_p, t_py0, t_piw0, t_py1, t_piw1, t_py2, t_piw2, f64(lo) - 0.5, f64(hi) + 0.5, tri_sv_lo, tri_sv_hi, $&b_sv_lo, $&b_sv_hi) {
+                                        band_need_sh[bi] = true
+                                        if band_all_pos_w[bi] {
+                                            if b_sv_lo < band_min_sv[bi] { band_min_sv[bi] = b_sv_lo }
+                                            if b_sv_hi > band_max_sv[bi] { band_max_sv[bi] = b_sv_hi }
+                                        }
+                                    }
+                                } else {
+                                    band_need_sh[bi] = true
+                                    if band_all_pos_w[bi] {
+                                        if tri_sv_lo < band_min_sv[bi] { band_min_sv[bi] = tri_sv_lo }
+                                        if tri_sv_hi > band_max_sv[bi] { band_max_sv[bi] = tri_sv_hi }
+                                    }
+                                }
+                            } else {
                                 band_need_sh[bi] = true
-                                if band_all_pos_w[bi] {
-                                    if b_sv_lo < band_min_sv[bi] { band_min_sv[bi] = b_sv_lo }
-                                    if b_sv_hi > band_max_sv[bi] { band_max_sv[bi] = b_sv_hi }
-                                }
-                            }
-                        } else {
-                            band_need_sh[bi] = true
-                            if !tri_pos_w {
-                                band_all_pos_w[bi] = false
-                            } else if band_all_pos_w[bi] {
-                                if tri_sv_lo < band_min_sv[bi] { band_min_sv[bi] = tri_sv_lo }
-                                if tri_sv_hi > band_max_sv[bi] { band_max_sv[bi] = tri_sv_hi }
-                            }
-                        }
-                    }
-                    if has_premask32 && band_marked32[bi] < 666 {
-                        $bq_tx0 := qtx0_f
-                        $bq_tx1 := qtx1_f
-                        $bq_ty0 := qty0_f
-                        $bq_ty1 := qty1_f
-                        if (qtx1_f - qtx0_f > 1 || qty1_f - qty0_f > 1) &&
-                            (tmin_y < by0_b || tmax_y >= by1_b) &&
-                            t_ref.piw0 > 1e-9 && t_ref.piw1 > 1e-9 && t_ref.piw2 > 1e-9 {
-                            ylo_sl := f64(by0_b) - 1.5
-                            yhi_sl := f64(by1_b) + 1.5
-                            if !(t_ref.py0 >= ylo_sl && t_ref.py0 <= yhi_sl && t_ref.py1 >= ylo_sl && t_ref.py1 <= yhi_sl && t_ref.py2 >= ylo_sl && t_ref.py2 <= yhi_sl) {
-                                su0_c := t_ref.v0.u
-                                su1_c := t_ref.v1.u
-                                su2_c := t_ref.v2.u
-                                sv0_c := t_ref.v0.v
-                                sv1_c := t_ref.v1.v
-                                sv2_c := t_ref.v2.v
-                                $any_sl := false
-                                $c_ulo := 0.0
-                                $c_uhi := 0.0
-                                $c_vlo := 0.0
-                                $c_vhi := 0.0
-                                if t_ref.py0 >= ylo_sl && t_ref.py0 <= yhi_sl {
-                                    c_ulo = su0_c
-                                    c_uhi = su0_c
-                                    c_vlo = sv0_c
-                                    c_vhi = sv0_c
-                                    any_sl = true
-                                }
-                                if t_ref.py1 >= ylo_sl && t_ref.py1 <= yhi_sl {
-                                    if !any_sl {
-                                        c_ulo = su1_c
-                                        c_uhi = su1_c
-                                        c_vlo = sv1_c
-                                        c_vhi = sv1_c
-                                        any_sl = true
-                                    } else {
-                                        if su1_c < c_ulo { c_ulo = su1_c }
-                                        if su1_c > c_uhi { c_uhi = su1_c }
-                                        if sv1_c < c_vlo { c_vlo = sv1_c }
-                                        if sv1_c > c_vhi { c_vhi = sv1_c }
-                                    }
-                                }
-                                if t_ref.py2 >= ylo_sl && t_ref.py2 <= yhi_sl {
-                                    if !any_sl {
-                                        c_ulo = su2_c
-                                        c_uhi = su2_c
-                                        c_vlo = sv2_c
-                                        c_vhi = sv2_c
-                                        any_sl = true
-                                    } else {
-                                        if su2_c < c_ulo { c_ulo = su2_c }
-                                        if su2_c > c_uhi { c_uhi = su2_c }
-                                        if sv2_c < c_vlo { c_vlo = sv2_c }
-                                        if sv2_c > c_vhi { c_vhi = sv2_c }
-                                    }
-                                }
-                                soft_clip_edge_uv_slab(t_ref.py0, su0_c, sv0_c, t_ref.piw0, t_ref.py1, su1_c, sv1_c, t_ref.piw1, ylo_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                soft_clip_edge_uv_slab(t_ref.py1, su1_c, sv1_c, t_ref.piw1, t_ref.py2, su2_c, sv2_c, t_ref.piw2, ylo_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                soft_clip_edge_uv_slab(t_ref.py2, su2_c, sv2_c, t_ref.piw2, t_ref.py0, su0_c, sv0_c, t_ref.piw0, ylo_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                soft_clip_edge_uv_slab(t_ref.py0, su0_c, sv0_c, t_ref.piw0, t_ref.py1, su1_c, sv1_c, t_ref.piw1, yhi_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                soft_clip_edge_uv_slab(t_ref.py1, su1_c, sv1_c, t_ref.piw1, t_ref.py2, su2_c, sv2_c, t_ref.piw2, yhi_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                soft_clip_edge_uv_slab(t_ref.py2, su2_c, sv2_c, t_ref.piw2, t_ref.py0, su0_c, sv0_c, t_ref.piw0, yhi_sl, $&c_ulo, $&c_uhi, $&c_vlo, $&c_vhi, $&any_sl)
-                                if any_sl {
-                                    if !premask_rep {
-                                        if c_ulo < 0.0 { c_ulo = 0.0 }
-                                        if c_ulo > 1.0 { c_ulo = 1.0 }
-                                        if c_uhi < 0.0 { c_uhi = 0.0 }
-                                        if c_uhi > 1.0 { c_uhi = 1.0 }
-                                        if c_vlo < 0.0 { c_vlo = 0.0 }
-                                        if c_vlo > 1.0 { c_vlo = 1.0 }
-                                        if c_vhi < 0.0 { c_vhi = 0.0 }
-                                        if c_vhi > 1.0 { c_vhi = 1.0 }
-                                        fx1_c := c_uhi * 1024.0
-                                        $ix1_c := int(fx1_c)
-                                        if f64(ix1_c) < fx1_c { ix1_c += 1 }
-                                        fy1_c := c_vhi * 1024.0
-                                        $iy1_c := int(fy1_c)
-                                        if f64(iy1_c) < fy1_c { iy1_c += 1 }
-                                        $px0_c := int(c_ulo * 1024.0) - pad_clamp_m
-                                        if px0_c < 0 { px0_c = 0 }
-                                        if px0_c > 1023 { px0_c = 1023 }
-                                        $px1_c := ix1_c + pad_clamp_m
-                                        if px1_c > 1023 { px1_c = 1023 }
-                                        $py0_c := int(c_vlo * 1024.0) - pad_clamp_m
-                                        if py0_c < 0 { py0_c = 0 }
-                                        if py0_c > 1023 { py0_c = 1023 }
-                                        $py1_c := iy1_c + pad_clamp_m
-                                        if py1_c > 1023 { py1_c = 1023 }
-                                        bq_tx0 = px0_c >> 5
-                                        bq_tx1 = px1_c >> 5
-                                        bq_ty0 = py0_c >> 5
-                                        bq_ty1 = py1_c >> 5
-                                    } else {
-                                        fx0_c := c_ulo * 1024.0
-                                        $ix0_c := int(fx0_c)
-                                        if f64(ix0_c) > fx0_c { ix0_c -= 1 }
-                                        fx1_c := c_uhi * 1024.0
-                                        $ix1_c := int(fx1_c)
-                                        if f64(ix1_c) < fx1_c { ix1_c += 1 }
-                                        fy0_c := c_vlo * 1024.0
-                                        $iy0_c := int(fy0_c)
-                                        if f64(iy0_c) > fy0_c { iy0_c -= 1 }
-                                        fy1_c := c_vhi * 1024.0
-                                        $iy1_c := int(fy1_c)
-                                        if f64(iy1_c) < fy1_c { iy1_c += 1 }
-                                        bq_tx0 = (ix0_c - pad_rep_m) >> 5
-                                        bq_tx1 = (ix1_c + pad_rep_m) >> 5
-                                        bq_ty0 = (iy0_c - pad_rep_m) >> 5
-                                        bq_ty1 = (iy1_c + pad_rep_m) >> 5
-                                    }
+                                if !tri_pos_w {
+                                    band_all_pos_w[bi] = false
+                                } else if band_all_pos_w[bi] {
+                                    if tri_sv_lo < band_min_sv[bi] { band_min_sv[bi] = tri_sv_lo }
+                                    if tri_sv_hi > band_max_sv[bi] { band_max_sv[bi] = tri_sv_hi }
                                 }
                             }
                         }
-                        band_marked32[bi] += soft_mark_premask32_rect($&band_masks32, bi << 10, bq_tx0, bq_tx1, bq_ty0, bq_ty1, premask_rep)
+                        band_tidxs[bi].push(pi)
                     }
-                    band_tidxs[bi].push(pi)
                 }
             }
         }
-
         $valid_bands := 0
         $sum_band_marked32 := 0
         if precomp_sh { any_band_need_sh = false }
@@ -8909,7 +9420,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                     sh_roff_w = w_sh_roff_g
                     sh_rows_w = w_sh_rows_g
                 }
-                need_ack_w := w_tex_descs[wi].len > 0 || sh_src_addr_g != 0
+                need_ack_w := w_tex_descs[wi].len > 0 || sh_src_addr_g != 0 || prep_f64_addr_g != 0
                 if need_ack_w {
                     sync_ack_expected += 1
                 }
@@ -9040,7 +9551,9 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                 shadow_rows: sh_rows,
                 shadow_idx: shadow_idx,
                 shadow_vp: shadow_vp,
-                tri_chunks: soft_pack_sub1mb_tri_chunks(&device.soft_prep_buf, b_tidxs),
+                prep_f64_addr: prep_f64_addr_g,
+                prep_i64_addr: prep_i64_addr_g,
+                tri_idxs: ~band_tidxs[bi],
                 depth_band: depth_init,
                 hdr_band: []f64{},
                 alpha_band: []f64{},
@@ -9072,7 +9585,7 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
                     tex_store: []SoftTexSlot3D{},
                     shadow_depths: []f64{},
                     shadow_row_off: 0, shadow_rows: 0, shadow_idx: -1, shadow_vp: shadow_vp,
-                    tri_chunks: [][]SoftPreparedTri3D{},
+                    prep_f64_addr: 0, prep_i64_addr: 0, tri_idxs: []int{},
                     depth_band: []f64{}, hdr_band: []f64{}, alpha_band: []f64{},
                     nr_band: []int{}, rgba_band: []u8{},
                     row_mx0: []int{}, row_mx1: []int{},
@@ -9869,30 +10382,40 @@ fn soft_draw_triangles(device $&Device3D, width int, height int,
         base_rads_m := ~hdr_pre_m.light_rads
         $main_vcache := new_soft_scan_view_cache_mode(false)
         $empty_alpha_m := []f64{}
-        for pi in 0:prepared.len {
-            soft_raster_tri_hdr_band(
-                $&device.soft_depth, $&device.soft_hdr_rgb, $&device.soft_norm_rough, $&empty_alpha_m,
-                0, width, 0, height, &device.soft_prep_buf[pi],
-                lit, orientation, material,
-                &store.textures, &store.textures,
-                &sh_cache_m.depths, 0, sh_rows_m,
-                shadow_idx, &shadow_vp, $&hdr_pre_m,
-                &base_kinds_m, &base_dirs_m, &base_rads_m,
-                &device.soft_srgb_lut, &device.soft_ibl_params, &device.soft_cos256, &device.soft_sin256,
-                &device.soft_pow22_lut, &device.soft_pow12_lut, &device.soft_exp_neg_lut, &device.soft_neg_ln_lut,
-                $&main_vcache
-            )
+        for si_m in 0:seg_base.len {
+            sb_m := seg_base[si_m]
+            se_m := sb_m + seg_cnt[si_m]
+            for slot_m in sb_m:se_m {
+                tri_m := soft_load_prepared_tri_arena_ptr(prep_f64_p, prep_i64_p, slot_m)
+                soft_raster_tri_hdr_band(
+                    $&device.soft_depth, $&device.soft_hdr_rgb, $&device.soft_norm_rough, $&empty_alpha_m,
+                    0, width, 0, height, &tri_m,
+                    lit, orientation, material,
+                    &store.textures, &store.textures,
+                    &sh_cache_m.depths, 0, sh_rows_m,
+                    shadow_idx, &shadow_vp, $&hdr_pre_m,
+                    &base_kinds_m, &base_dirs_m, &base_rads_m,
+                    &device.soft_srgb_lut, &device.soft_ibl_params, &device.soft_cos256, &device.soft_sin256,
+                    &device.soft_pow22_lut, &device.soft_pow12_lut, &device.soft_exp_neg_lut, &device.soft_neg_ln_lut,
+                    $&main_vcache
+                )
+            }
         }
         sh_ch_m <- sh_cache_m
     } else {
-        for pi in 0:prepared.len {
-            soft_raster_tri_rgba_band(
-                $&device.soft_depth, $&device.soft_pixels,
-                0, width, 0, height, &device.soft_prep_buf[pi],
-                lit, need_tbn, orientation, material,
-                &store.textures,
-                &lit_pre, &device.soft_srgb_lut, &device.soft_lin_to_srgb_lut
-            )
+        for si_m in 0:seg_base.len {
+            sb_m := seg_base[si_m]
+            se_m := sb_m + seg_cnt[si_m]
+            for slot_m in sb_m:se_m {
+                tri_m := soft_load_prepared_tri_arena_ptr(prep_f64_p, prep_i64_p, slot_m)
+                soft_raster_tri_rgba_band(
+                    $&device.soft_depth, $&device.soft_pixels,
+                    0, width, 0, height, &tri_m,
+                    lit, need_tbn, orientation, material,
+                    &store.textures,
+                    &lit_pre, &device.soft_srgb_lut, &device.soft_lin_to_srgb_lut
+                )
+            }
         }
     }
     device.soft_store <- store
