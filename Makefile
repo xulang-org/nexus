@@ -1263,3 +1263,9 @@ face-sculpt-3d-test: mesh-shaders canvas-shaders
 	wait $$p1 && wait $$p2
 	$(PYTHON) tools/package_face_studio_app.py
 	./build/face-sculpt-3d-checks build/nexus-face-sculpt-3d
+
+.PHONY: site site-serve
+site:
+	python3 ../xulang-org/site-kit/build.py --repo . --output site/dist
+site-serve: site
+	python3 -m http.server 8090 --bind 127.0.0.1 --directory site/dist
