@@ -1,5 +1,16 @@
 # Nexus Engine Releases
 
+## v0.1.7
+
+Aligns with **Xu SDK v0.18.4** and completes XuScript stdlib convergence, `FrameGraph3D` + `TransientTexturePool3D` wiring in `ModernPipeline3D`, software HDR/raster modularization with multi-core optimization waves (P115–P247), 3D rigid-body capacity expansion (`1024`), and CI/documentation hardening.
+
+### Highlights
+
+- **Xu SDK v0.18.4 Alignment & XuScript Stdlib Convergence**: Upgrades all 49 `xu.xun` manifests and build/release tooling to **Xu SDK v0.18.4**; moves domain-agnostic XuScript bytecode, scalar VM, fibers, dual-track AOT, and compiler into `#script/{bytecode,vm,compiler,aot}` while keeping `script/{abi,host,development,profile}` isolated in Nexus.
+- **FrameGraph Compilation & Transient Pool Integration (`ModernPipeline3D`)**: Wires `FrameGraphBuilder3D` compilation and `TransientTexturePool3D` physical realization directly into `ModernPipeline3D` and `ModernFrameSession3D`.
+- **Software HDR/Raster Modularization & Multi-Core Waves (P115–P247)**: Delivers 8-core work-stealing tiled soft HDR rasterization, bilateral SSSS/ACES postprocessing, and `face_sculpt_3d` scan-sculpt performance waves; splits monolithic `soft_hdr3d.xu` and `software3d.xu` into 11 focused modules (`soft_hdr_*3d.xu` x8, `software_*3d.xu` x3) with boundary safety tests and GPU frame-stability checks.
+- **Physics3D Expansion, Subsystem Optimizations & CI/Docs Hardening**: Raises `MAX_RIGID_BODIES` from `256` to `1024` (with 300-body stepping coverage); optimizes math, mesh/GLB/OBJ/STL codecs, physics, modeling, scene, and editor hot paths; wires all 62 static check targets, 69 headless suites, and `nexus_v016_upgrades_checks` into CI; splits `README.md` guides into `guides/*.zh-CN.md` with release-identity enforcement, and adds & updates the `nexus.xulang.org` project homepage.
+
 ## v0.1.6
 
 GPU-driven VisBuffer & continuous LOD hierarchy, denoised Layered CSM & hardware depth shadows, Bent-Normal GI/AO, open-world pipeline upgrades, SSSS soft HDR character shading & `face_sculpt_3d` anatomy/micro-detail overhaul, and alignment with **Xu SDK v0.18.2**.
