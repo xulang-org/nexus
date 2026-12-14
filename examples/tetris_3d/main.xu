@@ -122,6 +122,7 @@ fn parse_tetris_options() TetrisOptions {
 fn synth_chirp_clip(f0 f64, f1 f64, duration_sec f64, amp f64) pcm.Clip {
     frames := int(f64(AUDIO_SAMPLE_RATE) * duration_sec)
     $samples := []int{}
+    if frames > 0 { samples.reserve(frames) }
     $phase := 0.0
     denom := f64(max_i(1, frames - 1))
     for i in 0:frames {
@@ -138,6 +139,7 @@ fn synth_chirp_clip(f0 f64, f1 f64, duration_sec f64, amp f64) pcm.Clip {
 fn synth_chord_clip(freqs &[]f64, duration_sec f64, amp f64) pcm.Clip {
     frames := int(f64(AUDIO_SAMPLE_RATE) * duration_sec)
     $samples := []int{}
+    if frames > 0 { samples.reserve(frames) }
     denom := f64(max_i(1, frames - 1))
     fcount := f64(max_i(1, freqs.len))
     for i in 0:frames {
@@ -215,7 +217,12 @@ fn play_sfx_events(bank &TetrisSfxBank, mix $&mixer.Mixer, events int) {
     }
 }
 
-fn step_sfx_audio(bank &TetrisSfxBank, mix $&mixer.Mixer, outputs &[]audio.Output, paused bool) {
+fn bool_tag(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn step_sfx_audio(bank &TetrisSfxBank, mix $&mixer.Mixer, outputs &[]audio.Output, paused bool, active_frames $&int) {
     if bank.live_device && outputs.len > 0 {
         if !paused {
             _ := audio.pump(&outputs[0], mix, 2048, 512) >>> (err) {
@@ -225,6 +232,8 @@ fn step_sfx_audio(bank &TetrisSfxBank, mix $&mixer.Mixer, outputs &[]audio.Outpu
         }
         <<
     }
+    if *active_frames <= 0 { << }
+    *active_frames = *active_frames - 1
     _ := mix.render(256) >>> (err) {
         _ := err
         <<
@@ -262,10 +271,28 @@ fn open_tetris_device(opts &TetrisOptions, mesh_prog &ren.ShaderProgram3D) ren.D
         << ren.open_3d_headless(DEFAULT_WIN_W, DEFAULT_WIN_H) >>>
     }
     if opts.backend == "software" {
+        if opts.hidden {
+            << ren.open_3d_headless(DEFAULT_WIN_W, DEFAULT_WIN_H) >>>
+        }
         << ren.open_3d_software(wopts) >>> (err) {
             _ := err
             << ren.open_3d_headless(DEFAULT_WIN_W, DEFAULT_WIN_H) >>>
         }
+    }
+    if opts.hidden {
+        if opts.backend == "metal" {
+            << ren.open_3d_offscreen(DEFAULT_WIN_W, DEFAULT_WIN_H, gpu.METAL, mesh_prog) >>>
+        }
+        if opts.backend == "vulkan" {
+            << ren.open_3d_offscreen(DEFAULT_WIN_W, DEFAULT_WIN_H, gpu.VULKAN, mesh_prog) >>>
+        }
+        if opts.backend == "d3d12" {
+            << ren.open_3d_offscreen(DEFAULT_WIN_W, DEFAULT_WIN_H, gpu.D3D12, mesh_prog) >>>
+        }
+        if opts.backend == "gpu" {
+            << ren.open_3d_offscreen(DEFAULT_WIN_W, DEFAULT_WIN_H, gpu.AUTO, mesh_prog) >>>
+        }
+        << ren.open_3d_offscreen_adaptive(DEFAULT_WIN_W, DEFAULT_WIN_H, gpu.AUTO, mesh_prog) >>>
     }
     if opts.backend == "metal" {
         << ren.open_3d_window(wopts, gpu.METAL, mesh_prog) >>>
@@ -429,9 +456,9 @@ fn run() int {
     init_sdesc := shadows.directional(fm.vec3(0.0, 8.0, 0.0), init_sun, 16.0, 42.0, SHADOW_RES) >>>
     $shadow_map := dev.shadow_map(init_sdesc, &shadow_prog) >>>
 
-    $tree := nexus.new_scene_tree_3d("Tetris3DWorld", 1536) >>>
+    $tree := nexus.new_scene_tree_3d("Tetris3DWorld", 256) >>>
     $scene := scene_render.new_scene_3d(&dev) >>>
-    $vis := init_tetris_visual_state($&tree, $&scene, &block_mesh, &box_mesh, &board) >>>
+    $vis := init_tetris_visual_state(&dev, $&tree, $&scene, &block_cpu, &block_mesh, &box_mesh, &board) >>>
 
     $mix := mixer.new_mixer(AUDIO_SAMPLE_RATE, 16) >>>
     $aud_outputs := []audio.Output{}
@@ -480,6 +507,15 @@ fn run() int {
     $clock := timing.new_clock(60, 8) >>>
     $last_ns := now_ns()
     $dragging_orbit := false
+    $board_epoch := 1
+    $sfx_frames_left := 0
+    $last_layout_w := DEFAULT_WIN_W
+    $last_layout_h := DEFAULT_WIN_H
+    ui_tree.sync_hud_router($&router) >>>
+    $hud_cache := ren2.new_soft_overlay_cache()
+    $last_hud_sig := ""
+    mode_name := dev.mode_name() >>>
+    has_win := dev.has_display_window()
 
     while running && (opts.frames <= 0 || frame_idx < opts.frames) {
         imap.begin_frame()
@@ -488,15 +524,19 @@ fn run() int {
         }
         w := dev.width() >>>
         h := dev.height() >>>
-        if w > 0 && h > 0 {
+        if w > 0 && h > 0 && (w != last_layout_w || h != last_layout_h) {
             ui_tree.compute_layout(f64(w), f64(h)) >>>
+            ui_tree.sync_hud_router($&router) >>>
+            last_layout_w = w
+            last_layout_h = h
         }
-        ui_tree.sync_hud_router($&router) >>>
 
         $ui_events := EV_NONE
+        $had_ui_input := false
         for _poll in 0:256 {
             ev := dev.poll() >>>
             if ev.kind == wev.EVENT_NONE { <- }
+            had_ui_input = true
             if ev.kind == wev.EVENT_CLOSE_REQUESTED {
                 running = false
                 <-
@@ -507,6 +547,7 @@ fn run() int {
                     $next_m := MODE_CLASSIC_3D
                     if board.mode == MODE_CLASSIC_3D { next_m = MODE_WELL_3D }
                     board = new_tetris_board(next_m, opts.seed + frame_idx)
+                    board_epoch = board_epoch + 1
                     vis.reset_camera_for_mode(next_m)
                 } else if act.node_id == btn_hold && !paused {
                     ui_events = ui_events | board.hold_piece()
@@ -516,6 +557,7 @@ fn run() int {
                     paused = !paused
                 } else if act.node_id == btn_reset {
                     board = new_tetris_board(board.mode, opts.seed + frame_idx + 1)
+                    board_epoch = board_epoch + 1
                     paused = false
                 }
             } else if act.kind == ui_bridge.UI_ACTION_TOGGLE && act.node_id == tgl_ai {
@@ -539,17 +581,23 @@ fn run() int {
                 input_bridge.apply_window_input($&imap, &ev) >>>
             }
         }
+        if had_ui_input {
+            hud_cache.invalidate()
+            ui_tree.sync_hud_router($&router) >>>
+        }
         if !running || (imap.just_pressed("quit") >>>) { <- }
 
         if imap.just_pressed("pause") >>> { paused = !paused }
         if imap.just_pressed("restart") >>> {
             board = new_tetris_board(board.mode, opts.seed + frame_idx + 1)
+            board_epoch = board_epoch + 1
             paused = false
         }
         if imap.just_pressed("toggle_mode") >>> {
             $next_m := MODE_CLASSIC_3D
             if board.mode == MODE_CLASSIC_3D { next_m = MODE_WELL_3D }
             board = new_tetris_board(next_m, opts.seed + frame_idx)
+            board_epoch = board_epoch + 1
             vis.reset_camera_for_mode(next_m)
         }
         if imap.just_pressed("toggle_ai") >>> {
@@ -650,71 +698,117 @@ fn run() int {
                     frame_events = frame_events | ev_ai
                     if board.game_over && opts.autoplay && opts.frames == 0 {
                         board = new_tetris_board(board.mode, opts.seed + frame_idx + 7)
+                        board_epoch = board_epoch + 1
                     }
                 }
                 frame_events = frame_events | board.step_gravity(dt)
             }
-            sync_tetris_visuals($&vis, $&tree, $&scene, &box_mesh, &board, dt) >>>
+            step_tetris_visual_motion($&vis, dt)
         }
 
         if frame_events != EV_NONE {
             vis.trigger_drop_feedback(&board, frame_events)
             play_sfx_events(&sfx_bank, $&mix, frame_events)
+            sfx_frames_left = 24
         }
-        step_sfx_audio(&sfx_bank, $&mix, &aud_outputs, paused)
+        step_sfx_audio(&sfx_bank, $&mix, &aud_outputs, paused, $&sfx_frames_left)
 
         if w < 1 || h < 1 {
             sleep_ns(10000000)
             ->
         }
 
-        ui_tree.set_label(lbl_score, "Score: " + str(board.score)) >>>
-        $unit_lbl := "Planes: "
-        if board.mode == MODE_CLASSIC_3D { unit_lbl = "Lines: " }
-        ui_tree.set_label(lbl_level, "Level: " + str(board.level) + "  |  " + unit_lbl + str(board.planes_cleared)) >>>
-        $combo_str := "Active: " + piece_name(board.active_kind)
-        if board.combo > 0 {
-            combo_str = combo_str + "  (Combo x" + str(board.combo + 1) + ")"
-        }
-        ui_tree.set_label(lbl_combo, combo_str) >>>
-        $hold_str := "-"
-        if board.hold_kind != PIECE_NONE { hold_str = piece_name(board.hold_kind) }
-        ui_tree.set_label(lbl_next, "Next: " + piece_name(board.next_kind) + " | Hold: " + hold_str) >>>
-        if board.mode == MODE_WELL_3D {
-            ui_tree.set_label(btn_mode, "Mode: 3D Well (6x14x6) [M]") >>>
-        } else {
-            ui_tree.set_label(btn_mode, "Mode: Classic 3D (10x20) [M]") >>>
-        }
-        if paused {
-            ui_tree.set_label(btn_pause, "Resume [P]") >>>
-        } else {
-            ui_tree.set_label(btn_pause, "Pause [P]") >>>
+        need_frame_render := has_win || opts.frames <= 0 || frame_idx == 0 || frame_idx + 1 == opts.frames
+        if !need_frame_render {
+            frame_idx = frame_idx + 1
+            ->
         }
 
+        sync_tetris_scene_nodes($&vis, &dev, $&tree, $&scene, &board) >>>
         draws := render_tetris_3d_frame(&vis, $&dev, &tree, $&scene, $&shadow_map, &board, f64(w) / f64(max_i(1, h))) >>>
         _ := draws
 
-        if dev.is_gpu() && opts.capture.len > 0 && frame_idx + 1 == opts.frames {
-            dev.capture(opts.capture + "") >>>
+        hud_sig := str(w) + "x" + str(h) + ":" + str(board_epoch) + ":" + str(board.mode) + ":" +
+            str(board.score) + ":" + str(board.level) + ":" + str(board.planes_cleared) + ":" +
+            str(board.pieces_locked) + ":" + str(board.active_kind) + ":" + str(board.combo) + ":" +
+            str(board.next_kind) + ":" + str(board.hold_kind) + ":" +
+            bool_tag(paused) + ":" + bool_tag(ai_enabled) + ":" + bool_tag(board.game_over) + ":" + mode_name
+
+        if hud_sig != last_hud_sig {
+            ui_tree.set_label(lbl_score, "Score: " + str(board.score)) >>>
+            $unit_lbl := "Planes: "
+            if board.mode == MODE_CLASSIC_3D { unit_lbl = "Lines: " }
+            ui_tree.set_label(lbl_level, "Level: " + str(board.level) + "  |  " + unit_lbl + str(board.planes_cleared)) >>>
+            $combo_str := "Active: " + piece_name(board.active_kind)
+            if board.combo > 0 {
+                combo_str = combo_str + "  (Combo x" + str(board.combo + 1) + ")"
+            }
+            ui_tree.set_label(lbl_combo, combo_str) >>>
+            $hold_str := "-"
+            if board.hold_kind != PIECE_NONE { hold_str = piece_name(board.hold_kind) }
+            ui_tree.set_label(lbl_next, "Next: " + piece_name(board.next_kind) + " | Hold: " + hold_str) >>>
+            if board.mode == MODE_WELL_3D {
+                ui_tree.set_label(btn_mode, "Mode: 3D Well (6x14x6) [M]") >>>
+            } else {
+                ui_tree.set_label(btn_mode, "Mode: Classic 3D (10x20) [M]") >>>
+            }
+            if paused {
+                ui_tree.set_label(btn_pause, "Resume [P]") >>>
+            } else {
+                ui_tree.set_label(btn_pause, "Pause [P]") >>>
+            }
+            last_hud_sig = hud_sig + ""
         }
 
-        mode_name := dev.mode_name() >>>
-        hud.begin() >>>
-        ui_tree.render($&hud) >>>
-        draw_right_hud($&hud, &board, w, h, paused, ai_enabled, &mode_name) >>>
-        overlay.clear() >>>
-        hud.flush_overlay(dev.present_session() >>>, $&overlay) >>>
-
         if dev.is_gpu() {
-            $pf := dev.begin_present_frame() >>>
-            overlay.flush_gpu_frame(dev.gpu_device() >>>, $&pf, w, h, gpu.LOAD, 0) >>>
-            dev.finish_present_frame($&pf) >>>
+            hud.begin() >>>
+            ui_tree.render($&hud) >>>
+            draw_right_hud($&hud, &board, w, h, paused, ai_enabled, &mode_name) >>>
+            overlay.clear() >>>
+            hud.flush_overlay(dev.present_session() >>>, $&overlay) >>>
+            if dev.has_display_window() {
+                if opts.capture.len > 0 && frame_idx + 1 == opts.frames {
+                    dev.capture(opts.capture + "") >>>
+                }
+                $pf := dev.begin_present_frame() >>>
+                overlay.flush_gpu_frame(dev.gpu_device() >>>, $&pf, w, h, gpu.LOAD, 0) >>>
+                dev.finish_present_frame($&pf) >>>
+            } else {
+                $opass := dev.open_offscreen_overlay_pass() >>>
+                overlay.record_into_pass(dev.gpu_device() >>>, &opass, w, h) >>>
+                opass.end() >>>
+                if opts.capture.len > 0 && frame_idx + 1 == opts.frames {
+                    dev.capture(opts.capture + "") >>>
+                }
+                dev.finish_offscreen() >>>
+            }
         } else {
-            dev.software_prepare_present() >>>
-            overlay.flush_software(dev.software_pixels_mut() >>>, w, h, false, 0) >>>
-            if opts.capture.len > 0 && frame_idx + 1 == opts.frames {
-                sess_cap := dev.present_session() >>>
-                sess_cap.capture_software_png(opts.capture + "") >>>
+            need_soft_present := dev.has_display_window() || (opts.capture.len > 0 && frame_idx + 1 == opts.frames)
+            if need_soft_present {
+                dev.software_prepare_present() >>>
+                can_cache_hud := (dev.software_pixels_mut() >>>).len == w * h * 4
+                if can_cache_hud {
+                    if !hud_cache.matches(w, h, &hud_sig) {
+                        hud.begin() >>>
+                        ui_tree.render($&hud) >>>
+                        draw_right_hud($&hud, &board, w, h, paused, ai_enabled, &mode_name) >>>
+                        overlay.clear() >>>
+                        hud.flush_overlay(dev.present_session() >>>, $&overlay) >>>
+                        overlay.build_soft_cache($&hud_cache, w, h, hud_sig + "") >>>
+                    }
+                    hud_cache.composite_onto(dev.software_pixels_mut() >>>, w, h) >>>
+                } else {
+                    hud.begin() >>>
+                    ui_tree.render($&hud) >>>
+                    draw_right_hud($&hud, &board, w, h, paused, ai_enabled, &mode_name) >>>
+                    overlay.clear() >>>
+                    hud.flush_overlay(dev.present_session() >>>, $&overlay) >>>
+                    overlay.flush_software(dev.software_pixels_mut() >>>, w, h, false, 0) >>>
+                }
+                if opts.capture.len > 0 && frame_idx + 1 == opts.frames {
+                    sess_cap := dev.present_session() >>>
+                    sess_cap.capture_software_png(opts.capture + "") >>>
+                }
             }
             dev.present_software_frame() >>>
         }
@@ -725,6 +819,7 @@ fn run() int {
     close_sfx_outputs($&aud_outputs)
     overlay.close() >>>
     shadow_map.close() >>>
+    vis.close_meshes()
     box_mesh.close() >>>
     block_mesh.close() >>>
     dev.close() >>>

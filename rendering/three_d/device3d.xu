@@ -29,6 +29,370 @@ struct SamplerCacheEntry3D {
 struct SamplerCache3D {
     entries []SamplerCacheEntry3D
 }
+struct SoftMeshSlot3D {
+    vdata []f64
+    idata []int
+}
+struct SoftTexSlot3D {
+    width int
+    height int
+    tiled bool
+    grid_w int
+    grid_h int
+    flat []int
+    chunks [][]int
+    tile_base []int
+}
+struct SoftResourceStore3D {
+    meshes []SoftMeshSlot3D
+    mesh_gens []int
+    next_mesh_gen int
+    free_mesh_slots []int
+    textures []SoftTexSlot3D
+    tex_gens []int
+    next_tex_gen int
+    free_tex_slots []int
+}
+struct SoftTexPixelBandJob {
+    ty0 int
+    ty1 int
+    width int
+    gw int
+    strip []int
+}
+struct SoftTexPixelBandOut {
+    ty0 int
+    ty1 int
+    bad bool
+    packed []int
+}
+
+fn empty_soft_mesh_slot() SoftMeshSlot3D {
+    << SoftMeshSlot3D{vdata: []f64{}, idata: []int{}}
+}
+
+fn clone_soft_mesh_slot(src &SoftMeshSlot3D) SoftMeshSlot3D {
+    << SoftMeshSlot3D{vdata: ~src.vdata, idata: ~src.idata}
+}
+
+fn empty_soft_tex_slot() SoftTexSlot3D {
+    << SoftTexSlot3D{width: 0, height: 0, tiled: false, grid_w: 0, grid_h: 0, flat: []int{}, chunks: [][]int{}, tile_base: []int{}}
+}
+
+fn build_identity_tile_base(ntiles int) []int {
+    $tb := []int{}
+    tb.resize_zero(ntiles)
+    for k in 0:ntiles {
+        tb[k] = k << 9
+    }
+    << tb
+}
+
+fn alloc_soft_tex_tile_chunks(ntiles int) [][]int {
+    nchunks := (ntiles + 127) >> 7
+    $chunks := [][]int{}
+    chunks.reserve(nchunks)
+    for ci in 0:nchunks {
+        rem := ntiles - (ci << 7)
+        $ct := 128
+        if rem < 128 { ct = rem }
+        $c := []int{}
+        c.resize_zero(ct << 9)
+        chunks.push(c)
+    }
+    << chunks
+}
+
+fn soft_tex_pixel_band_worker(job SoftTexPixelBandJob, done chan SoftTexPixelBandOut) {
+    rows_t := job.ty1 - job.ty0
+    $packed := []int{}
+    packed.resize_zero((rows_t * job.gw) << 9)
+    $bad := false
+    w := job.width
+    for rty in 0:rows_t {
+        for tx in 0:job.gw {
+            tbase := (rty * job.gw + tx) << 9
+            for ly in 0:32 {
+                src_row := ((rty << 5) + ly) * w + (tx << 5)
+                dst_row := tbase + (ly << 4)
+                for hx in 0:16 {
+                    off := src_row + (hx << 1)
+                    p0 := job.strip[off]
+                    p1 := job.strip[off + 1]
+                    if ((p0 | p1) >> 32) != 0 { bad = true }
+                    packed[dst_row + hx] = p0 | (p1 << 32)
+                }
+            }
+        }
+    }
+    done <- SoftTexPixelBandOut{ty0: job.ty0, ty1: job.ty1, bad: bad, packed: packed}
+}
+
+fn build_soft_tex_slot_pixels(width int, height int, repeat bool, pixels &[]int) SoftTexSlot3D {
+    _ := repeat
+    npix := width * height
+    if width <= 0 || height <= 0 || pixels.len != npix {
+        >> errors.new("nexus GPU: invalid 3D texture dimensions or pixels")
+    }
+    if width >= 256 && height >= 256 && (width & 31) == 0 && (height & 31) == 0 {
+        gw := width >> 5
+        gh := height >> 5
+        ntiles := gw * gh
+        tbase := build_identity_tile_base(ntiles)
+        if npix >= 262144 && gh >= 8 {
+            $bands := 8
+            if npix >= 1048576 && gh >= 16 { bands = 16 }
+            if gh < bands { bands = gh }
+            safe_bands := soft_max_i(1, bands)
+            done_ch := chan SoftTexPixelBandOut{cap: 16}
+            $active := 0
+            for bi in 0:bands {
+                ty0 := (gh * bi) / safe_bands
+                ty1 := (gh * (bi + 1)) / safe_bands
+                if ty1 <= ty0 { -> }
+                y0 := ty0 << 5
+                y1 := ty1 << 5
+                xu soft_tex_pixel_band_worker(SoftTexPixelBandJob{
+                    ty0: ty0, ty1: ty1, width: width, gw: gw,
+                    strip: soft_clone_int_range(pixels, y0 * width, y1 * width)
+                }, done_ch)
+                active += 1
+            }
+            $chunks := alloc_soft_tex_tile_chunks(ntiles)
+            $any_bad := false
+            for _ in 0:active {
+                res := <-done_ch
+                if res.bad { any_bad = true }
+                nt_band := (res.ty1 - res.ty0) * gw
+                t0 := res.ty0 * gw
+                for lt in 0:nt_band {
+                    gt := t0 + lt
+                    ci := gt >> 7
+                    d_base := (gt & 127) << 9
+                    s_base := lt << 9
+                    dst_c := $&chunks[ci]
+                    for j8 in 0:64 {
+                        jo := j8 << 3
+                        d0 := d_base + jo
+                        s0 := s_base + jo
+                        dst_c[d0] = res.packed[s0]
+                        dst_c[d0 + 1] = res.packed[s0 + 1]
+                        dst_c[d0 + 2] = res.packed[s0 + 2]
+                        dst_c[d0 + 3] = res.packed[s0 + 3]
+                        dst_c[d0 + 4] = res.packed[s0 + 4]
+                        dst_c[d0 + 5] = res.packed[s0 + 5]
+                        dst_c[d0 + 6] = res.packed[s0 + 6]
+                        dst_c[d0 + 7] = res.packed[s0 + 7]
+                    }
+                }
+            }
+            if any_bad { >> errors.new("nexus 3D: invalid RGBA pixel") }
+            << SoftTexSlot3D{width: width, height: height, tiled: true, grid_w: gw, grid_h: gh, flat: []int{}, chunks: chunks, tile_base: tbase}
+        }
+        $chunks := alloc_soft_tex_tile_chunks(ntiles)
+        for ty in 0:gh {
+            for tx in 0:gw {
+                gt := ty * gw + tx
+                ci := gt >> 7
+                tb_off := (gt & 127) << 9
+                dst_c := $&chunks[ci]
+                for ly in 0:32 {
+                    src_row := ((ty << 5) + ly) * width + (tx << 5)
+                    dst_row := tb_off + (ly << 4)
+                    for hx in 0:16 {
+                        off := src_row + (hx << 1)
+                        p0 := pixels[off]
+                        p1 := pixels[off + 1]
+                        if ((p0 | p1) >> 32) != 0 { >> errors.new("nexus 3D: invalid RGBA pixel") }
+                        dst_c[dst_row + hx] = p0 | (p1 << 32)
+                    }
+                }
+            }
+        }
+        << SoftTexSlot3D{width: width, height: height, tiled: true, grid_w: gw, grid_h: gh, flat: []int{}, chunks: chunks, tile_base: tbase}
+    }
+    nwords := (npix + 1) >> 1
+    $flat := []int{}
+    flat.resize_zero(nwords)
+    pairs := npix >> 1
+    for k in 0:pairs {
+        off := k << 1
+        p0 := pixels[off]
+        p1 := pixels[off + 1]
+        if ((p0 | p1) >> 32) != 0 { >> errors.new("nexus 3D: invalid RGBA pixel") }
+        flat[k] = p0 | (p1 << 32)
+    }
+    if (npix & 1) != 0 {
+        p0 := pixels[pairs << 1]
+        if (p0 >> 32) != 0 { >> errors.new("nexus 3D: invalid RGBA pixel") }
+        flat[pairs] = p0
+    }
+    << SoftTexSlot3D{width: width, height: height, tiled: false, grid_w: 0, grid_h: 0, flat: flat, chunks: [][]int{}, tile_base: []int{}}
+}
+
+fn build_soft_tex_slot(width int, height int, repeat bool, bytes &[]u8) SoftTexSlot3D {
+    _ := repeat
+    need := width * height * 4
+    if width <= 0 || height <= 0 || bytes.len < need {
+        << empty_soft_tex_slot()
+    }
+    if width >= 256 && height >= 256 && (width & 31) == 0 && (height & 31) == 0 {
+        gw := width >> 5
+        gh := height >> 5
+        ntiles := gw * gh
+        tbase := build_identity_tile_base(ntiles)
+        $chunks := alloc_soft_tex_tile_chunks(ntiles)
+        row_stride := width * 4
+        for ty in 0:gh {
+            for tx in 0:gw {
+                gt := ty * gw + tx
+                ci := gt >> 7
+                tb_off := (gt & 127) << 9
+                dst_c := $&chunks[ci]
+                for ly in 0:32 {
+                    src_row := ((ty << 5) + ly) * row_stride + (tx << 7)
+                    dst_row := tb_off + (ly << 4)
+                    for hx in 0:16 {
+                        off := src_row + (hx << 3)
+                        p0 := (int(bytes[off]) << 24) | (int(bytes[off + 1]) << 16) | (int(bytes[off + 2]) << 8) | int(bytes[off + 3])
+                        p1 := (int(bytes[off + 4]) << 24) | (int(bytes[off + 5]) << 16) | (int(bytes[off + 6]) << 8) | int(bytes[off + 7])
+                        dst_c[dst_row + hx] = p0 | (p1 << 32)
+                    }
+                }
+            }
+        }
+        << SoftTexSlot3D{width: width, height: height, tiled: true, grid_w: gw, grid_h: gh, flat: []int{}, chunks: chunks, tile_base: tbase}
+    }
+    npix := width * height
+    nwords := (npix + 1) >> 1
+    $flat := []int{}
+    flat.resize_zero(nwords)
+    pairs := npix >> 1
+    for k in 0:pairs {
+        off := k << 3
+        p0 := (int(bytes[off]) << 24) | (int(bytes[off + 1]) << 16) | (int(bytes[off + 2]) << 8) | int(bytes[off + 3])
+        p1 := (int(bytes[off + 4]) << 24) | (int(bytes[off + 5]) << 16) | (int(bytes[off + 6]) << 8) | int(bytes[off + 7])
+        flat[k] = p0 | (p1 << 32)
+    }
+    if (npix & 1) != 0 {
+        off := pairs << 3
+        p0 := (int(bytes[off]) << 24) | (int(bytes[off + 1]) << 16) | (int(bytes[off + 2]) << 8) | int(bytes[off + 3])
+        flat[pairs] = p0
+    }
+    << SoftTexSlot3D{width: width, height: height, tiled: false, grid_w: 0, grid_h: 0, flat: flat, chunks: [][]int{}, tile_base: []int{}}
+}
+
+fn clone_soft_tex_slot(src &SoftTexSlot3D) SoftTexSlot3D {
+    $c_out := [][]int{}
+    c_out.reserve(src.chunks.len)
+    for ci in 0:src.chunks.len {
+        c_out.push(~src.chunks[ci])
+    }
+    << SoftTexSlot3D{
+        width: src.width,
+        height: src.height,
+        tiled: src.tiled,
+        grid_w: src.grid_w,
+        grid_h: src.grid_h,
+        flat: ~src.flat,
+        chunks: c_out,
+        tile_base: ~src.tile_base
+    }
+}
+fn new_soft_resource_store_chan() chan SoftResourceStore3D {
+    ch := chan SoftResourceStore3D{cap: 1}
+    ch <- SoftResourceStore3D{
+        meshes: [empty_soft_mesh_slot()],
+        mesh_gens: [0],
+        next_mesh_gen: 1,
+        free_mesh_slots: []int{},
+        textures: [empty_soft_tex_slot()],
+        tex_gens: [0],
+        next_tex_gen: 1,
+        free_tex_slots: []int{}
+    }
+    << ch
+}
+
+fn soft_store_alloc_mesh(ch chan SoftResourceStore3D, vdata []f64, idata []int) int {
+    $store := <- ch
+    store.next_mesh_gen += 1
+    g := store.next_mesh_gen
+    $slot := 0
+    if store.free_mesh_slots.len > 0 {
+        last := store.free_mesh_slots.len - 1
+        slot = store.free_mesh_slots[last]
+        $rem := []int{}
+        rem.reserve(last)
+        for i in 0:last { rem.push(store.free_mesh_slots[i]) }
+        store.free_mesh_slots = rem
+        while store.mesh_gens.len <= slot { store.mesh_gens.push(0) }
+    } else {
+        slot = store.meshes.len
+        store.meshes.push(empty_soft_mesh_slot())
+        store.mesh_gens.push(0)
+    }
+    store.meshes[slot] = SoftMeshSlot3D{vdata: vdata, idata: idata}
+    store.mesh_gens[slot] = g
+    ch <- store
+    << slot
+}
+
+fn soft_store_free_mesh(ch chan SoftResourceStore3D, slot int) {
+    if slot <= 0 { << }
+    $store := <- ch
+    if slot < store.meshes.len {
+        store.meshes[slot] = empty_soft_mesh_slot()
+        if slot < store.mesh_gens.len { store.mesh_gens[slot] = 0 }
+        store.free_mesh_slots.push(slot)
+    }
+    ch <- store
+}
+
+fn soft_store_put_tex_slot(ch chan SoftResourceStore3D, built SoftTexSlot3D) int {
+    $store := <- ch
+    store.next_tex_gen += 1
+    g := store.next_tex_gen
+    $slot := 0
+    if store.free_tex_slots.len > 0 {
+        last := store.free_tex_slots.len - 1
+        slot = store.free_tex_slots[last]
+        $rem := []int{}
+        rem.reserve(last)
+        for i in 0:last { rem.push(store.free_tex_slots[i]) }
+        store.free_tex_slots = rem
+        while store.tex_gens.len <= slot { store.tex_gens.push(0) }
+    } else {
+        slot = store.textures.len
+        store.textures.push(empty_soft_tex_slot())
+        store.tex_gens.push(0)
+    }
+    store.textures[slot] = built
+    store.tex_gens[slot] = g
+    ch <- store
+    << slot
+}
+
+fn soft_store_alloc_tex(ch chan SoftResourceStore3D, width int, height int, repeat bool, bytes &[]u8) int {
+    built := build_soft_tex_slot(width, height, repeat, bytes)
+    << soft_store_put_tex_slot(ch, built)
+}
+
+fn soft_store_alloc_tex_pixels(ch chan SoftResourceStore3D, width int, height int, repeat bool, pixels &[]int) int {
+    built := build_soft_tex_slot_pixels(width, height, repeat, pixels) >>>
+    << soft_store_put_tex_slot(ch, built)
+}
+
+fn soft_store_free_tex(ch chan SoftResourceStore3D, slot int) {
+    if slot <= 0 { << }
+    $store := <- ch
+    if slot < store.textures.len {
+        store.textures[slot] = empty_soft_tex_slot()
+        if slot < store.tex_gens.len { store.tex_gens[slot] = 0 }
+        store.free_tex_slots.push(slot)
+    }
+    ch <- store
+}
 
 // Scene and material policies stay in Xu. All owning GPU objects and window
 // lifecycle are standard resources; weak draw references never own allocations.
@@ -42,6 +406,7 @@ pub struct Device3D {
     present_vb []gpu.Buffer
     rt_budget chan RtBudgetTracker
     sampler_cache chan SamplerCache3D
+    soft_store chan SoftResourceStore3D
     render_scale int
     max_render_pixels int
     encoders []gpu.CommandEncoder
@@ -62,11 +427,66 @@ pub struct Device3D {
     sealed bool
     closed bool
     cached bool
+    soft_frame_ready bool
     soft_pixels []u8
     soft_depth []f64
     soft_hdr_rgb []f64
-    soft_norm_rough []f64
+    soft_norm_rough []int
     soft_ibl_params []f64
+    soft_scratch []f64
+    soft_bloom_raw []f64
+    soft_bloom_blur []f64
+    soft_srgb_lut []f64
+    soft_lin_to_srgb_lut []f64
+    soft_pow048_lut []f64
+    soft_pow22_lut []f64
+    soft_pow12_lut []f64
+    soft_exp_neg_lut []f64
+    soft_neg_ln_lut []f64
+    soft_cos256 []f64
+    soft_sin256 []f64
+    soft_bg_lr f64
+    soft_bg_lg f64
+    soft_bg_lb f64
+    soft_drawn_x0 int
+    soft_drawn_y0 int
+    soft_drawn_x1 int
+    soft_drawn_y1 int
+    soft_drawn_bx0 []int
+    soft_drawn_bx1 []int
+    soft_hdr_dirty_bx0 []int
+    soft_hdr_dirty_bx1 []int
+    soft_hdr_bg_row []f64
+    soft_hdr_bg_ready bool
+    soft_skin_x0 int
+    soft_skin_y0 int
+    soft_skin_x1 int
+    soft_skin_y1 int
+    soft_vtx_ocache []int
+    soft_vtx_clip []f64
+    soft_vtx_proj []f64
+    soft_vtx_remap []int
+    soft_vtx_remap_gen []int
+    soft_vtx_gen int
+    soft_vtx_pool []SoftVertex3D
+    soft_prep_buf []SoftPreparedTri3D
+    soft_prep_f64 []f64
+    soft_prep_i64 []int
+    soft_sh_gen_buf []int
+    soft_sh_clip_buf []f64
+    soft_sh_gen int
+    soft_sh_cache_seq int
+    soft_rw_ctrl_chs []chan SoftRasterWorkerSync
+    soft_rw_stop_ack []chan int
+    soft_rw_w_tex_gens [][]int
+    soft_rw_w_sh_uid []int
+    soft_rw_w_sh_y0 []int
+    soft_rw_w_sh_y1 []int
+    soft_pp_ctrl_chs []chan SoftPostWorkerSync
+    soft_pp_stop_ack []chan int
+    soft_vp_ctrl_chs []chan SoftVtxPrepWorkerSync
+    soft_vp_stop_ack []chan int
+    soft_vp_w_mesh_gens [][]int
     soft_hdr_active bool
     pixels []u8
     viewport_active bool
@@ -297,14 +717,18 @@ fn init_3d_session(session present.Session, program &ShaderProgram3D, width int,
     rt_ch <- RtBudgetTracker{bytes: 0, count: 0}
     sc_ch := chan SamplerCache3D{cap: 1}
     sc_ch <- SamplerCache3D{entries: []SamplerCacheEntry3D{}}
+    ss_ch := new_soft_resource_store_chan()
     if !sess.is_gpu() {
         target_size(width,height) >>>
         dev_id := gpu.soft_owner_new() >>>
         $out := Device3D{session: sess,targets: []gpu.Texture{},whites: []gpu.Texture{},white_samplers: []gpu.Sampler{},
-            pipelines: []gpu.GraphicsPipeline{},linear_samplers: []gpu.Sampler{},present_vb: []gpu.Buffer{},rt_budget: rt_ch,sampler_cache: sc_ch,render_scale: 1,max_render_pixels: 4194304,
+            pipelines: []gpu.GraphicsPipeline{},linear_samplers: []gpu.Sampler{},present_vb: []gpu.Buffer{},rt_budget: rt_ch,sampler_cache: sc_ch,soft_store: ss_ch,render_scale: 1,max_render_pixels: 4194304,
             encoders: []gpu.CommandEncoder{},passes: []gpu.RenderPass{},target_width: width,target_height: height,
             surface_format: 0,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: dev_id,
-            active: false,sealed: false,closed: false,cached: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []f64{},soft_ibl_params: []f64{},soft_hdr_active: false,pixels: []u8{},
+            active: false,sealed: false,closed: false,cached: false,soft_frame_ready: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []int{},soft_ibl_params: []f64{},
+            soft_scratch: []f64{},soft_bloom_raw: []f64{},soft_bloom_blur: []f64{},soft_srgb_lut: []f64{},soft_lin_to_srgb_lut: []f64{},soft_pow048_lut: []f64{},soft_pow22_lut: []f64{},soft_pow12_lut: []f64{},soft_exp_neg_lut: []f64{},soft_neg_ln_lut: []f64{},soft_cos256: []f64{},soft_sin256: []f64{},
+            soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_row: []f64{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_prep_buf: []SoftPreparedTri3D{},soft_prep_f64: []f64{},soft_prep_i64: []int{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,soft_sh_cache_seq: 0,soft_rw_ctrl_chs: []chan SoftRasterWorkerSync{},soft_rw_stop_ack: []chan int{},soft_rw_w_tex_gens: [][]int{},soft_rw_w_sh_uid: []int{},soft_rw_w_sh_y0: []int{},soft_rw_w_sh_y1: []int{},soft_pp_ctrl_chs: []chan SoftPostWorkerSync{},soft_pp_stop_ack: []chan int{},soft_vp_ctrl_chs: []chan SoftVtxPrepWorkerSync{},soft_vp_stop_ack: []chan int{},soft_vp_w_mesh_gens: [][]int{},
+            soft_hdr_active: false,pixels: []u8{},
             viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
         soft_resize_and_clear($&out,255) >>>
         << out
@@ -360,10 +784,13 @@ fn init_3d_session(session present.Session, program &ShaderProgram3D, width int,
     sw := size[0]
     sh := size[1]
     << Device3D{session: sess,targets: targets,whites: [white],white_samplers: [white_sampler],
-        pipelines: [pipeline,ccw,cw,copying,resolving,blend_none,blend_ccw,blend_cw],linear_samplers: [linear_sampler],present_vb: [pvb],rt_budget: rt_ch,sampler_cache: sc_ch,render_scale: 1,max_render_pixels: 4194304,
+        pipelines: [pipeline,ccw,cw,copying,resolving,blend_none,blend_ccw,blend_cw],linear_samplers: [linear_sampler],present_vb: [pvb],rt_budget: rt_ch,sampler_cache: sc_ch,soft_store: ss_ch,render_scale: 1,max_render_pixels: 4194304,
         encoders: []gpu.CommandEncoder{},passes: []gpu.RenderPass{},target_width: sw,target_height: sh,
         surface_format: format,draw_count: 0,lit_draws: 0,light_candidates: 0,selected_lights: 0,last_pipe_idx: -1,frame_graph_active: false,graph_pass_count: 0,gpu_submits: 0,device_id: 0,
-        active: false,sealed: false,closed: false,cached: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []f64{},soft_ibl_params: []f64{},soft_hdr_active: false,pixels: []u8{},
+        active: false,sealed: false,closed: false,cached: false,soft_frame_ready: false,soft_pixels: []u8{},soft_depth: []f64{},soft_hdr_rgb: []f64{},soft_norm_rough: []int{},soft_ibl_params: []f64{},
+        soft_scratch: []f64{},soft_bloom_raw: []f64{},soft_bloom_blur: []f64{},soft_srgb_lut: []f64{},soft_lin_to_srgb_lut: []f64{},soft_pow048_lut: []f64{},soft_pow22_lut: []f64{},soft_pow12_lut: []f64{},soft_exp_neg_lut: []f64{},soft_neg_ln_lut: []f64{},soft_cos256: []f64{},soft_sin256: []f64{},
+        soft_bg_lr: 0.0,soft_bg_lg: 0.0,soft_bg_lb: 0.0,soft_drawn_x0: 0,soft_drawn_y0: 0,soft_drawn_x1: -1,soft_drawn_y1: -1,soft_drawn_bx0: []int{},soft_drawn_bx1: []int{},soft_hdr_dirty_bx0: []int{},soft_hdr_dirty_bx1: []int{},soft_hdr_bg_row: []f64{},soft_hdr_bg_ready: false,soft_skin_x0: 0,soft_skin_y0: 0,soft_skin_x1: -1,soft_skin_y1: -1,soft_vtx_ocache: []int{},soft_vtx_clip: []f64{},soft_vtx_proj: []f64{},soft_vtx_remap: []int{},soft_vtx_remap_gen: []int{},soft_vtx_gen: 0,soft_vtx_pool: []SoftVertex3D{},soft_prep_buf: []SoftPreparedTri3D{},soft_prep_f64: []f64{},soft_prep_i64: []int{},soft_sh_gen_buf: []int{},soft_sh_clip_buf: []f64{},soft_sh_gen: 0,soft_sh_cache_seq: 0,soft_rw_ctrl_chs: []chan SoftRasterWorkerSync{},soft_rw_stop_ack: []chan int{},soft_rw_w_tex_gens: [][]int{},soft_rw_w_sh_uid: []int{},soft_rw_w_sh_y0: []int{},soft_rw_w_sh_y1: []int{},soft_pp_ctrl_chs: []chan SoftPostWorkerSync{},soft_pp_stop_ack: []chan int{},soft_vp_ctrl_chs: []chan SoftVtxPrepWorkerSync{},soft_vp_stop_ack: []chan int{},soft_vp_w_mesh_gens: [][]int{},
+        soft_hdr_active: false,pixels: []u8{},
         viewport_active: false,vp_x: 0,vp_y: 0,vp_w: 0,vp_h: 0}
 }
 // CPU submission counters for the current/last frame, not hardware timings or
@@ -500,6 +927,37 @@ fn sync_software_3d_frame(device $&Device3D, background int) int {
     device.target_height = sh
     << soft_resize_and_clear(device, background) >>>
 }
+fn (device $&Device3D) begin_soft_hdr_frame(background int) int {
+    if device.is_gpu() {
+        << device.begin(background) >>>
+    }
+    device.alive() >>>
+    if device.active { >> errors.new("nexus 3D: frame already active") }
+    _ := rgba_color(background) >>>
+    sess := $&device.session
+    sess.sync_software_window_size() >>>
+    sw := device.session.width
+    sh := device.session.height
+    target_size(sw * device.render_scale, sh * device.render_scale) >>>
+    device.target_width = sw
+    device.target_height = sh
+    soft_resize_hdr_frame(device) >>>
+    device.soft_hdr_active = true
+    device.active = true
+    device.sealed = false
+    device.cached = false
+    device.soft_frame_ready = false
+    device.draw_count = 0
+    device.lit_draws = 0
+    device.light_candidates = 0
+    device.selected_lights = 0
+    device.last_pipe_idx = -1
+    device.frame_graph_active = false
+    device.graph_pass_count = 0
+    device.gpu_submits = 0
+    device.viewport_active = false
+    << 0
+}
 fn (device $&Device3D) begin_postprocess_or_frame(background int, open_pass bool) int {
     device.alive() >>>
     if device.active { >> errors.new("nexus 3D: frame already active") }
@@ -540,6 +998,7 @@ fn (device $&Device3D) begin_postprocess_or_frame(background int, open_pass bool
     device.active = true
     device.sealed = false
     device.cached = false
+    device.soft_frame_ready = false
     device.pixels = []u8{}
     device.draw_count = 0
     device.lit_draws = 0
@@ -638,8 +1097,6 @@ fn (device $&Device3D) seal() int {
     device.recording() >>>
     if device.sealed { << 0 }
     if !device.is_gpu() {
-        device.pixels = soft_resolve_pixels(&device.soft_pixels, device.target_width, device.target_height, device.render_scale)
-        device.cached = true
         device.sealed = true
         << 0
     }
@@ -669,6 +1126,7 @@ fn (device $&Device3D) abandon_frame() {
     device.active = false
     device.sealed = false
     device.cached = false
+    device.soft_frame_ready = false
     device.pixels = []u8{}
 }
 fn close_encoder(encoders $&[]gpu.CommandEncoder) string {
@@ -715,6 +1173,9 @@ fn close_sampler_cache_entries(entries $&[]SamplerCacheEntry3D) {
 }
 pub fn (device $&Device3D) close() int {
     if device.closed { << 0 }
+    soft_shutdown_vtx_workers(device)
+    soft_shutdown_raster_workers(device)
+    soft_shutdown_post_workers(device)
     device.closed = true
     device.active = false
     device.frame_graph_active = false
@@ -723,8 +1184,29 @@ pub fn (device $&Device3D) close() int {
     device.soft_pixels = []u8{}
     device.soft_depth = []f64{}
     device.soft_hdr_rgb = []f64{}
-    device.soft_norm_rough = []f64{}
+    device.soft_norm_rough = []int{}
+    device.soft_hdr_dirty_bx0 = []int{}
+    device.soft_hdr_dirty_bx1 = []int{}
+    device.soft_hdr_bg_row = []f64{}
+    device.soft_hdr_bg_ready = false
     device.soft_ibl_params = []f64{}
+    device.soft_scratch = []f64{}
+    device.soft_bloom_raw = []f64{}
+    device.soft_bloom_blur = []f64{}
+    device.soft_srgb_lut = []f64{}
+    device.soft_lin_to_srgb_lut = []f64{}
+    device.soft_pow048_lut = []f64{}
+    device.soft_pow22_lut = []f64{}
+    device.soft_pow12_lut = []f64{}
+    device.soft_exp_neg_lut = []f64{}
+    device.soft_neg_ln_lut = []f64{}
+    device.soft_cos256 = []f64{}
+    device.soft_sin256 = []f64{}
+    device.soft_vtx_pool = []SoftVertex3D{}
+    device.soft_prep_buf = []SoftPreparedTri3D{}
+    device.soft_prep_f64 = []f64{}
+    device.soft_prep_i64 = []int{}
+    device.soft_frame_ready = false
     device.soft_hdr_active = false
     first := close_encoder($&device.encoders)
     device.passes = []gpu.RenderPass{}
@@ -742,6 +1224,17 @@ pub fn (device $&Device3D) close() int {
     $sc := <- device.sampler_cache
     close_sampler_cache_entries($&sc.entries)
     device.sampler_cache <- SamplerCache3D{entries: []SamplerCacheEntry3D{}}
+    _ := <- device.soft_store
+    device.soft_store <- SoftResourceStore3D{
+        meshes: [empty_soft_mesh_slot()],
+        mesh_gens: [0],
+        next_mesh_gen: 1,
+        free_mesh_slots: []int{},
+        textures: [empty_soft_tex_slot()],
+        tex_gens: [0],
+        next_tex_gen: 1,
+        free_tex_slots: []int{}
+    }
     close_present_vb($&device.present_vb)
     device.present_vb = []gpu.Buffer{}
     second := close_session_3d($&device.session)

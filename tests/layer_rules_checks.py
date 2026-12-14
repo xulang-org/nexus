@@ -57,7 +57,10 @@ rejects(changed('formats/wav/mod.xu', module + '/audio'), 'forbidden dependency'
 rejects(changed('audio/mod.xu', 'nexus_audio_native'), 'native audio import must stay')
 rejects(changed('resources/audio/mod.xu', 'nexus_audio_native'), 'native audio import must stay')
 rejects(changed('script/host/mod.xu', 'os'), 'forbidden external import')
-rejects(changed('script/vm/mod.xu', module + '/script/compiler'), 'cannot import script compiler')
+rejects(changed('script/host/mod.xu', module + '/script/profile'), 'cannot import script compiler')
+cf_policy = copy.deepcopy(policy)
+cf_policy['packages']['script/host']['external'].append('script/compiler')
+rejects(changed('script/host/mod.xu', 'script/compiler'), 'cannot import script compiler', cf_policy)
 rejects(changed('foundation/math/math3d.xu', package=module), 'package declaration')
 rejects(units + [layers.Unit('unplanned/mod.xu', module + '/unplanned', ())], 'no architecture policy')
 rejects(units + [layers.Unit('new_system.xu', module, ())], 'no architecture policy')
@@ -89,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-scene-values-') as temporary:
     (root / 'audio/mixer').mkdir(parents=True)
     (root / 'audio/mixer/mod.xu').write_text((ROOT / 'audio/mixer/mod.xu').read_text())
     (root / 'resources/scene/audio.xu').write_text((ROOT / 'resources/scene/audio.xu').read_text())
-    for source in ['resources/scene/scripts.xu', 'script/host/scene_scripts.xu', 'script/host/signals.xu', 'script/bytecode/mod.xu']:
+    for source in ['resources/scene/scripts.xu', 'script/host/scene_scripts.xu', 'script/host/signals.xu', 'script/abi/mod.xu']:
         (root / source).parent.mkdir(parents=True, exist_ok=True)
         (root / source).write_text((ROOT / source).read_text())
     assert not layers.scene_constants(root)
@@ -108,8 +111,8 @@ rejects(changed('integration/scene_audio/mod.xu', module + '/rendering'), 'forbi
 print('PASS: audio scene data/codec do not import runtime services, and audio restoration stays independent of rendering')
 
 rejects(changed('resources/scene/scripts.xu', module + '/script/host'), 'forbidden dependency')
-rejects(changed('formats/scene/scripts.xu', module + '/script/compiler'), 'forbidden dependency')
-rejects(changed('integration/scene_script/mod.xu', module + '/script/compiler'), 'forbidden dependency')
+rejects(changed('formats/scene/scripts.xu', module + '/script/profile'), 'forbidden dependency')
+rejects(changed('integration/scene_script/mod.xu', module + '/script/profile'), 'forbidden dependency')
 rejects(changed('integration/scene_script/mod.xu', module + '/rendering'), 'forbidden dependency')
 print('PASS: script scene descriptions stay data-only; runtime restoration has no compiler or renderer dependency')
 
@@ -193,7 +196,7 @@ rejects(changed('integration/ui/painter.xu', 'game_gpu_native'), 'forbidden exte
 rejects(changed('integration/ui/xdf.xu', 'gpu'), 'forbidden external import')
 rejects(changed('integration/ui/input.xu', 'os'), 'forbidden external import')
 rejects(changed('examples/ui_hud/main.xu', 'game_gpu_native'), 'forbidden external import')
-rejects(changed('examples/ui_hud/main.xu', module + '/script/compiler'), 'cannot import script compiler')
+rejects(changed('examples/ui_hud/main.xu', module + '/script/profile'), 'cannot import script compiler')
 print('PASS: integration/ui and ui_hud example respect layer, native, and toolchain boundaries')
 
 rejects(changed('resources/steam/mod.xu', 'os'), 'forbidden external import')

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the Nexus WebGL example for WeChat, Douyin, or standard Web."""
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -101,8 +102,11 @@ def main():
         (stage / "assets").mkdir(exist_ok=True)
         if args.platform == "web":
             if scene == "both":
-                build_scene(xu, stage, "3d", "game-3d.wasm")
-                build_scene(xu, stage, "2d", "game-2d.wasm")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    fut3d = pool.submit(build_scene, xu, stage, "3d", "game-3d.wasm")
+                    fut2d = pool.submit(build_scene, xu, stage, "2d", "game-2d.wasm")
+                    fut3d.result()
+                    fut2d.result()
                 demo_payload = {
                     "mesh": True,
                     "defaultScene": "3d",

@@ -130,8 +130,8 @@ def main():
 
     (target / 'main.xu').write_text('''@main
 
-bc #"github.com/xulang-org/nexus/script/bytecode"
-vm #"github.com/xulang-org/nexus/script/vm"
+bc #script/bytecode
+vm #script/vm
 runner #"example/nexus_script_aot_check/runner"
 #os
 #math

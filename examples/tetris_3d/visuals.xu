@@ -10,7 +10,7 @@ scene_render #"github.com/xulang-org/nexus/integration/rendering/three_d"
 #math
 
 const WHITE_OPAQUE = 4294967295
-const MAX_SETTLED_VOXELS = 512
+const SETTLED_BATCH_COUNT = 9
 const MAX_BURST_PARTICLES = 24
 const SHADOW_RES = 1024
 
@@ -29,7 +29,13 @@ struct TetrisVisualState {
     opaque_root int
     arena_root int
     transparent_root int
-    settled_nodes []int
+    tpl_pos []fm.Vec3
+    tpl_nrm []fm.Vec3
+    tpl_idx []int
+    arena_meshes []ren.Mesh3D
+    settled_batch_nodes []int
+    settled_batch_meshes [][]ren.Mesh3D
+    settled_batch_sigs []int
     active_nodes []int
     ghost_nodes []int
     guide_nodes []int
@@ -43,6 +49,10 @@ struct TetrisVisualState {
     guide_mats []ren.Material3D
     flash_mat ren.Material3D
     built_mode int
+    prev_pieces_locked int
+    prev_planes_cleared int
+    prev_flashing bool
+    prev_settled_mode int
     cam_yaw f64
     cam_yaw_target f64
     cam_pitch f64
@@ -52,6 +62,26 @@ struct TetrisVisualState {
     cam_kick_y f64
     cam_kick_vel f64
     sim_time f64
+}
+
+fn close_mesh_list(list $&[]ren.Mesh3D) {
+    for i in 0:list.len {
+        m := $&list[i]
+        _ := m.close() >>> (err) {
+            _ := err
+            <<
+        }
+    }
+}
+
+fn (vis $&TetrisVisualState) close_meshes() {
+    close_mesh_list($&vis.arena_meshes)
+    vis.arena_meshes = []ren.Mesh3D{}
+    for bi in 0:vis.settled_batch_meshes.len {
+        slot := $&vis.settled_batch_meshes[bi]
+        close_mesh_list(slot)
+        vis.settled_batch_meshes[bi] = []ren.Mesh3D{}
+    }
 }
 
 fn emit_lit_tri(mesh $&meshes.MeshData3D, a fm.Vec3, b fm.Vec3, c fm.Vec3, outward fm.Vec3, color int) int {
@@ -88,6 +118,58 @@ fn emit_lit_quad(mesh $&meshes.MeshData3D, a fm.Vec3, b fm.Vec3, c fm.Vec3, d fm
     mesh.triangle(base, base + 1, base + 2) >>>
     mesh.triangle(base, base + 2, base + 3) >>>
     << 0
+}
+
+fn append_box_world(dst $&meshes.MeshData3D, pos fm.Vec3, scale fm.Vec3) int {
+    hx := scale.x * 0.5
+    hy := scale.y * 0.5
+    hz := scale.z * 0.5
+    x0 := pos.x - hx
+    x1 := pos.x + hx
+    y0 := pos.y - hy
+    y1 := pos.y + hy
+    z0 := pos.z - hz
+    z1 := pos.z + hz
+    c := WHITE_OPAQUE
+    emit_lit_quad(dst, fm.vec3(x1, y0, z0), fm.vec3(x1, y1, z0), fm.vec3(x1, y1, z1), fm.vec3(x1, y0, z1), fm.vec3(1.0, 0.0, 0.0), c) >>>
+    emit_lit_quad(dst, fm.vec3(x0, y0, z1), fm.vec3(x0, y1, z1), fm.vec3(x0, y1, z0), fm.vec3(x0, y0, z0), fm.vec3(-1.0, 0.0, 0.0), c) >>>
+    emit_lit_quad(dst, fm.vec3(x0, y1, z0), fm.vec3(x1, y1, z0), fm.vec3(x1, y1, z1), fm.vec3(x0, y1, z1), fm.vec3(0.0, 1.0, 0.0), c) >>>
+    emit_lit_quad(dst, fm.vec3(x0, y0, z1), fm.vec3(x1, y0, z1), fm.vec3(x1, y0, z0), fm.vec3(x0, y0, z0), fm.vec3(0.0, -1.0, 0.0), c) >>>
+    emit_lit_quad(dst, fm.vec3(x0, y0, z1), fm.vec3(x0, y1, z1), fm.vec3(x1, y1, z1), fm.vec3(x1, y0, z1), fm.vec3(0.0, 0.0, 1.0), c) >>>
+    emit_lit_quad(dst, fm.vec3(x1, y0, z0), fm.vec3(x1, y1, z0), fm.vec3(x0, y1, z0), fm.vec3(x0, y0, z0), fm.vec3(0.0, 0.0, -1.0), c) >>>
+    << 0
+}
+
+fn build_merged_blocks_mesh(vis &TetrisVisualState, positions &[]fm.Vec3) meshes.MeshData3D {
+    tv := vis.tpl_pos.len
+    ti := vis.tpl_idx.len
+    n := positions.len
+    $verts := []meshes.Vertex3D{}
+    $idxs := []int{}
+    verts.reserve(n * tv)
+    idxs.reserve(n * ti)
+    zero_uv := fm.vec2(0.0, 0.0)
+    zero_tan := fm.vec4(0.0, 0.0, 0.0, 0.0)
+    for bi in 0:n {
+        p := positions[bi]
+        base := bi * tv
+        for vi in 0:tv {
+            tp := vis.tpl_pos[vi]
+            verts.push(meshes.Vertex3D{
+                position: fm.vec3(p.x + tp.x, p.y + tp.y, p.z + tp.z),
+                color: WHITE_OPAQUE,
+                normal: vis.tpl_nrm[vi],
+                uv: zero_uv,
+                tangent: zero_tan,
+                has_uv: false,
+                has_tangent: false
+            })
+        }
+        for ii in 0:ti {
+            idxs.push(base + vis.tpl_idx[ii])
+        }
+    }
+    << meshes.MeshData3D{vertices: verts, indices: idxs}
 }
 
 fn corner_pt_x(sx f64, sy f64, sz f64, h f64, b f64) fm.Vec3 { << fm.vec3(sx * h, sy * b, sz * b) }
@@ -149,22 +231,26 @@ fn board_cell_world(b &TetrisBoard, gx int, gy int, gz int) fm.Vec3 {
     << fm.vec3(wx, wy, wz)
 }
 
-fn attach_arena_box(tree $&nexus.SceneTree, scene $&scene_render.Scene3D, parent int,
-        name string, mesh &ren.Mesh3D, pos fm.Vec3, scale fm.Vec3, mat ren.Material3D) int {
+fn attach_merged_arena_batch(vis $&TetrisVisualState, dev &ren.Device3D, tree $&nexus.SceneTree,
+        scene $&scene_render.Scene3D, parent int, name string, cpu_m &meshes.MeshData3D, mat ren.Material3D) int {
+    if cpu_m.vertex_count() == 0 { << 0 }
+    gpu_m := dev.upload(cpu_m) >>>
     node := tree.add_child_3d(parent, name) >>>
-    tree.set_transform_3d(node, fm.translation_3d(pos).multiply(fm.scale_3d(scale))) >>>
-    scene.attach_mesh(tree, node, mesh) >>>
+    scene.attach_mesh(tree, node, &gpu_m) >>>
     scene.set_material(tree, node, mat) >>>
+    vis.arena_meshes.push(gpu_m)
     << node
 }
 
-fn rebuild_arena_geometry(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
-        box_mesh &ren.Mesh3D, b &TetrisBoard) int {
+fn rebuild_arena_geometry(vis $&TetrisVisualState, dev &ren.Device3D, tree $&nexus.SceneTree,
+        scene $&scene_render.Scene3D, b &TetrisBoard) int {
     if vis.arena_root > 0 && tree.is_alive(vis.arena_root) {
         tree.queue_free(vis.arena_root) >>>
         _ := tree.flush_free() >>>
         _ := scene.prune(tree) >>>
     }
+    close_mesh_list($&vis.arena_meshes)
+    vis.arena_meshes = []ren.Mesh3D{}
     ar := tree.add_child_3d(vis.opaque_root, "Arena_" + str(b.mode)) >>>
     vis.arena_root = ar
     vis.built_mode = b.mode
@@ -182,16 +268,23 @@ fn rebuild_arena_geometry(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene
     danger_mat := ren.material_3d(fm.vec3(0.85, 0.22, 0.18), 0.20, 0.35, fm.vec3(0.42, 0.08, 0.06)) >>>
     rung_mat := ren.material_3d(fm.vec3(0.11, 0.17, 0.26), 0.30, 0.50, fm.vec3(0.01, 0.02, 0.04)) >>>
 
-    _ := attach_arena_box(tree, scene, ar, "BaseSlab", box_mesh,
-        fm.vec3(0.0, -0.26, 0.0), fm.vec3(fw + 0.72, 0.38, fd + 0.72), pedestal_mat) >>>
+    $pedestal_cpu := meshes.new_mesh_data_3d()
+    $tile_even_cpu := meshes.new_mesh_data_3d()
+    $tile_odd_cpu := meshes.new_mesh_data_3d()
+    $pillar_cpu := meshes.new_mesh_data_3d()
+    $danger_cpu := meshes.new_mesh_data_3d()
+    $rung_cpu := meshes.new_mesh_data_3d()
+
+    append_box_world($&pedestal_cpu, fm.vec3(0.0, -0.26, 0.0), fm.vec3(fw + 0.72, 0.38, fd + 0.72)) >>>
 
     for z in 0:b.depth {
         for x in 0:b.width {
             p := board_cell_world(b, x, 0, z)
-            $tmat := tile_odd
-            if ((x + z) & 1) == 0 { tmat = tile_even }
-            _ := attach_arena_box(tree, scene, ar, "Tile_" + str(z * b.width + x),
-                box_mesh, fm.vec3(p.x, -0.035, p.z), fm.vec3(0.94, 0.07, 0.94), tmat) >>>
+            if ((x + z) & 1) == 0 {
+                append_box_world($&tile_even_cpu, fm.vec3(p.x, -0.035, p.z), fm.vec3(0.94, 0.07, 0.94)) >>>
+            } else {
+                append_box_world($&tile_odd_cpu, fm.vec3(p.x, -0.035, p.z), fm.vec3(0.94, 0.07, 0.94)) >>>
+            }
         }
     }
 
@@ -202,45 +295,53 @@ fn rebuild_arena_geometry(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene
         fm.vec3(half_w + 0.10, fh * 0.5, half_d + 0.10)
     ]
     for ci in 0:4 {
-        _ := attach_arena_box(tree, scene, ar, "Pillar_" + str(ci),
-            box_mesh, corners[ci], fm.vec3(0.11, fh + 0.16, 0.11), pillar_mat) >>>
+        append_box_world($&pillar_cpu, corners[ci], fm.vec3(0.11, fh + 0.16, 0.11)) >>>
     }
 
-    _ := attach_arena_box(tree, scene, ar, "RimN", box_mesh,
-        fm.vec3(0.0, fh, -half_d - 0.10), fm.vec3(fw + 0.30, 0.08, 0.08), danger_mat) >>>
-    _ := attach_arena_box(tree, scene, ar, "RimS", box_mesh,
-        fm.vec3(0.0, fh, half_d + 0.10), fm.vec3(fw + 0.30, 0.08, 0.08), danger_mat) >>>
-    _ := attach_arena_box(tree, scene, ar, "RimW", box_mesh,
-        fm.vec3(-half_w - 0.10, fh, 0.0), fm.vec3(0.08, 0.08, fd + 0.30), danger_mat) >>>
-    _ := attach_arena_box(tree, scene, ar, "RimE", box_mesh,
-        fm.vec3(half_w + 0.10, fh, 0.0), fm.vec3(0.08, 0.08, fd + 0.30), danger_mat) >>>
+    append_box_world($&danger_cpu, fm.vec3(0.0, fh, -half_d - 0.10), fm.vec3(fw + 0.30, 0.08, 0.08)) >>>
+    append_box_world($&danger_cpu, fm.vec3(0.0, fh, half_d + 0.10), fm.vec3(fw + 0.30, 0.08, 0.08)) >>>
+    append_box_world($&danger_cpu, fm.vec3(-half_w - 0.10, fh, 0.0), fm.vec3(0.08, 0.08, fd + 0.30)) >>>
+    append_box_world($&danger_cpu, fm.vec3(half_w + 0.10, fh, 0.0), fm.vec3(0.08, 0.08, fd + 0.30)) >>>
 
     $ry := 4
     while ry < b.height {
         fy := f64(ry)
-        _ := attach_arena_box(tree, scene, ar, "RungBack_" + str(ry), box_mesh,
-            fm.vec3(0.0, fy, -half_d - 0.08), fm.vec3(fw + 0.08, 0.035, 0.035), rung_mat) >>>
+        append_box_world($&rung_cpu, fm.vec3(0.0, fy, -half_d - 0.08), fm.vec3(fw + 0.08, 0.035, 0.035)) >>>
         if b.depth > 1 {
-            _ := attach_arena_box(tree, scene, ar, "RungSide_" + str(ry), box_mesh,
-                fm.vec3(-half_w - 0.08, fy, 0.0), fm.vec3(0.035, 0.035, fd + 0.08), rung_mat) >>>
+            append_box_world($&rung_cpu, fm.vec3(-half_w - 0.08, fy, 0.0), fm.vec3(0.035, 0.035, fd + 0.08)) >>>
         }
         ry = ry + 4
     }
 
     side_x := half_w + 2.65
     ped_y := fh * 0.56
-    _ := attach_arena_box(tree, scene, ar, "HoldPedestal", box_mesh,
-        fm.vec3(-side_x, ped_y - 1.25, 0.0), fm.vec3(2.5, 0.18, 2.5), pedestal_mat) >>>
-    _ := attach_arena_box(tree, scene, ar, "NextPedestal", box_mesh,
-        fm.vec3(side_x, ped_y - 1.25, 0.0), fm.vec3(2.5, 0.18, 2.5), pedestal_mat) >>>
+    append_box_world($&pedestal_cpu, fm.vec3(-side_x, ped_y - 1.25, 0.0), fm.vec3(2.5, 0.18, 2.5)) >>>
+    append_box_world($&pedestal_cpu, fm.vec3(side_x, ped_y - 1.25, 0.0), fm.vec3(2.5, 0.18, 2.5)) >>>
+
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaPedestals", &pedestal_cpu, pedestal_mat) >>>
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaTilesEven", &tile_even_cpu, tile_even) >>>
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaTilesOdd", &tile_odd_cpu, tile_odd) >>>
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaPillars", &pillar_cpu, pillar_mat) >>>
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaDangerRim", &danger_cpu, danger_mat) >>>
+    _ := attach_merged_arena_batch(vis, dev, tree, scene, ar, "ArenaRungs", &rung_cpu, rung_mat) >>>
     << 0
 }
 
-fn init_tetris_visual_state(tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
-        block_mesh &ren.Mesh3D, box_mesh &ren.Mesh3D, b &TetrisBoard) TetrisVisualState {
+fn init_tetris_visual_state(dev &ren.Device3D, tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
+        block_cpu &meshes.MeshData3D, block_mesh &ren.Mesh3D, box_mesh &ren.Mesh3D, b &TetrisBoard) TetrisVisualState {
     root := tree.root()
     opaque_root := tree.add_child_3d(root, "OpaqueWorld") >>>
     transparent_root := tree.add_child_3d(root, "TransparentWorld") >>>
+
+    $tpl_pos := []fm.Vec3{}
+    $tpl_nrm := []fm.Vec3{}
+    tpl_pos.reserve(block_cpu.vertices.len)
+    tpl_nrm.reserve(block_cpu.vertices.len)
+    for vi in 0:block_cpu.vertices.len {
+        tpl_pos.push(block_cpu.vertices[vi].position)
+        tpl_nrm.push(block_cpu.vertices[vi].normal)
+    }
+    tpl_idx := ~block_cpu.indices
 
     $settled_mats := []ren.Material3D{}
     $active_mats := []ren.Material3D{}
@@ -259,13 +360,15 @@ fn init_tetris_visual_state(tree $&nexus.SceneTree, scene $&scene_render.Scene3D
     }
     flash_mat := ren.material_3d(fm.vec3(0.95, 0.98, 1.0), 0.1, 0.15, fm.vec3(2.8, 3.2, 3.8)) >>>
 
-    $settled_nodes := []int{}
-    for i in 0:MAX_SETTLED_VOXELS {
-        n := tree.add_child_3d(opaque_root, "Vox_" + str(i)) >>>
+    $settled_batch_nodes := []int{}
+    $settled_batch_meshes := [][]ren.Mesh3D{}
+    $settled_batch_sigs := []int{}
+    for bi in 0:SETTLED_BATCH_COUNT {
+        n := tree.add_child_3d(opaque_root, "SettledBatch_" + str(bi)) >>>
         tree.set_visible(n, false) >>>
-        scene.attach_mesh(tree, n, block_mesh) >>>
-        scene.set_material(tree, n, settled_mats[1]) >>>
-        settled_nodes.push(n)
+        settled_batch_nodes.push(n)
+        settled_batch_meshes.push([]ren.Mesh3D{})
+        settled_batch_sigs.push(0)
     }
 
     $active_nodes := []int{}
@@ -335,7 +438,13 @@ fn init_tetris_visual_state(tree $&nexus.SceneTree, scene $&scene_render.Scene3D
         opaque_root: opaque_root,
         arena_root: 0,
         transparent_root: transparent_root,
-        settled_nodes: settled_nodes,
+        tpl_pos: tpl_pos,
+        tpl_nrm: tpl_nrm,
+        tpl_idx: tpl_idx,
+        arena_meshes: []ren.Mesh3D{},
+        settled_batch_nodes: settled_batch_nodes,
+        settled_batch_meshes: settled_batch_meshes,
+        settled_batch_sigs: settled_batch_sigs,
         active_nodes: active_nodes,
         ghost_nodes: ghost_nodes,
         guide_nodes: guide_nodes,
@@ -349,6 +458,10 @@ fn init_tetris_visual_state(tree $&nexus.SceneTree, scene $&scene_render.Scene3D
         guide_mats: guide_mats,
         flash_mat: flash_mat,
         built_mode: -1,
+        prev_pieces_locked: -1,
+        prev_planes_cleared: -1,
+        prev_flashing: false,
+        prev_settled_mode: -1,
         cam_yaw: init_yaw,
         cam_yaw_target: init_yaw,
         cam_pitch: init_pitch,
@@ -359,7 +472,7 @@ fn init_tetris_visual_state(tree $&nexus.SceneTree, scene $&scene_render.Scene3D
         cam_kick_vel: 0.0,
         sim_time: 0.0
     }
-    rebuild_arena_geometry($&vis, tree, scene, box_mesh, b) >>>
+    rebuild_arena_geometry($&vis, dev, tree, scene, b) >>>
     << vis
 }
 
@@ -422,7 +535,9 @@ fn sync_preview_pedestal(tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
         nodes &[]int, kind int, center fm.Vec3, spin f64, mat ren.Material3D) int {
     if kind == PIECE_NONE {
         for i in 0:4 {
-            tree.set_visible(nodes[i], false) >>>
+            if tree.is_visible(nodes[i]) >>> {
+                tree.set_visible(nodes[i], false) >>>
+            }
         }
         << 0
     }
@@ -445,21 +560,19 @@ fn sync_preview_pedestal(tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
             local_off := fm.vec3((f64(cells[i].x) - cx) * 0.62, (f64(cells[i].y) - cy) * 0.62, (f64(cells[i].z) - cz) * 0.62)
             world_off := rot.transform_point(local_off)
             xf := fm.translation_3d(center.add(world_off)).multiply(rot).multiply(fm.scale_3d(fm.vec3(0.60, 0.60, 0.60)))
-            tree.set_visible(nodes[i], true) >>>
+            if !(tree.is_visible(nodes[i]) >>>) {
+                tree.set_visible(nodes[i], true) >>>
+            }
             tree.set_transform_3d(nodes[i], xf) >>>
             scene.set_material(tree, nodes[i], mat) >>>
-        } else {
+        } else if tree.is_visible(nodes[i]) >>> {
             tree.set_visible(nodes[i], false) >>>
         }
     }
     << 0
 }
 
-fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&scene_render.Scene3D,
-        box_mesh &ren.Mesh3D, b &TetrisBoard, dt f64) int {
-    if vis.built_mode != b.mode {
-        rebuild_arena_geometry(vis, tree, scene, box_mesh, b) >>>
-    }
+fn step_tetris_visual_motion(vis $&TetrisVisualState, dt f64) {
     vis.sim_time = vis.sim_time + dt
 
     blend := math.min(1.0, dt * 10.0)
@@ -473,28 +586,92 @@ fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&
     vis.cam_kick_vel = vis.cam_kick_vel + acc * dt
     vis.cam_kick_y = vis.cam_kick_y + vis.cam_kick_vel * dt
 
-    $used := 0
-    flashing := b.clear_flash > 0.0
-    flash_m := vis.flash_mat
-    for z in 0:b.depth {
-        for y in 0:b.height {
-            for x in 0:b.width {
-                val := b.cell_at(x, y, z)
-                if val > 0 && used < vis.settled_nodes.len {
-                    node := vis.settled_nodes[used]
-                    pos := board_cell_world(b, x, y, z)
-                    $m := vis.settled_mats[val]
-                    if flashing && y == 0 { m = flash_m }
-                    tree.set_visible(node, true) >>>
-                    tree.set_transform_3d(node, fm.translation_3d(pos)) >>>
-                    scene.set_material(tree, node, m) >>>
-                    used = used + 1
-                }
+    for i in 0:vis.bursts.len {
+        if vis.bursts[i].active {
+            nl := vis.bursts[i].life - dt
+            if nl <= 0.0 {
+                vis.bursts[i].active = false
+            } else {
+                vis.bursts[i].life = nl
+                vis.bursts[i].vel = vis.bursts[i].vel.add(fm.vec3(0.0, -16.0 * dt, 0.0))
+                vis.bursts[i].pos = vis.bursts[i].pos.add(vis.bursts[i].vel.scaled(dt))
+                vis.bursts[i].angle = vis.bursts[i].angle + dt * 7.5
             }
         }
     }
-    for i in used:vis.settled_nodes.len {
-        tree.set_visible(vis.settled_nodes[i], false) >>>
+}
+
+fn sync_tetris_scene_nodes(vis $&TetrisVisualState, dev &ren.Device3D, tree $&nexus.SceneTree,
+        scene $&scene_render.Scene3D, b &TetrisBoard) int {
+    if vis.built_mode != b.mode {
+        rebuild_arena_geometry(vis, dev, tree, scene, b) >>>
+        vis.prev_settled_mode = -1
+    }
+
+    flashing := b.clear_flash > 0.0
+    flash_m := vis.flash_mat
+    if b.pieces_locked != vis.prev_pieces_locked || b.planes_cleared != vis.prev_planes_cleared ||
+        flashing != vis.prev_flashing || b.mode != vis.prev_settled_mode {
+        $bucket_pos := [][]fm.Vec3{}
+        $bucket_sigs := []int{}
+        for _ in 0:SETTLED_BATCH_COUNT {
+            bucket_pos.push([]fm.Vec3{})
+            bucket_sigs.push(0)
+        }
+        for z in 0:b.depth {
+            for y in 0:b.height {
+                for x in 0:b.width {
+                    val := b.cell_at(x, y, z)
+                    if val > 0 && val <= 8 {
+                        $bi := val - 1
+                        if flashing && y == 0 { bi = 8 }
+                        pos := board_cell_world(b, x, y, z)
+                        cidx := (b.mode + 1) * 65536 + (z * b.height + y) * b.width + x + 1
+                        $prev_s := bucket_sigs[bi]
+                        if prev_s == 0 { prev_s = 5381 }
+                        bucket_sigs[bi] = ((prev_s * 33) ^ cidx) & 0x3FFFFFFFFFFFFFFF
+                        if bucket_sigs[bi] == 0 { bucket_sigs[bi] = 1 }
+                        b_list := $&bucket_pos[bi]
+                        b_list.push(pos)
+                    }
+                }
+            }
+        }
+        for bi in 0:SETTLED_BATCH_COUNT {
+            new_sig := bucket_sigs[bi]
+            if new_sig != vis.settled_batch_sigs[bi] {
+                node := vis.settled_batch_nodes[bi]
+                if bucket_pos[bi].len == 0 {
+                    if tree.is_visible(node) >>> {
+                        tree.set_visible(node, false) >>>
+                    }
+                    _ := scene.detach_mesh(node) >>>
+                    slot := $&vis.settled_batch_meshes[bi]
+                    close_mesh_list(slot)
+                    vis.settled_batch_meshes[bi] = []ren.Mesh3D{}
+                    vis.settled_batch_sigs[bi] = 0
+                } else {
+                    merged_cpu := build_merged_blocks_mesh(vis, &bucket_pos[bi])
+                    _ := scene.detach_mesh(node) >>>
+                    slot := $&vis.settled_batch_meshes[bi]
+                    close_mesh_list(slot)
+                    gpu_m := dev.upload(&merged_cpu) >>>
+                    scene.attach_mesh(tree, node, &gpu_m) >>>
+                    $bmat := flash_m
+                    if bi < 8 { bmat = vis.settled_mats[bi + 1] }
+                    scene.set_material(tree, node, bmat) >>>
+                    if !(tree.is_visible(node) >>>) {
+                        tree.set_visible(node, true) >>>
+                    }
+                    vis.settled_batch_meshes[bi] = [gpu_m]
+                    vis.settled_batch_sigs[bi] = new_sig
+                }
+            }
+        }
+        vis.prev_pieces_locked = b.pieces_locked
+        vis.prev_planes_cleared = b.planes_cleared
+        vis.prev_flashing = flashing
+        vis.prev_settled_mode = b.mode
     }
 
     gy := b.ghost_y()
@@ -508,7 +685,7 @@ fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&
             ay := b.active_pos.y + c.y
             az := b.active_pos.z + c.z
             apos := board_cell_world(b, ax, ay, az)
-            tree.set_visible(an, true) >>>
+            if !(tree.is_visible(an) >>>) { tree.set_visible(an, true) >>> }
             tree.set_transform_3d(an, fm.translation_3d(apos)) >>>
             scene.set_material(tree, an, vis.active_mats[b.active_kind]) >>>
 
@@ -516,10 +693,10 @@ fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&
             gpos := board_cell_world(b, ax, g_wy, az)
             if gy < b.active_pos.y {
                 gxf := fm.translation_3d(gpos).multiply(fm.scale_3d(fm.vec3(0.96, 0.96, 0.96)))
-                tree.set_visible(gn, true) >>>
+                if !(tree.is_visible(gn) >>>) { tree.set_visible(gn, true) >>> }
                 tree.set_transform_3d(gn, gxf) >>>
                 scene.set_material(tree, gn, vis.ghost_mats[b.active_kind]) >>>
-            } else {
+            } else if tree.is_visible(gn) >>> {
                 tree.set_visible(gn, false) >>>
             }
 
@@ -528,16 +705,16 @@ fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&
                 mid_y := (apos.y + gpos.y) * 0.5
                 beam_h := math.max(0.1, span_y - 0.85)
                 lxf := fm.translation_3d(fm.vec3(apos.x, mid_y, apos.z)).multiply(fm.scale_3d(fm.vec3(0.055, beam_h, 0.055)))
-                tree.set_visible(ln, true) >>>
+                if !(tree.is_visible(ln) >>>) { tree.set_visible(ln, true) >>> }
                 tree.set_transform_3d(ln, lxf) >>>
                 scene.set_material(tree, ln, vis.guide_mats[b.active_kind]) >>>
-            } else {
+            } else if tree.is_visible(ln) >>> {
                 tree.set_visible(ln, false) >>>
             }
         } else {
-            tree.set_visible(an, false) >>>
-            tree.set_visible(gn, false) >>>
-            tree.set_visible(ln, false) >>>
+            if tree.is_visible(an) >>> { tree.set_visible(an, false) >>> }
+            if tree.is_visible(gn) >>> { tree.set_visible(gn, false) >>> }
+            if tree.is_visible(ln) >>> { tree.set_visible(ln, false) >>> }
         }
     }
 
@@ -552,28 +729,19 @@ fn sync_tetris_visuals(vis $&TetrisVisualState, tree $&nexus.SceneTree, scene $&
     for i in 0:vis.bursts.len {
         bn := vis.burst_nodes[i]
         if vis.bursts[i].active {
-            nl := vis.bursts[i].life - dt
-            if nl <= 0.0 {
-                vis.bursts[i].active = false
-                tree.set_visible(bn, false) >>>
-            } else {
-                vis.bursts[i].life = nl
-                vis.bursts[i].vel = vis.bursts[i].vel.add(fm.vec3(0.0, -16.0 * dt, 0.0))
-                vis.bursts[i].pos = vis.bursts[i].pos.add(vis.bursts[i].vel.scaled(dt))
-                vis.bursts[i].angle = vis.bursts[i].angle + dt * 7.5
-                sc := 0.24 * (nl / math.max(0.01, vis.bursts[i].max_life))
-                ang := vis.bursts[i].angle
-                pos := vis.bursts[i].pos
-                pkind := vis.bursts[i].kind
-                rot_xy := fm.rotation_y(ang).multiply(fm.rotation_x(ang * 0.7))
-                xf := fm.translation_3d(pos).multiply(rot_xy).multiply(fm.scale_3d(fm.vec3(sc, sc, sc)))
-                $bmat := vis.active_mats[pkind]
-                if b.clear_flash > 0.0 { bmat = flash_m }
-                tree.set_visible(bn, true) >>>
-                tree.set_transform_3d(bn, xf) >>>
-                scene.set_material(tree, bn, bmat) >>>
-            }
-        } else {
+            nl := vis.bursts[i].life
+            sc := 0.24 * (nl / math.max(0.01, vis.bursts[i].max_life))
+            ang := vis.bursts[i].angle
+            pos := vis.bursts[i].pos
+            pkind := vis.bursts[i].kind
+            rot_xy := fm.rotation_y(ang).multiply(fm.rotation_x(ang * 0.7))
+            xf := fm.translation_3d(pos).multiply(rot_xy).multiply(fm.scale_3d(fm.vec3(sc, sc, sc)))
+            $bmat := vis.active_mats[pkind]
+            if b.clear_flash > 0.0 { bmat = flash_m }
+            if !(tree.is_visible(bn) >>>) { tree.set_visible(bn, true) >>> }
+            tree.set_transform_3d(bn, xf) >>>
+            scene.set_material(tree, bn, bmat) >>>
+        } else if tree.is_visible(bn) >>> {
             tree.set_visible(bn, false) >>>
         }
     }
@@ -606,15 +774,19 @@ fn render_tetris_3d_frame(vis &TetrisVisualState, dev $&ren.Device3D, tree &nexu
     well_glow := lights.point(fm.vec3(0.0, 2.0, 0.0), flash_rad, 18.0) >>>
     env := lights.environment(fm.vec3(0.11, 0.14, 0.20), eye, 1.05, [sun, rim_cyan, fill_warm, well_glow]) >>>
 
-    opaque_order := tree.subtree(vis.opaque_root) >>>
-    casters := scene.shadow_casters_with_order(tree, &opaque_order) >>>
-    shadow_desc := shadows.directional(fm.vec3(0.0, f64(b.height) * 0.45, 0.0), vis.sun_dir, 16.0, 42.0, SHADOW_RES) >>>
-    _ := shadow_map.render(dev, &casters, shadow_desc) >>>
-
     $bg := 0x0b1220ff
     if b.clear_flash > 0.0 { bg = 0x162946ff }
     else if b.game_over { bg = 0x1c1018ff }
 
+    if dev.is_gpu() {
+        opaque_order := tree.subtree(vis.opaque_root) >>>
+        casters := scene.shadow_casters_with_order(tree, &opaque_order) >>>
+        shadow_desc := shadows.directional(fm.vec3(0.0, f64(b.height) * 0.45, 0.0), vis.sun_dir, 16.0, 42.0, SHADOW_RES) >>>
+        _ := shadow_map.render(dev, &casters, shadow_desc) >>>
+        dev.begin(bg) >>>
+        << scene.draw_lit_shadowed(dev, tree, vp, &env, shadow_map, 0) >>>
+    }
+
     dev.begin(bg) >>>
-    << scene.draw_lit_shadowed(dev, tree, vp, &env, shadow_map, 0) >>>
+    << scene.draw_lit(dev, tree, vp, &env) >>>
 }

@@ -68,6 +68,125 @@ pub fn sha256_file(path string) string {
     << digest.sum()
 }
 
+fn sha256_ref(raw &string) string {
+    $digest := sha256.new()
+    _ := digest.write(raw)
+    << digest.sum()
+}
+
+fn try_validator_meta(val_bin &string) string {
+    st := os.stat_ex(*val_bin + "") >>> (err) {
+        _ := err
+        << ""
+    }
+    if st.is_dir || st.size <= 0 { << "" }
+    << str(st.size) + ":" + str(st.mod_time_ns) + ":" + str(st.ino) + "\n"
+}
+
+fn try_read_small_receipt(path &string) string {
+    << snapshot.read(*path + "", 2048) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn try_read_asset_bytes(path &string) string {
+    << snapshot.read(*path + "", snapshot.MAX_BYTES) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn try_write_small_receipt(path &string, payload &string) int {
+    << snapshot.write_atomic(*path + "", payload) >>> (err) {
+        _ := err
+        << 0
+    }
+}
+
+fn try_save_receipt(path &string, validator_hash &string, glb_hash &string, prims &[]PrimitiveInfo) int {
+    << save_receipt(path, validator_hash, glb_hash, prims) >>> (err) {
+        _ := err
+        << 0
+    }
+}
+
+fn global_valcache_dir() string {
+    t := os.temp_dir()
+    if t.len == 0 { << "" }
+    dir := filepath.join([t + "", "nexus-valcache-" + str(os.getuid())])
+    _ := os.mkdir_all(dir + "") >>> (err) {
+        _ := err
+        << ""
+    }
+    << dir
+}
+
+fn cached_global_validator_sha256_in(val_bin &string, gdir &string) string {
+    meta := try_validator_meta(val_bin)
+    if meta.len == 0 {
+        << sha256_file(*val_bin + "") >>>
+    }
+    $greceipt := ""
+    gmeta := *val_bin + ":" + meta
+    if gdir.len > 0 {
+        bin_key := sha256_ref(val_bin)
+        greceipt = filepath.join([*gdir + "", "vbin-" + bin_key + ".receipt"])
+        if path_exists(greceipt + "") {
+            gsaved := try_read_small_receipt(&greceipt)
+            if gsaved.len == gmeta.len + 64 && strings.has_prefix(&gsaved, gmeta + "") {
+                << gsaved[gmeta.len : gsaved.len] + ""
+            }
+        }
+    }
+    val_hash := sha256_file(*val_bin + "") >>>
+    if greceipt.len > 0 {
+        gpayload := gmeta + val_hash
+        _ := try_write_small_receipt(&greceipt, &gpayload)
+    }
+    << val_hash
+}
+
+fn cached_global_validator_sha256(val_bin &string) string {
+    gdir := global_valcache_dir()
+    << cached_global_validator_sha256_in(val_bin, &gdir) >>>
+}
+
+fn cached_validator_sha256_in(val_bin &string, cache_dir &string, gdir &string) string {
+    meta := try_validator_meta(val_bin)
+    if meta.len == 0 {
+        << sha256_file(*val_bin + "") >>>
+    }
+    receipt := filepath.join([*cache_dir + "", "validator.receipt"])
+    if path_exists(receipt + "") {
+        saved := try_read_small_receipt(&receipt)
+        if saved.len == meta.len + 64 && strings.has_prefix(&saved, meta + "") {
+            << saved[meta.len : saved.len] + ""
+        }
+    }
+    val_hash := cached_global_validator_sha256_in(val_bin, gdir) >>>
+    payload := meta + val_hash
+    _ := try_write_small_receipt(&receipt, &payload)
+    << val_hash
+}
+
+fn try_hardlink(src &string, dst &string) bool {
+    _ := os.link(*src + "", *dst + "") >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+fn existing_regular_size(path &string) int {
+    st := os.stat(*path + "") >>> (err) {
+        _ := err
+        << -1
+    }
+    if st.is_dir { << -1 }
+    << st.size
+}
+
 pub fn resolve_validator_path(validator string) string {
     raw := strings.trim_space(&validator)
     $cand := DEFAULT_VALIDATOR
@@ -89,9 +208,36 @@ pub fn resolve_validator_path(validator string) string {
 
 pub fn validate_glb_primitives(validator string, glb_path string) []PrimitiveInfo {
     bin := resolve_validator_path(validator + "") >>>
-    cmd := exec.command(bin + "", "glb", glb_path + "")
+    gdir := global_valcache_dir()
+    $greceipt := ""
+    $vhash := ""
+    $ghash := ""
+    if gdir.len > 0 && path_exists(glb_path + "") {
+        raw := try_read_asset_bytes(&glb_path)
+        if raw.len > 0 {
+            if !has_glb_magic(&raw) {
+                >> errors.new("nexus project: GLB validation failed for " + glb_path + ": invalid GLB header")
+            }
+            ghash = sha256_ref(&raw)
+            vhash = cached_global_validator_sha256(&bin) >>>
+            greceipt = filepath.join([gdir + "", ghash + ".json"])
+            cached_prims := load_receipt(&greceipt, &vhash, &ghash)
+            if cached_prims.len > 0 {
+                << cached_prims
+            }
+        }
+    }
+    prims := run_glb_validator_cli(&bin, &glb_path) >>>
+    if greceipt.len > 0 && vhash.len == 64 && ghash.len == 64 {
+        _ := try_save_receipt(&greceipt, &vhash, &ghash, &prims)
+    }
+    << prims
+}
+
+fn run_glb_validator_cli(bin &string, glb_path &string) []PrimitiveInfo {
+    cmd := exec.command(*bin + "", "glb", *glb_path + "")
     out := cmd.combined_output() >>> (err) {
-        >> errors.new("nexus project: GLB validation failed for " + glb_path + ": " + err.msg())
+        >> errors.new("nexus project: GLB validation failed for " + *glb_path + ": " + err.msg())
     }
     lines := strings.split(&out, "\n")
     $prims := []PrimitiveInfo{}
@@ -115,7 +261,7 @@ pub fn validate_glb_primitives(validator string, glb_path string) []PrimitiveInf
         })
     }
     if prims.len == 0 {
-        >> errors.new("nexus project: GLB contains no mesh primitives: " + glb_path)
+        >> errors.new("nexus project: GLB contains no mesh primitives: " + *glb_path)
     }
     << prims
 }
@@ -192,12 +338,52 @@ fn published_asset_filename(record &ImportRecord) string {
     << asset_filename(&record.source_hash, &record.kind)
 }
 
-fn validate_simple_snapshot(raw &string, validator_bin &string, validator_hash &string,
-    source_hash &string, cache_dir &string, mode string, ext string, label string) bool {
+fn has_png_magic(raw &string) bool {
+    << raw.len >= 24 &&
+        (raw[0] & 255) == 137 && (raw[1] & 255) == 80 && (raw[2] & 255) == 78 && (raw[3] & 255) == 71 &&
+        (raw[4] & 255) == 13 && (raw[5] & 255) == 10 && (raw[6] & 255) == 26 && (raw[7] & 255) == 10
+}
+
+fn has_glb_magic(raw &string) bool {
+    << raw.len >= 20 &&
+        (raw[0] & 255) == 103 && (raw[1] & 255) == 108 && (raw[2] & 255) == 84 && (raw[3] & 255) == 70
+}
+
+struct ImportedSourceAsset {
+    rec ImportRecord
+    raw string
+}
+
+fn clone_primitives(src &[]PrimitiveInfo) []PrimitiveInfo {
+    $out := []PrimitiveInfo{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        out.push(src[i])
+    }
+    << out
+}
+
+fn validate_simple_snapshot_in(raw &string, validator_bin &string, validator_hash &string,
+    source_hash &string, cache_dir &string, gdir &string, mode string, ext string, label string) bool {
     receipt := filepath.join([*cache_dir, "imports", *source_hash + ext + ".receipt"])
     if path_exists(receipt + "") {
         saved := snapshot.read(receipt + "", 128) >>>
         if saved == *validator_hash { << true }
+    }
+    if mode == "png" && !has_png_magic(raw) {
+        >> errors.new("nexus project: PNG validation failed: invalid PNG header")
+    }
+    $greceipt := ""
+    if gdir.len > 0 {
+        greceipt = filepath.join([*gdir + "", *source_hash + ext + ".receipt"])
+        if path_exists(greceipt + "") {
+            gsaved := try_read_small_receipt(&greceipt)
+            if gsaved == *validator_hash {
+                ensure_parent_dir(&receipt) >>>
+                snapshot.write_atomic(receipt, validator_hash) >>>
+                << false
+            }
+        }
     }
     candidate := filepath.join([*cache_dir, ".validate-" + str(os.getpid()) + "-" + str(now_ns()) + ext])
     snapshot.write_atomic(candidate + "", raw) >>>
@@ -209,51 +395,80 @@ fn validate_simple_snapshot(raw &string, validator_bin &string, validator_hash &
     os.remove(candidate + "") >>>
     ensure_parent_dir(&receipt) >>>
     snapshot.write_atomic(receipt, validator_hash) >>>
+    if greceipt.len > 0 {
+        _ := try_write_small_receipt(&greceipt, validator_hash)
+    }
     << false
 }
 
-fn import_source(entry &Entry, validator_bin &string, validator_hash &string, cache_dir &string) ImportRecord {
+fn import_source_in(entry &Entry, validator_bin &string, validator_hash &string, cache_dir &string, gdir &string) ImportedSourceAsset {
     suffix := strings.to_lower(&filepath.ext(&entry.path))
     if suffix != ".glb" && suffix != ".png" && suffix != ".wav" && suffix != ".xubc" {
         >> errors.new("nexus project: expected .glb, .png, .wav or .xubc source: " + entry.path)
     }
     raw := snapshot.read(entry.resolved + "", snapshot.MAX_BYTES) >>>
-    source_hash := sha256.sum256(raw + "")
+    raw_len := raw.len
+    source_hash := sha256_ref(&raw)
     if suffix == ".png" {
-        cached := validate_simple_snapshot(&raw, validator_bin, validator_hash, &source_hash, cache_dir, "png", ".png", "PNG") >>>
-        << ImportRecord{uid: entry.key + "", kind: "image_rgba", source_rel: entry.path + "", resolved: entry.resolved + "",
-            source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw.len,
-            cached: cached, primitives: []PrimitiveInfo{}}
+        cached := validate_simple_snapshot_in(&raw, validator_bin, validator_hash, &source_hash, cache_dir, gdir, "png", ".png", "PNG") >>>
+        << ImportedSourceAsset{
+            rec: ImportRecord{uid: entry.key + "", kind: "image_rgba", source_rel: entry.path + "", resolved: entry.resolved + "",
+                source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw_len,
+                cached: cached, primitives: []PrimitiveInfo{}},
+            raw: raw
+        }
     }
     if suffix == ".wav" {
-        cached := validate_simple_snapshot(&raw, validator_bin, validator_hash, &source_hash, cache_dir, "wav", ".wav", "WAV") >>>
-        << ImportRecord{uid: entry.key + "", kind: "wav_clip", source_rel: entry.path + "", resolved: entry.resolved + "",
-            source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw.len,
-            cached: cached, primitives: []PrimitiveInfo{}}
+        cached := validate_simple_snapshot_in(&raw, validator_bin, validator_hash, &source_hash, cache_dir, gdir, "wav", ".wav", "WAV") >>>
+        << ImportedSourceAsset{
+            rec: ImportRecord{uid: entry.key + "", kind: "wav_clip", source_rel: entry.path + "", resolved: entry.resolved + "",
+                source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw_len,
+                cached: cached, primitives: []PrimitiveInfo{}},
+            raw: raw
+        }
     }
     if suffix == ".xubc" {
-        cached := validate_simple_snapshot(&raw, validator_bin, validator_hash, &source_hash, cache_dir, "script", ".xubc", "Script") >>>
-        << ImportRecord{uid: entry.key + "", kind: "xu_bytecode", source_rel: entry.path + "", resolved: entry.resolved + "",
-            source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw.len,
-            cached: cached, primitives: []PrimitiveInfo{}}
+        cached := validate_simple_snapshot_in(&raw, validator_bin, validator_hash, &source_hash, cache_dir, gdir, "script", ".xubc", "Script") >>>
+        << ImportedSourceAsset{
+            rec: ImportRecord{uid: entry.key + "", kind: "xu_bytecode", source_rel: entry.path + "", resolved: entry.resolved + "",
+                source_hash: source_hash, validator_hash: *validator_hash, size_bytes: raw_len,
+                cached: cached, primitives: []PrimitiveInfo{}},
+            raw: raw
+        }
     }
     receipt := filepath.join([cache_dir + "", "imports", source_hash + ".json"])
     $prims := load_receipt(&receipt, validator_hash, &source_hash)
     $cached := prims.len > 0
     if !cached {
-        prims = validate_glb_primitives(validator_bin + "", entry.resolved + "") >>>
+        if !has_glb_magic(&raw) {
+            >> errors.new("nexus project: GLB validation failed for " + entry.resolved + ": invalid GLB header")
+        }
+        $greceipt := ""
+        if gdir.len > 0 {
+            greceipt = filepath.join([*gdir + "", source_hash + ".json"])
+            prims = load_receipt(&greceipt, validator_hash, &source_hash)
+        }
+        if prims.len == 0 {
+            prims = run_glb_validator_cli(validator_bin, &entry.resolved) >>>
+            if greceipt.len > 0 {
+                _ := try_save_receipt(&greceipt, validator_hash, &source_hash, &prims)
+            }
+        }
         save_receipt(&receipt, validator_hash, &source_hash, &prims) >>>
     }
-    << ImportRecord{
-        uid: entry.key + "",
-        kind: "glb_model",
-        source_rel: entry.path + "",
-        resolved: entry.resolved + "",
-        source_hash: source_hash,
-        validator_hash: validator_hash + "",
-        size_bytes: raw.len,
-        cached: cached,
-        primitives: prims
+    << ImportedSourceAsset{
+        rec: ImportRecord{
+            uid: entry.key + "",
+            kind: "glb_model",
+            source_rel: entry.path + "",
+            resolved: entry.resolved + "",
+            source_hash: source_hash,
+            validator_hash: validator_hash + "",
+            size_bytes: raw_len,
+            cached: cached,
+            primitives: prims
+        },
+        raw: raw
     }
 }
 
@@ -363,7 +578,6 @@ fn cook_scene_raw(scene_key &string, raw &string, records &[]ImportRecord) Cooke
     }
     cooked_doc := copy_document_with_resources(&document, next_refs) >>>
     encoded := scene_fmt.encode(&cooked_doc) >>>
-    _ := scene_fmt.decode(&encoded) >>>
     << CookedScene{key: scene_key + "", encoded: encoded, assets: assets}
 }
 
@@ -372,11 +586,7 @@ fn link_or_copy_readonly(src &string, dst &string) int {
     if path_exists(dst + "") {
         << 0
     }
-    ln_res := exec.command("ln", src + "", dst + "").run_status() >>> (err) {
-        << 1
-    }
-    if ln_res == 0 {
-        _ := os.chmod(dst + "", MODE_READ_ONLY)
+    if try_hardlink(src, dst) {
         << 0
     }
     data := snapshot.read(src + "", snapshot.MAX_BYTES) >>>
@@ -385,18 +595,24 @@ fn link_or_copy_readonly(src &string, dst &string) int {
     << 0
 }
 
-fn ensure_store_asset(store_dir &string, rec &ImportRecord) string {
+fn ensure_store_asset_cached(store_dir &string, rec &ImportRecord, raw_hashes &[]string, raw_bytes &[]string) string {
     store_path := filepath.join([store_dir + "", asset_filename(&rec.source_hash, &rec.kind)])
+    if existing_regular_size(&store_path) == rec.size_bytes {
+        << store_path
+    }
     if path_exists(store_path + "") {
-        existing_hash := sha256_file(store_path + "") >>> (err) { << "" }
-        if existing_hash == rec.source_hash {
-            _ := os.chmod(store_path + "", MODE_READ_ONLY)
+        _ := os.remove_all(store_path + "")
+    }
+    ensure_parent_dir(&store_path) >>>
+    for i in 0:raw_hashes.len {
+        if raw_hashes[i] == rec.source_hash {
+            snapshot.write_atomic(store_path + "", &raw_bytes[i]) >>>
+            os.chmod(store_path + "", MODE_READ_ONLY) >>>
             << store_path
         }
     }
-    ensure_parent_dir(&store_path) >>>
     raw := snapshot.read(rec.resolved + "", snapshot.MAX_BYTES) >>>
-    if sha256.sum256(raw + "") != rec.source_hash {
+    if sha256_ref(&raw) != rec.source_hash {
         >> errors.new("nexus project: source asset changed during publish: " + rec.source_rel)
     }
     snapshot.write_atomic(store_path + "", &raw) >>>
@@ -415,7 +631,7 @@ fn finish_stage_rename(stage_dir &string, gen_dir &string) int {
     << 0
 }
 
-fn install_generation(out_dir &string, cooked &[]CookedScene, records &[]ImportRecord, validator_hash &string) string {
+fn install_generation(out_dir &string, cooked &[]CookedScene, records &[]ImportRecord, validator_hash &string, raw_hashes &[]string, raw_bytes &[]string) string {
     $digest := sha256.new()
     hdr := "nexus.generation.v1\nvalidator:" + validator_hash + "\n"
     digest.write(&hdr)
@@ -423,7 +639,7 @@ fn install_generation(out_dir &string, cooked &[]CookedScene, records &[]ImportR
         cs := &cooked[i]
         s_line := "scene:" + cs.key + "\n"
         digest.write(&s_line)
-        scene_hash := sha256.sum256(cs.encoded + "")
+        scene_hash := sha256_ref(&cs.encoded)
         h_line := scene_hash + "\n"
         digest.write(&h_line)
     }
@@ -435,7 +651,7 @@ fn install_generation(out_dir &string, cooked &[]CookedScene, records &[]ImportR
     for i in 0:records.len {
         h := asset_filename(&records[i].source_hash, &records[i].kind)
         if !hash_to_store.has(h + "") {
-            hash_to_store[h + ""] = ensure_store_asset(&store_dir, &records[i]) >>>
+            hash_to_store[h + ""] = ensure_store_asset_cached(&store_dir, &records[i], raw_hashes, raw_bytes) >>>
         }
     }
 
@@ -506,17 +722,56 @@ pub fn publish_with_drafts(project_path string, output_dir string, validator_bin
     abs_out := filepath.abs(&output_dir) >>>
     os.mkdir_all(abs_out + "") >>>
     val_bin := resolve_validator_path(validator_bin + "") >>>
-    val_hash := sha256_file(val_bin + "") >>>
     cache_dir := filepath.join([abs_out + "", "cache"])
     os.mkdir_all(cache_dir + "") >>>
+    gdir := global_valcache_dir()
+    val_hash := cached_validator_sha256_in(&val_bin, &cache_dir, &gdir) >>>
 
     $records := []ImportRecord{}
     $session_cache := map[string]int{}
+    $by_resolved := map[string]int{}
+    $raw_hashes := []string{}
+    $raw_bytes := []string{}
     $rebuilt := 0
     $reused := 0
     for i in 0:project.assets.len {
         entry := project.assets[i]
-        $rec := import_source(&entry, &val_bin, &val_hash, &cache_dir) >>>
+        $rec := ImportRecord{
+            uid: "", kind: "", source_rel: "", resolved: "",
+            source_hash: "", validator_hash: "", size_bytes: 0,
+            cached: false, primitives: []PrimitiveInfo{}
+        }
+        if by_resolved.has(entry.resolved + "") {
+            prev_idx := by_resolved[entry.resolved + ""]
+            prev := &records[prev_idx]
+            rec = ImportRecord{
+                uid: entry.key + "",
+                kind: prev.kind + "",
+                source_rel: entry.path + "",
+                resolved: entry.resolved + "",
+                source_hash: prev.source_hash + "",
+                validator_hash: prev.validator_hash + "",
+                size_bytes: prev.size_bytes,
+                cached: true,
+                primitives: clone_primitives(&prev.primitives)
+            }
+        } else {
+            imp := import_source_in(&entry, &val_bin, &val_hash, &cache_dir, &gdir) >>>
+            rec = ImportRecord{
+                uid: imp.rec.uid + "",
+                kind: imp.rec.kind + "",
+                source_rel: imp.rec.source_rel + "",
+                resolved: imp.rec.resolved + "",
+                source_hash: imp.rec.source_hash + "",
+                validator_hash: imp.rec.validator_hash + "",
+                size_bytes: imp.rec.size_bytes,
+                cached: imp.rec.cached,
+                primitives: clone_primitives(&imp.rec.primitives)
+            }
+            raw_hashes.push(rec.source_hash + "")
+            raw_bytes.push(imp.raw)
+            by_resolved[entry.resolved + ""] = records.len
+        }
         filename := asset_filename(&rec.source_hash, &rec.kind)
         if session_cache.has(filename + "") {
             rec.cached = true
@@ -543,7 +798,7 @@ pub fn publish_with_drafts(project_path string, output_dir string, validator_bin
         cooked.push(cook_scene_raw(&s.key, &raw, &records) >>>)
     }
 
-    gen_hash := install_generation(&abs_out, &cooked, &records, &val_hash) >>>
+    gen_hash := install_generation(&abs_out, &cooked, &records, &val_hash, &raw_hashes, &raw_bytes) >>>
     gen_dir := filepath.join([abs_out + "", "generations", gen_hash + ""])
     $pub_scenes := []Entry{}
     for s in project.scenes {

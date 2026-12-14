@@ -1,4 +1,5 @@
-import { OrbitController } from "./runtime/orbit.js";
+import "./runtime/orbit.js";
+const { OrbitController } = globalThis.NexusWebGL;
 
 const DESIGN_WIDTH = 360;
 const DESIGN_HEIGHT = 240;

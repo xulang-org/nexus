@@ -159,9 +159,26 @@ pub fn new_buoyancy_body_3d(body_id int, pontoons []BuoyancyPontoon3D) BuoyancyB
     }
 }
 
-fn jointed_inv_inertia_mul(world &JointedWorld3D, id int, v fm.Vec3) fm.Vec3 {
-    local := q_rotate_inv(world.orientations[id], v)
-    << q_rotate(world.orientations[id], vec3_hadamard(local, world.inv_inertia[id]))
+fn jointed_body_inv_inertia_mat(ua &ObbAxes3, ii fm.Vec3) SymMat3 {
+    c0 := ua.a0
+    c1 := ua.a1
+    c2 := ua.a2
+    << SymMat3{
+        m00: ii.x * c0.x * c0.x + ii.y * c1.x * c1.x + ii.z * c2.x * c2.x,
+        m01: ii.x * c0.x * c0.y + ii.y * c1.x * c1.y + ii.z * c2.x * c2.y,
+        m02: ii.x * c0.x * c0.z + ii.y * c1.x * c1.z + ii.z * c2.x * c2.z,
+        m11: ii.x * c0.y * c0.y + ii.y * c1.y * c1.y + ii.z * c2.y * c2.y,
+        m12: ii.x * c0.y * c0.z + ii.y * c1.y * c1.z + ii.z * c2.y * c2.z,
+        m22: ii.x * c0.z * c0.z + ii.y * c1.z * c1.z + ii.z * c2.z * c2.z
+    }
+}
+
+fn obb_rotate_local(ua &ObbAxes3, v fm.Vec3) fm.Vec3 {
+    << fm.vec3(
+        ua.a0.x * v.x + ua.a1.x * v.y + ua.a2.x * v.z,
+        ua.a0.y * v.x + ua.a1.y * v.y + ua.a2.y * v.z,
+        ua.a0.z * v.x + ua.a1.z * v.y + ua.a2.z * v.z
+    )
 }
 
 pub fn apply_buoyancy_to_jointed_world(
@@ -176,6 +193,25 @@ pub fn apply_buoyancy_to_jointed_world(
     }
     g := world.gravity.length()
     up := fluid_safe_norm(world.gravity.scaled(-1.0), fm.vec3(0.0, 1.0, 0.0))
+    has_wave := fluid.wave_amplitude > 0.0
+    $wave_dx := 1.0
+    $wave_dz := 0.0
+    if has_wave {
+        dl := math.sqrt(fluid.wave_dir_x * fluid.wave_dir_x + fluid.wave_dir_z * fluid.wave_dir_z)
+        if dl > 1e-8 {
+            inv_dl := 1.0 / dl
+            wave_dx = fluid.wave_dir_x * inv_dl
+            wave_dz = fluid.wave_dir_z * inv_dl
+        }
+    }
+    wave_freq := fluid.wave_frequency
+    wave_phase_off := fluid.time * fluid.wave_speed
+    surf_y := fluid.surface_y
+    wave_amp := fluid.wave_amplitude
+    rho_g := fluid.density * g
+    flow_v := fluid.flow_velocity
+    lin_drag := fluid.linear_drag
+    half_rho_qdrag := 0.5 * fluid.density * fluid.quadratic_drag
 
     $active := 0
     for bi in 0:bodies.len {
@@ -188,80 +224,93 @@ pub fn apply_buoyancy_to_jointed_world(
 
         mass := 1.0 / im
         pcount := bodies[bi].pontoons.len
-        m_eff := mass / f64(pcount)
+        inv_pcount := 1.0 / f64(pcount)
+        m_eff := mass * inv_pcount
         pos := world.positions[id]
         q := world.orientations[id]
+        ua := obb_axes_from_quaternion(q)
+        inv_iw := jointed_body_inv_inertia_mat(&ua, world.inv_inertia[id])
         lin_v := world.lin_vels[id]
         ang_v := world.ang_vels[id]
 
         $displaced := 0.0
         $total_vol := 0.0
+        $sum_imp := fm.vec3(0.0, 0.0, 0.0)
+        $sum_tau := fm.vec3(0.0, 0.0, 0.0)
 
         for pi in 0:pcount {
-            pt := bodies[bi].pontoons[pi]
-            total_vol += pt.volume
-            r_world := q_rotate(q, pt.local_offset)
+            pt := &bodies[bi].pontoons[pi]
+            pt_vol := pt.volume
+            pt_rad := pt.radius
+            total_vol += pt_vol
+            r_world := obb_rotate_local(&ua, pt.local_offset)
             wp_center := pos.add(r_world)
-            h := fluid.surface_height_at(wp_center.x, wp_center.z)
-            depth := h - (wp_center.y - pt.radius)
-            raw_sub := clamp_value(depth / (2.0 * pt.radius), 0.0, 1.0)
+            $h := surf_y
+            if has_wave {
+                h = surf_y + wave_amp * math.sin((wp_center.x * wave_dx + wp_center.z * wave_dz) * wave_freq - wave_phase_off)
+            }
+            diam := 2.0 * pt_rad
+            depth := h - (wp_center.y - pt_rad)
+            raw_sub := clamp_value(depth / diam, 0.0, 1.0)
             if raw_sub <= 0.0 { -> }
 
-            d_sub := clamp_value(depth, 0.0, 2.0 * pt.radius)
+            d_sub := clamp_value(depth, 0.0, diam)
             $cap_offset := 0.0
-            if d_sub > 0.0 && d_sub < 2.0 * pt.radius {
-                rem := 2.0 * pt.radius - d_sub
-                cap_offset = clamp_value(0.75 * rem * rem / math.max(3.0 * pt.radius - d_sub, 1e-6), 0.0, pt.radius)
+            if d_sub > 0.0 && d_sub < diam {
+                rem := diam - d_sub
+                cap_offset = clamp_value(0.75 * rem * rem / math.max(3.0 * pt_rad - d_sub, 1e-6), 0.0, pt_rad)
             }
-            wp := wp_center.add(up.scaled(-cap_offset))
-            r_app := wp.sub(pos)
+            r_app := r_world.add(up.scaled(-cap_offset))
+            wp := pos.add(r_app)
 
             sub := raw_sub * raw_sub * (3.0 - 2.0 * raw_sub)
-            displaced += pt.volume * sub
+            displaced += pt_vol * sub
 
             v_pt := lin_v.add(ang_v.cross(r_app))
-            v_rel := v_pt.sub(fluid.flow_velocity)
+            v_rel := v_pt.sub(flow_v)
 
-            // Archimedes upward buoyancy with implicit waterline stiffness damping for large dt stability.
-            f_b := fluid.density * g * pt.volume * sub
-            dsub_dy := (3.0 * raw_sub * (1.0 - raw_sub)) / math.max(pt.radius, 1e-6)
-            k_w := fluid.density * g * pt.volume * dsub_dy
+            f_b := rho_g * pt_vol * sub
+            dsub_dy := (3.0 * raw_sub * (1.0 - raw_sub)) / math.max(pt_rad, 1e-6)
+            k_w := rho_g * pt_vol * dsub_dy
             r_cross_up := r_app.cross(up)
-            k_up := im + r_cross_up.dot(jointed_inv_inertia_mul(world, id, r_cross_up))
-            m_up_eff := math.min(m_eff, (1.0 / math.max(k_up, 1e-9)) / f64(pcount))
+            k_up := im + r_cross_up.dot(sym3_mul(inv_iw, r_cross_up))
+            m_up_eff := math.min(m_eff, (1.0 / math.max(k_up, 1e-9)) * inv_pcount)
             c_b := k_w * dt + 0.5 * math.sqrt(k_w * math.max(m_up_eff, 1e-9))
             v_up := v_rel.dot(up)
             $j_buoy_mag := math.max(0.0, (f_b - c_b * v_up) * dt / (1.0 + (k_w * dt * dt) / math.max(m_up_eff, 1e-9)))
             if raw_sub >= 1.0 {
-                // Fully submerged light bodies cannot overshoot the water surface in a single large step.
                 max_sub_j := m_eff * (g * dt + math.max(depth, 0.0) / dt)
                 if j_buoy_mag > max_sub_j { j_buoy_mag = max_sub_j }
             }
             j_buoy := up.scaled(j_buoy_mag)
 
-            // Physical hydrodynamic linear + quadratic drag from fluid properties, clamped by directional effective mass.
-            rel_speed := v_rel.length()
+            rel_speed2 := v_rel.dot(v_rel)
             $j_drag := fm.vec3(0.0, 0.0, 0.0)
-            if rel_speed > 1e-12 {
+            if rel_speed2 > 1e-24 {
+                rel_speed := math.sqrt(rel_speed2)
                 u_hat := v_rel.scaled(1.0 / rel_speed)
                 r_cross_u := r_app.cross(u_hat)
-                k_u := im + r_cross_u.dot(jointed_inv_inertia_mul(world, id, r_cross_u))
-                m_pt := 1.0 / math.max(k_u, 1e-9)
-                m_pt_eff := m_pt / f64(pcount)
-                area := 3.141592653589793 * pt.radius * pt.radius
-                f_drag_mag := (fluid.linear_drag * pt.radius + 0.5 * fluid.density * fluid.quadratic_drag * area * rel_speed) * sub * rel_speed
+                k_u := im + r_cross_u.dot(sym3_mul(inv_iw, r_cross_u))
+                m_pt_eff := (1.0 / math.max(k_u, 1e-9)) * inv_pcount
+                area := 3.141592653589793 * pt_rad * pt_rad
+                f_drag_mag := (lin_drag * pt_rad + half_rho_qdrag * area * rel_speed) * sub * rel_speed
                 j_mag := math.min(f_drag_mag * dt, rel_speed * m_pt_eff * 0.85)
                 j_drag = u_hat.scaled(-j_mag)
             }
 
             total_imp := j_buoy.add(j_drag)
-            world.apply_impulse_at_point(id, total_imp, wp) >>>
+            if !total_imp.is_finite() || !valid_point(wp) {
+                >> errors.new("nexus joints: invalid body impulse parameters")
+            }
+            sum_imp = sum_imp.add(total_imp)
+            sum_tau = sum_tau.add(r_app.cross(total_imp))
         }
 
+        world.lin_vels[id] = lin_v.add(sum_imp.scaled(im))
         $ratio := 0.0
         if total_vol > 1e-12 { ratio = clamp_value(displaced / total_vol, 0.0, 1.0) }
         ang_damp := math.exp(-fluid.angular_drag * ratio * dt)
-        world.ang_vels[id] = world.ang_vels[id].scaled(ang_damp)
+        world.ang_vels[id] = ang_v.add(sym3_mul(inv_iw, sum_tau)).scaled(ang_damp)
         bodies[bi].submerged_ratio = ratio
         bodies[bi].displaced_volume = displaced
         if ratio > 0.0 { active += 1 }

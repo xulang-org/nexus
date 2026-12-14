@@ -1,3 +1,6 @@
+(function () {
+"use strict";
+
 const DEFAULT_MIN_PITCH = -1.45;
 const DEFAULT_MAX_PITCH = 1.45;
 const DEFAULT_MIN_DISTANCE = 1.5;
@@ -43,7 +46,7 @@ function computeCameraBasis(yaw, pitch) {
 /**
  * Relative-delta 3D orbit, pan, and zoom camera controller with inertia damping.
  */
-export class OrbitController {
+class OrbitController {
     constructor(options = {}) {
         const minPitch = finiteOr(options.minPitch, DEFAULT_MIN_PITCH);
         const maxPitch = finiteOr(options.maxPitch, DEFAULT_MAX_PITCH);
@@ -499,3 +502,7 @@ export class OrbitController {
 if (typeof globalThis !== "undefined") {
     globalThis.NexusWebGL = Object.assign(globalThis.NexusWebGL || {}, { OrbitController });
 }
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = { OrbitController };
+}
+})();

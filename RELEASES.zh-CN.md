@@ -1,5 +1,16 @@
 # Nexus Engine 发布说明
 
+## v0.1.7
+
+对齐 **Xu SDK v0.18.4** 并完成 XuScript 标准库收敛、显式 `FrameGraph3D` 瞬态池接入 `ModernPipeline3D`、软件 HDR/光栅管线模块化与多核性能波次（P115–P247）、3D 刚体容量扩容（1024）以及全仓 CI 与文档工程化升级。
+
+### 核心亮点
+
+- **Xu SDK v0.18.4 对齐与 XuScript 标准库收敛**：全仓 49 份 `xu.xun` 清单与工具链升级至 **Xu SDK v0.18.4**；将领域无关的 XuScript 字节码、标量 VM、协程 Fiber、双轨 AOT 与编译器收敛至 Xu 标准库 `#script/{bytecode,vm,compiler,aot}`，引擎侧保留 `script/{abi,host,development,profile}` 严格隔离。
+- **显式帧图编译与瞬态池集成（`ModernPipeline3D`）**：将 `FrameGraphBuilder3D` 帧图编译与 `TransientTexturePool3D` 物理瞬态纹理池正式接入 `ModernPipeline3D` 与 `ModernFrameSession3D`。
+- **软件 HDR/光栅模块化与多核性能波次（P115–P247）**：落地 8 核分块软 HDR 光栅、双边 SSSS/ACES 后处理与 `face_sculpt_3d` 性能优化波次，将单体 `soft_hdr3d.xu` / `software3d.xu` 拆分为 11 个同包职责模块（`soft_hdr_*3d.xu` 8 模块 + `software_*3d.xu` 3 模块），配套边界安全测试与 GPU 帧稳定性像素校验。
+- **3D 物理扩容、全子系统性能优化与 CI/文档工程化**：将 `MAX_RIGID_BODIES` 由 `256` 提升至 `1024`（新增 300 刚体步进回归）；优化数学、网格/GLB/OBJ/STL 编解码、物理、建模、场景与编辑器热路径；全量 62 静态检查目标、69 无头回归测试及 `nexus_v016_upgrades_checks` 接入 CI；将 `README.md` 拆分为 `guides/*.zh-CN.md` 并纳入发布身份门禁，同步上线并更新 `nexus.xulang.org` 主页。
+
 ## v0.1.6
 
 GPU 驱动 VisBuffer 与水密连续 LOD 层次结构、降噪级联阴影与硬件深度阴影、Bent-Normal GI/AO、开放世界管线升级、SSSS 软 HDR 角色着色与 `face_sculpt_3d` 写实解剖/微毛孔升级，并对齐 **Xu SDK v0.18.2**。
