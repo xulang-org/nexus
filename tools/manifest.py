@@ -106,6 +106,7 @@ HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/shadow_core_checks.xu", "shadow-core-tests", (), {}),
     ("tests/cascade_core_checks.xu", "cascade-core-tests", (), {}),
     ("tests/three_d_checks.xu", "three-d-tests", (), {}),
+    ("tests/soft_hdr3d_safety_checks.xu", "soft-hdr3d-safety-checks", (), {}),
     ("tests/scene3d_checks.xu", "scene3d-tests", (), {}),
     ("tests/glb_checks.xu", "glb-tests", (), {}),
     ("tests/glb_material_checks.xu", "glb-material-tests", (), {"SDL_VIDEODRIVER": "nonexistent"}),
