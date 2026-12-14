@@ -1226,7 +1226,12 @@ studio-ui-test: layers sdk project-editor project-viewport project-validator pro
 	$(XU) build tests/studio_ui_checks.xu -o build/studio-ui-checks
 	./build/studio-ui-checks build/nexus-project-editor build/nexus-project-viewport build/nexus-project-validate build/nexus-project
 
-.PHONY: tetris-3d demo-tetris-3d tetris-3d-test
+.PHONY: nexus-v016-upgrades-test tetris-3d demo-tetris-3d tetris-3d-test
+nexus-v016-upgrades-test: mesh-shaders canvas-shaders
+	mkdir -p build
+	$(XU) build $(XU_BUILD_FLAGS) tests/nexus_v016_upgrades_checks.xu -o build/nexus-v016-upgrades-checks
+	./build/nexus-v016-upgrades-checks
+
 tetris-3d: mesh-shaders canvas-shaders native-audio
 	mkdir -p build
 	$(XU) build examples/tetris_3d -o build/nexus-tetris-3d
