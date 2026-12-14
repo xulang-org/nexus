@@ -23,8 +23,8 @@ with tempfile.TemporaryDirectory(prefix='xu light persistence ') as directory:
     sdk=next(line for line in (ROOT/'xu.xun').read_text().splitlines() if line.startswith('xu:'))
     checks=root/'checks';checks.mkdir()
     (checks/'xu.xun').write_text('module: example/light_persistence_isolation\nversion: !ver 0.1.0\n'+sdk+'\nrequire:\n  "github.com/xulang-org/nexus": file:..\n')
-    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/native-compiler','XU_SDL_LIBRARY':'/nonexistent/SDL',
-                      'XU_NEXUS_SDL_AUDIO_LIBRARY':'/nonexistent/audio','SDL_VIDEODRIVER':'nonexistent'}
+    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/native-compiler','XU_GPU_BACKEND':'nonexistent',
+                      'XU_AUDIO_DRIVER':'nonexistent','XU_WINDOW_BACKEND':'nonexistent'}
     for level in ('--no-opt','--release'):
         for source,name in (('scene_lighting_checks.xu','checks'),('scene_lighting_process_cli.xu','process')):
             shutil.copyfile(ROOT/'tests'/source,checks/'main.xu')
@@ -51,4 +51,4 @@ with tempfile.TemporaryDirectory(prefix='xu light persistence ') as directory:
                 assert data['nodes'][0]['transform'][12]==5 and data['nodes'][5]['visible'] is False
                 assert all(set(item).isdisjoint({'id','handle','world_transform'}) for item in data['lights'])
                 assert not list(root.glob('*.tmp-*'))
-print('PASS: --no-opt/--release isolated light scene checks and save/exit/fresh-process restoration; no native/GPU/SDL/audio/script dependencies')
+print('PASS: --no-opt/--release isolated light scene checks and save/exit/fresh-process restoration; no native/GPU/audio/script dependencies')

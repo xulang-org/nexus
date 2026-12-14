@@ -23,19 +23,14 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-render-isolation-') as tempora
     assert not (target / 'platform/sdl_gpu').exists()
     binary = target / 'render-isolation'
     environment = os.environ.copy()
-    environment['XU_NEXUS_SDL_LIBRARY'] = '/nonexistent/old-nexus-gpu-must-not-load'
-    environment['XU_NEXUS_SDL_AUDIO_LIBRARY'] = '/nonexistent/audio-must-not-load'
+    environment['XU_WINDOW_BACKEND'] = 'nonexistent'
+    environment['XU_AUDIO_DRIVER'] = 'nonexistent'
     assert not (target / 'native').exists()
-    assert not (target / 'platform/sdl_gpu').exists()
-    assert not (target / 'platform/sdl_image').exists()
-    assert not (target / 'platform/sdl_audio').exists()
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(main), '-o', str(binary)], cwd=target, check=True, timeout=60)
     subprocess.run([str(binary)], cwd=target, env=environment, check=True, timeout=30)
-    # Add only the optional CPU PNG adapter; the GPU renderer above does not need it.
-    for name in ('platform/sdl_image', 'resources/image', 'assets/image', 'integration/image_render/two_d'):
+    # Add only the optional pure-Xu CPU PNG adapter; the GPU renderer above does not need it.
+    for name in ('resources/image', 'assets/image', 'integration/image_render/two_d'):
         shutil.copytree(ROOT / name, target / name)
-    (target / 'native').mkdir()
-    shutil.copyfile(ROOT / 'native/nexus_image.xulib', target / 'native/nexus_image.xulib')
     shutil.copyfile(ROOT / 'tests/renderer2d_isolation.xu', main)
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(main), '-o', str(binary)], cwd=target, check=True, timeout=60)
     subprocess.run([str(binary), str(ROOT / 'build/png-fixtures/rgba.png')], cwd=target,

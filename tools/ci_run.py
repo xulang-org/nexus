@@ -24,7 +24,7 @@ def exe_name(stem: str) -> str:
     return f"{stem}.exe" if platform.system() == "Windows" else stem
 
 
-def setup_env(xu_path: str | None, sdl_runtime: str | None) -> tuple[str, dict[str, str]]:
+def setup_env(xu_path: str | None) -> tuple[str, dict[str, str]]:
     env = os.environ.copy()
     xu_bin = xu_path or env.get("XU") or shutil.which("xu") or "xu"
     resolved = shutil.which(xu_bin) or xu_bin
@@ -42,13 +42,6 @@ def setup_env(xu_path: str | None, sdl_runtime: str | None) -> tuple[str, dict[s
         env["PATH"] = str(p.resolve().parent) + os.pathsep + env.get("PATH", "")
         xu_bin = str(p.resolve())
     env["XU"] = xu_bin
-
-    if sdl_runtime:
-        rt = str(Path(sdl_runtime).resolve())
-        env["NEXUS_SDL3_RUNTIME"] = rt
-        env["XU_SDL_LIBRARY"] = rt
-        env["XU_NEXUS_SDL_LIBRARY"] = rt
-        env["XU_NEXUS_SDL_AUDIO_LIBRARY"] = rt
 
     if platform.system() == "Windows":
         if not shutil.which("dxc", path=env.get("PATH")):
@@ -100,11 +93,9 @@ def run_contracts(xu_bin: str | None, env: dict[str, str]) -> None:
     run_step(id_cmd, env, "tools/check_release_identity.py")
 
 
-def run_native(xu_bin: str, env: dict[str, str], sdl_include: str | None) -> None:
+def run_native(xu_bin: str, env: dict[str, str]) -> None:
     run_step([sys.executable, "tools/check_sdk.py", "--xu", xu_bin], env, "SDK version contract")
     cmd = [sys.executable, "native/build.py", "--xu", xu_bin]
-    if sdl_include:
-        cmd += ["--sdl-include", sdl_include]
     run_step(cmd, env, "Build all native .xulib bridges")
 
 
@@ -226,7 +217,7 @@ def run_test(xu_bin: str, env: dict[str, str], jobs: int = 1, fast: bool = False
     run_step([xu_bin, "build", *bflags, "cmd/project_validate/main.xu", "-o", str(val_bin)], env, "build nexus-project-validate")
     run_step([xu_bin, "build", *bflags, "tests/glb_obj_roundtrip_checks.xu", "-o", str(rt_bin)], env, "build glb_obj_roundtrip_checks")
     rt_env = env.copy()
-    rt_env["SDL_VIDEODRIVER"] = "nonexistent"
+    rt_env["XU_WINDOW_BACKEND"] = "nonexistent"
     run_step([str(rt_bin), "--project-cli", str(cli_bin), "--validator", str(val_bin)], rt_env, "run glb-obj-roundtrip-checks")
 
     if platform.system() != "Windows":
@@ -254,8 +245,6 @@ def main() -> int:
         help="Comma-separated modes from: contracts,native,shaders,check,test,build-tools,all",
     )
     parser.add_argument("--xu", help="Path to xu compiler executable")
-    parser.add_argument("--sdl-include", help="Path to SDL3 include directory")
-    parser.add_argument("--sdl-runtime", help="Optional path to SDL3 shared library runtime")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "build/release-tools", help="Output dir for build-tools")
     parser.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel worker count (1 for serial)")
     parser.add_argument("--fast", action="store_true", help="Pass --fast to xu build for rapid iteration/CI checks")
@@ -268,12 +257,12 @@ def main() -> int:
         modes = raw_modes
 
     jobs = max(1, args.jobs)
-    xu_bin, env = setup_env(args.xu, args.sdl_runtime)
+    xu_bin, env = setup_env(args.xu)
     for mode in modes:
         if mode == "contracts":
             run_contracts(xu_bin if Path(xu_bin).is_file() else None, env)
         elif mode == "native":
-            run_native(xu_bin, env, args.sdl_include)
+            run_native(xu_bin, env)
         elif mode == "shaders":
             run_shaders(env)
         elif mode == "check":

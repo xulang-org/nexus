@@ -1,11 +1,12 @@
 (function () {
 "use strict";
 const HEADER_BYTES = 12;
+const HEADER_V2_BYTES = 16;
 const VERTEX_BYTES = 20;
 const MODEL_HEADER_BYTES = 20;
 const MODEL_VERTEX_BYTES = 24;
 const MAX_VERTICES = 65532;
-const MAX_FRAME_BYTES = HEADER_BYTES + VERTEX_BYTES * MAX_VERTICES;
+const MAX_FRAME_BYTES = HEADER_V2_BYTES + VERTEX_BYTES * MAX_VERTICES;
 const MAX_MODEL_BYTES = MODEL_HEADER_BYTES + MODEL_VERTEX_BYTES * MAX_VERTICES + 256 * 256 * 4;
 const CAMERA_BYTES = 68;
 const MAX_PIXELS = 2097152;
@@ -150,13 +151,30 @@ function parseFrame(packet) {
         throw new Error("Nexus WebGL 帧长度无效");
     }
     const header = new DataView(packet.buffer, packet.byteOffset, HEADER_BYTES);
+    const magic = header.getUint32(0, true);
     const solid = header.getUint32(4, true);
     const atlas = header.getUint32(8, true);
-    if (header.getUint32(0, true) !== 0x3147584e || solid % 3 !== 0 || atlas % 3 !== 0 ||
-        HEADER_BYTES + (solid + atlas) * VERTEX_BYTES !== packet.byteLength) {
-        throw new Error("Nexus WebGL 帧格式无效");
+    if (magic === 0x3147584e) {
+        if (solid % 3 !== 0 || atlas % 3 !== 0 ||
+            HEADER_BYTES + (solid + atlas) * VERTEX_BYTES !== packet.byteLength) {
+            throw new Error("Nexus WebGL 帧格式无效");
+        }
+        return { headerBytes: HEADER_BYTES, solid, atlas, additive: 0 };
     }
-    return { solid, atlas };
+    if (magic === 0x3247584e) {
+        if (packet.byteLength < HEADER_V2_BYTES) {
+            throw new Error("Nexus WebGL 帧长度无效");
+        }
+        const additive = new DataView(packet.buffer, packet.byteOffset, HEADER_V2_BYTES).getUint32(12, true);
+        const totalVerts = solid + atlas + additive;
+        if (solid % 3 !== 0 || atlas % 3 !== 0 || additive % 3 !== 0 ||
+            totalVerts > MAX_VERTICES ||
+            HEADER_V2_BYTES + totalVerts * VERTEX_BYTES !== packet.byteLength) {
+            throw new Error("Nexus WebGL 帧格式无效");
+        }
+        return { headerBytes: HEADER_V2_BYTES, solid, atlas, additive };
+    }
+    throw new Error("Nexus WebGL 帧格式无效");
 }
 
 function parseModel(packet) {
@@ -206,12 +224,23 @@ class WebGLCanvas {
         this.debugGl = Boolean(opts.debugGl);
         this.onContextLost = typeof opts.onContextLost === "function" ? opts.onContextLost : null;
         this.onContextRestored = typeof opts.onContextRestored === "function" ? opts.onContextRestored : null;
+        this._clearColor = Array.isArray(opts.clearColor) && opts.clearColor.length === 4
+            ? opts.clearColor.slice()
+            : [0.04, 0.07, 0.11, 1];
 
         this._image = isMesh ? null : image;
+        this._atlasLinear = Boolean(opts.atlasLinear);
         this._modelPacket = isMesh ? image : null;
+        this._backdropSource = (!isMesh && opts.backdrop) ? opts.backdrop : null;
+        this._backdropDirty = Boolean(this._backdropSource);
+        this._overlaySource = (!isMesh && opts.overlay) ? opts.overlay : null;
+        this._overlayDirty = Boolean(this._overlaySource);
         this._contextLost = false;
         this._vbo2d = null;
         this._vbo2dCapacity = 0;
+        this._vboFullscreen = null;
+        this.backdropTexture = null;
+        this.overlayTexture = null;
         this._attribLayout = null;
         this._boundBuffer = null;
         this._boundTexture = null;
@@ -252,9 +281,12 @@ class WebGLCanvas {
     _clearGlHandles() {
         this.atlas = null;
         this.white = null;
+        this.backdropTexture = null;
+        this.overlayTexture = null;
         this.buffer = null;
         this._vbo2d = null;
         this._vbo2dCapacity = 0;
+        this._vboFullscreen = null;
         this.program = null;
         this.cameraUniform = null;
         this._attribLayout = null;
@@ -281,13 +313,114 @@ class WebGLCanvas {
         } else {
             this._vbo2d = this.buffer;
             this._vbo2dCapacity = 0;
-            this.atlas = this._image ? texture(gl, this._image) : null;
+            this.atlas = this._image
+                ? texture(gl, this._image, undefined, undefined, this._atlasLinear ? { linear: true, clamp: true } : {})
+                : null;
+            if (this._backdropSource) {
+                this.backdropTexture = texture(gl, this._backdropSource, undefined, undefined, { linear: true, clamp: true });
+                this._backdropDirty = false;
+            }
+            if (this._overlaySource) {
+                this.overlayTexture = texture(gl, this._overlaySource, undefined, undefined, { linear: true, clamp: true });
+                this._overlayDirty = false;
+            }
             gl.uniform2f(gl.getUniformLocation(this.program, "design"), this.width, this.height);
             gl.enable(gl.BLEND);
             gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         }
-        gl.clearColor(0.04, 0.07, 0.11, 1);
+        const cc = this._clearColor;
+        gl.clearColor(cc[0], cc[1], cc[2], cc[3]);
         checkGl(gl);
+    }
+
+    setClearColor(r, g, b, a = 1) {
+        this._clearColor = [r, g, b, a];
+        if (this.gl && !this.isContextLost()) {
+            this.gl.clearColor(r, g, b, a);
+        }
+    }
+
+    setBackdrop(source) {
+        if (this.mesh) return;
+        const next = source || null;
+        if (this._backdropSource === next) return;
+        this._backdropSource = next;
+        this._backdropDirty = Boolean(next);
+    }
+
+    setOverlay(source) {
+        if (this.mesh) return;
+        this._overlaySource = source || null;
+        this._overlayDirty = Boolean(this._overlaySource);
+    }
+
+    markOverlayDirty() {
+        if (this._overlaySource) this._overlayDirty = true;
+    }
+
+    _ensureFullscreenQuad(gl) {
+        if (!this._vboFullscreen) {
+            this._vboFullscreen = gl.createBuffer();
+            if (!this._vboFullscreen) throw new Error("WebGL 无法分配全屏顶点缓冲");
+            const quad = new Uint8Array(6 * VERTEX_BYTES);
+            const view = new DataView(quad.buffer);
+            const w = this.width;
+            const h = this.height;
+            const verts = [
+                [0, 0, 0, 0],
+                [w, 0, 1, 0],
+                [w, h, 1, 1],
+                [0, 0, 0, 0],
+                [w, h, 1, 1],
+                [0, h, 0, 1],
+            ];
+            for (let i = 0; i < 6; i += 1) {
+                const off = i * VERTEX_BYTES;
+                view.setFloat32(off, verts[i][0], true);
+                view.setFloat32(off + 4, verts[i][1], true);
+                view.setFloat32(off + 8, verts[i][2], true);
+                view.setFloat32(off + 12, verts[i][3], true);
+                quad[off + 16] = 255;
+                quad[off + 17] = 255;
+                quad[off + 18] = 255;
+                quad[off + 19] = 255;
+            }
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._vboFullscreen);
+            this._boundBuffer = this._vboFullscreen;
+            this._attribLayout = null;
+            gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+        } else if (this._boundBuffer !== this._vboFullscreen) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._vboFullscreen);
+            this._boundBuffer = this._vboFullscreen;
+            this._attribLayout = null;
+        }
+        this._configure2DAttribs(gl);
+    }
+
+    _drawLayerQuad(gl, source, texProp, dirtyProp) {
+        if (!source) return;
+        this._ensureFullscreenQuad(gl);
+        if (!this[texProp]) {
+            this[texProp] = texture(gl, source, undefined, undefined, { linear: true, clamp: true });
+            this._boundTexture = this[texProp];
+            this[dirtyProp] = false;
+        } else {
+            this._bindTexture(gl, this[texProp]);
+            if (this[dirtyProp]) {
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+                this[dirtyProp] = false;
+            }
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    _drawBackdrop(gl) {
+        this._drawLayerQuad(gl, this._backdropSource, "backdropTexture", "_backdropDirty");
+    }
+
+    _drawOverlay(gl) {
+        this._drawLayerQuad(gl, this._overlaySource, "overlayTexture", "_overlayDirty");
     }
 
     isContextLost() {
@@ -435,13 +568,17 @@ class WebGLCanvas {
         if (this.mesh) {
             return this.drawModel(packet);
         }
-        const { solid, atlas } = parseFrame(packet);
-        if (atlas && !this.atlas) throw new Error("Nexus WebGL 帧缺少图集");
+        const { headerBytes, solid, atlas, additive } = parseFrame(packet);
+        if ((atlas || additive) && !this.atlas) throw new Error("Nexus WebGL 帧缺少图集");
         gl.clear(gl.COLOR_BUFFER_BIT);
-        const payload = packet.subarray(HEADER_BYTES);
+        if (this._backdropSource) {
+            this._drawBackdrop(gl);
+        }
+        const payload = packet.subarray(headerBytes);
         if (this._boundBuffer !== this._vbo2d) {
             gl.bindBuffer(gl.ARRAY_BUFFER, this._vbo2d);
             this._boundBuffer = this._vbo2d;
+            this._attribLayout = null;
         }
         if (payload.byteLength > 0) {
             if (payload.byteLength > this._vbo2dCapacity) {
@@ -459,6 +596,15 @@ class WebGLCanvas {
         if (atlas) {
             this._bindTexture(gl, this.atlas);
             gl.drawArrays(gl.TRIANGLES, solid, atlas);
+        }
+        if (additive) {
+            this._bindTexture(gl, this.atlas);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+            gl.drawArrays(gl.TRIANGLES, solid + atlas, additive);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        }
+        if (this._overlaySource) {
+            this._drawOverlay(gl);
         }
         if (this.debugGl) checkGl(gl);
         return true;
@@ -488,17 +634,23 @@ class WebGLCanvas {
         if (gl && !this._contextLost) {
             if (this.atlas) gl.deleteTexture(this.atlas);
             if (this.white) gl.deleteTexture(this.white);
+            if (this.backdropTexture) gl.deleteTexture(this.backdropTexture);
+            if (this.overlayTexture) gl.deleteTexture(this.overlayTexture);
             if (this.buffer) gl.deleteBuffer(this.buffer);
+            if (this._vboFullscreen) gl.deleteBuffer(this._vboFullscreen);
             if (this.program) gl.deleteProgram(this.program);
         }
         this._clearGlHandles();
         this._image = null;
         this._modelPacket = null;
+        this._backdropSource = null;
+        this._overlaySource = null;
     }
 }
 
 const exported = {
     HEADER_BYTES,
+    HEADER_V2_BYTES,
     VERTEX_BYTES,
     MODEL_HEADER_BYTES,
     MODEL_VERTEX_BYTES,

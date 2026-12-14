@@ -16,9 +16,9 @@ with tempfile.TemporaryDirectory(prefix='xu standard 3D ') as directory:
     sdk=next(line for line in (ROOT/'xu.xun').read_text().splitlines() if line.startswith('xu:'))
     (root/'checks/xu.xun').write_text('module: example/three_d_isolation\nversion: !ver 0.1.0\n'+sdk+'\nrequire:\n  "github.com/xulang-org/nexus": file:..\n')
     shutil.copyfile(ROOT/'tests/renderer3d_isolation.xu',root/'checks/main.xu')
-    for absent in ('native','scene','integration','platform/sdl_gpu','platform/sdl_image','platform/sdl_audio'):
+    for absent in ('native','scene','integration'):
         assert not (root/absent).exists(),absent
     binary=root/'renderer'
-    env=os.environ | {'XU_NEXUS_SDL_LIBRARY':'/nonexistent/nexus-native-must-not-load','XU_NEXUS_SDL_AUDIO_LIBRARY':'/nonexistent/audio-must-not-load'}
+    env=os.environ | {'XU_WINDOW_BACKEND':'nonexistent','XU_AUDIO_DRIVER':'nonexistent'}
     subprocess.run([os.environ.get('XU','xu'),'build',str(root/'checks/main.xu'),'--release','-o',str(binary)],cwd=root,env=env,check=True,timeout=60)
     subprocess.run([str(binary)],cwd=root,env=env,check=True,timeout=60)

@@ -19,5 +19,5 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-canvas-') as directory:
         assert not (target/absent).exists(), absent
     binary = target / ('canvas-checks.exe' if os.name == 'nt' else 'canvas-checks')
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(target/'checks/main.xu'), '-o', str(binary)], cwd=target, check=True, timeout=60)
-    env = os.environ | {'XU_SDL_LIBRARY': '/nonexistent/canvas-no-sdl', 'XU_NEXUS_SDL_LIBRARY': '/nonexistent/canvas-no-sdl', 'SDL_VIDEODRIVER': 'nonexistent'}
+    env = os.environ | {'XU_GPU_BACKEND': 'nonexistent', 'XU_WINDOW_BACKEND': 'nonexistent'}
     subprocess.run([str(binary)], cwd=target, env=env, check=True, timeout=60)

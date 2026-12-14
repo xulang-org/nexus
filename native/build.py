@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the current host's Xu ABI bridge. SDL is loaded at runtime, never vendored."""
+"""Build the current host's Xu ABI bridges."""
 import argparse
 import os
 from pathlib import Path
@@ -92,14 +92,11 @@ def is_up_to_date(destination: Path, target: str, inputs: list[Path]) -> bool:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xu', default=os.environ.get('XU', 'xu'))
-    parser.add_argument('--sdl-include', type=Path, help='directory containing SDL3/SDL.h')
     parser.add_argument('--force', action='store_true', help='rebuild even when .xulib slice is up-to-date')
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--only-audio', action='store_true', help='build audio without GPU/shader tools')
-    selection.add_argument('--only-image', action='store_true', help='build CPU PNG codec without GPU/audio/shaders')
-    selection.add_argument('--only-steam', action='store_true', help='build Steamworks C ABI bridge without SDL')
-    selection.add_argument('--only-console', action='store_true', help='build Xbox/PlayStation/Switch C ABI bridge without SDL')
-    selection.add_argument('--only-taptap', action='store_true', help='build TapTap TapSDK C ABI bridge without SDL')
+    selection.add_argument('--only-steam', action='store_true', help='build Steamworks C ABI bridge')
+    selection.add_argument('--only-console', action='store_true', help='build Xbox/PlayStation/Switch C ABI bridge')
+    selection.add_argument('--only-taptap', action='store_true', help='build TapTap TapSDK C ABI bridge')
     parser.add_argument('--cc', help='host clang executable')
     parser.add_argument('--target', choices=('ios-arm64', 'android-arm64'), help='add a Phone slice while preserving host slices')
     args = parser.parse_args()
@@ -116,16 +113,12 @@ def main():
     exe_path = Path(executable).resolve()
     header_deps = list(HERE.glob('*.h')) + [Path(__file__).resolve(), exe_path]
     available = [
-        ('audio.json', 'audio.c', 'nexus_audio'),
-        ('image.json', 'image.c', 'nexus_image'),
         ('steam.json', 'steam.c', 'nexus_steam'),
         ('console.json', 'console.c', 'nexus_console'),
         ('taptap.json', 'taptap.c', 'nexus_taptap'),
     ]
     selected = (
-        'nexus_audio' if args.only_audio
-        else 'nexus_image' if args.only_image
-        else 'nexus_steam' if args.only_steam
+        'nexus_steam' if args.only_steam
         else 'nexus_console' if args.only_console
         else 'nexus_taptap' if args.only_taptap
         else None
@@ -139,14 +132,6 @@ def main():
         modules.append((manifest, source, name))
     if not modules:
         return
-    needs_sdl = any(entry[2] in ('nexus_audio', 'nexus_image') for entry in modules)
-    sdl_flags = []
-    if needs_sdl:
-        if args.sdl_include:
-            sdl_flags = ['-I' + str(args.sdl_include.resolve())]
-        else:
-            subprocess.run(['pkg-config', '--atleast-version=3.4.0', 'sdl3'], check=True)
-            sdl_flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'sdl3'], text=True))
     with tempfile.TemporaryDirectory(prefix='xu-nexus-native-') as temporary:
         for manifest, source, name in modules:
             archive = Path(temporary) / (name + '.a')
@@ -155,9 +140,8 @@ def main():
                        '--target', target, '-o', str(archive)]
             if args.cc:
                 command += ['--cc', args.cc]
-            flags = sdl_flags if name in ('nexus_audio', 'nexus_image') else []
             subprocess.run(command + ['-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                                      '-I' + temporary, *flags, str(HERE / source)], check=True)
+                                      '-I' + temporary, str(HERE / source)], check=True)
             destination = HERE / (name + '.xulib')
             keep = existing_slices(destination, Path(temporary), target)
             subprocess.run([executable, 'native', 'pack', '--manifest', str(HERE / manifest),

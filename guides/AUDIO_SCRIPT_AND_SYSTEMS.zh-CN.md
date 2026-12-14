@@ -155,9 +155,9 @@ output.pause(false) >>>
 
 示意代码需要持续补队列才能播放；完整循环和退出清理见 [`examples/audio/main.xu`](../examples/audio/main.xu)。
 设备默认暂停，显式 `pause(false)` 后消费队列；`close` 和析构关闭其音频流与设备。所有设备调用在拥有者主线程执行。
-音频运行库覆盖路径为 `XU_NEXUS_SDL_AUDIO_LIBRARY`，与 GPU 的覆盖路径独立。
-设备或运行库不可用时明确报错，不自动退回 dummy；测试可显式设置 `SDL_AUDIO_DRIVER=dummy`。
-本机真实验收为 macOS arm64 / SDL 3.4.14 / CoreAudio；dummy 检查仅用于确定性的队列/失败测试。
+音频输出直接使用纯 Xu 标准库 `#audio/stream`（无外部 SDL 运行库依赖）。
+设备不可用或驱动未知时明确报错，不自动退回 dummy；测试可显式设置 `XU_AUDIO_DRIVER=dummy`。
+本机真实验收为 macOS arm64 / 纯 Xu CoreAudio；dummy 检查仅用于确定性的队列/失败测试。
 Linux/Windows 音频配方已提供，尚未在对应设备验收。
 
 | 部分 | 当前契约 |

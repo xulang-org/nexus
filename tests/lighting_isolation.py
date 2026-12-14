@@ -1,4 +1,4 @@
-"""Keep all CPU light descriptions and scene gathering independent of GPU/SDL."""
+"""Keep all CPU light descriptions and scene gathering independent of GPU."""
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(prefix='xu light data ') as directory:
     for absent in ('native','platform','rendering','assets','formats','script','internal'):
         assert not (root/absent).exists(),absent
     binary=root/'lights'
-    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/native-compiler','XU_SDL_LIBRARY':'/nonexistent/SDL','SDL_VIDEODRIVER':'nonexistent'}
+    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/native-compiler','XU_GPU_BACKEND':'nonexistent','XU_WINDOW_BACKEND':'nonexistent'}
     for level in ('--no-opt','--release'):
         subprocess.run([os.environ.get('XU','xu'),'build',str(root/'checks/main.xu'),level,'-o',str(binary)],cwd=root,env=env,check=True,timeout=60)
         subprocess.run([str(binary)],cwd=root,env=env,check=True,timeout=60)

@@ -79,4 +79,4 @@ with tempfile.TemporaryDirectory(prefix='phone checkpoint ') as directory:
     data = temporary/'data'
     data.mkdir()
     subprocess.run([XU, 'build', module, '-o', binary], check=True)
-    subprocess.run([binary, data], check=True, env=dict(os.environ, SDL_VIDEODRIVER='nonexistent', XU_SDL_LIBRARY='/nonexistent'))
+    subprocess.run([binary, data], check=True, env=dict(os.environ, XU_WINDOW_BACKEND='nonexistent', XU_GPU_BACKEND='nonexistent'))

@@ -29,10 +29,10 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-audio-isolation-') as temporar
         subprocess.run([tool, 'build', str(main), '-o', str(binary)], cwd=target, check=True, timeout=60)
         subprocess.run([str(binary), *arguments], cwd=target, env=environment, check=True, timeout=20)
         return binary
-    # CPU mixing, geometry, resources and format decoding need no native archives.
+    # CPU mixing, geometry, resources and format decoding need no device initialization.
     environment = os.environ.copy()
-    environment['XU_NEXUS_SDL_AUDIO_LIBRARY'] = '/nonexistent/audio-isolation'
-    environment['XU_NEXUS_SDL_LIBRARY'] = '/nonexistent/gpu-isolation'
+    environment['XU_AUDIO_DRIVER'] = 'nonexistent'
+    environment['XU_GPU_BACKEND'] = 'nonexistent'
     if not args.device_only:
         check('wav', 'wav_checks.xu', environment)
         check('mixer', 'audio_mixer_checks.xu', environment)
@@ -40,20 +40,16 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-audio-isolation-') as temporar
         check('seek', 'audio_seek_checks.xu', environment)
         assert not (target / 'native').exists()
     if args.core_only:
-        print('PASS: pure Xu WAV/mixer/streaming/seek without native archives or SDL')
+        print('PASS: pure Xu WAV/mixer/streaming/seek without native archives or audio drivers')
         raise SystemExit(0)
-    # Device playback adds only the audio ABI; still no GPU, scene, UI or scripts.
+    # Device playback uses stdlib #audio/stream; still no GPU, scene, UI or scripts.
     shutil.copyfile(ROOT / 'audio/mod.xu', target / 'audio/mod.xu')
-    shutil.copytree(ROOT / 'platform/sdl_audio', target / 'platform/sdl_audio')
-    (target / 'native').mkdir()
-    shutil.copyfile(ROOT / 'native/nexus_audio.xulib', target / 'native/nexus_audio.xulib')
-    environment.pop('XU_NEXUS_SDL_AUDIO_LIBRARY')
-    environment['SDL_AUDIO_DRIVER'] = 'dummy'
-    environment['SDL_VIDEO_DRIVER'] = 'xu_no_video'
+    environment['XU_AUDIO_DRIVER'] = 'dummy'
+    environment['XU_WINDOW_BACKEND'] = 'nonexistent'
     binary = check('output', 'audio_output_checks.xu', environment)
-    for overrides in ({'SDL_AUDIO_DRIVER': 'xu_no_audio'}, {'XU_NEXUS_SDL_AUDIO_LIBRARY': '/nonexistent/audio-isolation'}):
+    for overrides in ({'XU_AUDIO_DRIVER': 'xu_no_audio'},):
         rejected = environment | overrides
         subprocess.run([str(binary), '--expect-failure'], cwd=target, env=rejected, check=True, timeout=20)
-    assert not (target / 'native/nexus_image.xulib').exists()
+    assert not (target / 'native').exists()
     assert not list(target.glob('*.xu')) and not (target / 'rendering').exists() and not (target / 'integration/audio').exists() and not (target / 'integration/rendering').exists()
     print('PASS: audio device output without GPU/scene/window/shader dependencies')

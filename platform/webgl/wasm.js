@@ -7,6 +7,97 @@ const _canvasModule = typeof require === "function"
 const MAX_FRAME_BYTES = _canvasModule.MAX_FRAME_BYTES ?? (12 + 20 * 65532);
 const MAX_MODEL_BYTES = _canvasModule.MAX_MODEL_BYTES ?? (20 + 24 * 65532 + 256 * 256 * 4);
 const CAMERA_BYTES = _canvasModule.CAMERA_BYTES ?? 68;
+const ENVELOPE_HEADER_BYTES = 16;
+const ENVELOPE_MAGIC = 0x3145584e; // "NXE1"
+const MAX_STATE_BYTES = 131072;
+const MAX_HOST_BYTES = 65536;
+
+function utf8Encode(text) {
+    const str = String(text || "");
+    const out = [];
+    for (let i = 0; i < str.length; i += 1) {
+        let code = str.charCodeAt(i);
+        if (code < 0x80) {
+            out.push(code);
+        } else if (code < 0x800) {
+            out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+                i += 1;
+                out.push(
+                    0xf0 | (code >> 18),
+                    0x80 | ((code >> 12) & 0x3f),
+                    0x80 | ((code >> 6) & 0x3f),
+                    0x80 | (code & 0x3f)
+                );
+            } else {
+                out.push(0xef, 0xbf, 0xbd);
+            }
+        } else {
+            out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        }
+    }
+    return new Uint8Array(out);
+}
+
+function utf8Decode(bytes) {
+    if (!bytes || bytes.byteLength === 0) return "";
+    let out = "";
+    let i = 0;
+    const len = bytes.byteLength;
+    while (i < len) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            out += String.fromCharCode(b0);
+            i += 1;
+        } else if ((b0 & 0xe0) === 0xc0 && i + 1 < len) {
+            const code = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+            out += String.fromCharCode(code);
+            i += 2;
+        } else if ((b0 & 0xf0) === 0xe0 && i + 2 < len) {
+            const code = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+            out += String.fromCharCode(code);
+            i += 3;
+        } else if ((b0 & 0xf8) === 0xf0 && i + 3 < len) {
+            let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) |
+                ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+            cp -= 0x10000;
+            out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            i += 4;
+        } else {
+            out += "\ufffd";
+            i += 1;
+        }
+    }
+    return out;
+}
+
+function parseEnvelope(packet) {
+    if (!packet || packet.byteLength < ENVELOPE_HEADER_BYTES) {
+        throw new Error("Nexus NXE1 封包长度无效");
+    }
+    const header = new DataView(packet.buffer, packet.byteOffset, ENVELOPE_HEADER_BYTES);
+    if (header.getUint32(0, true) !== ENVELOPE_MAGIC) {
+        throw new Error("Nexus NXE1 封包魔数无效");
+    }
+    const stateLen = header.getUint32(4, true);
+    const frameLen = header.getUint32(8, true);
+    const hostLen = header.getUint32(12, true);
+    if (stateLen > MAX_STATE_BYTES || frameLen > MAX_FRAME_BYTES || hostLen > MAX_HOST_BYTES ||
+        ENVELOPE_HEADER_BYTES + stateLen + frameLen + hostLen !== packet.byteLength) {
+        throw new Error("Nexus NXE1 封包段长度越界");
+    }
+    const stateStart = ENVELOPE_HEADER_BYTES;
+    const frameStart = stateStart + stateLen;
+    const hostStart = frameStart + frameLen;
+    return {
+        state: packet.subarray(stateStart, frameStart),
+        frame: packet.subarray(frameStart, hostStart),
+        host: packet.subarray(hostStart, hostStart + hostLen),
+    };
+}
 
 // Xu's wasm32-wasi module declares the Preview 1 imports up front. This host
 // supplies the packaged GLB on stdin, packet output and no arguments/environment. Other services
@@ -172,7 +263,198 @@ async function loadGame(instantiate, source, modelBytes = null) {
     };
 }
 
-const exported = { loadGame };
+async function loadSession(instantiate, source, options = {}) {
+    let memory = null;
+    let cachedBuffer = null;
+    let cachedView = null;
+    let cachedBytes = null;
+
+    function syncMemory() {
+        const buffer = memory.buffer;
+        if (buffer !== cachedBuffer) {
+            cachedBuffer = buffer;
+            cachedView = new DataView(buffer);
+            cachedBytes = new Uint8Array(buffer);
+        }
+        return cachedBuffer;
+    }
+
+    const maxOut = options.maxOutputBytes || (ENVELOPE_HEADER_BYTES + MAX_STATE_BYTES + MAX_FRAME_BYTES + MAX_HOST_BYTES);
+    let packet = new Uint8Array(maxOut);
+    let stateBuf = new Uint8Array(MAX_STATE_BYTES);
+    let stateLen = 0;
+    let stdinScratch = new Uint8Array(MAX_STATE_BYTES + 16384);
+    let inputView = null;
+    let inputOffset = 0;
+    let length = 0;
+    let diagnostic = "";
+    let destroyed = false;
+
+    function zeroSizes(count, size) {
+        const buffer = syncMemory();
+        if (!fits(buffer, count, 4) || !fits(buffer, size, 4)) return 21;
+        cachedView.setUint32(count, 0, true);
+        cachedView.setUint32(size, 0, true);
+        return 0;
+    }
+
+    const wasi = {
+        args_get: () => 0,
+        environ_get: () => 0,
+        args_sizes_get: zeroSizes,
+        environ_sizes_get: zeroSizes,
+        proc_exit(status) {
+            if (status !== 0) throw new Error(diagnostic.trim() || "Xu 退出（" + status + "）");
+        },
+        fd_read(fd, iovs, count, result) {
+            if (fd !== 0 || !inputView) return 8;
+            const buffer = syncMemory();
+            if (!fits(buffer, result, 4) || count < 0 || count > 16 ||
+                !fits(buffer, iovs, count * 8)) return 21;
+            const view = cachedView;
+            for (let i = 0; i < count; i += 1) {
+                if (!fits(buffer, view.getUint32(iovs + i * 8, true), view.getUint32(iovs + i * 8 + 4, true))) return 21;
+            }
+            const start = inputOffset;
+            for (let i = 0; i < count && inputOffset < inputView.length; i += 1) {
+                const ptr = view.getUint32(iovs + i * 8, true);
+                const size = Math.min(view.getUint32(iovs + i * 8 + 4, true), inputView.length - inputOffset);
+                if (size > 0) {
+                    cachedBytes.set(inputView.subarray(inputOffset, inputOffset + size), ptr);
+                    inputOffset += size;
+                }
+            }
+            view.setUint32(result, inputOffset - start, true);
+            return 0;
+        },
+        fd_write(fd, iovs, count, result) {
+            if (fd !== 1 && fd !== 2) return 8;
+            const buffer = syncMemory();
+            if (!fits(buffer, result, 4) || count < 0 || count > 16 ||
+                !fits(buffer, iovs, count * 8)) return 21;
+            const view = cachedView;
+            let written = 0;
+            for (let i = 0; i < count; i += 1) {
+                const ptr = view.getUint32(iovs + i * 8, true);
+                const size = view.getUint32(iovs + i * 8 + 4, true);
+                if (!fits(buffer, ptr, size)) return 21;
+                if (fd === 1) {
+                    if (!packet || size > packet.byteLength - length) {
+                        throw new Error("Nexus 会话输出超出缓冲区");
+                    }
+                    if (size > 0) {
+                        packet.set(cachedBytes.subarray(ptr, ptr + size), length);
+                        length += size;
+                    }
+                } else {
+                    for (let at = 0; at < size && diagnostic.length < 1024; at += 1) {
+                        diagnostic += String.fromCharCode(cachedBytes[ptr + at]);
+                    }
+                }
+                written += size;
+            }
+            view.setUint32(result, written, true);
+            return 0;
+        },
+    };
+    for (const name of UNSUPPORTED) wasi[name] = () => 52;
+
+    const { instance } = await instantiate(source, { wasi_snapshot_preview1: wasi });
+    const api = instance.exports;
+    memory = api.memory;
+    syncMemory();
+    api._start();
+
+    function consumeEnvelope(rc) {
+        if (rc < 0 || length === 0) {
+            throw new Error(diagnostic.trim() || "Xu 会话调用失败（" + rc + "）");
+        }
+        const env = parseEnvelope(packet.subarray(0, length));
+        if (env.state.byteLength > stateBuf.byteLength) {
+            stateBuf = new Uint8Array(env.state.byteLength);
+        }
+        stateBuf.set(env.state);
+        stateLen = env.state.byteLength;
+        const hostText = utf8Decode(env.host);
+        let host = null;
+        if (hostText.length > 0) {
+            try {
+                host = JSON.parse(hostText);
+            } catch (err) {
+                throw new Error("Nexus 宿主指令 JSON 解析失败: " + err.message);
+            }
+        }
+        return { frame: env.frame, hostText, host };
+    }
+
+    return {
+        memoryBytes: () => (memory ? memory.buffer.byteLength : 0),
+        stateBytes: () => stateLen,
+        packetBytes: () => length,
+        isDestroyed: () => destroyed,
+        init(seed = 1, width = 360, height = 640) {
+            if (destroyed) throw new Error("Nexus Wasm 会话已销毁");
+            inputView = null;
+            inputOffset = 0;
+            length = 0;
+            diagnostic = "";
+            const rc = api.nexus_session_init(seed | 0, width | 0, height | 0);
+            return consumeEnvelope(rc);
+        },
+        step(evKind = 0, p0 = 0, p1 = 0, p2 = 0, deltaUs = 16667) {
+            if (destroyed) throw new Error("Nexus Wasm 会话已销毁");
+            inputView = stateBuf.subarray(0, stateLen);
+            inputOffset = 0;
+            length = 0;
+            diagnostic = "";
+            const rc = api.nexus_session_step(stateLen, evKind | 0, p0 | 0, p1 | 0, p2 | 0, deltaUs | 0);
+            return consumeEnvelope(rc);
+        },
+        loadSave(saveData) {
+            if (destroyed) throw new Error("Nexus Wasm 会话已销毁");
+            if (typeof api.nexus_session_load !== "function") {
+                throw new Error("当前模块未导出 nexus_session_load");
+            }
+            const saveBytes = typeof saveData === "string" ? utf8Encode(saveData) : new Uint8Array(saveData || 0);
+            const needed = stateLen + saveBytes.byteLength;
+            if (needed > stdinScratch.byteLength) {
+                stdinScratch = new Uint8Array(needed);
+            }
+            if (stateLen > 0) stdinScratch.set(stateBuf.subarray(0, stateLen), 0);
+            if (saveBytes.byteLength > 0) stdinScratch.set(saveBytes, stateLen);
+            inputView = stdinScratch.subarray(0, needed);
+            inputOffset = 0;
+            length = 0;
+            diagnostic = "";
+            const rc = api.nexus_session_load(stateLen, saveBytes.byteLength);
+            return consumeEnvelope(rc);
+        },
+        destroy() {
+            destroyed = true;
+            packet = null;
+            stateBuf = null;
+            stdinScratch = null;
+            inputView = null;
+            memory = null;
+            cachedBuffer = null;
+            cachedView = null;
+            cachedBytes = null;
+            stateLen = 0;
+            length = 0;
+            diagnostic = "";
+        },
+    };
+}
+
+const exported = {
+    loadGame,
+    loadSession,
+    parseEnvelope,
+    utf8Encode,
+    utf8Decode,
+    ENVELOPE_HEADER_BYTES,
+    ENVELOPE_MAGIC,
+};
 
 if (typeof globalThis !== "undefined") {
     globalThis.NexusWebGL = Object.assign(globalThis.NexusWebGL || {}, exported);

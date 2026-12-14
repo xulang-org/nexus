@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='xu-stdlib-compute-') as directory:
         shutil.copy2(ROOT / 'examples/gpu_compute' / name, project / name)
     shaders = project / 'shaders with spaces'
     shutil.copytree(ROOT / 'build/gpu-compute-shaders', shaders)
-    env = dict(os.environ, XU_NEXUS_SDL_LIBRARY='/nonexistent/nexus-runtime')
+    env = dict(os.environ, XU_AUDIO_DRIVER='nonexistent')
     compiler = env.get('XU', 'xu')
     binary = project / 'GPU compute'
     subprocess.run([compiler, 'build', 'main.xu', '-o', str(binary)], cwd=project, env=env, check=True, timeout=60)
