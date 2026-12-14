@@ -52,7 +52,7 @@ def prepare(backend, out_dir):
                             str(source / f'{name}.{stage}.hlsl')], check=True)
         else:
             subprocess.run([*vulkan, '-o', str(output), str(source / f'{name}.{stage}')], check=True)
-    (out_dir / 'format').write_text({'metal':'msl','vulkan':'spirv','d3d12':'dxil'}[backend]+'\n')
+    (out_dir / 'format').write_bytes(({'metal': 'msl', 'vulkan': 'spirv', 'd3d12': 'dxil'}[backend] + '\n').encode('ascii'))
     print(f'Prepared {backend} shader artifacts in {out_dir}')
 
 
