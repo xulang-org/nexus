@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update pinned Xu SDK version across xu.xun manifests, code constants, tests, and README.md."""
+"""Update pinned Xu SDK version across xu.xun manifests, code constants, tests, and docs."""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +18,20 @@ def apply_update(path: Path, updated: str, dry_run: bool, changed: list[str]) ->
     changed.append(rel)
     if not dry_run:
         path.write_text(updated, encoding="utf-8")
+
+
+def update_doc_xu_versions(text: str, version: str, *, include_inline_code: bool = False) -> str:
+    ver_pat = r"[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?"
+    updated = re.sub(rf"\*\*Xu `{ver_pat}`\*\*", f"**Xu `{version}`**", text)
+    if include_inline_code:
+        updated = re.sub(rf"Xu `{ver_pat}`", f"Xu `{version}`", updated)
+    updated = re.sub(rf"Xu \*\*{ver_pat}\*\*", f"Xu **{version}**", updated)
+    updated = re.sub(rf"\*\*Xu {ver_pat}\*\*", f"**Xu {version}**", updated)
+    updated = re.sub(rf"\*\*Xu SDK v{ver_pat}\*\*", f"**Xu SDK v{version}**", updated)
+    updated = re.sub(rf"Xu {ver_pat} SDK", f"Xu {version} SDK", updated)
+    updated = re.sub(rf"PASS: Xu SDK {ver_pat}", f"PASS: Xu SDK {version}", updated)
+    updated = re.sub(rf"^(xu:\s*!ver\s+){ver_pat}$", rf"\g<1>{version}", updated, flags=re.MULTILINE)
+    return updated
 
 
 def bump_xu_version(version: str, dry_run: bool) -> list[str]:
@@ -56,41 +70,25 @@ def bump_xu_version(version: str, dry_run: bool) -> list[str]:
         raise SystemExit("tests/phone_isometric_checks.py missing `xu: !ver ...`")
     apply_update(iso_path, iso_updated, dry_run, changed)
 
-    readme_path = ROOT / "README.md"
-    readme_text = readme_path.read_text(encoding="utf-8")
-    ver_pat = r"[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?"
-    readme_updated = re.sub(
-        rf"Xu \*\*{ver_pat}\*\*",
-        f"Xu **{version}**",
-        readme_text,
+    arch_docs = (
+        ROOT / "docs/ENGINE_LAYERING.zh-CN.md",
+        ROOT / "docs/STDLIB_BOUNDARY.zh-CN.md",
+        ROOT / "docs/ENGINE_COMPLETENESS.zh-CN.md",
     )
-    readme_updated = re.sub(
-        rf"\*\*Xu {ver_pat}\*\*",
-        f"**Xu {version}**",
-        readme_updated,
-    )
-    readme_updated = re.sub(
-        rf"\*\*Xu SDK v{ver_pat}\*\*",
-        f"**Xu SDK v{version}**",
-        readme_updated,
-    )
-    readme_updated = re.sub(
-        rf"Xu {ver_pat} SDK",
-        f"Xu {version} SDK",
-        readme_updated,
-    )
-    readme_updated = re.sub(
-        rf"PASS: Xu SDK {ver_pat}",
-        f"PASS: Xu SDK {version}",
-        readme_updated,
-    )
-    readme_updated = re.sub(
-        rf"^(xu:\s*!ver\s+){ver_pat}$",
-        rf"\g<1>{version}",
-        readme_updated,
-        flags=re.MULTILINE,
-    )
-    apply_update(readme_path, readme_updated, dry_run, changed)
+    for doc_path in arch_docs:
+        if not doc_path.is_file():
+            continue
+        lines = doc_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        head = update_doc_xu_versions("".join(lines[:10]), version, include_inline_code=True)
+        tail = update_doc_xu_versions("".join(lines[10:]), version, include_inline_code=False)
+        apply_update(doc_path, head + tail, dry_run, changed)
+
+    guide_docs = [ROOT / "README.md", *sorted((ROOT / "guides").glob("*.zh-CN.md"))]
+    for doc_path in guide_docs:
+        if not doc_path.is_file():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        apply_update(doc_path, update_doc_xu_versions(doc_text, version), dry_run, changed)
 
     return changed
 

@@ -84,6 +84,47 @@ def main() -> int:
                 f"README.md has stale example manifest 'xu: !ver {m_xun.group(1)}' != root xu.xun ({root_xu})"
             )
 
+    arch_docs = (
+        "docs/ENGINE_LAYERING.zh-CN.md",
+        "docs/STDLIB_BOUNDARY.zh-CN.md",
+        "docs/ENGINE_COMPLETENESS.zh-CN.md",
+    )
+    arch_xu_markers = (
+        f"Xu `{root_xu}`",
+        f"**Xu `{root_xu}`**",
+        f"**Xu {root_xu}**",
+        f"Xu **{root_xu}**",
+    )
+    present_arch_docs: list[Path] = []
+    for rel_doc in arch_docs:
+        doc_path = ROOT / rel_doc
+        if not doc_path.is_file():
+            # docs/ is intentionally gitignored for local-only architecture docs.
+            continue
+        present_arch_docs.append(doc_path)
+        head = "\n".join(doc_path.read_text(encoding="utf-8").splitlines()[:10])
+        if f"`{root_ver}`" not in head:
+            errors.append(f"{rel_doc} header missing current Nexus version `{root_ver}`")
+        if not any(marker in head for marker in arch_xu_markers):
+            errors.append(f"{rel_doc} header missing pinned Xu version {root_xu!r}")
+
+    guarded_docs = sorted((ROOT / "guides").glob("*.zh-CN.md")) + present_arch_docs
+    for doc_path in guarded_docs:
+        if not doc_path.is_file():
+            continue
+        rel_doc = doc_path.relative_to(ROOT).as_posix()
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for m_sdk in re.finditer(r"PASS: Xu SDK ([0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?)", doc_text):
+            if m_sdk.group(1) != root_xu:
+                errors.append(
+                    f"{rel_doc} has stale SDK output 'PASS: Xu SDK {m_sdk.group(1)}' != root xu.xun ({root_xu})"
+                )
+        for m_xun in re.finditer(r"^xu:\s*!ver\s+([^\s]+)$", doc_text, re.MULTILINE):
+            if m_xun.group(1) != root_xu:
+                errors.append(
+                    f"{rel_doc} has stale example manifest 'xu: !ver {m_xun.group(1)}' != root xu.xun ({root_xu})"
+                )
+
     if args.check_release:
         base_ver = root_ver.split("-", 1)[0]
         for rel_file in ("RELEASES.md", "RELEASES.zh-CN.md"):
