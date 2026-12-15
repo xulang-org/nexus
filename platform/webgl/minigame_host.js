@@ -209,6 +209,19 @@ class AdManager {
     }
 }
 
+function parseLaunchInfoFromOptions(raw) {
+    const info = raw && typeof raw === "object" ? raw : {};
+    const query = (info.query && typeof info.query === "object") ? Object.assign({}, info.query) : {};
+    const scene = info.scene !== undefined ? info.scene : 0;
+    const launchFrom = String(info.launch_from || info.launchFrom || "");
+    const location = String(info.location || "");
+    const isSidebar = location === "sidebar_card" ||
+        launchFrom === "homepage" ||
+        String(scene) === "021036" ||
+        Number(scene) === 21036;
+    return { query, scene, launchFrom, location, isSidebar };
+}
+
 function createHostAdapter(platformName, options = {}) {
     const platform = detectPlatform(platformName);
     const api = options.api || getPlatformApi(platform);
@@ -305,23 +318,163 @@ function createHostAdapter(platformName, options = {}) {
         }
     }
 
+    function getLaunchInfo(overrideShowRes = null) {
+        if (overrideShowRes && typeof overrideShowRes === "object") {
+            return parseLaunchInfoFromOptions(overrideShowRes);
+        }
+        if (api && typeof api.getLaunchOptionsSync === "function") {
+            try {
+                return parseLaunchInfoFromOptions(api.getLaunchOptionsSync());
+            } catch (_) {}
+        }
+        if (typeof window !== "undefined" && window.location && typeof URLSearchParams !== "undefined") {
+            try {
+                const sp = new URLSearchParams(window.location.search || "");
+                const query = {};
+                sp.forEach((v, k) => { query[k] = v; });
+                return { query, scene: 0, launchFrom: "", location: "", isSidebar: query.sidebar === "1" };
+            } catch (_) {}
+        }
+        return { query: {}, scene: 0, launchFrom: "", location: "", isSidebar: false };
+    }
+
+    function checkSidebarAvailable(callback) {
+        const done = typeof callback === "function" ? callback : () => {};
+        if (platform === "douyin" && api && typeof api.checkScene === "function") {
+            try {
+                api.checkScene({
+                    scene: "sidebar",
+                    success: (res) => done(Boolean(res && res.isExist !== false)),
+                    fail: () => done(false),
+                });
+                return;
+            } catch (_) {
+                done(false);
+                return;
+            }
+        }
+        // WeChat / Web: daily patrol supply is directly claimable on revisit
+        done(platform !== "douyin");
+    }
+
+    function navigateToSidebar(callback) {
+        const done = typeof callback === "function" ? callback : () => {};
+        if (platform === "douyin" && api && typeof api.navigateToScene === "function") {
+            try {
+                api.navigateToScene({
+                    scene: "sidebar",
+                    success: () => done(true),
+                    fail: () => done(false),
+                });
+                return;
+            } catch (_) {}
+        }
+        done(false);
+    }
+
     function setupShare(config = {}) {
         if (!api) return;
         if (typeof api.showShareMenu === "function") {
             try { api.showShareMenu({ withShareTicket: true, menus: ["shareAppMessage", "shareTimeline"] }); } catch (_) {}
         }
+        const resolvePayload = () => {
+            const dyn = typeof config.getPayload === "function" ? (config.getPayload() || {}) : {};
+            return {
+                title: dyn.title || config.title || "《外星入侵》外星母舰压境，启动主炮一炮清屏！",
+                imageUrl: dyn.imageUrl || config.imageUrl || "",
+                query: dyn.query || config.query || "from=menu",
+            };
+        };
         if (typeof api.onShareAppMessage === "function") {
-            api.onShareAppMessage(() => ({
-                title: config.title || "快来一起挑战星棱弹阵！",
-                imageUrl: config.imageUrl || "",
-            }));
+            api.onShareAppMessage(resolvePayload);
         }
         if (typeof api.onShareTimeline === "function") {
-            api.onShareTimeline(() => ({
-                title: config.title || "快来一起挑战星棱弹阵！",
-                imageUrl: config.imageUrl || "",
-            }));
+            api.onShareTimeline(resolvePayload);
         }
+    }
+
+    function shareApp(options = {}, onResult) {
+        const done = typeof onResult === "function" ? onResult : () => {};
+        let settled = false;
+        const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            done(res);
+        };
+        const title = options.title || "《外星入侵》外星母舰压境，启动主炮一炮清屏！";
+        const imageUrl = options.imageUrl || "";
+        const query = options.query || "";
+
+        if (platform === "douyin" && api && typeof api.shareAppMessage === "function") {
+            try {
+                api.shareAppMessage({
+                    channel: options.channel || "",
+                    title,
+                    imageUrl,
+                    query,
+                    success: () => finish({ status: "shared" }),
+                    fail: () => finish({ status: "cancelled" }),
+                });
+            } catch (_) {
+                finish({ status: "cancelled" });
+            }
+            return;
+        }
+
+        if (platform === "wechat" && api && typeof api.shareAppMessage === "function") {
+            const startedAt = Date.now();
+            if (options.instantMock) {
+                try { api.shareAppMessage({ title, imageUrl, query }); } catch (_) {}
+                finish({ status: "shared" });
+                return;
+            }
+            if (typeof api.onShow === "function") {
+                const onReturn = () => {
+                    if (typeof api.offShow === "function") {
+                        try { api.offShow(onReturn); } catch (_) {}
+                    }
+                    const elapsed = Date.now() - startedAt;
+                    finish({ status: elapsed >= 1200 ? "shared" : "cancelled" });
+                };
+                try { api.onShow(onReturn); } catch (_) {}
+                try {
+                    api.shareAppMessage({
+                        title,
+                        imageUrl,
+                        query,
+                        success: () => {
+                            if (typeof api.offShow === "function") {
+                                try { api.offShow(onReturn); } catch (_) {}
+                            }
+                            finish({ status: "shared" });
+                        },
+                        fail: () => {
+                            if (typeof api.offShow === "function") {
+                                try { api.offShow(onReturn); } catch (_) {}
+                            }
+                            finish({ status: "cancelled" });
+                        },
+                    });
+                } catch (_) {
+                    if (typeof api.offShow === "function") {
+                        try { api.offShow(onReturn); } catch (_) {}
+                    }
+                    finish({ status: "cancelled" });
+                }
+            } else {
+                try { api.shareAppMessage({ title, imageUrl, query }); } catch (_) {}
+                finish({ status: "shared" });
+            }
+            return;
+        }
+
+        if (typeof options.onMockShareRequest === "function") {
+            options.onMockShareRequest(Object.assign({}, options, { title, imageUrl, query }), (ok) => {
+                finish({ status: ok ? "shared" : "cancelled" });
+            });
+            return;
+        }
+        finish({ status: "shared" });
     }
 
     function showToast(title) {
@@ -343,14 +496,18 @@ function createHostAdapter(platformName, options = {}) {
         writeStorage,
         vibrate,
         reportEvent,
+        getLaunchInfo,
+        checkSidebarAvailable,
+        navigateToSidebar,
         setupShare,
+        shareApp,
         showToast,
         createAdManager,
         getLoggedEvents: () => events.slice(),
     };
 }
 
-const exported = { AdManager, createHostAdapter, detectPlatform };
+const exported = { AdManager, createHostAdapter, detectPlatform, parseLaunchInfoFromOptions };
 
 if (typeof globalThis !== "undefined") {
     globalThis.NexusWebGL = Object.assign(globalThis.NexusWebGL || {}, exported);
