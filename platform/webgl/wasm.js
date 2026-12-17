@@ -447,13 +447,13 @@ async function loadSession(instantiate, source, options = {}) {
 }
 
 const exported = {
-    loadGame,
-    loadSession,
-    parseEnvelope,
-    utf8Encode,
-    utf8Decode,
-    ENVELOPE_HEADER_BYTES,
-    ENVELOPE_MAGIC,
+    loadGame: loadGame,
+    loadSession: loadSession,
+    parseEnvelope: parseEnvelope,
+    utf8Encode: utf8Encode,
+    utf8Decode: utf8Decode,
+    ENVELOPE_HEADER_BYTES: ENVELOPE_HEADER_BYTES,
+    ENVELOPE_MAGIC: ENVELOPE_MAGIC,
 };
 
 if (typeof globalThis !== "undefined") {

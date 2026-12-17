@@ -85,6 +85,7 @@ def run_contracts(xu_bin: str | None, env: dict[str, str]) -> None:
         "tests/layer_rules_checks.py",
         "tools/check_isolation_deps.py",
         "tests/shader_cross_backend_checks.py",
+        "tests/minigame_fortify_checks.py",
     ):
         run_step([py, script], env, script)
     id_cmd = [py, "tools/check_release_identity.py"]

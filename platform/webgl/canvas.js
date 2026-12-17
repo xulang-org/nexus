@@ -649,19 +649,19 @@ class WebGLCanvas {
 }
 
 const exported = {
-    HEADER_BYTES,
-    HEADER_V2_BYTES,
-    VERTEX_BYTES,
-    MODEL_HEADER_BYTES,
-    MODEL_VERTEX_BYTES,
-    MAX_VERTICES,
-    MAX_FRAME_BYTES,
-    MAX_MODEL_BYTES,
-    CAMERA_BYTES,
-    parseFrame,
-    parseModel,
-    parseCamera,
-    WebGLCanvas,
+    HEADER_BYTES: HEADER_BYTES,
+    HEADER_V2_BYTES: HEADER_V2_BYTES,
+    VERTEX_BYTES: VERTEX_BYTES,
+    MODEL_HEADER_BYTES: MODEL_HEADER_BYTES,
+    MODEL_VERTEX_BYTES: MODEL_VERTEX_BYTES,
+    MAX_VERTICES: MAX_VERTICES,
+    MAX_FRAME_BYTES: MAX_FRAME_BYTES,
+    MAX_MODEL_BYTES: MAX_MODEL_BYTES,
+    CAMERA_BYTES: CAMERA_BYTES,
+    parseFrame: parseFrame,
+    parseModel: parseModel,
+    parseCamera: parseCamera,
+    WebGLCanvas: WebGLCanvas,
 };
 
 if (typeof globalThis !== "undefined") {

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+from minigame_fortify import fortify_minigame_package, sanitize_nexus_runtime_js
 from webgl_demo_model import crate_glb
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,12 @@ PLATFORM_CONFLICTS = {
     "wechat-game": ("app.json",),
     "douyin": ("app.json",),
     "web": ("app.json", "game.json"),
+}
+FORTIFY_PLATFORM_MAP = {
+    "wechat": "wechat",
+    "wechat-game": "wechat",
+    "douyin": "douyin",
+    "web": "web",
 }
 
 
@@ -69,6 +76,17 @@ def main():
     parser.add_argument("--orientation", choices=("portrait", "landscape"), default=None)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--appid")
+    parser.add_argument("--fortify", action="store_true", help="Run Nexus unified Wasm/JS code protection & watermarking")
+    parser.add_argument(
+        "--fortify-secret",
+        default=os.environ.get("NEXUS_FORTIFY_SECRET", "nexus-default-watermark-key"),
+        help="HMAC/encryption secret for Nexus Wasm & JS watermarks",
+    )
+    parser.add_argument(
+        "--fortify-owner",
+        default=os.environ.get("NEXUS_FORTIFY_OWNER", "xulang-org"),
+        help="Copyright owner identifier embedded in Wasm & JS watermarks",
+    )
     args = parser.parse_args()
     scene = args.scene or ("both" if args.platform == "web" else "2d")
     if args.platform != "web" and scene == "both":
@@ -98,10 +116,17 @@ def main():
     if any((output / marker).exists() for marker in PLATFORM_CONFLICTS[args.platform]):
         parser.error("choose an output directory for this platform")
     output.parent.mkdir(parents=True, exist_ok=True)
+    fortify_target = FORTIFY_PLATFORM_MAP[args.platform]
     with tempfile.TemporaryDirectory(prefix=".nexus-miniprogram-", dir=output.parent) as temporary:
         stage = Path(temporary)
         shutil.copytree(template, stage, dirs_exist_ok=True)
         shutil.copytree(ROOT / "platform/webgl", stage / "runtime")
+        if args.fortify or args.platform in ("wechat-game", "douyin"):
+            for rt_js in sorted((stage / "runtime").rglob("*.js")):
+                rt_js.write_text(
+                    sanitize_nexus_runtime_js(rt_js.read_text(encoding="utf-8"), fortify_target),
+                    encoding="utf-8",
+                )
         (stage / "assets").mkdir(exist_ok=True)
         if args.platform == "web":
             if scene == "both":
@@ -146,6 +171,15 @@ def main():
                 game_meta = json.loads(game_json.read_text())
                 game_meta["deviceOrientation"] = args.orientation
                 game_json.write_text(json.dumps(game_meta, indent=2, ensure_ascii=False) + "\n")
+        if args.fortify:
+            fortify_minigame_package(
+                stage,
+                platform=fortify_target,
+                owner=args.fortify_owner,
+                project=directory,
+                secret=args.fortify_secret,
+                appid=args.appid or "",
+            )
         for file in stage.rglob("*"):
             if file.is_file():
                 destination = output / file.relative_to(stage)

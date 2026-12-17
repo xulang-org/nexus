@@ -1,6 +1,8 @@
 (function () {
 "use strict";
 
+const RECOMMEND_OPENLINK = "TWFRCqV5WeM2AkMXhKwJ03MhfPOieJfAsvXKUbWvQFQtLyyA5etMPabBehga950uzfZcH3Vi3QeEh41xRGEVFw";
+
 function detectPlatform(explicit) {
     if (explicit) return explicit;
     if (typeof wx !== "undefined" && wx && typeof wx.createCanvas === "function") return "wechat";
@@ -485,29 +487,241 @@ function createHostAdapter(platformName, options = {}) {
     }
 
     function createAdManager(adOptions = {}) {
-        return new AdManager(platform, Object.assign({ api }, adOptions));
+        return new AdManager(platform, Object.assign({ api: api }, adOptions));
+    }
+
+    const createPageManagerFn = typeof options.createPageManager === "function"
+        ? options.createPageManager
+        : (api && typeof api.createPageManager === "function" ? function () { return api.createPageManager(); } : null);
+    let recommendPm = null;
+    let recommendLoadPromise = null;
+    let recommendLoaded = false;
+    let recommendShowing = false;
+    let recommendActiveCallback = null;
+    const recommendHooks = {
+        onPauseAudio: typeof options.onPauseAudio === "function" ? options.onPauseAudio : null,
+        onResumeAudio: typeof options.onResumeAudio === "function" ? options.onResumeAudio : null,
+        onStateChange: typeof options.onRecommendStateChange === "function" ? options.onRecommendStateChange : null,
+    };
+
+    function canRecommend() {
+        return Boolean(createPageManagerFn);
+    }
+
+    function isRecommendShowing() {
+        return recommendShowing;
+    }
+
+    function setRecommendHooks(hooks) {
+        const h = hooks && typeof hooks === "object" ? hooks : {};
+        if (typeof h.onPauseAudio === "function") recommendHooks.onPauseAudio = h.onPauseAudio;
+        if (typeof h.onResumeAudio === "function") recommendHooks.onResumeAudio = h.onResumeAudio;
+        if (typeof h.onStateChange === "function") recommendHooks.onStateChange = h.onStateChange;
+    }
+
+    function ensureRecommendPageManager() {
+        if (!createPageManagerFn) return null;
+        if (recommendPm) return recommendPm;
+        let pm = null;
+        try {
+            pm = createPageManagerFn();
+        } catch (_e) {
+            return null;
+        }
+        if (!pm || typeof pm.show !== "function") return null;
+        if (typeof pm.on === "function") {
+            pm.on("ready", function () {
+                reportEvent("recommend_ready", {});
+            });
+            pm.on("show", function () {
+                if (!recommendShowing) {
+                    recommendShowing = true;
+                    if (recommendHooks.onPauseAudio) {
+                        try { recommendHooks.onPauseAudio(); } catch (_e) {}
+                    }
+                }
+                reportEvent("recommend_show", {});
+            });
+            pm.on("destroy", function (res) {
+                const wasShowing = recommendShowing;
+                recommendShowing = false;
+                if (wasShowing && recommendHooks.onResumeAudio) {
+                    try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                }
+                const hasFlag = Boolean(res && typeof res.isRecommended === "boolean");
+                const isRec = hasFlag ? Boolean(res.isRecommended) : false;
+                if (hasFlag && recommendHooks.onStateChange) {
+                    try { recommendHooks.onStateChange(isRec); } catch (_e) {}
+                }
+                reportEvent("recommend_destroy", { recommended: isRec ? 1 : (hasFlag ? 0 : -1) });
+                const cb = recommendActiveCallback;
+                recommendActiveCallback = null;
+                if (cb) {
+                    cb({ status: "closed", isRecommended: isRec, hasRecommendedFlag: hasFlag });
+                }
+            });
+            pm.on("error", function (err) {
+                const wasShowing = recommendShowing;
+                recommendShowing = false;
+                if (wasShowing && recommendHooks.onResumeAudio) {
+                    try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                }
+                const errCode = (err && typeof err.errCode === "number") ? err.errCode : -1;
+                const errMsg = String((err && (err.errMsg || err.message)) || "recommend_error");
+                reportEvent("recommend_error", { code: errCode });
+                const cb = recommendActiveCallback;
+                recommendActiveCallback = null;
+                if (cb) {
+                    cb({ status: "error", errCode: errCode, errMsg: errMsg, isRecommended: false, hasRecommendedFlag: false });
+                }
+            });
+        }
+        recommendPm = pm;
+        return pm;
+    }
+
+    function preloadRecommend(customOpenlink) {
+        if (!createPageManagerFn) return Promise.resolve(false);
+        if (recommendLoadPromise) return recommendLoadPromise;
+        const pm = ensureRecommendPageManager();
+        if (!pm) return Promise.resolve(false);
+        const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
+        if (typeof pm.load !== "function") {
+            recommendLoaded = true;
+            recommendLoadPromise = Promise.resolve(true);
+            return recommendLoadPromise;
+        }
+        try {
+            recommendLoadPromise = Promise.resolve(pm.load({ openlink: link })).then(
+                function () { recommendLoaded = true; return true; },
+                function () { recommendLoaded = false; recommendLoadPromise = null; return false; }
+            );
+        } catch (_e) {
+            recommendLoaded = false;
+            recommendLoadPromise = null;
+            return Promise.resolve(false);
+        }
+        return recommendLoadPromise;
+    }
+
+    function showRecommend(callback, customOpenlink) {
+        const done = typeof callback === "function" ? callback : function () {};
+        if (!createPageManagerFn) {
+            done({ status: "unsupported", isRecommended: false, hasRecommendedFlag: false });
+            return Promise.resolve(false);
+        }
+        if (recommendShowing) {
+            done({ status: "busy", isRecommended: false, hasRecommendedFlag: false });
+            return Promise.resolve(false);
+        }
+        const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
+        const pm = ensureRecommendPageManager();
+        if (!pm) {
+            done({ status: "unsupported", isRecommended: false, hasRecommendedFlag: false });
+            return Promise.resolve(false);
+        }
+        const hasLifecycleEvents = typeof pm.on === "function";
+        if (hasLifecycleEvents) {
+            recommendActiveCallback = done;
+        }
+        function invokeShow() {
+            try {
+                return Promise.resolve(pm.show({ openlink: link })).then(
+                    function (showRes) {
+                        if (!hasLifecycleEvents) {
+                            const hasFlag = Boolean(showRes && typeof showRes.isRecommended === "boolean");
+                            const isRec = hasFlag ? Boolean(showRes.isRecommended) : false;
+                            if (hasFlag && recommendHooks.onStateChange) {
+                                try { recommendHooks.onStateChange(isRec); } catch (_e) {}
+                            }
+                            reportEvent("recommend_legacy_show", {});
+                            done({ status: "shown", isRecommended: isRec, hasRecommendedFlag: hasFlag });
+                        }
+                        return true;
+                    },
+                    function (err) {
+                        const wasShowing = recommendShowing;
+                        recommendShowing = false;
+                        if (wasShowing && recommendHooks.onResumeAudio) {
+                            try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                        }
+                        const cb = hasLifecycleEvents ? recommendActiveCallback : done;
+                        recommendActiveCallback = null;
+                        const errCode = (err && typeof err.errCode === "number") ? err.errCode : -1;
+                        const errMsg = String((err && (err.errMsg || err.message)) || "recommend_show_failed");
+                        if (cb) {
+                            cb({ status: "error", errCode: errCode, errMsg: errMsg, isRecommended: false, hasRecommendedFlag: false });
+                        }
+                        return false;
+                    }
+                );
+            } catch (err) {
+                recommendShowing = false;
+                const cb = hasLifecycleEvents ? recommendActiveCallback : done;
+                recommendActiveCallback = null;
+                if (cb) {
+                    cb({
+                        status: "error",
+                        errCode: -1,
+                        errMsg: String((err && err.message) || err || "recommend_show_failed"),
+                        isRecommended: false,
+                        hasRecommendedFlag: false,
+                    });
+                }
+                return Promise.resolve(false);
+            }
+        }
+        if (recommendLoaded) {
+            return invokeShow();
+        }
+        const readyPromise = recommendLoadPromise ? recommendLoadPromise : preloadRecommend(link);
+        return readyPromise.then(invokeShow);
+    }
+
+    function destroyRecommend() {
+        if (recommendPm && typeof recommendPm.destroy === "function") {
+            try { recommendPm.destroy(); } catch (_e) {}
+        }
+        recommendPm = null;
+        recommendLoadPromise = null;
+        recommendLoaded = false;
+        recommendShowing = false;
+        recommendActiveCallback = null;
     }
 
     return {
-        platform,
-        api,
-        getScreenMetrics,
-        readStorage,
-        writeStorage,
-        vibrate,
-        reportEvent,
-        getLaunchInfo,
-        checkSidebarAvailable,
-        navigateToSidebar,
-        setupShare,
-        shareApp,
-        showToast,
-        createAdManager,
-        getLoggedEvents: () => events.slice(),
+        platform: platform,
+        api: api,
+        RECOMMEND_OPENLINK: RECOMMEND_OPENLINK,
+        getScreenMetrics: getScreenMetrics,
+        readStorage: readStorage,
+        writeStorage: writeStorage,
+        vibrate: vibrate,
+        reportEvent: reportEvent,
+        getLaunchInfo: getLaunchInfo,
+        checkSidebarAvailable: checkSidebarAvailable,
+        navigateToSidebar: navigateToSidebar,
+        setupShare: setupShare,
+        shareApp: shareApp,
+        showToast: showToast,
+        createAdManager: createAdManager,
+        canRecommend: canRecommend,
+        isRecommendShowing: isRecommendShowing,
+        setRecommendHooks: setRecommendHooks,
+        preloadRecommend: preloadRecommend,
+        showRecommend: showRecommend,
+        destroyRecommend: destroyRecommend,
+        getLoggedEvents: function () { return events.slice(); },
     };
 }
 
-const exported = { AdManager, createHostAdapter, detectPlatform, parseLaunchInfoFromOptions };
+const exported = {
+    RECOMMEND_OPENLINK: RECOMMEND_OPENLINK,
+    AdManager: AdManager,
+    createHostAdapter: createHostAdapter,
+    detectPlatform: detectPlatform,
+    parseLaunchInfoFromOptions: parseLaunchInfoFromOptions,
+};
 
 if (typeof globalThis !== "undefined") {
     globalThis.NexusWebGL = Object.assign(globalThis.NexusWebGL || {}, exported);
