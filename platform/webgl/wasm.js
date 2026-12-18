@@ -116,7 +116,9 @@ function fits(buffer, offset, size) {
     return offset >= 0 && size >= 0 && offset <= buffer.byteLength - size;
 }
 
-async function loadGame(instantiate, source, modelBytes = null) {
+function loadGame(instantiate, source, modelBytes) {
+    if (modelBytes === undefined) modelBytes = null;
+    return Promise.resolve().then(function () {
     let memory = null;
     let cachedBuffer = null;
     let cachedView = null;
@@ -211,7 +213,8 @@ async function loadGame(instantiate, source, modelBytes = null) {
     };
     for (const name of UNSUPPORTED) wasi[name] = () => 52; // ENOSYS
 
-    const { instance } = await instantiate(source, { wasi_snapshot_preview1: wasi });
+    return Promise.resolve(instantiate(source, { wasi_snapshot_preview1: wasi })).then(function (_instRes) {
+    const instance = (_instRes && _instRes.instance) ? _instRes.instance : _instRes;
     const api = instance.exports;
     memory = api.memory;
     syncMemory();
@@ -263,6 +266,8 @@ async function loadGame(instantiate, source, modelBytes = null) {
             diagnostic = "";
         },
     };
+    });
+    });
 }
 
 function _createSessionHarness(options) {
@@ -603,10 +608,15 @@ function getOrLoadSyncSession(hintDir) {
     }
 }
 
-async function loadSession(instantiate, source, options = {}) {
-    const harness = _createSessionHarness(options);
-    const { instance } = await instantiate(source, { wasi_snapshot_preview1: harness.wasi });
-    return harness.bindInstance(instance);
+function loadSession(instantiate, source, options) {
+    const opts = options || {};
+    return Promise.resolve().then(function () {
+        const harness = _createSessionHarness(opts);
+        return Promise.resolve(instantiate(source, { wasi_snapshot_preview1: harness.wasi })).then(function (_instRes) {
+            const instance = (_instRes && _instRes.instance) ? _instRes.instance : _instRes;
+            return harness.bindInstance(instance);
+        });
+    });
 }
 
 const exported = {
