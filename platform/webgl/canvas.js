@@ -1058,6 +1058,8 @@ function playNx2dStream(ctx, packet, imageSlots) {
                     const rw = img.width * scale;
                     const rh = img.height * scale;
                     ctx.drawImage(img, dx + (dw - rw) * 0.5, dy + (dh - rh) * 0.5, rw, rh);
+                } else if (mode === 4) {
+                    ctx.drawImage(img, 0, 0, img.width, img.height * 0.5, dx, dy, dw, dh);
                 } else {
                     ctx.drawImage(img, dx, dy, dw, dh);
                 }

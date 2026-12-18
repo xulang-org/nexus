@@ -265,7 +265,8 @@ async function loadGame(instantiate, source, modelBytes = null) {
     };
 }
 
-async function loadSession(instantiate, source, options = {}) {
+function _createSessionHarness(options) {
+    const opts = options || {};
     let memory = null;
     let cachedBuffer = null;
     let cachedView = null;
@@ -281,7 +282,7 @@ async function loadSession(instantiate, source, options = {}) {
         return cachedBuffer;
     }
 
-    const maxOut = options.maxOutputBytes || (ENVELOPE_HEADER_BYTES + MAX_STATE_BYTES + MAX_FRAME_BYTES + MAX_HOST_BYTES);
+    const maxOut = opts.maxOutputBytes || (ENVELOPE_HEADER_BYTES + MAX_STATE_BYTES + MAX_FRAME_BYTES + MAX_HOST_BYTES);
     let packet = new Uint8Array(maxOut);
     let stateBuf = new Uint8Array(MAX_STATE_BYTES);
     let stateLen = 0;
@@ -383,11 +384,7 @@ async function loadSession(instantiate, source, options = {}) {
     };
     for (const name of UNSUPPORTED) wasi[name] = () => 52;
 
-    const { instance } = await instantiate(source, { wasi_snapshot_preview1: wasi });
-    const api = instance.exports;
-    memory = api.memory;
-    syncMemory();
-    api._start();
+    let api = null;
 
     function consumeEnvelope(rc) {
         if (rc < 0 || length === 0) {
@@ -535,8 +532,81 @@ async function loadSession(instantiate, source, options = {}) {
             if (_lastActiveSession === sessionObj) _lastActiveSession = null;
         },
     };
-    _lastActiveSession = sessionObj;
-    return sessionObj;
+    return {
+        wasi: wasi,
+        bindInstance: function (inst) {
+            api = inst.exports;
+            memory = api.memory;
+            syncMemory();
+            api._start();
+            _lastActiveSession = sessionObj;
+            return sessionObj;
+        },
+    };
+}
+
+const _syncSessionCache = {};
+function getOrLoadSyncSession(hintDir) {
+    if (_lastActiveSession && !_lastActiveSession.isDestroyed() && !hintDir) {
+        return _lastActiveSession;
+    }
+    const isNode = typeof process !== "undefined" && Boolean(process.versions && process.versions.node);
+    if (!isNode || typeof require !== "function" || typeof WebAssembly === "undefined") {
+        return _lastActiveSession;
+    }
+    try {
+        const nodeReq = (typeof module !== "undefined" && module && typeof module.require === "function")
+            ? module.require.bind(module)
+            : require;
+        const fs = nodeReq("node:" + "fs");
+        const path = nodeReq("node:" + "path");
+        const baseDir = hintDir ? String(hintDir) : __dirname;
+        const dirs = [
+            baseDir,
+            path.resolve(baseDir, ".."),
+            path.resolve(baseDir, "..", "dist", "web"),
+        ];
+        let wasmPath = "";
+        for (let di = 0; di < dirs.length && !wasmPath; di += 1) {
+            const d = dirs[di];
+            if (!fs.existsSync(d)) continue;
+            const entries = fs.readdirSync(d).sort();
+            for (let ei = 0; ei < entries.length; ei += 1) {
+                const nm = entries[ei];
+                if (/^game(?:\.[0-9a-f]+)?\.wasm(?:\.br)?$/.test(nm)) {
+                    wasmPath = path.join(d, nm);
+                    break;
+                }
+            }
+        }
+        if (!wasmPath) return _lastActiveSession;
+        if (_syncSessionCache[wasmPath] && !_syncSessionCache[wasmPath].isDestroyed()) {
+            return _syncSessionCache[wasmPath];
+        }
+        let raw = fs.readFileSync(wasmPath);
+        if (wasmPath.slice(-3) === ".br") {
+            const zlib = nodeReq("node:" + "zlib");
+            raw = zlib.brotliDecompressSync(raw);
+        }
+        const prevActive = _lastActiveSession;
+        const harness = _createSessionHarness({});
+        const mod = new WebAssembly.Module(raw);
+        const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: harness.wasi });
+        const sess = harness.bindInstance(inst);
+        if (prevActive && !prevActive.isDestroyed()) {
+            _lastActiveSession = prevActive;
+        }
+        _syncSessionCache[wasmPath] = sess;
+        return sess;
+    } catch (_err) {
+        return _lastActiveSession;
+    }
+}
+
+async function loadSession(instantiate, source, options = {}) {
+    const harness = _createSessionHarness(options);
+    const { instance } = await instantiate(source, { wasi_snapshot_preview1: harness.wasi });
+    return harness.bindInstance(instance);
 }
 
 const exported = {
@@ -548,6 +618,7 @@ const exported = {
     ENVELOPE_HEADER_BYTES: ENVELOPE_HEADER_BYTES,
     ENVELOPE_MAGIC: ENVELOPE_MAGIC,
     getActiveSession: function () { return _lastActiveSession; },
+    getOrLoadSyncSession: getOrLoadSyncSession,
 };
 
 if (typeof globalThis !== "undefined") {

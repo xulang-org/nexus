@@ -224,9 +224,58 @@ function parseLaunchInfoFromOptions(raw) {
     return { query, scene, launchFrom, location, isSidebar };
 }
 
+function getDeviceProfile(api) {
+    let platform = "";
+    let system = "";
+    let brand = "";
+    let model = "";
+    if (api && typeof api.getDeviceInfo === "function") {
+        try {
+            const dev = api.getDeviceInfo();
+            if (dev && typeof dev === "object") {
+                platform = String(dev.platform || "").trim();
+                system = String(dev.system || "").trim();
+                brand = String(dev.brand || "").trim();
+                model = String(dev.model || "").trim();
+            }
+        } catch (_e0) {}
+    }
+    if (!platform && api && typeof api.getSystemInfoSync === "function") {
+        try {
+            const sys = api.getSystemInfoSync();
+            if (sys && typeof sys === "object") {
+                platform = String(sys.platform || "").trim();
+                system = String(sys.system || "").trim();
+                brand = String(sys.brand || "").trim();
+                model = String(sys.model || "").trim();
+            }
+        } catch (_e1) {}
+    }
+    const lowPlat = platform.toLowerCase();
+    const isHarmonyPC = lowPlat === "ohos_pc";
+    const isHarmonyOS = lowPlat === "ohos" || isHarmonyPC || /^HarmonyOS/i.test(system);
+    const isDevTools = lowPlat === "devtools";
+    return {
+        platform: lowPlat,
+        system: system,
+        brand: brand,
+        model: model,
+        isHarmonyOS: isHarmonyOS,
+        isHarmonyPC: isHarmonyPC,
+        isDevTools: isDevTools,
+    };
+}
+
+function swallowPromise(ret) {
+    if (ret && typeof ret.catch === "function") {
+        ret.catch(function () {});
+    }
+}
+
 function createHostAdapter(platformName, options = {}) {
     const platform = detectPlatform(platformName);
     const api = options.api || getPlatformApi(platform);
+    const deviceProfile = getDeviceProfile(api);
     const memoryStorage = new Map();
     const events = [];
     const maxEvents = options.maxLoggedEvents || 64;
@@ -252,7 +301,10 @@ function createHostAdapter(platformName, options = {}) {
                 safeTop = Math.max(0, info.statusBarHeight);
             }
             if (info.safeArea && Number.isFinite(info.safeArea.bottom)) {
-                safeBottom = Math.max(0, height - info.safeArea.bottom);
+                const refH = (Number.isFinite(info.screenHeight) && info.safeArea.bottom > height)
+                    ? info.screenHeight
+                    : height;
+                safeBottom = Math.min(80, Math.max(0, refH - info.safeArea.bottom));
             }
             if (typeof api.getMenuButtonBoundingClientRect === "function") {
                 try {
@@ -305,9 +357,12 @@ function createHostAdapter(platformName, options = {}) {
     }
 
     function vibrate(level = 1) {
-        if (!level || !api || typeof api.vibrateShort !== "function") return;
+        if (!level || !api || typeof api.vibrateShort !== "function" || deviceProfile.isHarmonyPC) return;
         try {
-            api.vibrateShort({ type: level > 1 ? "medium" : "light" });
+            swallowPromise(api.vibrateShort({
+                type: level > 1 ? "medium" : "light",
+                fail: function () {},
+            }));
         } catch (_) {}
     }
 
@@ -377,7 +432,13 @@ function createHostAdapter(platformName, options = {}) {
     function setupShare(config = {}) {
         if (!api) return;
         if (typeof api.showShareMenu === "function") {
-            try { api.showShareMenu({ withShareTicket: true, menus: ["shareAppMessage", "shareTimeline"] }); } catch (_) {}
+            try {
+                swallowPromise(api.showShareMenu({
+                    withShareTicket: true,
+                    menus: ["shareAppMessage", "shareTimeline"],
+                    fail: function () {},
+                }));
+            } catch (_) {}
         }
         const resolvePayload = () => {
             const dyn = typeof config.getPayload === "function" ? (config.getPayload() || {}) : {};
@@ -482,7 +543,14 @@ function createHostAdapter(platformName, options = {}) {
     function showToast(title) {
         if (!title) return;
         if (api && typeof api.showToast === "function") {
-            try { api.showToast({ title: String(title), icon: "none", duration: 1800 }); } catch (_) {}
+            try {
+                swallowPromise(api.showToast({
+                    title: String(title),
+                    icon: "none",
+                    duration: 1800,
+                    fail: function () {},
+                }));
+            } catch (_) {}
         }
     }
 
@@ -692,7 +760,12 @@ function createHostAdapter(platformName, options = {}) {
     return {
         platform: platform,
         api: api,
+        deviceProfile: deviceProfile,
+        isHarmonyOS: deviceProfile.isHarmonyOS,
+        isHarmonyPC: deviceProfile.isHarmonyPC,
+        isDevTools: deviceProfile.isDevTools,
         RECOMMEND_OPENLINK: RECOMMEND_OPENLINK,
+        getDeviceProfile: function () { return getDeviceProfile(api); },
         getScreenMetrics: getScreenMetrics,
         readStorage: readStorage,
         writeStorage: writeStorage,
@@ -720,6 +793,7 @@ const exported = {
     AdManager: AdManager,
     createHostAdapter: createHostAdapter,
     detectPlatform: detectPlatform,
+    getDeviceProfile: getDeviceProfile,
     parseLaunchInfoFromOptions: parseLaunchInfoFromOptions,
 };
 
