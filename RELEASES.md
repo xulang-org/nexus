@@ -1,5 +1,16 @@
 # Nexus Engine Releases
 
+## v0.1.8
+
+Aligns with **Xu SDK v0.19.0**, completes pure-Xu platform/audio/GPU migration without SDL3 native bindings, adds `XUPERCP1` multimodal perception and `nx2d` vector/audio/compliance pipelines, hardens mini-game fortify/HarmonyOS support, and resolves NLL borrow-checking across all 62 static check targets and 69 headless test suites.
+
+### Highlights
+
+- **Xu SDK v0.19.0 Alignment & NLL Borrow Hardening**: Upgrades all 49 `xu.xun` manifests and build/release tooling to **Xu SDK v0.19.0**; fixes NLL aliasing and borrow-lifetime checks across 3D rendering, GLB meshes, ECS, terrain LOD, networking, gameplay, Steam, Console, and platform services, passing all 62 check targets and 69 headless test suites.
+- **Pure-Xu Platform, Audio & GPU Migration**: Replaces SDL3 native bindings with pure-Xu stdlib `window`, `audio`, and `gpu` backends while keeping headless isolation contracts intact.
+- **`ai` Perception & `nx2d` 2D Rendering Pipeline**: Adds `ai` service (`XUPERCP1` zero-copy multimodal perception bridge for Nexus scenes and world models) and `integration/rendering/nx2d` (`NX2D` vector stream, `NXA1` audio score, splash, and CADPA compliance UI).
+- **Mini-Game, WeChat HarmonyOS & `minigame_fortify` Hardening**: Adds WeChat 3.7.0+ HarmonyOS (`ohos`/`ohos_pc`) and pure-Xu Wasm stream bridges, mini-game share/launch/sidebar host helpers, Promise-chain `loadGame`/`loadSession` lowering for mini-game transpilers, and `harness.wasi` fortify verification.
+
 ## v0.1.7
 
 Aligns with **Xu SDK v0.18.4** and completes XuScript stdlib convergence, `FrameGraph3D` + `TransientTexturePool3D` wiring in `ModernPipeline3D`, software HDR/raster modularization with multi-core optimization waves (P115–P247), 3D rigid-body capacity expansion (`1024`), and CI/documentation hardening.
