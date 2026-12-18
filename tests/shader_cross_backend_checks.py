@@ -94,7 +94,7 @@ def main() -> int:
                 else:
                     assert 'SV_Target0' in hlsl_text, f'{hlsl_path.name}: missing SV_Target0 semantic'
 
-            # Verify uniform buffer set/space conventions match SDL3 GPU rules.
+            # Verify uniform buffer set/space conventions match #gpu rules.
             if stage == 'vert' and ('cbuffer' in hlsl_text or ' uniform ' in glsl_text):
                 assert 'space1' in hlsl_text and 'set = 1' in glsl_text.replace(' ', '').replace('set=1', 'set = 1'), \
                     f'{shader}: vertex uniform must use set=1 / space1'

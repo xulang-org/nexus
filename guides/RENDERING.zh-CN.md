@@ -11,10 +11,9 @@
 | --- | --- | --- |
 | Metal | macOS / iOS | macOS arm64 与 iPhone 8 (iOS 16.7.16) Metal 2D/3D、HUD 叠加、像素回读和资源回收通过 |
 | Vulkan | Android / Linux / Windows | Sony XQ-BE72 (Android 13) Vulkan 2D/3D + HUD 实机呈现与事件/Back 暂停通过；Linux/Windows 路径已接入 |
-| D3D12 | Windows | SDL GPU 路径已接入；尚未在对应系统运行验收 |
+| D3D12 | Windows | 标准库 `#gpu` D3D12 路径已接入；尚未在对应系统运行验收 |
 
-后端来自 [SDL GPU](https://wiki.libsdl.org/SDL3/CategoryGPU)。设备选择方式见
-[SDL_CreateGPUDevice](https://wiki.libsdl.org/SDL3/SDL_CreateGPUDevice)。
+后端由 Xu 标准库 `#gpu` 与纯 Xu `#internal/platform` 驱动（Metal / Vulkan / D3D12），无需外部 SDL 运行库。
 当前渲染功能包括彩色三角形、带仿射变换的四边形、RGBA GPU 纹理、纹理图集区域、
 PNG 文件上传、最近邻/线性采样、透明混合、GPU 裁剪、有序批次提交、垂直同步和显式像素回读 / PNG 截图。
 2D 顶点变换在 Xu 侧完成；光栅化、纹理采样和混合在 GPU 执行。
@@ -324,7 +323,7 @@ device.present() >>>
 替换已有材质节点的网格时，法线与纹理 UV 要求均参与只读预检；GLB 批量绑定在失败前不会部分写入场景。
 关闭网格或设备后的 generation 检查仍生效。
 
-MSL、GLSL、HLSL 使用同一份 `lighting.inc` 算法，平台绑定按 [SDL GPU shader 规则](https://wiki.libsdl.org/SDL3/SDL_CreateGPUShader) 编写。
+MSL、GLSL、HLSL 使用同一份 `lighting.inc` 算法，平台绑定按 Xu 标准库 `#gpu` 着色器槽位绑定规则编写。
 材质验证、网格、法线归一化、场景和矩阵打包在 Xu 中；GPU 着色代码尚未使用 Xu 编译目标。
 本次仅 Metal 真机运行通过，GLSL/DXIL 工具链与对应 GPU 仍待验收。
 ## 3D 基础颜色纹理
@@ -411,7 +410,7 @@ min_linear / mag_linear 分别控制缩小和放大的 texel 过滤，repeat_u /
 `min_linear=true` 与 `MIP_LINEAR` 组合为三线性缩小过滤；层级间过滤与层内 texel 过滤是独立选项。
 默认零值为单层、最近邻、两轴 clamp-to-edge；无效 mip_filter 拒绝上传。便捷 `texture_rgba` / `upload_image_3d` 的行为保持单层。
 
-mip 链由 GPU 在上传基础层后生成，命令在 copy/render pass 之外提交，遵守 [SDL mipmap 接口约定](https://wiki.libsdl.org/SDL3/SDL_GenerateMipmapsForGPUTexture)。
+mip 链由 GPU 在上传基础层后生成，命令在 copy/render pass 之外提交，遵守 Xu 标准库 `#gpu` mipmap 接口约定。
 层级逐轴向下取整减半并至少为 1，直到 1×1，最多 13 层；支持非 2 的幂尺寸和 1×N / N×1。
 sRGB 图像在生成/过滤时按颜色空间处理；Metal 已用黑白 texel 的已知线性平均值回读验证。
 奇数尺寸的边缘重采样权重由 GPU 后端决定，不提供严格的面积平均契约。
@@ -1159,8 +1158,8 @@ make gpu-surface-smoke
 `window.pump` 复制自身键鼠/文本事件到有界队列，应用用 `poll` 消费；溢出显式发出输入重置事件；
 外部窗口、用户事件和全局退出事件留给各自消费者。游戏动作、场景和材质仍留在引擎。
 
-新标准库共用私有 `internal/sdl` 后端；显式运行库路径统一为 `XU_SDL_LIBRARY`，不保留未发布的 GPU 专属旧变量。
-nexus 不再有 GPU 原生模块；标准 GPU/window 和独立 CPU PNG codec 使用 `XU_SDL_LIBRARY`。隔离验收不提供 nexus 原生归档。
+新标准库共用纯 Xu `#internal/platform` 后端，支持 `XU_GPU_BACKEND` / `XU_WINDOW_BACKEND` 覆盖；
+nexus 不再有 GPU/PNG/音频原生模块，图像与音频直接使用纯 Xu 标准库 `#image/png` 与 `#audio/stream`，隔离验收不提供 nexus 原生归档。
 2D/3D 已统一到标准按窗口队列；独立构建检查共同泵送与窗口身份、缩放和关闭隔离。
 MSL、GLSL、HLSL 源码与独立 shader 准备工具均已提供；本机真实呈现/视觉验证仅覆盖 macOS arm64 Metal，
 其它平台 SDK 的编译/安装验收不代表 Vulkan/D3D12 GPU 已执行。

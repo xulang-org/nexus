@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='xu light culling ') as temporary:
     shutil.copyfile(ROOT/'tests/light_culling_checks.xu',checks/'main.xu')
     sdk=next(line for line in (ROOT/'xu.xun').read_text().splitlines() if line.startswith('xu:'))
     (checks/'xu.xun').write_text('module: example/light_culling_isolation\nversion: !ver 0.1.0\n'+sdk+'\nrequire:\n  "github.com/xulang-org/nexus": file:..\n')
-    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_SDL_LIBRARY':'/nonexistent/SDL'}
+    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_GPU_BACKEND':'nonexistent'}
     for absent in ('scene','integration','rendering','platform','native','assets','audio','script'):
         assert not (root/absent).exists(),absent
     for level in ('--no-opt','--release'):

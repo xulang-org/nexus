@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise scalar, stack-argument and borrowed-array native calls without SDL, rendering, or engine source."""
+"""Exercise scalar, stack-argument and borrowed-array native calls without rendering or engine source."""
 import argparse
 import json
 from pathlib import Path

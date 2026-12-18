@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='canvas memory ') as directory:
     binary = root/'memory-check'
     subprocess.run([XU, 'build', root, '-o', binary], check=True)
     child = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             env=dict(os.environ, SDL_VIDEODRIVER='nonexistent', XU_SDL_LIBRARY='/nonexistent'))
+                             env=dict(os.environ, XU_WINDOW_BACKEND='nonexistent', XU_GPU_BACKEND='nonexistent'))
     try:
         warm = marker(child, 'warm')
         steady = marker(child, 'steady')

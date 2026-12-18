@@ -23,6 +23,6 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-headless-') as temporary:
     binary = target / ('headless.exe' if os.name == 'nt' else 'headless')
     subprocess.run([tool, 'build', str(check), '-o', str(binary)], cwd=target, check=True, timeout=60)
     environment = os.environ.copy()
-    environment['XU_NEXUS_SDL_LIBRARY'] = '/nonexistent/layer-test-no-sdl'
+    environment['XU_GPU_BACKEND'] = 'nonexistent'
     subprocess.run([str(binary), str(ROOT / 'build/glb-fixtures/triangle.glb'), str(ROOT / 'examples/glb_materials/assets/panels.glb'), str(ROOT / 'examples/scene_assets/assets/world.xuscene'), str(ROOT / 'examples/scene_av/assets/world.xuscene'), str(ROOT / 'build/scene-scripts/world.xuscene')], cwd=target,
                    env=environment, check=True, timeout=10)

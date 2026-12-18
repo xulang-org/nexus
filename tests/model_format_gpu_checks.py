@@ -64,7 +64,7 @@ rejects+=['unsupported.'+ext for ext in ('fbx','ply','dae','blend','gltf')]
 rejects+=['missing.obj']
 for name in rejects:
     capture=OUT/'rejected.png';capture.unlink(missing_ok=True)
-    env=os.environ | {'XU_SDL_LIBRARY':'/nonexistent/model-format-SDL'}
+    env=os.environ | {'XU_GPU_BACKEND':'nonexistent'}
     run=subprocess.run([str(BINARY),'--model',str(FIXTURES/name),'--shaders','/nonexistent/shaders',
                         '--frames','1','--capture',str(capture)],cwd=ROOT,env=env,capture_output=True,text=True,timeout=30)
     assert run.returncode==1 and run.stderr and 'Model format=' not in run.stdout,(name,run.stdout,run.stderr)

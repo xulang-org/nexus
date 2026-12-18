@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='xu clip volume ') as directory:
     (checks/'xu.xun').write_text('module: example/clip_math_isolation\nversion: !ver 0.1.0\n'+sdk+'\nrequire:\n  "github.com/xulang-org/nexus": file:..\n')
     for absent in ('scene','resources','rendering','integration','native','platform'):
         assert not (root/absent).exists(),absent
-    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_SDL_LIBRARY':'/nonexistent/SDL'}
+    env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_GPU_BACKEND':'nonexistent'}
     for level in ('--no-opt','--release'):
         binary=root/('clip'+level)
         subprocess.run([os.environ.get('XU','xu'),'build',str(checks/'main.xu'),level,'-o',str(binary)],cwd=root,env=env,check=True,timeout=60)

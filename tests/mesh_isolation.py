@@ -19,6 +19,6 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-mesh-') as directory:
         assert not (target/absent).exists(), absent
     binary = target/'mesh-checks'
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(target/'checks/main.xu'), '-o', str(binary)], cwd=target, check=True, timeout=60)
-    env = os.environ | {'XU_NEXUS_SDL_LIBRARY': '/nonexistent/mesh-no-sdl', 'SDL_VIDEODRIVER': 'nonexistent'}
+    env = os.environ | {'XU_GPU_BACKEND': 'nonexistent', 'XU_WINDOW_BACKEND': 'nonexistent'}
     subprocess.run([str(binary)], cwd=target, env=env, check=True, timeout=60)
-print('PASS: mesh construction/tangents without rendering/platform/scene source, native archives or SDL')
+print('PASS: mesh construction/tangents without rendering/platform/scene source or native archives')

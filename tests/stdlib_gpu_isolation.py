@@ -6,7 +6,7 @@ with tempfile.TemporaryDirectory(prefix='xu-stdlib-gpu-isolation-') as directory
     project=Path(directory)
     for name in ('main.xu','xu.xun'):
         shutil.copy2(ROOT/'examples/gpu_transfer'/name,project/name)
-    env=dict(os.environ,XU_NEXUS_SDL_LIBRARY='/nonexistent/nexus-runtime')
+    env=dict(os.environ,XU_AUDIO_DRIVER='nonexistent')
     compiler=env.get('XU','xu')
     binary=project/'gpu-transfer'
     subprocess.run([compiler,'build','main.xu','-o',str(binary)],cwd=project,env=env,check=True,timeout=60)

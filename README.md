@@ -10,37 +10,37 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.7`（对齐 **Xu SDK v0.18.4**）。
+Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.8`（对齐 **Xu SDK v0.19.0**）。
 
 引擎以组合与显式生命周期为核心架构：2D/3D 渲染与窗口全面建立在 Xu 标准库 `gpu` / `window` 之上；场景树（`SceneTree` + `RuntimeWorld`）、显式帧图（`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`）、Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer、Clustered Forward（`16×16×24`，最高 1024 光源）、Split-Sum GGX IBL、L1 SH + DDGI、GTAO / SSR / Karis Bloom / ACES / TAA、模块化软件 HDR/光栅渲染（`soft_hdr_*3d` / `software_*3d`）、GPU Compute 3×4 线性蒙皮与动画状态机、6-DOF 刚体（`MAX_RIGID_BODIES = 1024`）/ XPBD / 关节布娃娃 / 载具物理、分块 NavMesh + RVO 避障、零分配 XuScript VM 与双轨 C99/Xu AOT、`AssetVfs` / `AssetServer` 签名资源包管线、Audio DSP 与 Spatial 2.0、XACP 自动化控制、XUUI 编辑器（`cmd/project_editor`）与多平台导出均由 Nexus 独立提供；全部 56 套 3D 着色器已提供 MSL / GLSL 450 / HLSL SM 6.0 三后端源码与一致性校验（实机 GPU 像素验证当前覆盖 macOS arm64 / Metal，并包含 iOS / Android / 微信小游戏 / 抖音小游戏工程导出）。
 
-当前使用 Xu **0.18.4**（编译器、标准库与原生桥接工具必须来自同一 SDK）。关于手机实机历史基线（Android Sony XQ-BE72 / iOS iPhone 8）与小程序/小游戏详情，请查阅 [多平台构建与商店发行指南](guides/PLATFORMS.zh-CN.md)。
+当前使用 Xu **0.19.0**（编译器、标准库与原生桥接工具必须来自同一 SDK）。关于手机实机历史基线（Android Sony XQ-BE72 / iOS iPhone 8）与小程序/小游戏详情，请查阅 [多平台构建与商店发行指南](guides/PLATFORMS.zh-CN.md)。
 
 ## 构建所需的 Xu SDK
 
-使用 Xu **0.18.4** 工具链（可直接复用本地已安装或自举构建的 SDK）：
+使用 Xu **0.19.0** 工具链（可直接复用本地已安装或自举构建的 SDK）：
 
 ```sh
 # 1. 若已将同一版本 SDK 安装到 ~/.xu 或设置 env，先激活环境：
 source ~/.xu/env.sh
 make sdk
 
-# 2. 或直接使用工作区内/旁侧的 Xu 0.18.4 SDK：
-NEXUS_XU_SDK="$(pwd)/build/xu-sdk-0.18.4"
+# 2. 或直接使用工作区内/旁侧的 Xu 0.19.0 SDK：
+NEXUS_XU_SDK="$(pwd)/build/xu-sdk-0.19.0"
 export NEXUS_XU_SDK
 export XU_ROOT="$NEXUS_XU_SDK" XU_STDLIB_ROOT="$NEXUS_XU_SDK/src" XUPATH="$NEXUS_XU_SDK/src:$NEXUS_XU_SDK/packages" XU="$NEXUS_XU_SDK/bin/xu"
 export PATH="$NEXUS_XU_SDK/bin:$PATH"
 make sdk
 ```
 
-`make sdk` 应输出 `PASS: Xu SDK 0.18.4`。最小消费项目清单 `xu.xun` 示例：
+`make sdk` 应输出 `PASS: Xu SDK 0.19.0`。最小消费项目清单 `xu.xun` 示例：
 
 ```yaml
 module: example/my_game
 version: !ver 0.1.0
-xu: !ver 0.18.4
+xu: !ver 0.19.0
 deps:
-  nexus: github.com/xulang-org/nexus@^0.1.7
+  nexus: github.com/xulang-org/nexus@^0.1.8
 ```
 
 常用专项与回归验证目标（更多测试清单见 [节点场景与验证契约指南](guides/SCENES_AND_PROJECTS.zh-CN.md#核心契约)）：
@@ -67,10 +67,10 @@ deps:
 
 ## 快速开始与常用命令
 
-构建与运行需要 **Xu 0.18.4**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库（macOS 可通过 `brew install sdl3 pkg-config` 安装；详细环境与着色器准备见 [渲染指南](guides/RENDERING.zh-CN.md#gpu-后端)）。
+构建与运行需要 **Xu 0.19.0**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库（macOS 可通过 `brew install sdl3 pkg-config` 安装；详细环境与着色器准备见 [渲染指南](guides/RENDERING.zh-CN.md#gpu-后端)）。
 
 ```sh
-# 1. 验证工具链（默认使用 PATH 中的 xu，也可用 XU 选择 Xu 0.18.4 SDK）
+# 1. 验证工具链（默认使用 PATH 中的 xu，也可用 XU 选择 Xu 0.19.0 SDK）
 make sdk
 
 # 2. 跨平台全模式 CI 检查（契约 + 原生桥 + 着色器 + 62 静态检查 + 69 无头测试 + 6 工具构建）
@@ -89,7 +89,7 @@ make demo-glb
 
 完整性按能否制作、编辑、调试、打包并独立运行 2D/3D 游戏验收，各子系统均需可运行样例、隔离构建和失败路径检查（具体示例与验收口径见 [guides/RENDERING.zh-CN.md](guides/RENDERING.zh-CN.md) 与 [guides/SCENES_AND_PROJECTS.zh-CN.md](guides/SCENES_AND_PROJECTS.zh-CN.md)）。
 
-| 领域 | 当前 `0.1.7` 核心能力摘要 |
+| 领域 | 当前 `0.1.8` 核心能力摘要 |
 | --- | --- |
 | 场景与世界 | 混合 2D/3D `SceneTree`（SoA 全局变换缓存、代次池、`ConstraintSolver3D`）、`RuntimeWorld`、`ecs` 并行分块与 `EcsCommandBuffer`、Scene v1–v10、`WorldPartitionGrid`、跨世界持久化 |
 | 2D / 2.5D / 3D 渲染 | 标准 GPU 批次、TileMap/Y-Sort、2D 光照软阴影与泛光、`ModernPipeline3D`（`FrameGraphBuilder3D` + `TransientTexturePool3D`、Clustered Forward、Meshlet VisBuffer、Split-Sum IBL、DDGI、GTAO/SSR/Bloom/ACES/TAA）、模块化 `soft_hdr_*3d`/`software_*3d`、56/56 跨后端 3D 着色器 |
@@ -125,7 +125,7 @@ GPU 与窗口标准库细则及跨后端样例见 [guides/RENDERING.zh-CN.md](gu
 
 ## CI 与版本发布
 
-- `python3 tools/ci_run.py --modes all --sdl-include <SDL3/include>`：跨平台 CI 入口，涵盖架构/边界/跨后端着色器与版本身份契约检查（`contracts`）、5 个原生 `.xulib` 桥接构建（`native`）、各后端着色器生成（`shaders`）、核心入口静态检查（`check`）、无窗口/无 GPU 核心回归测试集（`test`）及 6 个发行 CLI/Studio 工具构建（`build-tools`）。
+- `python3 tools/ci_run.py --modes all`：跨平台 CI 入口，涵盖架构/边界/跨后端着色器与版本身份契约检查（`contracts`）、3 个原生 `.xulib` 桥接构建（`native`：`nexus_steam` / `nexus_console` / `nexus_taptap`）、各后端着色器生成（`shaders`）、核心入口静态检查（`check`）、无窗口/无 GPU 核心回归测试集（`test`）及 6 个发行 CLI/Studio 工具构建（`build-tools`）。
 - `python3 tools/check_release_identity.py`（或 `make release-identity-check`）：校验根 `xu.xun`、全仓 49 份子模块 `xu:`、`resources/project/mod.xu`、`README.md`、`guides/` 文档及 `RELEASES*.md` 版本一致性。
 - `.github/workflows/ci.yml` 在 `macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64` 与 `windows-x64` 五平台运行架构契约、原生桥接、着色器生成、静态检查、无窗口/无 GPU 核心回归测试与发行工具构建（GPU 像素验证在 `macos-arm64` Metal 环境及 `gpu-metal-smoke` 任务中运行）；`.github/workflows/release.yml` 采用构建与发布隔离架构，在 Tag（`v*`）或手动触发时分平台构建工具与多平台原生 `.xulib` 归档，汇总校验 `SHA256SUMS` 与 `validation.json` 后发布 GitHub Release（发行记录见 [RELEASES.zh-CN.md](RELEASES.zh-CN.md) 与 [RELEASES.md](RELEASES.md)）。
 

@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='xu-stdlib-offscreen-') as directory:
         shutil.copy2(ROOT / 'examples/gpu_offscreen' / name, project / name)
     shaders = project / 'shaders with spaces'
     shutil.copytree(ROOT / 'build/gpu-offscreen-shaders', shaders)
-    env = dict(os.environ, XU_NEXUS_SDL_LIBRARY='/nonexistent/nexus-runtime')
+    env = dict(os.environ, XU_AUDIO_DRIVER='nonexistent')
     compiler = env.get('XU', 'xu')
     binary = project / 'GPU graphics'
     subprocess.run([compiler, 'build', 'main.xu', '-o', str(binary)], cwd=project, env=env, check=True, timeout=60)

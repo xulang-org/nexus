@@ -7,7 +7,7 @@ with tempfile.TemporaryDirectory(prefix='xu glTF animation isolation ') as name:
  for package in ('foundation/math','resources/mesh','formats/gltf'):shutil.copytree(ROOT/package,root/package)
  shutil.copyfile(ROOT/'tests/gltf_animation_checks.xu',root/'main.xu')
  shutil.copytree(ROOT/'build/gltf-animation-fixtures',root/'build/gltf-animation-fixtures')
- env=os.environ|{'XU_NATIVE_CC':'/nonexistent/compiler','XU_SDL_LIBRARY':'/nonexistent/SDL'}
+ env=os.environ|{'XU_NATIVE_CC':'/nonexistent/compiler','XU_GPU_BACKEND':'nonexistent'}
  for level in ('--no-opt','--release'):
   binary=root/('checks'+level)
   subprocess.run([os.environ.get('XU','xu'),'build','main.xu',level,'-o',str(binary)],cwd=root,env=env,check=True,timeout=60)

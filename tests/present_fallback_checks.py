@@ -24,12 +24,12 @@ def main() -> int:
 
     cases = [
         ("gpu", {}),
-        ("software", {"SDL_GPU_DRIVER": "nonexistent", "SDL_VIDEODRIVER": "dummy"}),
+        ("software", {"XU_GPU_BACKEND": "nonexistent", "XU_WINDOW_BACKEND": "nonexistent"}),
         (
             "headless",
             {
-                "SDL_VIDEODRIVER": "nonexistent",
-                "XU_SDL_LIBRARY": str(ROOT / "build" / "nonexistent_sdl.dylib"),
+                "XU_GPU_BACKEND": "nonexistent",
+                "XU_WINDOW_BACKEND": "nonexistent",
             },
         ),
     ]

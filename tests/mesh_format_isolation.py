@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='xu model format isolation ') as directo
  (checks/'xu.xun').write_text('module: example/mesh_format_isolation\nversion: !ver 0.1.0\n'+sdk+'\nrequire:\n  "github.com/xulang-org/nexus": file:..\n')
  for absent in ('scene','rendering','integration','native','platform','audio','script'):
   assert not (root/absent).exists(),absent
- env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_SDL_LIBRARY':'/nonexistent/SDL'}
+ env=os.environ | {'XU_NATIVE_CC':'/nonexistent/compiler','XU_GPU_BACKEND':'nonexistent'}
  for level in ('--no-opt','--release'):
   binary=root/('formats'+level)
   subprocess.run([os.environ.get('XU','xu'),'build',str(checks/'main.xu'),level,'-o',str(binary)],cwd=root,env=env,check=True,timeout=60)

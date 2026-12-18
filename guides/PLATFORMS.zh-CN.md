@@ -6,7 +6,7 @@
 
 `examples/phone_arena`（2D）、`examples/phone_3d`（3D）、`examples/isometric_2d` 和 `examples/hd2d_scene`（2.5D）使用场景树、固定时钟与标准 GPU 渲染，经 `--phone-profile game` 原生宿主直出画面：
 - `integration/viewport` 与 `integration/application`（`AppHost` / `Viewport` / `fit_letterbox`）统一处理 `safe_area()` 屏幕安全区布局、前后台恢复代次、`EVENT_BACK_REQUESTED` 暂停/退出与双端资源/私有存档路径解析。
-- `examples/phone_arena`：左下半屏浮动摇杆 + 右侧加速（Hold）+ 暂停（Tap）收集六枚宝石，结合 `nexus_image.xulib`、`nexus_audio.xulib` 与 `arena-v1.json` 原子存档恢复；触摸使用逻辑窗口坐标并按屏幕尺度缩放 HUD 控件，渲染按像素分辨率缩放。
+- `examples/phone_arena`：左下半屏浮动摇杆 + 右侧加速（Hold）+ 暂停（Tap）收集六枚宝石，结合纯 Xu 标准库 `#image/png`、`#audio/stream` 与 `arena-v1.json` 原子存档恢复；触摸使用逻辑窗口坐标并按屏幕尺度缩放 HUD 控件，渲染按像素分辨率缩放。
 - `examples/phone_3d`：`AppHost` + `TouchControls` + `TouchPad`（未命中按钮区域由单指拖动控制轨道旋转，双指支持捏合缩放/桌面滚轮），通过 `Device3D.set_max_render_pixels(921600)` 控制移动端 3D 渲染像素预算并保留全分辨率 `Overlay2D` + `UiFrame` HUD 叠加、贴图 PBR 立方体与 `Back` 暂停/退出。
 - `examples/isometric_2d`：左下角浮动摇杆移动，轻触地面格着色，右上角按钮暂停或继续。Android 返回键暂停，再按一次退出。场景和图集由应用包提供，角色移动沿用桌面的瓦片碰撞。
 - `examples/hd2d_scene`：浮动摇杆移动，左上角切换正交与透视镜头，右上角暂停。窄屏保留横向取景。画布 HUD 以输出分辨率合成，3D 内部分辨率最多 921,600 像素，单张阴影或单级级联最多 256×256。
@@ -15,20 +15,19 @@
 NEXUS_PHONE_SDK=/path/to/xu-0.18.4
 export XU_ROOT="$NEXUS_PHONE_SDK" XU_STDLIB_ROOT="$NEXUS_PHONE_SDK/src"
 python3 tools/build_phone.py --xu "$NEXUS_PHONE_SDK/bin/xu" \
-  --example phone_arena --target ios-arm64 --sdl-source /path/to/SDL-3.4.14 \
+  --example phone_arena --target ios-arm64 \
   --output build/phone-arena-ios --bundle-id org.example.phonearena
 ./build/phone-arena-ios/build.sh
 
 python3 tools/build_phone.py --xu "$NEXUS_PHONE_SDK/bin/xu" \
-  --example phone_3d --target android-arm64 --sdl-source /path/to/SDL-3.4.14 \
+  --example phone_3d --target android-arm64 \
   --output build/phone-3d-android --bundle-id org.example.phone3d
 ./build/phone-3d-android/build.sh
 ```
 
-SDL 必须是 Git 检出，HEAD 为锁定提交 `147a8ee32dbf9ac02f3794964490687b6bbda1bc`。
 生成工程携带源码、对象和资源，之后原生构建可离线执行；iOS 安装需要匹配的开发签名与 provisioning。
-Android 准备 Android SDK/NDK、JDK，以及 PATH 中的 `glslangValidator` 或 `glslc`。生成 `libmain.so` + `libSDL3.so`，执行 16 KiB ELF 对齐、`zipalign -P 16` 和 `apksigner verify`。
-原生 PNG 与音频桥接均提供 `macos-arm64` / `ios-arm64` / `android-arm64` 三切片。示例构建脚本在忽略的 `build` 目录准备 shader、PNG 与 WAV 清单 `phone.resources`，资源通过 `app_host.resolve_resource` / `app.resource_path()` 读取。
+Android 准备 Android SDK/NDK、JDK，以及 PATH 中的 `glslangValidator` 或 `glslc`。生成 `libmain.so`，执行 16 KiB ELF 对齐、`zipalign -P 16` 和 `apksigner verify`。
+PNG 解码与音频输出直接由纯 Xu 标准库 `#image/png` 与 `#audio/stream` 提供，无需额外原生桥接库。示例构建脚本在忽略的 `build` 目录准备 shader、PNG 与 WAV 清单 `phone.resources`，资源通过 `app_host.resolve_resource` / `app.resource_path()` 读取。
 
 `phone_arena` 使用 `app_host.resolve_data("arena-v1.json", "build")` / `app.data_path("arena-v1.json")` 保存位置、六个宝石收集mask和暂停状态：
 移动时最多每秒写一次，松手、收集、暂停变化和正常退出会立即写入；同目录临时文件 + rename 原子替换；损坏小文件保留为 `.rejected-<timestamp>` 并重置。
@@ -41,6 +40,10 @@ Android 准备 Android SDK/NDK、JDK，以及 PATH 中的 `glslangValidator` 或
 使用上文的 SDK 和 Node.js，在 Nexus 根目录运行 `make miniprogram-test`。
 
 用微信开发者工具打开 `build/nexus-miniprogram`。仅生成工程可运行 `make miniprogram`。需要使用自己的小程序 AppID 时，用 `tools/build_miniprogram.py --appid` 生成对应工程。当前 SDK 需要支持 `--wasm-export`，小程序需要提供 `WXWebAssembly` 和 WebGL Canvas。
+
+## 微信小游戏 WebGL（`wechat-game`）
+
+对于需要独立以「小游戏」类目上架与接入流量主广告的项目，`tools/build_miniprogram.py --platform wechat-game`（及 `examples/wechat_minigame/project` 模板）输出标准微信小游戏工程（`game.json`、`game.js`、`compileType: "game"`），通过 `wx.createCanvas()` 与 `WXWebAssembly` 运行；同时 `platform/webgl/canvas.js` 支持可选 2D HUD 叠加纹理层，`platform/webgl/wasm.js` 提供 `NXE1` 持久化会话协议，`platform/webgl/minigame_host.js` 提供覆盖微信 / 抖音 / Web 的统一 `AdManager`、音频/震动/安全区与本地存档适配器。在 Nexus 根目录运行 `make wechat-minigame-test` 进行完整验证。
 ## 抖音小游戏 WebGL
 
 抖音小游戏与微信小程序共用同一份 2D Wasm 和 WebGL 1 渲染器。抖音入口通过 `tt.createCanvas()` 获取全屏画布，处理触摸、尺寸与前后台，并用 `TTWebAssembly` 加载随包模块。按住或拖动控制角色，集齐三颗宝石后点画布内任意位置可以重开。基础库从 3.7.0.0 提供 `TTWebAssembly`。 [抖音小游戏开发指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game) · [TTWebAssembly](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/guide/minigame/optimization)

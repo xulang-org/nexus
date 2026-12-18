@@ -1,11 +1,12 @@
 (function () {
 "use strict";
 const HEADER_BYTES = 12;
+const HEADER_V2_BYTES = 16;
 const VERTEX_BYTES = 20;
 const MODEL_HEADER_BYTES = 20;
 const MODEL_VERTEX_BYTES = 24;
 const MAX_VERTICES = 65532;
-const MAX_FRAME_BYTES = HEADER_BYTES + VERTEX_BYTES * MAX_VERTICES;
+const MAX_FRAME_BYTES = HEADER_V2_BYTES + VERTEX_BYTES * MAX_VERTICES;
 const MAX_MODEL_BYTES = MODEL_HEADER_BYTES + MODEL_VERTEX_BYTES * MAX_VERTICES + 256 * 256 * 4;
 const CAMERA_BYTES = 68;
 const MAX_PIXELS = 2097152;
@@ -150,13 +151,30 @@ function parseFrame(packet) {
         throw new Error("Nexus WebGL 帧长度无效");
     }
     const header = new DataView(packet.buffer, packet.byteOffset, HEADER_BYTES);
+    const magic = header.getUint32(0, true);
     const solid = header.getUint32(4, true);
     const atlas = header.getUint32(8, true);
-    if (header.getUint32(0, true) !== 0x3147584e || solid % 3 !== 0 || atlas % 3 !== 0 ||
-        HEADER_BYTES + (solid + atlas) * VERTEX_BYTES !== packet.byteLength) {
-        throw new Error("Nexus WebGL 帧格式无效");
+    if (magic === 0x3147584e) {
+        if (solid % 3 !== 0 || atlas % 3 !== 0 ||
+            HEADER_BYTES + (solid + atlas) * VERTEX_BYTES !== packet.byteLength) {
+            throw new Error("Nexus WebGL 帧格式无效");
+        }
+        return { headerBytes: HEADER_BYTES, solid, atlas, additive: 0 };
     }
-    return { solid, atlas };
+    if (magic === 0x3247584e) {
+        if (packet.byteLength < HEADER_V2_BYTES) {
+            throw new Error("Nexus WebGL 帧长度无效");
+        }
+        const additive = new DataView(packet.buffer, packet.byteOffset, HEADER_V2_BYTES).getUint32(12, true);
+        const totalVerts = solid + atlas + additive;
+        if (solid % 3 !== 0 || atlas % 3 !== 0 || additive % 3 !== 0 ||
+            totalVerts > MAX_VERTICES ||
+            HEADER_V2_BYTES + totalVerts * VERTEX_BYTES !== packet.byteLength) {
+            throw new Error("Nexus WebGL 帧格式无效");
+        }
+        return { headerBytes: HEADER_V2_BYTES, solid, atlas, additive };
+    }
+    throw new Error("Nexus WebGL 帧格式无效");
 }
 
 function parseModel(packet) {
@@ -206,12 +224,23 @@ class WebGLCanvas {
         this.debugGl = Boolean(opts.debugGl);
         this.onContextLost = typeof opts.onContextLost === "function" ? opts.onContextLost : null;
         this.onContextRestored = typeof opts.onContextRestored === "function" ? opts.onContextRestored : null;
+        this._clearColor = Array.isArray(opts.clearColor) && opts.clearColor.length === 4
+            ? opts.clearColor.slice()
+            : [0.04, 0.07, 0.11, 1];
 
         this._image = isMesh ? null : image;
+        this._atlasLinear = Boolean(opts.atlasLinear);
         this._modelPacket = isMesh ? image : null;
+        this._backdropSource = (!isMesh && opts.backdrop) ? opts.backdrop : null;
+        this._backdropDirty = Boolean(this._backdropSource);
+        this._overlaySource = (!isMesh && opts.overlay) ? opts.overlay : null;
+        this._overlayDirty = Boolean(this._overlaySource);
         this._contextLost = false;
         this._vbo2d = null;
         this._vbo2dCapacity = 0;
+        this._vboFullscreen = null;
+        this.backdropTexture = null;
+        this.overlayTexture = null;
         this._attribLayout = null;
         this._boundBuffer = null;
         this._boundTexture = null;
@@ -252,9 +281,12 @@ class WebGLCanvas {
     _clearGlHandles() {
         this.atlas = null;
         this.white = null;
+        this.backdropTexture = null;
+        this.overlayTexture = null;
         this.buffer = null;
         this._vbo2d = null;
         this._vbo2dCapacity = 0;
+        this._vboFullscreen = null;
         this.program = null;
         this.cameraUniform = null;
         this._attribLayout = null;
@@ -281,13 +313,114 @@ class WebGLCanvas {
         } else {
             this._vbo2d = this.buffer;
             this._vbo2dCapacity = 0;
-            this.atlas = this._image ? texture(gl, this._image) : null;
+            this.atlas = this._image
+                ? texture(gl, this._image, undefined, undefined, this._atlasLinear ? { linear: true, clamp: true } : {})
+                : null;
+            if (this._backdropSource) {
+                this.backdropTexture = texture(gl, this._backdropSource, undefined, undefined, { linear: true, clamp: true });
+                this._backdropDirty = false;
+            }
+            if (this._overlaySource) {
+                this.overlayTexture = texture(gl, this._overlaySource, undefined, undefined, { linear: true, clamp: true });
+                this._overlayDirty = false;
+            }
             gl.uniform2f(gl.getUniformLocation(this.program, "design"), this.width, this.height);
             gl.enable(gl.BLEND);
             gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         }
-        gl.clearColor(0.04, 0.07, 0.11, 1);
+        const cc = this._clearColor;
+        gl.clearColor(cc[0], cc[1], cc[2], cc[3]);
         checkGl(gl);
+    }
+
+    setClearColor(r, g, b, a = 1) {
+        this._clearColor = [r, g, b, a];
+        if (this.gl && !this.isContextLost()) {
+            this.gl.clearColor(r, g, b, a);
+        }
+    }
+
+    setBackdrop(source) {
+        if (this.mesh) return;
+        const next = source || null;
+        if (this._backdropSource === next) return;
+        this._backdropSource = next;
+        this._backdropDirty = Boolean(next);
+    }
+
+    setOverlay(source) {
+        if (this.mesh) return;
+        this._overlaySource = source || null;
+        this._overlayDirty = Boolean(this._overlaySource);
+    }
+
+    markOverlayDirty() {
+        if (this._overlaySource) this._overlayDirty = true;
+    }
+
+    _ensureFullscreenQuad(gl) {
+        if (!this._vboFullscreen) {
+            this._vboFullscreen = gl.createBuffer();
+            if (!this._vboFullscreen) throw new Error("WebGL 无法分配全屏顶点缓冲");
+            const quad = new Uint8Array(6 * VERTEX_BYTES);
+            const view = new DataView(quad.buffer);
+            const w = this.width;
+            const h = this.height;
+            const verts = [
+                [0, 0, 0, 0],
+                [w, 0, 1, 0],
+                [w, h, 1, 1],
+                [0, 0, 0, 0],
+                [w, h, 1, 1],
+                [0, h, 0, 1],
+            ];
+            for (let i = 0; i < 6; i += 1) {
+                const off = i * VERTEX_BYTES;
+                view.setFloat32(off, verts[i][0], true);
+                view.setFloat32(off + 4, verts[i][1], true);
+                view.setFloat32(off + 8, verts[i][2], true);
+                view.setFloat32(off + 12, verts[i][3], true);
+                quad[off + 16] = 255;
+                quad[off + 17] = 255;
+                quad[off + 18] = 255;
+                quad[off + 19] = 255;
+            }
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._vboFullscreen);
+            this._boundBuffer = this._vboFullscreen;
+            this._attribLayout = null;
+            gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+        } else if (this._boundBuffer !== this._vboFullscreen) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, this._vboFullscreen);
+            this._boundBuffer = this._vboFullscreen;
+            this._attribLayout = null;
+        }
+        this._configure2DAttribs(gl);
+    }
+
+    _drawLayerQuad(gl, source, texProp, dirtyProp) {
+        if (!source) return;
+        this._ensureFullscreenQuad(gl);
+        if (!this[texProp]) {
+            this[texProp] = texture(gl, source, undefined, undefined, { linear: true, clamp: true });
+            this._boundTexture = this[texProp];
+            this[dirtyProp] = false;
+        } else {
+            this._bindTexture(gl, this[texProp]);
+            if (this[dirtyProp]) {
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+                this[dirtyProp] = false;
+            }
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+
+    _drawBackdrop(gl) {
+        this._drawLayerQuad(gl, this._backdropSource, "backdropTexture", "_backdropDirty");
+    }
+
+    _drawOverlay(gl) {
+        this._drawLayerQuad(gl, this._overlaySource, "overlayTexture", "_overlayDirty");
     }
 
     isContextLost() {
@@ -435,13 +568,17 @@ class WebGLCanvas {
         if (this.mesh) {
             return this.drawModel(packet);
         }
-        const { solid, atlas } = parseFrame(packet);
-        if (atlas && !this.atlas) throw new Error("Nexus WebGL 帧缺少图集");
+        const { headerBytes, solid, atlas, additive } = parseFrame(packet);
+        if ((atlas || additive) && !this.atlas) throw new Error("Nexus WebGL 帧缺少图集");
         gl.clear(gl.COLOR_BUFFER_BIT);
-        const payload = packet.subarray(HEADER_BYTES);
+        if (this._backdropSource) {
+            this._drawBackdrop(gl);
+        }
+        const payload = packet.subarray(headerBytes);
         if (this._boundBuffer !== this._vbo2d) {
             gl.bindBuffer(gl.ARRAY_BUFFER, this._vbo2d);
             this._boundBuffer = this._vbo2d;
+            this._attribLayout = null;
         }
         if (payload.byteLength > 0) {
             if (payload.byteLength > this._vbo2dCapacity) {
@@ -459,6 +596,15 @@ class WebGLCanvas {
         if (atlas) {
             this._bindTexture(gl, this.atlas);
             gl.drawArrays(gl.TRIANGLES, solid, atlas);
+        }
+        if (additive) {
+            this._bindTexture(gl, this.atlas);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+            gl.drawArrays(gl.TRIANGLES, solid + atlas, additive);
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        }
+        if (this._overlaySource) {
+            this._drawOverlay(gl);
         }
         if (this.debugGl) checkGl(gl);
         return true;
@@ -488,28 +634,599 @@ class WebGLCanvas {
         if (gl && !this._contextLost) {
             if (this.atlas) gl.deleteTexture(this.atlas);
             if (this.white) gl.deleteTexture(this.white);
+            if (this.backdropTexture) gl.deleteTexture(this.backdropTexture);
+            if (this.overlayTexture) gl.deleteTexture(this.overlayTexture);
             if (this.buffer) gl.deleteBuffer(this.buffer);
+            if (this._vboFullscreen) gl.deleteBuffer(this._vboFullscreen);
             if (this.program) gl.deleteProgram(this.program);
         }
         this._clearGlHandles();
         this._image = null;
         this._modelPacket = null;
+        this._backdropSource = null;
+        this._overlaySource = null;
     }
 }
 
+
+const NX2D_MAGIC = 0x4432584e; // "NX2D"
+const NXA1_MAGIC = 0x3141584e; // "NXA1"
+
+const _NX2D_JOINS = ["miter", "round", "bevel", "miter"];
+const _NX2D_CAPS = ["butt", "round", "square", "butt"];
+const _NX2D_ALIGNS = ["left", "center", "right", "left"];
+const _NX2D_BASES = ["alphabetic", "middle", "top", "bottom"];
+const _NXA1_WAVES = ["sine", "triangle", "sawtooth", "square"];
+const _NXA1_FILTERS = ["none", "lowpass", "highpass", "bandpass"];
+
+function _nx2dCssColor(r, g, b, a) {
+    if (a >= 255) {
+        return "rgb(" + r + "," + g + "," + b + ")";
+    }
+    if (a <= 0) {
+        return "rgba(" + r + "," + g + "," + b + ",0)";
+    }
+    return "rgba(" + r + "," + g + "," + b + "," + (Math.round((a / 255) * 1000) / 1000) + ")";
+}
+
+function _nx2dUtf8(bytes, start, len) {
+    if (len <= 0) return "";
+    let out = "";
+    let i = start;
+    const end = start + len;
+    while (i < end) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            out += String.fromCharCode(b0);
+            i += 1;
+        } else if ((b0 & 0xe0) === 0xc0 && i + 1 < end) {
+            out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+            i += 2;
+        } else if ((b0 & 0xf0) === 0xe0 && i + 2 < end) {
+            out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+            i += 3;
+        } else if ((b0 & 0xf8) === 0xf0 && i + 3 < end) {
+            let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) |
+                ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+            cp -= 0x10000;
+            out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            i += 4;
+        } else {
+            out += "\ufffd";
+            i += 1;
+        }
+    }
+    return out;
+}
+
+function _nx2dRoundRect(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+}
+
+function _nx2dTopCap(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w * 0.5, h));
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+}
+
+function _nx2dStar(ctx, cx, cy, outerR, innerR, points) {
+    const n = points >= 3 ? points : 5;
+    const step = Math.PI / n;
+    ctx.beginPath();
+    for (let i = 0; i < n * 2; i += 1) {
+        const rad = (i & 1) === 0 ? outerR : innerR;
+        const ang = -Math.PI * 0.5 + i * step;
+        const px = cx + Math.cos(ang) * rad;
+        const py = cy + Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+}
+
+function playNx2dStream(ctx, packet, imageSlots) {
+    if (!ctx || !packet || packet.byteLength < 8) return false;
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    if (view.getUint32(0, true) !== NX2D_MAGIC) return false;
+    const payloadLen = view.getUint32(4, true);
+    const end = Math.min(packet.byteLength, 8 + payloadLen);
+    if (end <= 8) return false;
+
+    let off = 8;
+    while (off < end) {
+        const op = packet[off];
+        off += 1;
+        switch (op) {
+        case 0x01:
+            ctx.save();
+            break;
+        case 0x02:
+            ctx.restore();
+            break;
+        case 0x03: {
+            if (typeof ctx.setTransform === "function") {
+                ctx.setTransform(
+                    view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                    view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                    view.getFloat32(off + 16, true), view.getFloat32(off + 20, true)
+                );
+            }
+            off += 24;
+            break;
+        }
+        case 0x04:
+            ctx.translate(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x05:
+            ctx.scale(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x06:
+            ctx.rotate(view.getFloat32(off, true));
+            off += 4;
+            break;
+        case 0x07:
+            ctx.globalAlpha = view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x08:
+            ctx.globalAlpha = (typeof ctx.globalAlpha === "number" ? ctx.globalAlpha : 1) * view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x09:
+            ctx.lineWidth = view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x0a:
+            ctx.lineJoin = _NX2D_JOINS[packet[off] & 3];
+            off += 1;
+            break;
+        case 0x0b:
+            ctx.lineCap = _NX2D_CAPS[packet[off] & 3];
+            off += 1;
+            break;
+        case 0x0c: {
+            const cnt = packet[off];
+            off += 1;
+            const dash = [];
+            for (let i = 0; i < cnt; i += 1) {
+                dash.push(view.getFloat32(off, true));
+                off += 4;
+            }
+            if (typeof ctx.setLineDash === "function") ctx.setLineDash(dash);
+            break;
+        }
+        case 0x0d: {
+            const blur = view.getFloat32(off, true);
+            const ox = view.getFloat32(off + 4, true);
+            const oy = view.getFloat32(off + 8, true);
+            const sr = packet[off + 12], sg = packet[off + 13], sb = packet[off + 14], sa = packet[off + 15];
+            ctx.shadowBlur = blur;
+            ctx.shadowOffsetX = ox;
+            ctx.shadowOffsetY = oy;
+            ctx.shadowColor = sa > 0 ? _nx2dCssColor(sr, sg, sb, sa) : "rgba(0,0,0,0)";
+            off += 16;
+            break;
+        }
+        case 0x10: {
+            const target = packet[off];
+            const col = _nx2dCssColor(packet[off + 1], packet[off + 2], packet[off + 3], packet[off + 4]);
+            if (target === 0) ctx.fillStyle = col;
+            else ctx.strokeStyle = col;
+            off += 5;
+            break;
+        }
+        case 0x11: {
+            const target = packet[off];
+            const x0 = view.getFloat32(off + 1, true), y0 = view.getFloat32(off + 5, true);
+            const x1 = view.getFloat32(off + 9, true), y1 = view.getFloat32(off + 13, true);
+            const stops = packet[off + 17];
+            off += 18;
+            const g = ctx.createLinearGradient(x0, y0, x1, y1);
+            for (let i = 0; i < stops; i += 1) {
+                const pos = view.getFloat32(off, true);
+                const col = _nx2dCssColor(packet[off + 4], packet[off + 5], packet[off + 6], packet[off + 7]);
+                if (g && typeof g.addColorStop === "function") g.addColorStop(pos, col);
+                off += 8;
+            }
+            if (target === 0) ctx.fillStyle = g;
+            else ctx.strokeStyle = g;
+            break;
+        }
+        case 0x12: {
+            const target = packet[off];
+            const x0 = view.getFloat32(off + 1, true), y0 = view.getFloat32(off + 5, true), r0 = view.getFloat32(off + 9, true);
+            const x1 = view.getFloat32(off + 13, true), y1 = view.getFloat32(off + 17, true), r1 = view.getFloat32(off + 21, true);
+            const stops = packet[off + 25];
+            off += 26;
+            const g = ctx.createRadialGradient(x0, y0, r0, x1, y1, r1);
+            for (let i = 0; i < stops; i += 1) {
+                const pos = view.getFloat32(off, true);
+                const col = _nx2dCssColor(packet[off + 4], packet[off + 5], packet[off + 6], packet[off + 7]);
+                if (g && typeof g.addColorStop === "function") g.addColorStop(pos, col);
+                off += 8;
+            }
+            if (target === 0) ctx.fillStyle = g;
+            else ctx.strokeStyle = g;
+            break;
+        }
+        case 0x20:
+            ctx.beginPath();
+            break;
+        case 0x21:
+            ctx.closePath();
+            break;
+        case 0x22:
+            ctx.moveTo(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x23:
+            ctx.lineTo(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x24:
+            ctx.quadraticCurveTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x25:
+            ctx.bezierCurveTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true), view.getFloat32(off + 20, true)
+            );
+            off += 24;
+            break;
+        case 0x26:
+            ctx.arc(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true), packet[off + 20] !== 0
+            );
+            off += 21;
+            break;
+        case 0x27:
+            ctx.arcTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x28:
+            ctx.rect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x29:
+            _nx2dRoundRect(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x2a:
+            _nx2dTopCap(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x2b: {
+            const flags = packet[off];
+            const nPts = view.getUint16(off + 1, true);
+            off += 3;
+            if ((flags & 1) !== 0) ctx.beginPath();
+            for (let i = 0; i < nPts; i += 1) {
+                const px = view.getFloat32(off, true);
+                const py = view.getFloat32(off + 4, true);
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+                off += 8;
+            }
+            if ((flags & 2) !== 0) ctx.closePath();
+            if ((flags & 4) !== 0) ctx.fill();
+            if ((flags & 8) !== 0) ctx.stroke();
+            break;
+        }
+        case 0x2c:
+            _nx2dStar(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                packet[off + 16]
+            );
+            off += 17;
+            break;
+        case 0x30: {
+            const rule = packet[off];
+            off += 1;
+            if (rule === 1) ctx.fill("evenodd");
+            else ctx.fill();
+            break;
+        }
+        case 0x31:
+            ctx.stroke();
+            break;
+        case 0x32: {
+            const rule = packet[off];
+            off += 1;
+            if (rule === 1) ctx.clip("evenodd");
+            else ctx.clip();
+            break;
+        }
+        case 0x33:
+            ctx.fillRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x34:
+            ctx.strokeRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x35:
+            ctx.clearRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x36:
+            ctx.beginPath();
+            ctx.arc(view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true), 0, Math.PI * 2);
+            ctx.fill();
+            off += 12;
+            break;
+        case 0x40: {
+            const slen = view.getUint16(off, true);
+            off += 2;
+            ctx.font = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            break;
+        }
+        case 0x41:
+            ctx.textAlign = _NX2D_ALIGNS[packet[off] & 3];
+            ctx.textBaseline = _NX2D_BASES[packet[off + 1] & 3];
+            off += 2;
+            break;
+        case 0x42: {
+            const tx = view.getFloat32(off, true), ty = view.getFloat32(off + 4, true), maxW = view.getFloat32(off + 8, true);
+            const slen = view.getUint16(off + 12, true);
+            off += 14;
+            const txt = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            if (maxW > 0) ctx.fillText(txt, tx, ty, maxW);
+            else ctx.fillText(txt, tx, ty);
+            break;
+        }
+        case 0x43: {
+            const tx = view.getFloat32(off, true), ty = view.getFloat32(off + 4, true), maxW = view.getFloat32(off + 8, true);
+            const slen = view.getUint16(off + 12, true);
+            off += 14;
+            const txt = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            if (maxW > 0) ctx.strokeText(txt, tx, ty, maxW);
+            else ctx.strokeText(txt, tx, ty);
+            break;
+        }
+        case 0x50: {
+            const slot = packet[off];
+            const mode = packet[off + 1];
+            const dx = view.getFloat32(off + 2, true), dy = view.getFloat32(off + 6, true);
+            const dw = view.getFloat32(off + 10, true), dh = view.getFloat32(off + 14, true);
+            off += 18;
+            const img = imageSlots && imageSlots[slot];
+            if (img && img.width > 0 && img.height > 0 && dw > 0 && dh > 0) {
+                if (mode === 2) {
+                    const ir = img.width / img.height;
+                    const dr = dw / dh;
+                    if (ir > dr) {
+                        const sw = img.height * dr;
+                        ctx.drawImage(img, (img.width - sw) * 0.5, 0, sw, img.height, dx, dy, dw, dh);
+                    } else {
+                        const sh = img.width / dr;
+                        ctx.drawImage(img, 0, (img.height - sh) * 0.5, img.width, sh, dx, dy, dw, dh);
+                    }
+                } else if (mode === 3) {
+                    const scale = Math.min(dw / img.width, dh / img.height);
+                    const rw = img.width * scale;
+                    const rh = img.height * scale;
+                    ctx.drawImage(img, dx + (dw - rw) * 0.5, dy + (dh - rh) * 0.5, rw, rh);
+                } else if (mode === 4) {
+                    ctx.drawImage(img, 0, 0, img.width, img.height * 0.5, dx, dy, dw, dh);
+                } else {
+                    ctx.drawImage(img, dx, dy, dw, dh);
+                }
+            }
+            break;
+        }
+        default:
+            return true;
+        }
+    }
+    return true;
+}
+
+function _ensureNxa1Noise(audioCtx, holder, kind) {
+    if (!audioCtx || typeof audioCtx.createBuffer !== "function") return null;
+    const key = kind === 1 ? "_whiteNoise" : "_woodNoise";
+    if (holder && holder[key]) return holder[key];
+    try {
+        const sr = audioCtx.sampleRate || 44100;
+        const dur = kind === 1 ? 0.18 : 0.45;
+        const len = Math.floor(sr * dur);
+        const buf = audioCtx.createBuffer(1, len, sr);
+        const data = buf.getChannelData(0);
+        if (kind === 1) {
+            let prev = 0;
+            for (let i = 0; i < len; i += 1) {
+                const w = Math.random() * 2 - 1;
+                prev = prev * 0.36 + w * 0.64;
+                data[i] = prev * Math.exp(-i / (len * 0.34));
+            }
+        } else {
+            let prev = 0;
+            for (let i = 0; i < len; i += 1) {
+                const w = (Math.random() * 2 - 1) * 0.68;
+                prev = prev * 0.66 + w * 0.34;
+                data[i] = prev;
+            }
+        }
+        if (holder) holder[key] = buf;
+        return buf;
+    } catch (_err) {
+        return null;
+    }
+}
+
+function playNxa1Score(audioCtx, noiseHolder, packet, onHaptic) {
+    if (!packet || packet.byteLength < 8) return false;
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    if (view.getUint32(0, true) !== NXA1_MAGIC) return false;
+    const voiceCount = packet[4];
+    const hapticKind = packet[5];
+    if (hapticKind > 0 && typeof onHaptic === "function") {
+        try { onHaptic(hapticKind); } catch (_err) {}
+    }
+    if (voiceCount === 0 || !audioCtx || audioCtx.state === "suspended") return hapticKind > 0;
+    if (typeof audioCtx.createOscillator !== "function" || typeof audioCtx.createGain !== "function") return false;
+
+    const baseNow = audioCtx.currentTime || 0;
+    let off = 8;
+    for (let i = 0; i < voiceCount && off + 36 <= packet.byteLength; i += 1, off += 36) {
+        const kind = packet[off];
+        const subType = packet[off + 1];
+        const filterKind = packet[off + 2];
+        const freq0 = Math.max(24, view.getFloat32(off + 4, true));
+        const freq1 = Math.max(24, view.getFloat32(off + 8, true));
+        const qVal = Math.max(0.2, view.getFloat32(off + 12, true));
+        const attack = Math.max(0.001, view.getFloat32(off + 16, true));
+        const dur = Math.max(attack + 0.004, view.getFloat32(off + 20, true));
+        const gainPeak = Math.max(0.0005, view.getFloat32(off + 24, true));
+        const delay = Math.max(0, view.getFloat32(off + 28, true));
+        const t0 = baseNow + delay;
+
+        try {
+            if (kind === 1) {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = _NXA1_WAVES[subType & 3];
+                osc.frequency.setValueAtTime(freq0, t0);
+                if (Math.abs(freq1 - freq0) > 0.5) {
+                    osc.frequency.exponentialRampToValueAtTime(freq1, t0 + dur);
+                }
+                gain.gain.setValueAtTime(0.0001, t0);
+                gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + attack);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(t0);
+                osc.stop(t0 + dur + 0.012);
+            } else if (kind === 2) {
+                const nbuf = _ensureNxa1Noise(audioCtx, noiseHolder, subType);
+                if (nbuf && typeof audioCtx.createBufferSource === "function" && typeof audioCtx.createBiquadFilter === "function") {
+                    const src = audioCtx.createBufferSource();
+                    const flt = audioCtx.createBiquadFilter();
+                    const gain = audioCtx.createGain();
+                    src.buffer = nbuf;
+                    flt.type = _NXA1_FILTERS[filterKind & 3] === "none" ? "bandpass" : _NXA1_FILTERS[filterKind & 3];
+                    flt.Q.setValueAtTime(qVal, t0);
+                    flt.frequency.setValueAtTime(Math.max(40, freq0), t0);
+                    if (Math.abs(freq1 - freq0) > 1.0) {
+                        flt.frequency.exponentialRampToValueAtTime(Math.max(40, freq1), t0 + dur);
+                    }
+                    gain.gain.setValueAtTime(0.0001, t0);
+                    gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + attack);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                    src.connect(flt);
+                    flt.connect(gain);
+                    gain.connect(audioCtx.destination);
+                    src.start(t0);
+                    src.stop(t0 + dur + 0.012);
+                }
+            } else if (kind === 3) {
+                const f0 = Math.max(35, freq0);
+                const dipR = Math.max(0.2, view.getFloat32(off + 8, true));
+                const peakR = Math.max(0.5, view.getFloat32(off + 12, true));
+                const fDip = Math.max(30, f0 * dipR);
+                const fPeak = Math.max(45, f0 * peakR);
+                const tDip = dur * 0.24;
+                const tPeak = dur * 0.64;
+                const osc1 = audioCtx.createOscillator();
+                const osc2 = audioCtx.createOscillator();
+                const g2 = audioCtx.createGain();
+                const gain = audioCtx.createGain();
+                osc1.type = "sine";
+                osc2.type = "triangle";
+                osc1.frequency.setValueAtTime(f0, t0);
+                osc1.frequency.exponentialRampToValueAtTime(fDip, t0 + tDip);
+                osc1.frequency.exponentialRampToValueAtTime(fPeak, t0 + tPeak);
+                osc1.frequency.exponentialRampToValueAtTime(f0 * 1.12, t0 + dur);
+                osc2.frequency.setValueAtTime(f0 * 1.5, t0);
+                osc2.frequency.exponentialRampToValueAtTime(fDip * 1.46, t0 + tDip);
+                osc2.frequency.exponentialRampToValueAtTime(fPeak * 1.54, t0 + tPeak);
+                osc2.frequency.exponentialRampToValueAtTime(f0 * 1.66, t0 + dur);
+                g2.gain.setValueAtTime(0.28, t0);
+                gain.gain.setValueAtTime(0.0001, t0);
+                gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + 0.009);
+                gain.gain.exponentialRampToValueAtTime(Math.max(0.0008, gainPeak * 0.52), t0 + tPeak);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                osc1.connect(gain);
+                osc2.connect(g2);
+                g2.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc1.start(t0);
+                osc2.start(t0);
+                osc1.stop(t0 + dur + 0.012);
+                osc2.stop(t0 + dur + 0.012);
+            }
+        } catch (_err) {}
+    }
+    return true;
+}
+
 const exported = {
-    HEADER_BYTES,
-    VERTEX_BYTES,
-    MODEL_HEADER_BYTES,
-    MODEL_VERTEX_BYTES,
-    MAX_VERTICES,
-    MAX_FRAME_BYTES,
-    MAX_MODEL_BYTES,
-    CAMERA_BYTES,
-    parseFrame,
-    parseModel,
-    parseCamera,
-    WebGLCanvas,
+    HEADER_BYTES: HEADER_BYTES,
+    HEADER_V2_BYTES: HEADER_V2_BYTES,
+    VERTEX_BYTES: VERTEX_BYTES,
+    MODEL_HEADER_BYTES: MODEL_HEADER_BYTES,
+    MODEL_VERTEX_BYTES: MODEL_VERTEX_BYTES,
+    MAX_VERTICES: MAX_VERTICES,
+    MAX_FRAME_BYTES: MAX_FRAME_BYTES,
+    MAX_MODEL_BYTES: MAX_MODEL_BYTES,
+    CAMERA_BYTES: CAMERA_BYTES,
+    parseFrame: parseFrame,
+    parseModel: parseModel,
+    parseCamera: parseCamera,
+    WebGLCanvas: WebGLCanvas,
+    playNx2dStream: playNx2dStream,
+    playNxa1Score: playNxa1Score,
 };
 
 if (typeof globalThis !== "undefined") {

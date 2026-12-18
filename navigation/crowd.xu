@@ -722,15 +722,8 @@ fn collect_nav_boundary_edges(nav &NavMesh3D) []NavBoundaryEdge {
     << edges
 }
 
-pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
-    if !fm.finite(dt) || dt <= 0.0 || dt > 0.25 {
-        >> errors.new("nexus nav crowd: invalid dt")
-    }
+fn crowd_compute_pref_vels(cs $&CrowdSolver3D, pref_vels $&[]fm.Vec3) {
     n := cs.agents.len
-    if n == 0 { << 0 }
-
-    // 1. Compute desired preferred velocity along Funnel waypoints.
-    $pref_vels := ~cs.scratch_pref_vels
     for i in 0:n {
         ag := $&cs.agents[i]
         $vp := fm.vec3(0.0, 0.0, 0.0)
@@ -759,34 +752,98 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
         }
         if i < pref_vels.len { pref_vels[i] = vp } else { pref_vels.push(vp) }
     }
+}
 
-    // 2. True 2D ORCA / RVO2 Linear Program with flat/cached boundary grid & 1D X-axis SAP.
-    ensure_boundary_cache(cs, nav)
-    $new_vels := ~cs.scratch_new_vels
-    z_vec := fm.vec3(0.0, 0.0, 0.0)
+fn crowd_collect_obst_orca_lines(
+    cs $&CrowdSolver3D,
+    pi fm.Vec3,
+    pi_2d OrcaVec2,
+    ri f64,
+    max_spd f64,
+    inc_mask int,
+    tau_obst f64,
+    dt f64,
+    orca_lines $&[]OrcaLine
+) int {
+    $orca_len := 0
+    inv_bcell := cs.bgrid_inv
+    obst_search_r := ri + max_spd * tau_obst + 0.05
+    cs.bgrid_cur_stamp += 1
+    if cs.bgrid_cur_stamp > 1000000000 {
+        for s_i in 0:cs.bgrid_stamp.len { cs.bgrid_stamp[s_i] = 0 }
+        cs.bgrid_cur_stamp = 1
+    }
+    bstamp := cs.bgrid_cur_stamp
+    bx0 := int(math.floor((pi_2d.x - obst_search_r) * inv_bcell))
+    bx1 := int(math.floor((pi_2d.x + obst_search_r) * inv_bcell))
+    bz0 := int(math.floor((pi_2d.z - obst_search_r) * inv_bcell))
+    bz1 := int(math.floor((pi_2d.z + obst_search_r) * inv_bcell))
+
+    if cs.bgrid_use_flat {
+        $fx0 := bx0
+        $fx1 := bx1
+        $fz0 := bz0
+        $fz1 := bz1
+        if fx0 < cs.bgrid_min_x { fx0 = cs.bgrid_min_x }
+        max_fx := cs.bgrid_min_x + cs.bgrid_w - 1
+        if fx1 > max_fx { fx1 = max_fx }
+        if fz0 < cs.bgrid_min_z { fz0 = cs.bgrid_min_z }
+        max_fz := cs.bgrid_min_z + cs.bgrid_h - 1
+        if fz1 > max_fz { fz1 = max_fz }
+        if fx0 <= fx1 && fz0 <= fz1 {
+            for gx in fx0:(fx1 + 1) {
+                base_idx := (gx - cs.bgrid_min_x) * cs.bgrid_h - cs.bgrid_min_z
+                for gz in fz0:(fz1 + 1) {
+                    $node := cs.bgrid_flat[base_idx + gz]
+                    while node >= 0 {
+                        bi := cs.bgrid_edge_idx[node]
+                        node = cs.bgrid_next[node]
+                        if cs.bgrid_stamp[bi] == bstamp { -> }
+                        cs.bgrid_stamp[bi] = bstamp
+                        orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, orca_lines, orca_len)
+                    }
+                }
+            }
+        }
+    } else {
+        for gx in bx0:(bx1 + 1) {
+            for gz in bz0:(bz1 + 1) {
+                bk := crowd_cell_key(gx, gz)
+                if !cs.bgrid_heads.has(bk) { -> }
+                $node := cs.bgrid_heads[bk]
+                while node >= 0 {
+                    bi := cs.bgrid_edge_idx[node]
+                    node = cs.bgrid_next[node]
+                    if cs.bgrid_stamp[bi] == bstamp { -> }
+                    cs.bgrid_stamp[bi] = bstamp
+                    orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, orca_lines, orca_len)
+                }
+            }
+        }
+    }
+    for bi in cs.big_boundary_edges {
+        if cs.bgrid_stamp[bi] == bstamp { -> }
+        cs.bgrid_stamp[bi] = bstamp
+        orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, orca_lines, orca_len)
+    }
+    << orca_len
+}
+
+fn crowd_solve_all_orca(
+    cs $&CrowdSolver3D,
+    dt f64,
+    active_n int,
+    max_agent_reach f64,
+    sorted &[]int,
+    pref_vels &[]fm.Vec3,
+    new_vels $&[]fm.Vec3,
+    orca_lines $&[]OrcaLine,
+    proj_scratch $&[]OrcaLine
+) {
     tau := 1.5
     inv_tau := 1.0 / tau
     tau_obst := 0.5
     inv_dt := 1.0 / dt
-    inv_bcell := cs.bgrid_inv
-
-    $sorted := ~cs.sorted_agents
-    $active_n := 0
-    $max_agent_reach := 0.5
-    $max_agent_rad := 0.25
-    for i in 0:n {
-        if i < new_vels.len { new_vels[i] = z_vec } else { new_vels.push(z_vec) }
-        if !cs.agents[i].active { -> }
-        if active_n < sorted.len { sorted[active_n] = i } else { sorted.push(i) }
-        active_n += 1
-        if cs.agents[i].radius > max_agent_rad { max_agent_rad = cs.agents[i].radius }
-        reach := cs.agents[i].radius + cs.agents[i].max_speed * tau
-        if reach > max_agent_reach { max_agent_reach = reach }
-    }
-    sort_agents_by_x(&cs.agents, $&sorted, active_n)
-
-    $orca_lines := ~cs.scratch_orca
-    $proj_scratch := ~cs.scratch_proj
 
     for si in 0:active_n {
         i := sorted[si]
@@ -798,71 +855,9 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
         max_spd := cs.agents[i].max_speed
         inc_mask := cs.agents[i].include_mask
 
-        $orca_len := 0
-
-        // 2a. Static NavMesh boundary-edge half-plane constraints via flat/cached 2D grid.
-        obst_search_r := ri + max_spd * tau_obst + 0.05
-        cs.bgrid_cur_stamp += 1
-        if cs.bgrid_cur_stamp > 1000000000 {
-            for s_i in 0:cs.bgrid_stamp.len { cs.bgrid_stamp[s_i] = 0 }
-            cs.bgrid_cur_stamp = 1
-        }
-        bstamp := cs.bgrid_cur_stamp
-        bx0 := int(math.floor((pi_2d.x - obst_search_r) * inv_bcell))
-        bx1 := int(math.floor((pi_2d.x + obst_search_r) * inv_bcell))
-        bz0 := int(math.floor((pi_2d.z - obst_search_r) * inv_bcell))
-        bz1 := int(math.floor((pi_2d.z + obst_search_r) * inv_bcell))
-
-        if cs.bgrid_use_flat {
-            $fx0 := bx0
-            $fx1 := bx1
-            $fz0 := bz0
-            $fz1 := bz1
-            if fx0 < cs.bgrid_min_x { fx0 = cs.bgrid_min_x }
-            max_fx := cs.bgrid_min_x + cs.bgrid_w - 1
-            if fx1 > max_fx { fx1 = max_fx }
-            if fz0 < cs.bgrid_min_z { fz0 = cs.bgrid_min_z }
-            max_fz := cs.bgrid_min_z + cs.bgrid_h - 1
-            if fz1 > max_fz { fz1 = max_fz }
-            if fx0 <= fx1 && fz0 <= fz1 {
-                for gx in fx0:(fx1 + 1) {
-                    base_idx := (gx - cs.bgrid_min_x) * cs.bgrid_h - cs.bgrid_min_z
-                    for gz in fz0:(fz1 + 1) {
-                        $node := cs.bgrid_flat[base_idx + gz]
-                        while node >= 0 {
-                            bi := cs.bgrid_edge_idx[node]
-                            node = cs.bgrid_next[node]
-                            if cs.bgrid_stamp[bi] == bstamp { -> }
-                            cs.bgrid_stamp[bi] = bstamp
-                            orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, $&orca_lines, orca_len)
-                        }
-                    }
-                }
-            }
-        } else {
-            for gx in bx0:(bx1 + 1) {
-                for gz in bz0:(bz1 + 1) {
-                    bk := crowd_cell_key(gx, gz)
-                    if !cs.bgrid_heads.has(bk) { -> }
-                    $node := cs.bgrid_heads[bk]
-                    while node >= 0 {
-                        bi := cs.bgrid_edge_idx[node]
-                        node = cs.bgrid_next[node]
-                        if cs.bgrid_stamp[bi] == bstamp { -> }
-                        cs.bgrid_stamp[bi] = bstamp
-                        orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, $&orca_lines, orca_len)
-                    }
-                }
-            }
-        }
-        for bi in cs.big_boundary_edges {
-            if cs.bgrid_stamp[bi] == bstamp { -> }
-            cs.bgrid_stamp[bi] = bstamp
-            orca_len = append_boundary_orca_line(&cs.boundary_edges[bi], inc_mask, pi, pi_2d, ri, max_spd, tau_obst, dt, obst_search_r, $&orca_lines, orca_len)
-        }
+        $orca_len := crowd_collect_obst_orca_lines(cs, pi, pi_2d, ri, max_spd, inc_mask, tau_obst, dt, orca_lines)
         num_obst_lines := orca_len
 
-        // 2b. Reciprocal Agent-Agent ORCA_{i|j} half-planes via 1D X-axis SAP.
         $has_approaching := false
         ag_search_r := ri + max_spd * tau + max_agent_reach
         $sj_l := si - 1
@@ -870,7 +865,7 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
             j := sorted[sj_l]
             if pi.x - cs.agents[j].pos.x > ag_search_r { <- }
             if math.abs(cs.agents[j].pos.z - pi.z) <= ag_search_r {
-                if add_agent_orca_line(&cs.agents[i], &cs.agents[j], pi_2d, vi_cur, vi_pref, tau, inv_tau, inv_dt, $&orca_lines, $&orca_len) {
+                if add_agent_orca_line(&cs.agents[i], &cs.agents[j], pi_2d, vi_cur, vi_pref, tau, inv_tau, inv_dt, orca_lines, $&orca_len) {
                     has_approaching = true
                 }
             }
@@ -881,14 +876,13 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
             j := sorted[sj_r]
             if cs.agents[j].pos.x - pi.x > ag_search_r { <- }
             if math.abs(cs.agents[j].pos.z - pi.z) <= ag_search_r {
-                if add_agent_orca_line(&cs.agents[i], &cs.agents[j], pi_2d, vi_cur, vi_pref, tau, inv_tau, inv_dt, $&orca_lines, $&orca_len) {
+                if add_agent_orca_line(&cs.agents[i], &cs.agents[j], pi_2d, vi_cur, vi_pref, tau, inv_tau, inv_dt, orca_lines, $&orca_len) {
                     has_approaching = true
                 }
             }
             sj_r += 1
         }
 
-        // Tiny deterministic right-hand symmetry breaker only when approaching neighbors.
         $opt_vel := vi_pref
         if has_approaching && ov_len_sq(vi_pref) > 1e-8 {
             pref_spd := ov_len(vi_pref)
@@ -896,21 +890,16 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
             opt_vel = ov_scale(ov_norm(ov_add(vi_pref, ov_scale(right_perp, pref_spd * 0.06))), pref_spd)
         }
 
-        // 2c. Solve 2D ORCA Linear Program (LP2 with LP3 minimal-penetration fallback).
-        // If static boundary half-planes themselves conflict in a narrow corridor (line_fail < num_obst_lines),
-        // treat all half-planes as soft minimax constraints in LP3 (eff_obst = 0) so the agent minimizes penetration
-        // rather than getting trapped against one wall or ignoring agent-agent separation.
         $lp_vel := ov2(0.0, 0.0)
-        line_fail := linear_program_2(&orca_lines, orca_len, max_spd, opt_vel, false, $&lp_vel)
+        line_fail := linear_program_2(orca_lines, orca_len, max_spd, opt_vel, false, $&lp_vel)
         if line_fail < orca_len {
             $eff_obst := num_obst_lines
             if line_fail < num_obst_lines {
                 eff_obst = 0
             }
-            linear_program_3(&orca_lines, orca_len, eff_obst, line_fail, max_spd, $&lp_vel, $&proj_scratch)
+            linear_program_3(orca_lines, orca_len, eff_obst, line_fail, max_spd, $&lp_vel, proj_scratch)
         }
 
-        // Smooth velocity update bounded by max_accel * dt.
         $dvx := lp_vel.x - vi_cur.x
         $dvz := lp_vel.z - vi_cur.z
         dv_len := math.sqrt(dvx * dvx + dvz * dvz)
@@ -922,10 +911,19 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
         }
         new_vels[i] = fm.vec3(vi_cur.x + dvx, 0.0, vi_cur.z + dvz)
     }
+}
 
-    // 3. Integrate and resolve hard pairwise agent overlap via 1D X-axis SAP.
-    $prev_positions := ~cs.scratch_prev_pos
-    $prev_vels := ~cs.scratch_prev_vel
+fn crowd_integrate_and_sap(
+    cs $&CrowdSolver3D,
+    dt f64,
+    active_n int,
+    max_agent_rad f64,
+    sorted $&[]int,
+    new_vels &[]fm.Vec3,
+    prev_positions $&[]fm.Vec3,
+    prev_vels $&[]fm.Vec3
+) {
+    n := cs.agents.len
     for i in 0:n {
         if i < prev_positions.len { prev_positions[i] = cs.agents[i].pos } else { prev_positions.push(cs.agents[i].pos) }
         if i < prev_vels.len { prev_vels[i] = cs.agents[i].vel } else { prev_vels.push(cs.agents[i].vel) }
@@ -933,7 +931,7 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
         cs.agents[i].vel = new_vels[i]
         cs.agents[i].pos = cs.agents[i].pos.add(new_vels[i].scaled(dt))
     }
-    sort_agents_by_x(&cs.agents, $&sorted, active_n)
+    sort_agents_by_x(&cs.agents, sorted, active_n)
     for si in 0:active_n {
         i := sorted[si]
         pi_rad := cs.agents[i].radius
@@ -966,12 +964,17 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
             sj += 1
         }
     }
-    cs.sorted_agents = ~sorted
-    cs.scratch_orca = ~orca_lines
-    cs.scratch_proj = ~proj_scratch
-    cs.scratch_new_vels = ~new_vels
+}
 
-    // 4. Snap to NavMesh & detect wedged agents for automatic repath recovery.
+fn crowd_snap_and_repath(
+    cs $&CrowdSolver3D,
+    dt f64,
+    nav &NavMesh3D,
+    pref_vels &[]fm.Vec3,
+    prev_positions &[]fm.Vec3,
+    prev_vels &[]fm.Vec3
+) int {
+    n := cs.agents.len
     $moved := 0
     for i in 0:n {
         if !cs.agents[i].active { -> }
@@ -1015,6 +1018,51 @@ pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
         }
         moved += 1
     }
+    << moved
+}
+
+pub fn (cs $&CrowdSolver3D) step(dt f64, nav &NavMesh3D) int {
+    if !fm.finite(dt) || dt <= 0.0 || dt > 0.25 {
+        >> errors.new("nexus nav crowd: invalid dt")
+    }
+    n := cs.agents.len
+    if n == 0 { << 0 }
+
+    $pref_vels := ~cs.scratch_pref_vels
+    crowd_compute_pref_vels(cs, $&pref_vels)
+
+    ensure_boundary_cache(cs, nav)
+    $new_vels := ~cs.scratch_new_vels
+    z_vec := fm.vec3(0.0, 0.0, 0.0)
+    $sorted := ~cs.sorted_agents
+    $active_n := 0
+    $max_agent_reach := 0.5
+    $max_agent_rad := 0.25
+    for i in 0:n {
+        if i < new_vels.len { new_vels[i] = z_vec } else { new_vels.push(z_vec) }
+        if !cs.agents[i].active { -> }
+        if active_n < sorted.len { sorted[active_n] = i } else { sorted.push(i) }
+        active_n += 1
+        if cs.agents[i].radius > max_agent_rad { max_agent_rad = cs.agents[i].radius }
+        reach := cs.agents[i].radius + cs.agents[i].max_speed * 1.5
+        if reach > max_agent_reach { max_agent_reach = reach }
+    }
+    sort_agents_by_x(&cs.agents, $&sorted, active_n)
+
+    $orca_lines := ~cs.scratch_orca
+    $proj_scratch := ~cs.scratch_proj
+    crowd_solve_all_orca(cs, dt, active_n, max_agent_reach, &sorted, &pref_vels, $&new_vels, $&orca_lines, $&proj_scratch)
+
+    $prev_positions := ~cs.scratch_prev_pos
+    $prev_vels := ~cs.scratch_prev_vel
+    crowd_integrate_and_sap(cs, dt, active_n, max_agent_rad, $&sorted, &new_vels, $&prev_positions, $&prev_vels)
+
+    cs.sorted_agents = ~sorted
+    cs.scratch_orca = ~orca_lines
+    cs.scratch_proj = ~proj_scratch
+    cs.scratch_new_vels = ~new_vels
+
+    moved := crowd_snap_and_repath(cs, dt, nav, &pref_vels, &prev_positions, &prev_vels) >>>
     cs.scratch_pref_vels = ~pref_vels
     cs.scratch_prev_pos = ~prev_positions
     cs.scratch_prev_vel = ~prev_vels
