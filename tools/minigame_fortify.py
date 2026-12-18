@@ -1263,7 +1263,7 @@ def strip_non_code_preserving_layout(source: str) -> str:
     return "".join(parts)
 
 
-def _rewrite_async_wasm_fn(js_text: str, fn_header_old: str, fn_header_new: str, next_anchor: str) -> str:
+def _rewrite_async_wasm_fn(js_text: str, fn_header_old: str, fn_header_new: str, next_anchor: str, *, wasi_expr: str = "wasi") -> str:
     start = js_text.find(fn_header_old)
     if start < 0:
         return js_text
@@ -1271,7 +1271,7 @@ def _rewrite_async_wasm_fn(js_text: str, fn_header_old: str, fn_header_new: str,
     if end < 0:
         return js_text
     block = js_text[start:end]
-    await_line = "    const { instance } = await instantiate(source, { wasi_snapshot_preview1: wasi });\n"
+    await_line = f"    const {{ instance }} = await instantiate(source, {{ wasi_snapshot_preview1: {wasi_expr} }});\n"
     if await_line not in block:
         return js_text
     block = block.replace(fn_header_old, fn_header_new, 1)
@@ -1283,7 +1283,7 @@ def _rewrite_async_wasm_fn(js_text: str, fn_header_old: str, fn_header_new: str,
     rest = tail[rbrace:]
     rewritten = (
         head
-        + "    return Promise.resolve(instantiate(source, { wasi_snapshot_preview1: wasi })).then(function (_instRes) {\n"
+        + f"    return Promise.resolve(instantiate(source, {{ wasi_snapshot_preview1: {wasi_expr} }})).then(function (_instRes) {{\n"
         + "    const instance = _instRes.instance || _instRes;\n"
         + body
         + "    });\n"
@@ -1384,6 +1384,7 @@ def sanitize_nexus_runtime_js(js_text: str, target_platform: str = "web", *, str
             "async function loadSession(instantiate, source, options = {}) {",
             "function loadSession(instantiate, source, options) {\n    options = options || {};",
             "const exported = {",
+            wasi_expr="harness.wasi",
         )
     return out
 

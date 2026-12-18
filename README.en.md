@@ -10,35 +10,35 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.8` (aligned with **Xu SDK v0.18.4**).
+Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.8` (aligned with **Xu SDK v0.19.0**).
 
 The engine is built around composition and explicit lifetimes: 2D/3D rendering and windowing sit directly on top of the Xu standard library `gpu` and `window` packages, while Nexus independently provides the scene tree (`SceneTree` + `RuntimeWorld`), explicit frame graph (`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`), Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer, Clustered Forward (`16×16×24`, up to 1,024 lights), Split-Sum GGX IBL, L1 SH + DDGI, GTAO / SSR / Karis Bloom / ACES / TAA, modular software HDR/raster rendering (`soft_hdr_*3d` / `software_*3d`), GPU Compute 3×4 linear skinning and animation state machines, 6-DOF rigid bodies (`MAX_RIGID_BODIES = 1024`) / XPBD / articulated ragdolls / vehicle physics, tiled NavMesh + RVO crowd avoidance, zero-allocation XuScript VM + dual-track C99/Xu AOT, the signed `AssetVfs` / `AssetServer` asset pipeline, Audio DSP and Spatial 2.0, XACP automation control, the XUUI editor (`cmd/project_editor`), and multi-platform export. All 56 3D shaders provide MSL / GLSL 450 / HLSL SM 6.0 source parity and verification (hardware GPU pixel verification currently covers macOS arm64 / Metal, alongside project export for iOS / Android / WeChat Mini Games / Douyin Mini Games).
 
-This release uses Xu **0.18.4** (the compiler, standard library, and native bridge tools must come from the same SDK). For historical phone hardware baselines (Android Sony XQ-BE72 / iOS iPhone 8) and mini-program / mini-game details, see the [Multi-Platform Build & Store Distribution Guide](guides/PLATFORMS.md).
+This release uses Xu **0.19.0** (the compiler, standard library, and native bridge tools must come from the same SDK). For historical phone hardware baselines (Android Sony XQ-BE72 / iOS iPhone 8) and mini-program / mini-game details, see the [Multi-Platform Build & Store Distribution Guide](guides/PLATFORMS.md).
 
 ## Required Xu SDK
 
-Use the Xu **0.18.4** toolchain (you can reuse a locally installed or bootstrapped SDK):
+Use the Xu **0.19.0** toolchain (you can reuse a locally installed or bootstrapped SDK):
 
 ```sh
 # 1. If the matching SDK is already installed in ~/.xu or via env, activate it first:
 source ~/.xu/env.sh
 make sdk
 
-# 2. Or point directly to a workspace/adjacent Xu 0.18.4 SDK:
-NEXUS_XU_SDK="$(pwd)/build/xu-sdk-0.18.4"
+# 2. Or point directly to a workspace/adjacent Xu 0.19.0 SDK:
+NEXUS_XU_SDK="$(pwd)/build/xu-sdk-0.19.0"
 export NEXUS_XU_SDK
 export XU_ROOT="$NEXUS_XU_SDK" XU_STDLIB_ROOT="$NEXUS_XU_SDK/src" XUPATH="$NEXUS_XU_SDK/src:$NEXUS_XU_SDK/packages" XU="$NEXUS_XU_SDK/bin/xu"
 export PATH="$NEXUS_XU_SDK/bin:$PATH"
 make sdk
 ```
 
-`make sdk` should print `PASS: Xu SDK 0.18.4`. Minimal consumer project manifest `xu.xun`:
+`make sdk` should print `PASS: Xu SDK 0.19.0`. Minimal consumer project manifest `xu.xun`:
 
 ```yaml
 module: example/my_game
 version: !ver 0.1.0
-xu: !ver 0.18.4
+xu: !ver 0.19.0
 deps:
   nexus: github.com/xulang-org/nexus@^0.1.8
 ```
@@ -67,10 +67,10 @@ To keep the main README concise, detailed examples, CLI flags, and technical spe
 
 ## Quickstart & Common Commands
 
-Building and running requires **Xu 0.18.4**, Clang, Python 3, and SDL 3.4+ development headers and runtime libraries (on macOS, install with `brew install sdl3 pkg-config`; see [Rendering Guide](guides/RENDERING.md#gpu-backends) for environment and shader setup).
+Building and running requires **Xu 0.19.0**, Clang, Python 3, and SDL 3.4+ development headers and runtime libraries (on macOS, install with `brew install sdl3 pkg-config`; see [Rendering Guide](guides/RENDERING.md#gpu-backends) for environment and shader setup).
 
 ```sh
-# 1. Verify the toolchain (uses xu from PATH by default, or set XU to pick a Xu 0.18.4 SDK)
+# 1. Verify the toolchain (uses xu from PATH by default, or set XU to pick a Xu 0.19.0 SDK)
 make sdk
 
 # 2. Full cross-platform CI suite (contracts + native bridges + shaders + 62 static checks + 69 headless tests + 6 tool builds)
