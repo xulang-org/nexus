@@ -1,5 +1,16 @@
 # Nexus Engine 发布说明
 
+## v0.1.8
+
+对齐 **Xu SDK v0.19.0**，完成不依赖 SDL3 原生绑定的纯 Xu 平台/音频/GPU 迁移，新增 `XUPERCP1` 多模态感知桥接与 `nx2d` 矢量/音频/合规 UI 管线，加固小游戏抗反编译保护与鸿蒙宿主支持，并完成全仓 62 项静态检查目标与 69 套无头回归测试的 NLL 借用检查对齐。
+
+### 核心亮点
+
+- **Xu SDK v0.19.0 对齐与 NLL 借用加固**：全仓 49 份 `xu.xun` 清单与构建发布工具链升级至 **Xu SDK v0.19.0**；修复 3D 渲染、GLB 网格、ECS、地形 LOD、网络传输、Gameplay、Steam、Console 与平台服务集成中的借用别名问题，通过全部 62 项检查目标与 69 套无头测试。
+- **纯 Xu 原生平台、音频与 GPU 后端迁移**：彻底移除 SDL3 原生绑定依赖，全面迁入 Xu 标准库纯 Xu `window` / `audio` / `gpu` 后端并保持严格无头隔离边界。
+- **`ai` 多模态感知与 `nx2d` 2D 管线**：新增 `ai` 服务层（面向 Nexus 场景与世界模型的零拷贝 `XUPERCP1` 感知桥接）与 `integration/rendering/nx2d`（纯 Xu `NX2D` 矢量流、`NXA1` 音轨、启动页与适龄提示 UI）。
+- **小游戏、微信鸿蒙化与 `minigame_fortify` 加固**：支持微信 3.7.0+ HarmonyOS（`ohos`/`ohos_pc`）与纯 Xu Wasm 流式桥接，补充分享/启动参数/侧边栏复访接口，落地纯 Promise 链 `loadGame`/`loadSession` 转译适配及 `harness.wasi` 保护校验。
+
 ## v0.1.7
 
 对齐 **Xu SDK v0.18.4** 并完成 XuScript 标准库收敛、显式 `FrameGraph3D` 瞬态池接入 `ModernPipeline3D`、软件 HDR/光栅管线模块化与多核性能波次（P115–P247）、3D 刚体容量扩容（1024）以及全仓 CI 与文档工程化升级。
