@@ -11,6 +11,8 @@ const ENVELOPE_HEADER_BYTES = 16;
 const ENVELOPE_MAGIC = 0x3145584e; // "NXE1"
 const MAX_STATE_BYTES = 131072;
 const MAX_HOST_BYTES = 65536;
+const MAX_RAW_CALL_BYTES = 16777216;
+let _lastActiveSession = null;
 
 function utf8Encode(text) {
     const str = String(text || "");
@@ -284,6 +286,9 @@ async function loadSession(instantiate, source, options = {}) {
     let stateBuf = new Uint8Array(MAX_STATE_BYTES);
     let stateLen = 0;
     let stdinScratch = new Uint8Array(MAX_STATE_BYTES + 16384);
+    let auxPacket = new Uint8Array(65536);
+    let auxLength = 0;
+    let inRawCall = false;
     let inputView = null;
     let inputOffset = 0;
     let length = 0;
@@ -339,12 +344,31 @@ async function loadSession(instantiate, source, options = {}) {
                 const size = view.getUint32(iovs + i * 8 + 4, true);
                 if (!fits(buffer, ptr, size)) return 21;
                 if (fd === 1) {
-                    if (!packet || size > packet.byteLength - length) {
-                        throw new Error("Nexus 会话输出超出缓冲区");
-                    }
-                    if (size > 0) {
-                        packet.set(cachedBytes.subarray(ptr, ptr + size), length);
-                        length += size;
+                    if (inRawCall) {
+                        if (!auxPacket) throw new Error("Nexus 会话输出超出缓冲区");
+                        if (size > auxPacket.byteLength - auxLength) {
+                            const neededOut = auxLength + size;
+                            if (neededOut > MAX_RAW_CALL_BYTES) {
+                                throw new Error("Nexus 会话输出超出缓冲区");
+                            }
+                            let grownCap = auxPacket.byteLength * 2;
+                            if (grownCap < neededOut) grownCap = neededOut;
+                            const grown = new Uint8Array(grownCap);
+                            if (auxLength > 0) grown.set(auxPacket.subarray(0, auxLength), 0);
+                            auxPacket = grown;
+                        }
+                        if (size > 0) {
+                            auxPacket.set(cachedBytes.subarray(ptr, ptr + size), auxLength);
+                            auxLength += size;
+                        }
+                    } else {
+                        if (!packet || size > packet.byteLength - length) {
+                            throw new Error("Nexus 会话输出超出缓冲区");
+                        }
+                        if (size > 0) {
+                            packet.set(cachedBytes.subarray(ptr, ptr + size), length);
+                            length += size;
+                        }
                     }
                 } else {
                     for (let at = 0; at < size && diagnostic.length < 1024; at += 1) {
@@ -387,8 +411,72 @@ async function loadSession(instantiate, source, options = {}) {
         return { frame: env.frame, hostText, host };
     }
 
-    return {
+    const sessionObj = {
         memoryBytes: () => (memory ? memory.buffer.byteLength : 0),
+        hasExport: (name) => Boolean(!destroyed && api && typeof api[name] === "function"),
+        callWithState(exportName, args) {
+            if (destroyed) throw new Error("Nexus Wasm 会话已销毁");
+            if (stateLen <= 0) return null;
+            const fn = api && api[exportName];
+            if (typeof fn !== "function") return null;
+            inputView = stateBuf.subarray(0, stateLen);
+            inputOffset = 0;
+            auxLength = 0;
+            diagnostic = "";
+            inRawCall = true;
+            let rc = -1;
+            try {
+                const a = args || [];
+                if (a.length === 0) rc = fn(stateLen);
+                else if (a.length === 1) rc = fn(stateLen, a[0] | 0);
+                else if (a.length === 2) rc = fn(stateLen, a[0] | 0, a[1] | 0);
+                else if (a.length === 3) rc = fn(stateLen, a[0] | 0, a[1] | 0, a[2] | 0);
+                else if (a.length === 4) rc = fn(stateLen, a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0);
+                else if (a.length === 5) rc = fn(stateLen, a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0, a[4] | 0);
+                else if (a.length === 6) rc = fn(stateLen, a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0, a[4] | 0, a[5] | 0);
+                else rc = fn.apply(null, [stateLen].concat(a));
+            } finally {
+                inRawCall = false;
+                inputView = null;
+            }
+            if (rc < 0) {
+                throw new Error(diagnostic.trim() || ("Xu 状态扩展调用失败: " + exportName));
+            }
+            return { rc: rc, bytes: auxPacket.subarray(0, auxLength) };
+        },
+        callRaw(exportName, args, stdinBytes) {
+            if (destroyed) throw new Error("Nexus Wasm 会话已销毁");
+            const fn = api && api[exportName];
+            if (typeof fn !== "function") return null;
+            if (stdinBytes && stdinBytes.byteLength > 0) {
+                inputView = stdinBytes instanceof Uint8Array ? stdinBytes : new Uint8Array(stdinBytes);
+            } else {
+                inputView = null;
+            }
+            inputOffset = 0;
+            auxLength = 0;
+            diagnostic = "";
+            inRawCall = true;
+            let rc = -1;
+            try {
+                const a = args || [];
+                if (a.length === 0) rc = fn();
+                else if (a.length === 1) rc = fn(a[0] | 0);
+                else if (a.length === 2) rc = fn(a[0] | 0, a[1] | 0);
+                else if (a.length === 3) rc = fn(a[0] | 0, a[1] | 0, a[2] | 0);
+                else if (a.length === 4) rc = fn(a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0);
+                else if (a.length === 5) rc = fn(a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0, a[4] | 0);
+                else if (a.length === 6) rc = fn(a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0, a[4] | 0, a[5] | 0);
+                else rc = fn.apply(null, a);
+            } finally {
+                inRawCall = false;
+                inputView = null;
+            }
+            if (rc < 0) {
+                throw new Error(diagnostic.trim() || ("Xu 扩展调用失败: " + exportName));
+            }
+            return { rc: rc, bytes: auxPacket.subarray(0, auxLength) };
+        },
         stateBytes: () => stateLen,
         packetBytes: () => length,
         isDestroyed: () => destroyed,
@@ -434,6 +522,8 @@ async function loadSession(instantiate, source, options = {}) {
             packet = null;
             stateBuf = null;
             stdinScratch = null;
+            auxPacket = null;
+            auxLength = 0;
             inputView = null;
             memory = null;
             cachedBuffer = null;
@@ -442,8 +532,11 @@ async function loadSession(instantiate, source, options = {}) {
             stateLen = 0;
             length = 0;
             diagnostic = "";
+            if (_lastActiveSession === sessionObj) _lastActiveSession = null;
         },
     };
+    _lastActiveSession = sessionObj;
+    return sessionObj;
 }
 
 const exported = {
@@ -454,6 +547,7 @@ const exported = {
     utf8Decode: utf8Decode,
     ENVELOPE_HEADER_BYTES: ENVELOPE_HEADER_BYTES,
     ENVELOPE_MAGIC: ENVELOPE_MAGIC,
+    getActiveSession: function () { return _lastActiveSession; },
 };
 
 if (typeof globalThis !== "undefined") {

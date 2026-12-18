@@ -648,6 +648,567 @@ class WebGLCanvas {
     }
 }
 
+
+const NX2D_MAGIC = 0x4432584e; // "NX2D"
+const NXA1_MAGIC = 0x3141584e; // "NXA1"
+
+const _NX2D_JOINS = ["miter", "round", "bevel", "miter"];
+const _NX2D_CAPS = ["butt", "round", "square", "butt"];
+const _NX2D_ALIGNS = ["left", "center", "right", "left"];
+const _NX2D_BASES = ["alphabetic", "middle", "top", "bottom"];
+const _NXA1_WAVES = ["sine", "triangle", "sawtooth", "square"];
+const _NXA1_FILTERS = ["none", "lowpass", "highpass", "bandpass"];
+
+function _nx2dCssColor(r, g, b, a) {
+    if (a >= 255) {
+        return "rgb(" + r + "," + g + "," + b + ")";
+    }
+    if (a <= 0) {
+        return "rgba(" + r + "," + g + "," + b + ",0)";
+    }
+    return "rgba(" + r + "," + g + "," + b + "," + (Math.round((a / 255) * 1000) / 1000) + ")";
+}
+
+function _nx2dUtf8(bytes, start, len) {
+    if (len <= 0) return "";
+    let out = "";
+    let i = start;
+    const end = start + len;
+    while (i < end) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            out += String.fromCharCode(b0);
+            i += 1;
+        } else if ((b0 & 0xe0) === 0xc0 && i + 1 < end) {
+            out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+            i += 2;
+        } else if ((b0 & 0xf0) === 0xe0 && i + 2 < end) {
+            out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+            i += 3;
+        } else if ((b0 & 0xf8) === 0xf0 && i + 3 < end) {
+            let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) |
+                ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+            cp -= 0x10000;
+            out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            i += 4;
+        } else {
+            out += "\ufffd";
+            i += 1;
+        }
+    }
+    return out;
+}
+
+function _nx2dRoundRect(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+}
+
+function _nx2dTopCap(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w * 0.5, h));
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x, y + rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+}
+
+function _nx2dStar(ctx, cx, cy, outerR, innerR, points) {
+    const n = points >= 3 ? points : 5;
+    const step = Math.PI / n;
+    ctx.beginPath();
+    for (let i = 0; i < n * 2; i += 1) {
+        const rad = (i & 1) === 0 ? outerR : innerR;
+        const ang = -Math.PI * 0.5 + i * step;
+        const px = cx + Math.cos(ang) * rad;
+        const py = cy + Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+}
+
+function playNx2dStream(ctx, packet, imageSlots) {
+    if (!ctx || !packet || packet.byteLength < 8) return false;
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    if (view.getUint32(0, true) !== NX2D_MAGIC) return false;
+    const payloadLen = view.getUint32(4, true);
+    const end = Math.min(packet.byteLength, 8 + payloadLen);
+    if (end <= 8) return false;
+
+    let off = 8;
+    while (off < end) {
+        const op = packet[off];
+        off += 1;
+        switch (op) {
+        case 0x01:
+            ctx.save();
+            break;
+        case 0x02:
+            ctx.restore();
+            break;
+        case 0x03: {
+            if (typeof ctx.setTransform === "function") {
+                ctx.setTransform(
+                    view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                    view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                    view.getFloat32(off + 16, true), view.getFloat32(off + 20, true)
+                );
+            }
+            off += 24;
+            break;
+        }
+        case 0x04:
+            ctx.translate(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x05:
+            ctx.scale(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x06:
+            ctx.rotate(view.getFloat32(off, true));
+            off += 4;
+            break;
+        case 0x07:
+            ctx.globalAlpha = view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x08:
+            ctx.globalAlpha = (typeof ctx.globalAlpha === "number" ? ctx.globalAlpha : 1) * view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x09:
+            ctx.lineWidth = view.getFloat32(off, true);
+            off += 4;
+            break;
+        case 0x0a:
+            ctx.lineJoin = _NX2D_JOINS[packet[off] & 3];
+            off += 1;
+            break;
+        case 0x0b:
+            ctx.lineCap = _NX2D_CAPS[packet[off] & 3];
+            off += 1;
+            break;
+        case 0x0c: {
+            const cnt = packet[off];
+            off += 1;
+            const dash = [];
+            for (let i = 0; i < cnt; i += 1) {
+                dash.push(view.getFloat32(off, true));
+                off += 4;
+            }
+            if (typeof ctx.setLineDash === "function") ctx.setLineDash(dash);
+            break;
+        }
+        case 0x0d: {
+            const blur = view.getFloat32(off, true);
+            const ox = view.getFloat32(off + 4, true);
+            const oy = view.getFloat32(off + 8, true);
+            const sr = packet[off + 12], sg = packet[off + 13], sb = packet[off + 14], sa = packet[off + 15];
+            ctx.shadowBlur = blur;
+            ctx.shadowOffsetX = ox;
+            ctx.shadowOffsetY = oy;
+            ctx.shadowColor = sa > 0 ? _nx2dCssColor(sr, sg, sb, sa) : "rgba(0,0,0,0)";
+            off += 16;
+            break;
+        }
+        case 0x10: {
+            const target = packet[off];
+            const col = _nx2dCssColor(packet[off + 1], packet[off + 2], packet[off + 3], packet[off + 4]);
+            if (target === 0) ctx.fillStyle = col;
+            else ctx.strokeStyle = col;
+            off += 5;
+            break;
+        }
+        case 0x11: {
+            const target = packet[off];
+            const x0 = view.getFloat32(off + 1, true), y0 = view.getFloat32(off + 5, true);
+            const x1 = view.getFloat32(off + 9, true), y1 = view.getFloat32(off + 13, true);
+            const stops = packet[off + 17];
+            off += 18;
+            const g = ctx.createLinearGradient(x0, y0, x1, y1);
+            for (let i = 0; i < stops; i += 1) {
+                const pos = view.getFloat32(off, true);
+                const col = _nx2dCssColor(packet[off + 4], packet[off + 5], packet[off + 6], packet[off + 7]);
+                if (g && typeof g.addColorStop === "function") g.addColorStop(pos, col);
+                off += 8;
+            }
+            if (target === 0) ctx.fillStyle = g;
+            else ctx.strokeStyle = g;
+            break;
+        }
+        case 0x12: {
+            const target = packet[off];
+            const x0 = view.getFloat32(off + 1, true), y0 = view.getFloat32(off + 5, true), r0 = view.getFloat32(off + 9, true);
+            const x1 = view.getFloat32(off + 13, true), y1 = view.getFloat32(off + 17, true), r1 = view.getFloat32(off + 21, true);
+            const stops = packet[off + 25];
+            off += 26;
+            const g = ctx.createRadialGradient(x0, y0, r0, x1, y1, r1);
+            for (let i = 0; i < stops; i += 1) {
+                const pos = view.getFloat32(off, true);
+                const col = _nx2dCssColor(packet[off + 4], packet[off + 5], packet[off + 6], packet[off + 7]);
+                if (g && typeof g.addColorStop === "function") g.addColorStop(pos, col);
+                off += 8;
+            }
+            if (target === 0) ctx.fillStyle = g;
+            else ctx.strokeStyle = g;
+            break;
+        }
+        case 0x20:
+            ctx.beginPath();
+            break;
+        case 0x21:
+            ctx.closePath();
+            break;
+        case 0x22:
+            ctx.moveTo(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x23:
+            ctx.lineTo(view.getFloat32(off, true), view.getFloat32(off + 4, true));
+            off += 8;
+            break;
+        case 0x24:
+            ctx.quadraticCurveTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x25:
+            ctx.bezierCurveTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true), view.getFloat32(off + 20, true)
+            );
+            off += 24;
+            break;
+        case 0x26:
+            ctx.arc(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true), packet[off + 20] !== 0
+            );
+            off += 21;
+            break;
+        case 0x27:
+            ctx.arcTo(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x28:
+            ctx.rect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x29:
+            _nx2dRoundRect(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x2a:
+            _nx2dTopCap(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                view.getFloat32(off + 16, true)
+            );
+            off += 20;
+            break;
+        case 0x2b: {
+            const flags = packet[off];
+            const nPts = view.getUint16(off + 1, true);
+            off += 3;
+            if ((flags & 1) !== 0) ctx.beginPath();
+            for (let i = 0; i < nPts; i += 1) {
+                const px = view.getFloat32(off, true);
+                const py = view.getFloat32(off + 4, true);
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+                off += 8;
+            }
+            if ((flags & 2) !== 0) ctx.closePath();
+            if ((flags & 4) !== 0) ctx.fill();
+            if ((flags & 8) !== 0) ctx.stroke();
+            break;
+        }
+        case 0x2c:
+            _nx2dStar(
+                ctx,
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true),
+                packet[off + 16]
+            );
+            off += 17;
+            break;
+        case 0x30: {
+            const rule = packet[off];
+            off += 1;
+            if (rule === 1) ctx.fill("evenodd");
+            else ctx.fill();
+            break;
+        }
+        case 0x31:
+            ctx.stroke();
+            break;
+        case 0x32: {
+            const rule = packet[off];
+            off += 1;
+            if (rule === 1) ctx.clip("evenodd");
+            else ctx.clip();
+            break;
+        }
+        case 0x33:
+            ctx.fillRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x34:
+            ctx.strokeRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x35:
+            ctx.clearRect(
+                view.getFloat32(off, true), view.getFloat32(off + 4, true),
+                view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)
+            );
+            off += 16;
+            break;
+        case 0x36:
+            ctx.beginPath();
+            ctx.arc(view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true), 0, Math.PI * 2);
+            ctx.fill();
+            off += 12;
+            break;
+        case 0x40: {
+            const slen = view.getUint16(off, true);
+            off += 2;
+            ctx.font = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            break;
+        }
+        case 0x41:
+            ctx.textAlign = _NX2D_ALIGNS[packet[off] & 3];
+            ctx.textBaseline = _NX2D_BASES[packet[off + 1] & 3];
+            off += 2;
+            break;
+        case 0x42: {
+            const tx = view.getFloat32(off, true), ty = view.getFloat32(off + 4, true), maxW = view.getFloat32(off + 8, true);
+            const slen = view.getUint16(off + 12, true);
+            off += 14;
+            const txt = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            if (maxW > 0) ctx.fillText(txt, tx, ty, maxW);
+            else ctx.fillText(txt, tx, ty);
+            break;
+        }
+        case 0x43: {
+            const tx = view.getFloat32(off, true), ty = view.getFloat32(off + 4, true), maxW = view.getFloat32(off + 8, true);
+            const slen = view.getUint16(off + 12, true);
+            off += 14;
+            const txt = _nx2dUtf8(packet, off, slen);
+            off += slen;
+            if (maxW > 0) ctx.strokeText(txt, tx, ty, maxW);
+            else ctx.strokeText(txt, tx, ty);
+            break;
+        }
+        case 0x50: {
+            const slot = packet[off];
+            const mode = packet[off + 1];
+            const dx = view.getFloat32(off + 2, true), dy = view.getFloat32(off + 6, true);
+            const dw = view.getFloat32(off + 10, true), dh = view.getFloat32(off + 14, true);
+            off += 18;
+            const img = imageSlots && imageSlots[slot];
+            if (img && img.width > 0 && img.height > 0 && dw > 0 && dh > 0) {
+                if (mode === 2) {
+                    const ir = img.width / img.height;
+                    const dr = dw / dh;
+                    if (ir > dr) {
+                        const sw = img.height * dr;
+                        ctx.drawImage(img, (img.width - sw) * 0.5, 0, sw, img.height, dx, dy, dw, dh);
+                    } else {
+                        const sh = img.width / dr;
+                        ctx.drawImage(img, 0, (img.height - sh) * 0.5, img.width, sh, dx, dy, dw, dh);
+                    }
+                } else if (mode === 3) {
+                    const scale = Math.min(dw / img.width, dh / img.height);
+                    const rw = img.width * scale;
+                    const rh = img.height * scale;
+                    ctx.drawImage(img, dx + (dw - rw) * 0.5, dy + (dh - rh) * 0.5, rw, rh);
+                } else {
+                    ctx.drawImage(img, dx, dy, dw, dh);
+                }
+            }
+            break;
+        }
+        default:
+            return true;
+        }
+    }
+    return true;
+}
+
+function _ensureNxa1Noise(audioCtx, holder, kind) {
+    if (!audioCtx || typeof audioCtx.createBuffer !== "function") return null;
+    const key = kind === 1 ? "_whiteNoise" : "_woodNoise";
+    if (holder && holder[key]) return holder[key];
+    try {
+        const sr = audioCtx.sampleRate || 44100;
+        const dur = kind === 1 ? 0.18 : 0.45;
+        const len = Math.floor(sr * dur);
+        const buf = audioCtx.createBuffer(1, len, sr);
+        const data = buf.getChannelData(0);
+        if (kind === 1) {
+            let prev = 0;
+            for (let i = 0; i < len; i += 1) {
+                const w = Math.random() * 2 - 1;
+                prev = prev * 0.36 + w * 0.64;
+                data[i] = prev * Math.exp(-i / (len * 0.34));
+            }
+        } else {
+            let prev = 0;
+            for (let i = 0; i < len; i += 1) {
+                const w = (Math.random() * 2 - 1) * 0.68;
+                prev = prev * 0.66 + w * 0.34;
+                data[i] = prev;
+            }
+        }
+        if (holder) holder[key] = buf;
+        return buf;
+    } catch (_err) {
+        return null;
+    }
+}
+
+function playNxa1Score(audioCtx, noiseHolder, packet, onHaptic) {
+    if (!packet || packet.byteLength < 8) return false;
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    if (view.getUint32(0, true) !== NXA1_MAGIC) return false;
+    const voiceCount = packet[4];
+    const hapticKind = packet[5];
+    if (hapticKind > 0 && typeof onHaptic === "function") {
+        try { onHaptic(hapticKind); } catch (_err) {}
+    }
+    if (voiceCount === 0 || !audioCtx || audioCtx.state === "suspended") return hapticKind > 0;
+    if (typeof audioCtx.createOscillator !== "function" || typeof audioCtx.createGain !== "function") return false;
+
+    const baseNow = audioCtx.currentTime || 0;
+    let off = 8;
+    for (let i = 0; i < voiceCount && off + 36 <= packet.byteLength; i += 1, off += 36) {
+        const kind = packet[off];
+        const subType = packet[off + 1];
+        const filterKind = packet[off + 2];
+        const freq0 = Math.max(24, view.getFloat32(off + 4, true));
+        const freq1 = Math.max(24, view.getFloat32(off + 8, true));
+        const qVal = Math.max(0.2, view.getFloat32(off + 12, true));
+        const attack = Math.max(0.001, view.getFloat32(off + 16, true));
+        const dur = Math.max(attack + 0.004, view.getFloat32(off + 20, true));
+        const gainPeak = Math.max(0.0005, view.getFloat32(off + 24, true));
+        const delay = Math.max(0, view.getFloat32(off + 28, true));
+        const t0 = baseNow + delay;
+
+        try {
+            if (kind === 1) {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = _NXA1_WAVES[subType & 3];
+                osc.frequency.setValueAtTime(freq0, t0);
+                if (Math.abs(freq1 - freq0) > 0.5) {
+                    osc.frequency.exponentialRampToValueAtTime(freq1, t0 + dur);
+                }
+                gain.gain.setValueAtTime(0.0001, t0);
+                gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + attack);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(t0);
+                osc.stop(t0 + dur + 0.012);
+            } else if (kind === 2) {
+                const nbuf = _ensureNxa1Noise(audioCtx, noiseHolder, subType);
+                if (nbuf && typeof audioCtx.createBufferSource === "function" && typeof audioCtx.createBiquadFilter === "function") {
+                    const src = audioCtx.createBufferSource();
+                    const flt = audioCtx.createBiquadFilter();
+                    const gain = audioCtx.createGain();
+                    src.buffer = nbuf;
+                    flt.type = _NXA1_FILTERS[filterKind & 3] === "none" ? "bandpass" : _NXA1_FILTERS[filterKind & 3];
+                    flt.Q.setValueAtTime(qVal, t0);
+                    flt.frequency.setValueAtTime(Math.max(40, freq0), t0);
+                    if (Math.abs(freq1 - freq0) > 1.0) {
+                        flt.frequency.exponentialRampToValueAtTime(Math.max(40, freq1), t0 + dur);
+                    }
+                    gain.gain.setValueAtTime(0.0001, t0);
+                    gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + attack);
+                    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                    src.connect(flt);
+                    flt.connect(gain);
+                    gain.connect(audioCtx.destination);
+                    src.start(t0);
+                    src.stop(t0 + dur + 0.012);
+                }
+            } else if (kind === 3) {
+                const f0 = Math.max(35, freq0);
+                const dipR = Math.max(0.2, view.getFloat32(off + 8, true));
+                const peakR = Math.max(0.5, view.getFloat32(off + 12, true));
+                const fDip = Math.max(30, f0 * dipR);
+                const fPeak = Math.max(45, f0 * peakR);
+                const tDip = dur * 0.24;
+                const tPeak = dur * 0.64;
+                const osc1 = audioCtx.createOscillator();
+                const osc2 = audioCtx.createOscillator();
+                const g2 = audioCtx.createGain();
+                const gain = audioCtx.createGain();
+                osc1.type = "sine";
+                osc2.type = "triangle";
+                osc1.frequency.setValueAtTime(f0, t0);
+                osc1.frequency.exponentialRampToValueAtTime(fDip, t0 + tDip);
+                osc1.frequency.exponentialRampToValueAtTime(fPeak, t0 + tPeak);
+                osc1.frequency.exponentialRampToValueAtTime(f0 * 1.12, t0 + dur);
+                osc2.frequency.setValueAtTime(f0 * 1.5, t0);
+                osc2.frequency.exponentialRampToValueAtTime(fDip * 1.46, t0 + tDip);
+                osc2.frequency.exponentialRampToValueAtTime(fPeak * 1.54, t0 + tPeak);
+                osc2.frequency.exponentialRampToValueAtTime(f0 * 1.66, t0 + dur);
+                g2.gain.setValueAtTime(0.28, t0);
+                gain.gain.setValueAtTime(0.0001, t0);
+                gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + 0.009);
+                gain.gain.exponentialRampToValueAtTime(Math.max(0.0008, gainPeak * 0.52), t0 + tPeak);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+                osc1.connect(gain);
+                osc2.connect(g2);
+                g2.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc1.start(t0);
+                osc2.start(t0);
+                osc1.stop(t0 + dur + 0.012);
+                osc2.stop(t0 + dur + 0.012);
+            }
+        } catch (_err) {}
+    }
+    return true;
+}
+
 const exported = {
     HEADER_BYTES: HEADER_BYTES,
     HEADER_V2_BYTES: HEADER_V2_BYTES,
@@ -662,6 +1223,8 @@ const exported = {
     parseModel: parseModel,
     parseCamera: parseCamera,
     WebGLCanvas: WebGLCanvas,
+    playNx2dStream: playNx2dStream,
+    playNxa1Score: playNxa1Score,
 };
 
 if (typeof globalThis !== "undefined") {
