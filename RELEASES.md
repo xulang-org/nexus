@@ -1,5 +1,17 @@
 # Nexus Engine Releases
 
+## v0.1.9
+
+Adds a Talos-inspired AI-Native closed-loop developer workflow across `input`, `integration/world`, `xacp`, `integration/inspect`, `integration/agent`, `cmd/nexus_mcp`, `cmd/project`, and `cmd/project_editor`, aligned with **Xu SDK v0.19.0**.
+
+### Highlights
+
+- **Deterministic Simulation, State Fingerprinting & `InputTape` v2**: Adds `TAPE_VERSION_V2` metadata and SHA-256 checkpoints to `input/replay.xu`, plus deterministic PRNG, `step_fixed()`, canonical `state_fingerprint()`, and `DeterministicReplaySession` in `integration/world`.
+- **Argus Deep Subsystem Inspection & Parallel Headless XACP**: Adds read-only collectors (`integration/inspect`), 7 new XACP ops (`nexus.physics.inspect`, `nexus.anim.inspect`, `nexus.ecs.query`, `nexus.frame.profile`, `nexus.determinism.state`, `nexus.replay.load`, `nexus.replay.step`), and `xacp.parse_headless_cli()` supporting ephemeral `--xacp-port 0` for concurrent headless instances.
+- **Agent Workflow Core (`integration/agent`)**: Adds semantic `scene.patch` (with `dry_run` diff preview and attachment remapping), unified `critic.check` (doctor + transforms + PBR energy conservation + physics + budget warnings), deterministic headless NavMesh `critic.play` (unreachable goal, softlock, bounds, silent audio, and replay determinism verification), and pure-CPU multi-lighting HDR `material.compare` (`afternoon_sun` / `backlight` / `dusk`).
+- **Native MCP Server (`cmd/nexus_mcp`) & CLI Integration**: Adds standalone stdio JSON-RPC 2.0 `nexus-mcp` (8 tools + 4 recipe resources) and `critic` / `scene-patch` / `material-compare` subcommands on `nexus-project`.
+- **Editor Activity Feed & One-Click Revert (`cmd/project_editor`)**: Adds bounded 64-entry `ActivityFeed` with semantic `.xuscene` diff summaries and idempotent rollback exposed via XACP node `900025` (`activity:revert_last`).
+
 ## v0.1.8
 
 Aligns with **Xu SDK v0.19.0**, completes pure-Xu platform/audio/GPU migration without SDL3 native bindings, adds `XUPERCP1` multimodal perception and `nx2d` vector/audio/compliance pipelines, hardens mini-game fortify/HarmonyOS support, and resolves NLL borrow-checking across all 62 static check targets and 69 headless test suites.

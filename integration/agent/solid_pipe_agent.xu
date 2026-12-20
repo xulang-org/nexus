@@ -1,0 +1,742 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+mdl #"github.com/xulang-org/nexus/modeling"
+obj #"github.com/xulang-org/nexus/formats/obj"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+rlight #"github.com/xulang-org/nexus/resources/lighting"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+scene #"github.com/xulang-org/nexus/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+stl #"github.com/xulang-org/nexus/formats/stl"
+#encoding/json
+#errors
+#math
+#os
+#path/filepath
+#strconv
+#strings
+
+pub struct SolidPipeEvalBundle {
+    pub part_count int
+    pub total_vertices int
+    pub total_triangles int
+    pub all_watertight bool
+    pub all_manifold bool
+    pub render_mode string
+    pub render_width int
+    pub render_height int
+    pub render_spp int
+    pub bvh_nodes int
+    pub out_glb_path string
+    pub out_stl_path string
+    pub out_obj_path string
+    pub out_png_path string
+    pub part_reports []mdl.SolidTopologyReport
+}
+
+pub struct PropAttachReport {
+    pub xuhuman_path string
+    pub out_glb_path string
+    pub joint_index int
+    pub joint_name string
+    pub neutral_pose bool
+    pub prop_parts int
+    pub prop_triangles int
+    pub prop_watertight bool
+    pub prop_manifold bool
+    pub total_primitives int
+    pub joint_count int
+}
+
+fn ensure_parent_dir(path string) int {
+    if path.len == 0 { << 0 }
+    p := path + ""
+    d := filepath.dir(p)
+    if d.len > 0 && d != "." {
+        os.mkdir_all(d) >>>
+    }
+    << 0
+}
+
+fn clone_mesh_data_3d(m &rmesh.MeshData3D) rmesh.MeshData3D {
+    $out := rmesh.new_mesh_data_3d()
+    vc := m.vertex_count()
+    out.vertices.reserve(vc)
+    for vi in 0:vc {
+        v := &m.vertices[vi]
+        if v.has_tangent {
+            _ := out.vertex_tangent(v.position, v.color, v.normal, v.uv, v.tangent) >>>
+        } else if v.has_uv {
+            _ := out.vertex_lit_uv(v.position, v.color, v.normal, v.uv) >>>
+        } else {
+            _ := out.vertex_lit(v.position, v.color, v.normal) >>>
+        }
+    }
+    tc := m.triangle_count()
+    out.indices.reserve(tc * 3)
+    for ti in 0:tc {
+        o := ti * 3
+        out.triangle(m.indices[o], m.indices[o + 1], m.indices[o + 2]) >>>
+    }
+    out.validate() >>>
+    << out
+}
+
+fn merge_evaluated_parts_mesh(parts &[]mdl.EvaluatedPipePart) rmesh.MeshData3D {
+    $out := rmesh.new_mesh_data_3d()
+    for pi in 0:parts.len {
+        m := &parts[pi].compiled
+        base := out.vertex_count()
+        vc := m.vertex_count()
+        for vi in 0:vc {
+            v := &m.vertices[vi]
+            if v.has_uv {
+                _ := out.vertex_lit_uv(v.position, v.color, v.normal, v.uv) >>>
+            } else {
+                _ := out.vertex_lit(v.position, v.color, v.normal) >>>
+            }
+        }
+        tc := m.triangle_count()
+        for ti in 0:tc {
+            o := ti * 3
+            out.triangle(base + m.indices[o], base + m.indices[o + 1], base + m.indices[o + 2]) >>>
+        }
+    }
+    out.validate() >>>
+    << out
+}
+
+fn map_solid_to_pathtrace_mat(sm &rm.SolidMaterialSpec) ren3.PathTraceMaterial3D {
+    << ren3.PathTraceMaterial3D{
+        base_color: sm.base_color,
+        secondary_color: sm.secondary_color,
+        metallic: sm.metallic,
+        roughness: sm.roughness,
+        ior: sm.ior,
+        transmission: sm.transmission,
+        clearcoat: sm.clearcoat,
+        clearcoat_roughness: sm.clearcoat_roughness,
+        sheen: sm.sheen,
+        emission: sm.emission,
+        proc_kind: sm.proc_kind,
+        proc_scale: sm.proc_scale,
+        proc_contrast: sm.proc_contrast,
+        triplanar: sm.triplanar,
+        seed: sm.seed
+    }
+}
+
+fn map_tonemap_mode(name &string) int {
+    nm := strings.to_lower(name)
+    if nm == "agx_punchy" || nm == "punchy" { << ren3.PT_TONEMAP_AGX_PUNCHY }
+    if nm == "aces" { << ren3.PT_TONEMAP_ACES }
+    if nm == "reinhard" { << ren3.PT_TONEMAP_REINHARD }
+    << ren3.PT_TONEMAP_AGX_DEFAULT
+}
+
+fn compute_pipe_scene_bounds(parts &[]mdl.EvaluatedPipePart, out_min $&fm.Vec3, out_max $&fm.Vec3) {
+    $bmin := fm.vec3(1e30, 1e30, 1e30)
+    $bmax := fm.vec3(-1e30, -1e30, -1e30)
+    for i in 0:parts.len {
+        bmin = fm.min_vec3(bmin, parts[i].topology.bbox_min)
+        bmax = fm.max_vec3(bmax, parts[i].topology.bbox_max)
+    }
+    if bmin.x > bmax.x {
+        bmin = fm.vec3(-0.5, -0.5, -0.5)
+        bmax = fm.vec3(0.5, 0.5, 0.5)
+    }
+    out_min.x = bmin.x
+    out_min.y = bmin.y
+    out_min.z = bmin.z
+    out_max.x = bmax.x
+    out_max.y = bmax.y
+    out_max.z = bmax.z
+}
+
+fn auto_frame_pipe_camera(prog &rm.PipeProgram, bmin fm.Vec3, bmax fm.Vec3) ren3.PathTraceCamera3D {
+    if prog.camera.has_custom {
+        << ren3.PathTraceCamera3D{
+            eye: prog.camera.eye,
+            target: prog.camera.target,
+            up: fm.vec3(0.0, 1.0, 0.0),
+            fov_deg: prog.camera.fov_deg,
+            aperture: prog.camera.aperture,
+            focus_dist: prog.camera.focus_dist
+        }
+    }
+    center := bmin.add(bmax).scaled(0.5)
+    diag := math.max(0.35, bmax.distance(bmin))
+    fov_deg := 38.0
+    fov_rad := fov_deg * (math.pi() / 180.0)
+    dist := (diag * 0.62) / math.tan(fov_rad * 0.5)
+    view_dir := fm.vec3(0.64, 0.48, 0.78).normalized_or_zero()
+    eye := center.add(view_dir.scaled(dist))
+    << ren3.PathTraceCamera3D{
+        eye: eye,
+        target: center,
+        up: fm.vec3(0.0, 1.0, 0.0),
+        fov_deg: fov_deg,
+        aperture: 0.0,
+        focus_dist: dist
+    }
+}
+
+fn build_pipe_lights(prog &rm.PipeProgram, bmin fm.Vec3, bmax fm.Vec3) []ren3.PathTraceLight3D {
+    $out := []ren3.PathTraceLight3D{}
+    if prog.lights.len > 0 {
+        for i in 0:prog.lights.len {
+            ls := &prog.lights[i]
+            if ls.kind == "area" {
+                out.push(ren3.make_pathtrace_area_light(ls.position, ls.target, ls.size, ls.color, ls.intensity))
+            } else if ls.kind == "point" {
+                out.push(ren3.make_pathtrace_point_or_spot_light(false, ls.position, ls.target, ls.color, ls.intensity, ls.radius, ls.cone_deg))
+            } else if ls.kind == "spot" {
+                out.push(ren3.make_pathtrace_point_or_spot_light(true, ls.position, ls.target, ls.color, ls.intensity, ls.radius, ls.cone_deg))
+            } else {
+                out.push(ren3.make_pathtrace_sun_light(ls.position, ls.target, ls.color, ls.intensity, ls.radius))
+            }
+        }
+        << out
+    }
+    // Studio 2-light default rig scaled to scene bounding diagonal
+    center := bmin.add(bmax).scaled(0.5)
+    diag := math.max(0.5, bmax.distance(bmin))
+    key_pos := center.add(fm.vec3(diag * 1.15, diag * 1.45, diag * 1.10))
+    area_sz := fm.vec2(diag * 0.85, diag * 0.85)
+    out.push(ren3.make_pathtrace_area_light(key_pos, center, area_sz, fm.vec3(1.0, 0.97, 0.93), 5.5))
+    rim_pos := center.add(fm.vec3(-diag * 1.35, diag * 0.85, -diag * 1.05))
+    out.push(ren3.make_pathtrace_sun_light(rim_pos, center, fm.vec3(0.75, 0.84, 1.0), 1.35, 0.04))
+    << out
+}
+
+fn export_pipe_scene_glb(ev &mdl.EvaluatedPipeScene, cam &ren3.PathTraceCamera3D, pt_lights &[]ren3.PathTraceLight3D) string {
+    $gparts := []gltf.GlbScenePart{}
+    $gmats := []gltf.GlbRichMaterial{}
+    for i in 0:ev.parts.len {
+        pt := &ev.parts[i]
+        mt := &pt.material
+        $alpha_v := 1.0
+        if mt.transmission > 0.05 { alpha_v = 1.0 }
+        gmats.push(gltf.GlbRichMaterial{
+            name: pt.name + "_mat",
+            base: mt.base_color,
+            alpha: alpha_v,
+            metallic: mt.metallic,
+            roughness: mt.roughness,
+            ior: mt.ior,
+            transmission: mt.transmission,
+            clearcoat: mt.clearcoat,
+            clearcoat_roughness: mt.clearcoat_roughness,
+            emission: mt.emission,
+            double_sided: false
+        })
+        gparts.push(gltf.GlbScenePart{
+            name: pt.name + "",
+            mesh: clone_mesh_data_3d(&pt.compiled) >>>,
+            material_index: i,
+            translation: fm.vec3(0.0, 0.0, 0.0),
+            rotation: fm.vec4(0.0, 0.0, 0.0, 1.0),
+            scale: fm.vec3(1.0, 1.0, 1.0)
+        })
+    }
+
+    $glights := []gltf.GlbPunctualLight{}
+    for i in 0:pt_lights.len {
+        lt := &pt_lights[i]
+        $lkind := "directional"
+        $tgt := lt.position.add(lt.direction)
+        if lt.kind == ren3.PT_LIGHT_SUN {
+            lkind = "directional"
+            tgt = lt.position.sub(lt.direction)
+        } else if lt.kind == ren3.PT_LIGHT_SPOT {
+            lkind = "spot"
+        } else {
+            lkind = "point"
+        }
+        $in_rad := 0.0
+        $out_rad := 0.65
+        if lkind == "spot" {
+            in_rad = math.acos(math.max(-1.0, math.min(1.0, lt.cos_inner)))
+            out_rad = math.acos(math.max(-1.0, math.min(1.0, lt.cos_outer)))
+        }
+        glights.push(gltf.GlbPunctualLight{
+            name: "Light_" + str(i),
+            kind: lkind,
+            color: lt.color,
+            intensity: lt.intensity,
+            range: 0.0,
+            inner_cone_rad: in_rad,
+            outer_cone_rad: out_rad,
+            position: lt.position,
+            target: tgt
+        })
+    }
+
+    $w := ev.program.render.width
+    if w < 8 { w = 8 }
+    $h := ev.program.render.height
+    if h < 8 { h = 8 }
+    gcam := gltf.GlbPerspectiveCamera{
+        name: "MainCamera",
+        yfov_rad: cam.fov_deg * (math.pi() / 180.0),
+        aspect_ratio: f64(w) / f64(h),
+        znear: 0.02,
+        zfar: 200.0,
+        eye: cam.eye,
+        target: cam.target
+    }
+
+    spec := gltf.GlbSceneExportSpec{
+        generator: "Nexus Solid Pipe v0.1.9",
+        parts: gparts,
+        materials: gmats,
+        lights: glights,
+        has_camera: true,
+        camera: gcam
+    }
+    << gltf.encode_scene_glb(&spec) >>>
+}
+
+fn render_pipe_raster_rgba(
+    ev &mdl.EvaluatedPipeScene,
+    cam &ren3.PathTraceCamera3D,
+    width int,
+    height int
+) []u8 {
+    $dev := ren3.open_3d_headless(width, height) >>>
+    view_m := scene.look_at_3d(cam.eye, cam.target, fm.vec3(0.0, 1.0, 0.0)) >>>
+    fov_y := cam.fov_deg * (math.pi() / 180.0)
+    aspect := f64(width) / f64(height)
+    proj_m := scene.perspective_3d(fov_y, aspect, 0.03, 200.0) >>>
+    vp_m := proj_m.multiply(view_m)
+
+    key_dir := fm.vec3(-0.52, -0.70, -0.49).normalized() >>>
+    fill_dir := fm.vec3(0.60, -0.35, 0.72).normalized() >>>
+    kl := rlight.directional(key_dir, fm.vec3(2.4, 2.3, 2.15)) >>>
+    fl := rlight.directional(fill_dir, fm.vec3(0.75, 0.85, 1.05)) >>>
+    env := rlight.environment(fm.vec3(0.10, 0.11, 0.13), cam.eye, 1.0, [kl, fl]) >>>
+    dev.set_soft_ibl(
+        ev.program.sky.zenith,
+        ev.program.sky.horizon,
+        ev.program.sky.ground,
+        key_dir,
+        fm.vec3(2.4, 2.3, 2.15),
+        ev.program.sky.intensity
+    ) >>>
+
+    // Always upload meshes BEFORE begin_soft_hdr!
+    $gpus := []ren3.Mesh3D{}
+    $mats := []ren3.Material3D{}
+    for i in 0:ev.parts.len {
+        gm := dev.upload(&ev.parts[i].compiled) >>>
+        gpus.push(gm)
+        sm := &ev.parts[i].material
+        bm := ren3.material_3d(sm.base_color, sm.metallic, math.max(0.04, sm.roughness), sm.emission) >>>
+        mi := bm.with_ior(sm.ior) >>>
+        mats.push(mi)
+    }
+
+    dev.begin_soft_hdr(505555711) >>>
+    for i in 0:gpus.len {
+        _ := dev.draw_material_reference(gpus[i].reference(), fm.identity_3d(), vp_m, &mats[i], &env) >>>
+    }
+    $pp := ren3.post_process_defaults_3d()
+    pp.ao_enabled = true
+    pp.aces_tonemap = true
+    dev.apply_soft_postprocess(proj_m, &pp) >>>
+    px := dev.read_pixels_rgba() >>>
+    dev.present() >>>
+    for i in 0:gpus.len { gpus[i].close() >>> }
+    dev.close() >>>
+    << px
+}
+
+// Evaluates a `.xupipe` declarative hard-surface program at frame time `time_t`, runs 2-manifold
+// topology auditing on every part, exports multi-part GLB (with lights/camera), watertight STL, OBJ,
+// and renders an AgX-tonemapped path-traced (or rasterized) preview PNG.
+pub fn eval_solid_pipe(
+    script &string,
+    time_t f64,
+    out_glb string,
+    out_stl string,
+    out_obj string,
+    out_png string
+) SolidPipeEvalBundle {
+    ev := mdl.evaluate_pipe_script(script, time_t) >>>
+    $bmin := fm.vec3(0.0, 0.0, 0.0)
+    $bmax := fm.vec3(0.0, 0.0, 0.0)
+    compute_pipe_scene_bounds(&ev.parts, $&bmin, $&bmax)
+    cam := auto_frame_pipe_camera(&ev.program, bmin, bmax)
+    pt_lights := build_pipe_lights(&ev.program, bmin, bmax)
+
+    $tot_v := 0
+    $tot_t := 0
+    $reports := []mdl.SolidTopologyReport{}
+    for i in 0:ev.parts.len {
+        tot_v += ev.parts[i].compiled.vertex_count()
+        tot_t += ev.parts[i].compiled.triangle_count()
+        tp := mdl.audit_editable_topology(&ev.parts[i].editable)
+        reports.push(tp)
+    }
+
+    if out_glb.len > 0 {
+        ensure_parent_dir(out_glb + "") >>>
+        glb_bytes := export_pipe_scene_glb(&ev, &cam, &pt_lights) >>>
+        snapshot.write_atomic(out_glb + "", &glb_bytes) >>>
+    }
+
+    if out_stl.len > 0 || out_obj.len > 0 {
+        merged := merge_evaluated_parts_mesh(&ev.parts) >>>
+        if out_stl.len > 0 {
+            ensure_parent_dir(out_stl + "") >>>
+            stl_p := out_stl + ""
+            if strings.ends_with(&stl_p, ".ascii.stl") {
+                stl_txt := stl.encode_ascii(&merged, "nexus_solid") >>>
+                snapshot.write_atomic(stl_p, &stl_txt) >>>
+            } else {
+                stl_bin := stl.encode_binary(&merged, "Nexus Solid Pipe v0.1.9") >>>
+                snapshot.write_atomic(stl_p, &stl_bin) >>>
+            }
+        }
+        if out_obj.len > 0 {
+            ensure_parent_dir(out_obj + "") >>>
+            obj_txt := obj.encode(&merged) >>>
+            snapshot.write_atomic(out_obj + "", &obj_txt) >>>
+        }
+    }
+
+    $w := ev.program.render.width
+    if w < 16 { w = 16 } else if w > 4096 { w = 4096 }
+    $h := ev.program.render.height
+    if h < 16 { h = 16 } else if h > 4096 { h = 4096 }
+    $spp := ev.program.render.spp
+    if spp < 1 { spp = 1 } else if spp > 2048 { spp = 2048 }
+    rmode := ev.program.render.mode + ""
+    $bvh_cnt := 0
+
+    if out_png.len > 0 {
+        ensure_parent_dir(out_png + "") >>>
+        if rmode == "raster" {
+            px := render_pipe_raster_rgba(&ev, &cam, w, h) >>>
+            ren3.write_rgba_png(&px, w, h, out_png + "") >>>
+        } else {
+            $insts := []ren3.PathTraceInstance3D{}
+            $pmats := []ren3.PathTraceMaterial3D{}
+            for i in 0:ev.parts.len {
+                pmats.push(map_solid_to_pathtrace_mat(&ev.parts[i].material))
+                insts.push(ren3.PathTraceInstance3D{
+                    mesh: clone_mesh_data_3d(&ev.parts[i].compiled) >>>,
+                    transform: fm.identity_3d(),
+                    material_index: i
+                })
+            }
+            psky := ren3.PathTraceSky3D{
+                zenith: ev.program.sky.zenith,
+                horizon: ev.program.sky.horizon,
+                ground: ev.program.sky.ground,
+                intensity: ev.program.sky.intensity
+            }
+            tmode := map_tonemap_mode(&ev.program.render.tonemap)
+            $bnc := ev.program.render.bounces
+            if bnc < 1 { bnc = 1 } else if bnc > 12 { bnc = 12 }
+            pcfg := ren3.PathTraceConfig3D{
+                width: w,
+                height: h,
+                spp: spp,
+                max_bounces: bnc,
+                tonemap_mode: tmode,
+                denoise: ev.program.render.denoise,
+                exposure: ev.program.render.exposure,
+                workers: 8,
+                seed: 20261219
+            }
+            pt_res := ren3.render_pathtrace_scene_3d(&insts, &pmats, &pt_lights, &psky, &cam, &pcfg) >>>
+            bvh_cnt = pt_res.bvh_nodes
+            ren3.write_rgba_png(&pt_res.rgba_pixels, w, h, out_png + "") >>>
+        }
+    }
+
+    << SolidPipeEvalBundle{
+        part_count: ev.parts.len,
+        total_vertices: tot_v,
+        total_triangles: tot_t,
+        all_watertight: ev.all_watertight,
+        all_manifold: ev.all_manifold,
+        render_mode: rmode,
+        render_width: w,
+        render_height: h,
+        render_spp: spp,
+        bvh_nodes: bvh_cnt,
+        out_glb_path: out_glb + "",
+        out_stl_path: out_stl + "",
+        out_obj_path: out_obj + "",
+        out_png_path: out_png + "",
+        part_reports: reports
+    }
+}
+
+pub fn eval_solid_pipe_file(
+    pipe_path string,
+    time_t f64,
+    out_glb string,
+    out_stl string,
+    out_obj string,
+    out_png string
+) SolidPipeEvalBundle {
+    src := snapshot.read(pipe_path + "", rm.MAX_PIPE_SCRIPT_BYTES) >>>
+    << eval_solid_pipe(&src, time_t, out_glb, out_stl, out_obj, out_png) >>>
+}
+
+pub fn (b &SolidPipeEvalBundle) to_json() string {
+    rm_s := b.render_mode + ""
+    gp := b.out_glb_path + ""
+    sp := b.out_stl_path + ""
+    op := b.out_obj_path + ""
+    pp := b.out_png_path + ""
+    $sb := strings.new_byte_builder(1024)
+    sb.write_str("{\"part_count\":" + str(b.part_count) +
+        ",\"total_vertices\":" + str(b.total_vertices) +
+        ",\"total_triangles\":" + str(b.total_triangles) +
+        ",\"all_watertight\":" + bool_json(b.all_watertight) +
+        ",\"all_manifold\":" + bool_json(b.all_manifold) +
+        ",\"render_mode\":" + json.quote(&rm_s) +
+        ",\"render_width\":" + str(b.render_width) +
+        ",\"render_height\":" + str(b.render_height) +
+        ",\"render_spp\":" + str(b.render_spp) +
+        ",\"bvh_nodes\":" + str(b.bvh_nodes) +
+        ",\"out_glb_path\":" + json.quote(&gp) +
+        ",\"out_stl_path\":" + json.quote(&sp) +
+        ",\"out_obj_path\":" + json.quote(&op) +
+        ",\"out_png_path\":" + json.quote(&pp) +
+        ",\"topology\":" + mdl.audit_reports_to_json(&b.part_reports) + "}")
+    << sb.to_string()
+}
+
+// Audits a `.xupipe`, `.glb`, `.stl`, or `.obj` solid file and returns the structured 2-manifold JSON report.
+pub fn audit_solid_mesh_file(path string, time_t f64) string {
+    p := path + ""
+    lp := strings.to_lower(&p)
+    if strings.ends_with(&lp, ".xupipe") {
+        src := snapshot.read(p + "", rm.MAX_PIPE_SCRIPT_BYTES) >>>
+        ev := mdl.evaluate_pipe_script(&src, time_t) >>>
+        $reps := []mdl.SolidTopologyReport{}
+        for i in 0:ev.parts.len {
+            reps.push(mdl.audit_editable_topology(&ev.parts[i].editable))
+        }
+        << mdl.audit_reports_to_json(&reps)
+    }
+    raw := snapshot.read(p + "", 16777216) >>>
+    $m := rmesh.new_mesh_data_3d()
+    if strings.ends_with(&lp, ".stl") {
+        m = stl.decode(&raw) >>>
+    } else if strings.ends_with(&lp, ".obj") {
+        m = obj.decode(&raw) >>>
+    } else if strings.ends_with(&lp, ".glb") {
+        m = gltf.decode_scene_glb_merged_mesh(&raw) >>>
+    } else {
+        >> errors.new("nexus solid.audit: unsupported file extension on '" + p + "' (expected .xupipe, .glb, .stl, or .obj)")
+    }
+    p_copy := p + ""
+    base_nm := filepath.base(p_copy)
+    rep := mdl.audit_mesh_data_topology(base_nm, &m, 1e-5)
+    << rep.to_json()
+}
+
+fn resolve_character_joint(sk &mdl.CharacterSkeleton127, spec &string) int {
+    trimmed := strings.trim_space(spec)
+    if trimmed.len == 0 { << mdl.MHR_HEAD_JOINT }
+    $is_num := true
+    for i in 0:trimmed.len {
+        c := trimmed[i] & 255
+        if c < 48 || c > 57 { is_num = false }
+    }
+    if is_num {
+        idx := strconv.atoi(&trimmed) >>>
+        if idx < 0 || idx >= sk.names.len {
+            >> errors.new("nexus character.attach_prop: joint index " + str(idx) + " out of 0..126")
+        }
+        << idx
+    }
+    low := strings.to_lower(&trimmed)
+    for j in 0:sk.names.len {
+        jn := strings.to_lower(&sk.names[j])
+        if jn == low { << j }
+    }
+    >> errors.new("nexus character.attach_prop: unknown MHR127 joint '" + trimmed + "'")
+}
+
+fn transform_mesh_data_affine(m &rmesh.MeshData3D, xf fm.Mat4) rmesh.MeshData3D {
+    $out := rmesh.new_mesh_data_3d()
+    m0 := xf.c0.xyz()
+    m1 := xf.c1.xyz()
+    m2 := xf.c2.xyz()
+    det := m0.dot(m1.cross(m2))
+    cof0 := m1.cross(m2)
+    cof1 := m2.cross(m0)
+    cof2 := m0.cross(m1)
+
+    vc := m.vertex_count()
+    for vi in 0:vc {
+        v := &m.vertices[vi]
+        wp := xf.transform_point(v.position)
+        $nr := cof0.scaled(v.normal.x).add(cof1.scaled(v.normal.y)).add(cof2.scaled(v.normal.z))
+        if det < 0.0 { nr = nr.neg() }
+        $wn := nr.normalized_or_zero()
+        if wn.length_sq() < 0.25 { wn = fm.vec3(0.0, 1.0, 0.0) }
+        if v.has_uv {
+            _ := out.vertex_lit_uv(wp, v.color, wn, v.uv) >>>
+        } else {
+            _ := out.vertex_lit(wp, v.color, wn) >>>
+        }
+    }
+    flip := det < 0.0
+    tc := m.triangle_count()
+    for ti in 0:tc {
+        o := ti * 3
+        ia := m.indices[o]
+        ib := m.indices[o + 1]
+        ic := m.indices[o + 2]
+        if flip {
+            out.triangle(ia, ic, ib) >>>
+        } else {
+            out.triangle(ia, ib, ic) >>>
+        }
+    }
+    out.validate() >>>
+    << out
+}
+
+// Evaluates & audits a `.xupipe` hard-surface prop, skins it rigidly to any named/indexed joint (`0..126`)
+// on a `.xuhuman` 127-joint character, and exports a unified 127-joint 4-weight skinned GLB 2.0.
+pub fn attach_pipe_prop_to_character(
+    xuhuman_path string,
+    pipe_script &string,
+    time_t f64,
+    joint_spec string,
+    local_offset fm.Vec3,
+    local_rot_deg fm.Vec3,
+    local_scale f64,
+    out_glb_path string,
+    neutral_pose bool
+) PropAttachReport {
+    if local_scale <= 1e-5 {
+        >> errors.new("nexus character.attach_prop: local_scale must be > 0")
+    }
+    doc := load_xuhuman_file(xuhuman_path + "") >>>
+    build := mdl.build_character_rigged_mesh(&doc) >>>
+    jspec_s := joint_spec + ""
+    j_idx := resolve_character_joint(&build.skeleton, &jspec_s) >>>
+    j_name := build.skeleton.names[j_idx] + ""
+
+    ev := mdl.evaluate_pipe_script(pipe_script, time_t) >>>
+
+    deg2rad := math.pi() / 180.0
+    rx := fm.rotation_x(local_rot_deg.x * deg2rad)
+    ry := fm.rotation_y(local_rot_deg.y * deg2rad)
+    rz := fm.rotation_z(local_rot_deg.z * deg2rad)
+    rot_m := rz.multiply(ry).multiply(rx)
+    local_xf := fm.translation_3d(local_offset).multiply(rot_m).multiply(fm.scale_3d(fm.vec3(local_scale, local_scale, local_scale)))
+    rest_prop_xf := build.skeleton.rest_world[j_idx].multiply(local_xf)
+
+    $skin_mat_desc := gltf.default_material()
+    skin_mat_desc.base = doc.skin_albedo_linear()
+    skin_mat_desc.metallic = 0.0
+    skin_mat_desc.roughness = clamp_f(doc.style[rm.ST_SKIN_ROUGHNESS], 0.15, 0.85)
+
+    $mats := []gltf.MaterialDescription{}
+    mats.push(skin_mat_desc)
+
+    $prims := []gltf.GlbSkinnedPrimitive{}
+    prims.push(gltf.GlbSkinnedPrimitive{
+        mesh: ~build.morphed_rest_mesh,
+        material: 0,
+        weights: ~build.skin_weights
+    })
+
+    if doc.garment_json.len > 2 {
+        pat := rm.decode_garment_pattern_json(&doc.garment_json) >>>
+        $cache := mdl.new_drape_bake_cache()
+        draped := mdl.drape_garment_on_character(&pat, &doc, &build, $&cache, 12) >>>
+        $gmat := gltf.default_material()
+        gmat.base = pat.dye.base_color
+        gmat.metallic = 0.0
+        gmat.roughness = clamp_f(pat.dye.roughness, 0.08, 0.96)
+        gmat.double_sided = true
+        gmat_idx := mats.len
+        mats.push(gmat)
+        prims.push(gltf.GlbSkinnedPrimitive{
+            mesh: ~draped.mesh,
+            material: gmat_idx,
+            weights: ~draped.skin_weights
+        })
+    }
+
+    rigid_w := gltf.make_skin_weights4(j_idx, 0, 0, 0, 1.0, 0.0, 0.0, 0.0)
+    $prop_tris := 0
+    for pi in 0:ev.parts.len {
+        pt := &ev.parts[pi]
+        xformed := transform_mesh_data_affine(&pt.compiled, rest_prop_xf) >>>
+        vc := xformed.vertex_count()
+        prop_tris += xformed.triangle_count()
+        $pw := []gltf.GlbSkinWeights4{}
+        pw.reserve(vc)
+        for _ in 0:vc { pw.push(rigid_w) }
+
+        $pmat := gltf.default_material()
+        pmat.base = pt.material.base_color
+        pmat.metallic = clamp_f(pt.material.metallic, 0.0, 1.0)
+        pmat.roughness = clamp_f(pt.material.roughness, 0.04, 1.0)
+        pmat.emission = fm.vec3(
+            clamp_f(pt.material.emission.x, 0.0, 1.0),
+            clamp_f(pt.material.emission.y, 0.0, 1.0),
+            clamp_f(pt.material.emission.z, 0.0, 1.0)
+        )
+        pmat_idx := mats.len
+        mats.push(pmat)
+        prims.push(gltf.GlbSkinnedPrimitive{
+            mesh: xformed,
+            material: pmat_idx,
+            weights: pw
+        })
+    }
+
+    glb_bytes := mdl.export_character_skinned_glb(doc.name + "_WithProp", &build.skeleton, &prims, &mats, neutral_pose) >>>
+    if out_glb_path.len > 0 {
+        ensure_parent_dir(out_glb_path + "") >>>
+        snapshot.write_atomic(out_glb_path + "", &glb_bytes) >>>
+    }
+
+    << PropAttachReport{
+        xuhuman_path: xuhuman_path + "",
+        out_glb_path: out_glb_path + "",
+        joint_index: j_idx,
+        joint_name: j_name,
+        neutral_pose: neutral_pose,
+        prop_parts: ev.parts.len,
+        prop_triangles: prop_tris,
+        prop_watertight: ev.all_watertight,
+        prop_manifold: ev.all_manifold,
+        total_primitives: prims.len,
+        joint_count: mdl.MHR_JOINT_COUNT
+    }
+}
+
+pub fn (r &PropAttachReport) to_json() string {
+    xp := r.xuhuman_path + ""
+    gp := r.out_glb_path + ""
+    jn := r.joint_name + ""
+    << "{\"xuhuman_path\":" + json.quote(&xp) +
+        ",\"out_glb_path\":" + json.quote(&gp) +
+        ",\"joint_index\":" + str(r.joint_index) +
+        ",\"joint_name\":" + json.quote(&jn) +
+        ",\"neutral_pose\":" + bool_json(r.neutral_pose) +
+        ",\"prop_parts\":" + str(r.prop_parts) +
+        ",\"prop_triangles\":" + str(r.prop_triangles) +
+        ",\"prop_watertight\":" + bool_json(r.prop_watertight) +
+        ",\"prop_manifold\":" + bool_json(r.prop_manifold) +
+        ",\"total_primitives\":" + str(r.total_primitives) +
+        ",\"joint_count\":" + str(r.joint_count) + "}"
+}

@@ -37,7 +37,7 @@ compile_case('alias',source('    $x := 1.0\n    y := x\n    x = 2.0\n    << y'))
 compile_case('loop',source('    $x := 0.0\n    while x < 3.0 { x += 1.0 }\n    self.ticks += x\n    << x * delta'))
 compile_case('branches',source('    $result := 0.0\n    if axis < -0.5 { result = -3.0\n    } else if axis > 0.5 { result = 3.0\n    } else { result = 2.0 }\n    << result'))
 compile_case('short-circuit',source('    if false && 1.0 / 0.0 > 0.0 { << 999.0 }\n    if true || 1.0 / 0.0 > 0.0 { self.ticks += 1.0 }\n    << 2.0'))
-compile_case('typed',source('    let $value: f64 = 1.5\n    let enabled: bool = true\n    if enabled { value *= 2.0 }\n    << value'))
+compile_case('typed',source('    $value := 1.5\n    enabled := true\n    if enabled { value *= 2.0 }\n    << value'))
 compile_case('early-return',source('    if axis == 0.0 { << 0.0 }\n    << delta / axis'))
 compile_case('boolean',source('    $flag := false\n    flag = true\n    if !flag { << 2.0 }\n    << 1.0'))
 compile_case('divide-zero',source('    self.ticks += 1.0\n    << delta / 0.0'))
@@ -56,7 +56,7 @@ bad=[('syntax','@scripts/player\npub struct Player {',SCHEMA,'error:'),
  ('shadow',source('    if true { axis := 2.0 }\n    << axis'),SCHEMA,'shadowed'),
  ('int-literal',source('    << 1'),SCHEMA,'outside the scalar'),
  ('type',source('    << true'),SCHEMA,'type mismatch'),
- ('local-type',source('    let x: bool = 1.0\n    << 0.0'),SCHEMA,'local type'),
+ ('local-type',source('    let x: bool = 1.0\n    << 0.0'),SCHEMA,'is removed'),
  ('call',source('    println("not executed")\n    << 0.0'),SCHEMA,'outside the scalar'),
  ('imports',source('    << 0.0').replace('\n\npub','\n#os\n\npub'),SCHEMA,'imports/compile tags'),
  ('no-return',source('    self.ticks += 1.0'),SCHEMA,'final return'),

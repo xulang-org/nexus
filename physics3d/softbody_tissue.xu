@@ -1,0 +1,149 @@
+@"github.com/xulang-org/nexus/physics3d"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#errors
+#math
+
+pub struct PreloadedSoftTissueCage3D {
+    pub handle SoftBodyHandle3D
+    pub anchor_ids []int
+    pub shear_modulus_pa f64
+    pub young_modulus_pa f64
+    pub preload_ratio f64
+    pub rest_positions []fm.Vec3
+}
+
+// Subdermal soft-tissue shear modulus curve: mu = 550 * 6^((firmness - 50) / 50) Pa.
+pub fn soft_tissue_shear_modulus(firmness_pct f64) f64 {
+    f := clamp_f(firmness_pct, 0.0, 100.0)
+    << 550.0 * math.pow_f64(6.0, (f - 50.0) / 50.0)
+}
+
+// Upright modeling preload subtraction ratio: preload = clamp(0.54 - 0.35 * growth / 0.025, 0.12, 0.72).
+// Compensates initial 1g rest state so settled upright tissue matches sculpted target contour without double-droop.
+pub fn soft_tissue_upright_preload(growth_m f64) f64 {
+    g := math.max(0.0, growth_m)
+    << clamp_f(0.54 - 0.35 * (g / 0.025), 0.12, 0.72)
+}
+
+// Adds an isometric dihedral bend constraint with an explicit target rest angle in [-pi, pi] (used by knife pleats & tailored creases).
+pub fn (world $&XpbdWorld3D) add_dihedral_bend_constraint_angle(
+    p0 int, p1 int, p2 int, p3 int, rest_angle_rad f64, compliance f64
+) int {
+    n := world.positions.len
+    if p0 < 0 || p0 >= n || p1 < 0 || p1 >= n || p2 < 0 || p2 >= n || p3 < 0 || p3 >= n {
+        >> errors.new("nexus xpbd: invalid explicit dihedral bend vertex indices")
+    }
+    if p0 == p1 || p2 == p3 || p0 == p2 || p0 == p3 || p1 == p2 || p1 == p3 {
+        >> errors.new("nexus xpbd: explicit dihedral bend vertices must be distinct")
+    }
+    if !fm.finite(rest_angle_rad) || !fm.finite(compliance) || compliance < 0.0 {
+        >> errors.new("nexus xpbd: invalid explicit dihedral bend angle or compliance")
+    }
+    if world.bend_constraints.len >= XPBD_MAX_BEND_CONSTRAINTS {
+        >> errors.new("nexus xpbd: dihedral bend constraint budget exceeded")
+    }
+    id := world.bend_constraints.len
+    world.bend_constraints.push(XpbdDihedralBendConstraint{
+        p0: p0, p1: p1, p2: p2, p3: p3,
+        rest_angle: wrap_angle_pi(rest_angle_rad),
+        compliance: compliance
+    })
+    << id
+}
+
+// Builds a subdermal Neo-Hookean soft-tissue tetrahedral cage anchored along its chest/ribcage back plane (iz == 0),
+// applying upright modeling preload elevation before Neo-Hookean rest-shape inversion.
+pub fn (world $&XpbdWorld3D) add_preloaded_soft_tissue_cage(
+    center fm.Vec3,
+    size fm.Vec3,
+    nx int,
+    ny int,
+    nz int,
+    mass_per_node f64,
+    firmness_pct f64,
+    growth_m f64,
+    poisson_ratio f64
+) PreloadedSoftTissueCage3D {
+    if nx < 1 || ny < 1 || nz < 1 || (nx + 1) * (ny + 1) * (nz + 1) > 512 ||
+        !valid_point(center) || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 ||
+        !fm.finite(mass_per_node) || mass_per_node <= 0.0 ||
+        !fm.finite(poisson_ratio) || poisson_ratio < 0.0 || poisson_ratio > 0.49 {
+        >> errors.new("nexus xpbd: invalid preloaded soft-tissue cage parameters")
+    }
+    mu := soft_tissue_shear_modulus(firmness_pct)
+    nu := clamp_f(poisson_ratio, 0.25, 0.47)
+    young := 2.0 * mu * (1.0 + nu)
+    preload := soft_tissue_upright_preload(growth_m)
+
+    // Estimate static 1g sag scale and pre-elevate distal tissue nodes (iz > 0) by `preload * sag_est`.
+    rho_eff := (mass_per_node * f64((nx + 1) * (ny + 1) * (nz + 1))) / math.max(1e-6, size.x * size.y * size.z)
+    sag_est := clamp_f((rho_eff * 9.81 * size.z * size.z) / math.max(50.0, mu * 3.0), 0.0005, size.y * 0.32)
+
+    origin := center.sub(size.scaled(0.5))
+    sx := nx + 1
+    sy := ny + 1
+    sz := nz + 1
+    dx := size.x / f64(nx)
+    dy := size.y / f64(ny)
+    dz := size.z / f64(nz)
+    min_cell := math.min(dx, math.min(dy, dz))
+    node_radius := clamp_f(min_cell * 0.12, 1e-4, 0.5)
+
+    $pids := []int{}
+    $anchors := []int{}
+    $rest_pos := []fm.Vec3{}
+    for iz in 0:sz {
+        z_frac := f64(iz) / f64(nz)
+        pre_lift := preload * sag_est * z_frac
+        for iy in 0:sy {
+            for ix in 0:sx {
+                sculpt_p := fm.vec3(origin.x + f64(ix) * dx, origin.y + f64(iy) * dy, origin.z + f64(iz) * dz)
+                pre_p := fm.vec3(sculpt_p.x, sculpt_p.y + pre_lift, sculpt_p.z)
+                $m := mass_per_node
+                if iz == 0 {
+                    // Ribcage / pelvic deep fascia attachment plane is kinematically pinned to bone.
+                    m = 0.0
+                }
+                pid := world.add_particle(pre_p, node_radius, m, 0.05, 0.5, 2, 0) >>>
+                pids.push(pid)
+                rest_pos.push(sculpt_p)
+                if iz == 0 { anchors.push(pid) }
+            }
+        }
+    }
+
+    $tet_ids := []int{}
+    $rest_vol := 0.0
+    for iz in 0:nz {
+        for iy in 0:ny {
+            for ix in 0:nx {
+                v000 := pids[(iz * sy + iy) * sx + ix]
+                v100 := pids[(iz * sy + iy) * sx + (ix + 1)]
+                v010 := pids[(iz * sy + (iy + 1)) * sx + ix]
+                v110 := pids[(iz * sy + (iy + 1)) * sx + (ix + 1)]
+                v001 := pids[((iz + 1) * sy + iy) * sx + ix]
+                v101 := pids[((iz + 1) * sy + iy) * sx + (ix + 1)]
+                v011 := pids[((iz + 1) * sy + (iy + 1)) * sx + ix]
+                v111 := pids[((iz + 1) * sy + (iy + 1)) * sx + (ix + 1)]
+
+                tets := five_tet_cell_indices(v000, v100, v010, v110, v001, v101, v011, v111, (ix + iy + iz) & 1)
+                for ti in 0:5 {
+                    base := ti * 4
+                    tid := world.add_neo_hookean_tet(tets[base], tets[base + 1], tets[base + 2], tets[base + 3], young, nu) >>>
+                    tet_ids.push(tid)
+                    rest_vol += world.neo_constraints[tid].rest_volume
+                }
+            }
+        }
+    }
+
+    << PreloadedSoftTissueCage3D{
+        handle: SoftBodyHandle3D{particle_ids: pids, tet_ids: tet_ids, rest_volume: rest_vol},
+        anchor_ids: anchors,
+        shear_modulus_pa: mu,
+        young_modulus_pa: young,
+        preload_ratio: preload,
+        rest_positions: rest_pos
+    }
+}

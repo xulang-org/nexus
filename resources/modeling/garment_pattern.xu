@@ -1,0 +1,799 @@
+@"github.com/xulang-org/nexus/resources/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#crypto/sha256
+#encoding/json
+#errors
+#math
+#strings
+
+pub const PATTERN_MIN_PANELS = 1
+pub const PATTERN_MAX_PANELS = 64
+pub const PANEL_MIN_POINTS = 3
+pub const PANEL_MAX_POINTS = 256
+pub const PATTERN_MAX_SEAMS = 1024
+pub const PANEL_MIN_AREA_MM2 = 1.0
+pub const PANEL_MIN_SPACING_MM = 0.1
+pub const DEFAULT_PARTICLE_DIST_MM = 30.0
+
+pub struct PatternPoint2D {
+    pub x_mm f64
+    pub y_mm f64
+    pub curve_bulge_mm f64
+    pub pinned bool
+    pub pin_world fm.Vec3
+}
+
+pub struct PatternFoldLine2D {
+    pub u_ratio f64
+    pub target_angle_rad f64
+    pub strength f64
+    pub stitch_down_mm f64
+}
+
+pub struct PatternElasticEdge2D {
+    pub edge_index int
+    pub rest_ratio f64
+    pub strength f64
+}
+
+pub struct PatternPanel2D {
+    pub name string
+    pub points []PatternPoint2D
+    pub elastic_edges []PatternElasticEdge2D
+    pub folds []PatternFoldLine2D
+    pub placement_origin fm.Vec3
+    pub wrap_radius_m f64
+    pub wrap_angle_offset_rad f64
+    pub is_back bool
+}
+
+pub struct PatternSeam2D {
+    pub panel_a int
+    pub edge_a int
+    pub panel_b int
+    pub edge_b int
+    pub flipped bool
+    pub from_a f64
+    pub to_a f64
+    pub from_b f64
+    pub to_b f64
+    pub delta_length_mm f64
+}
+
+pub struct GarmentDyeSpec {
+    pub name string
+    pub base_color fm.Vec3
+    pub roughness f64
+    pub sheen_color fm.Vec3
+    pub hem_trim_color fm.Vec3
+}
+
+pub struct GarmentPattern2D {
+    pub name string
+    pub particle_distance_mm f64
+    pub panels []PatternPanel2D
+    pub seams []PatternSeam2D
+    pub dye GarmentDyeSpec
+}
+
+pub fn default_garment_dye() GarmentDyeSpec {
+    << GarmentDyeSpec{
+        name: "NavyPleatWool",
+        base_color: fm.vec3(0.14, 0.18, 0.30),
+        roughness: 0.68,
+        sheen_color: fm.vec3(0.08, 0.10, 0.16),
+        hem_trim_color: fm.vec3(0.76, 0.72, 0.62)
+    }
+}
+
+pub fn new_garment_pattern(name string, particle_distance_mm f64) GarmentPattern2D {
+    $pd := particle_distance_mm
+    if !fm.finite(pd) || pd < 5.0 || pd > 120.0 { pd = DEFAULT_PARTICLE_DIST_MM }
+    $nm := name + ""
+    if nm.len == 0 { nm = "GarmentPattern" }
+    << GarmentPattern2D{
+        name: nm,
+        particle_distance_mm: pd,
+        panels: []PatternPanel2D{},
+        seams: []PatternSeam2D{},
+        dye: default_garment_dye()
+    }
+}
+
+pub fn snap_mm_value(v_mm f64, grid_mm int) f64 {
+    if grid_mm != 1 && grid_mm != 5 && grid_mm != 10 && grid_mm != 25 && grid_mm != 50 {
+        << v_mm
+    }
+    g := f64(grid_mm)
+    << math.floor(v_mm / g + 0.5) * g
+}
+
+fn wrap_ring_next(i int, n int) int {
+    if i + 1 >= n { << 0 }
+    << i + 1
+}
+
+fn wrap_ring_prev(i int, n int) int {
+    if i <= 0 { << n - 1 }
+    << i - 1
+}
+
+fn clone_pattern_points(src &[]PatternPoint2D) []PatternPoint2D {
+    $out := []PatternPoint2D{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        p := &src[i]
+        out.push(PatternPoint2D{
+            x_mm: p.x_mm, y_mm: p.y_mm, curve_bulge_mm: p.curve_bulge_mm,
+            pinned: p.pinned, pin_world: p.pin_world
+        })
+    }
+    << out
+}
+
+pub fn panel_signed_area_mm2(pts &[]PatternPoint2D) f64 {
+    n := pts.len
+    if n < 3 { << 0.0 }
+    $acc := 0.0
+    for i in 0:n {
+        j := wrap_ring_next(i, n)
+        acc += pts[i].x_mm * pts[j].y_mm - pts[j].x_mm * pts[i].y_mm
+    }
+    << 0.5 * acc
+}
+
+pub fn panel_edge_length_mm(panel &PatternPanel2D, edge_idx int) f64 {
+    n := panel.points.len
+    if n < 2 || edge_idx < 0 || edge_idx >= n { << 0.0 }
+    next_i := wrap_ring_next(edge_idx, n)
+    a := &panel.points[edge_idx]
+    b := &panel.points[next_i]
+    dx := b.x_mm - a.x_mm
+    dy := b.y_mm - a.y_mm
+    chord := math.sqrt(dx * dx + dy * dy)
+    if math.abs(a.curve_bulge_mm) <= 1e-6 || chord <= 1e-6 {
+        << chord
+    }
+    h := a.curve_bulge_mm
+    << chord + (8.0 * h * h) / math.max(3.0 * chord, 1e-6)
+}
+
+fn orient_2d(ax f64, ay f64, bx f64, by f64, cx f64, cy f64) f64 {
+    << (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn on_seg_2d(ax f64, ay f64, bx f64, by f64, px f64, py f64) bool {
+    eps := 1e-6
+    << px >= math.min(ax, bx) - eps && px <= math.max(ax, bx) + eps &&
+        py >= math.min(ay, by) - eps && py <= math.max(ay, by) + eps
+}
+
+fn segments_intersect_2d(ax f64, ay f64, bx f64, by f64, cx f64, cy f64, dx f64, dy f64) bool {
+    eps := 1e-7
+    o1 := orient_2d(ax, ay, bx, by, cx, cy)
+    o2 := orient_2d(ax, ay, bx, by, dx, dy)
+    o3 := orient_2d(cx, cy, dx, dy, ax, ay)
+    o4 := orient_2d(cx, cy, dx, dy, bx, by)
+
+    if ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+        ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps)) {
+        << true
+    }
+    if math.abs(o1) <= eps && on_seg_2d(ax, ay, bx, by, cx, cy) { << true }
+    if math.abs(o2) <= eps && on_seg_2d(ax, ay, bx, by, dx, dy) { << true }
+    if math.abs(o3) <= eps && on_seg_2d(cx, cy, dx, dy, ax, ay) { << true }
+    if math.abs(o4) <= eps && on_seg_2d(cx, cy, dx, dy, bx, by) { << true }
+    << false
+}
+
+pub fn validate_panel_2d(panel &PatternPanel2D) int {
+    n := panel.points.len
+    if n < PANEL_MIN_POINTS || n > PANEL_MAX_POINTS {
+        >> errors.new("nexus garment: panel '" + panel.name + "' point count must be in 3..256")
+    }
+    for i in 0:n {
+        next_i := wrap_ring_next(i, n)
+        a := &panel.points[i]
+        b := &panel.points[next_i]
+        if !fm.finite(a.x_mm) || !fm.finite(a.y_mm) || !fm.finite(a.curve_bulge_mm) {
+            >> errors.new("nexus garment: non-finite 2D point coordinate in panel '" + panel.name + "'")
+        }
+        dx := b.x_mm - a.x_mm
+        dy := b.y_mm - a.y_mm
+        dist := math.sqrt(dx * dx + dy * dy)
+        if dist < PANEL_MIN_SPACING_MM {
+            >> errors.new("nexus garment: adjacent point spacing < 0.1 mm in panel '" + panel.name + "'")
+        }
+    }
+    area := math.abs(panel_signed_area_mm2(&panel.points))
+    if area < PANEL_MIN_AREA_MM2 {
+        >> errors.new("nexus garment: panel '" + panel.name + "' area < 1.0 mm^2")
+    }
+    for i in 0:n {
+        i_next := wrap_ring_next(i, n)
+        ax := panel.points[i].x_mm
+        ay := panel.points[i].y_mm
+        bx := panel.points[i_next].x_mm
+        by := panel.points[i_next].y_mm
+        for j in (i + 2):n {
+            j_next := wrap_ring_next(j, n)
+            if j_next == i { -> }
+            cx := panel.points[j].x_mm
+            cy := panel.points[j].y_mm
+            dx := panel.points[j_next].x_mm
+            dy := panel.points[j_next].y_mm
+            if segments_intersect_2d(ax, ay, bx, by, cx, cy, dx, dy) {
+                >> errors.new("nexus garment: self-intersecting edges in panel '" + panel.name + "'")
+            }
+        }
+    }
+    for ei in 0:panel.elastic_edges.len {
+        ee := &panel.elastic_edges[ei]
+        if ee.edge_index < 0 || ee.edge_index >= n ||
+            !fm.finite(ee.rest_ratio) || ee.rest_ratio < 0.15 || ee.rest_ratio > 1.5 ||
+            !fm.finite(ee.strength) || ee.strength < 0.0 || ee.strength > 1.0 {
+            >> errors.new("nexus garment: invalid elastic edge in panel '" + panel.name + "'")
+        }
+    }
+    << 0
+}
+
+pub fn (pat &GarmentPattern2D) validate() int {
+    np := pat.panels.len
+    if np < PATTERN_MIN_PANELS || np > PATTERN_MAX_PANELS {
+        >> errors.new("nexus garment: pattern panel count must be in 1..64")
+    }
+    if !fm.finite(pat.particle_distance_mm) || pat.particle_distance_mm < 5.0 || pat.particle_distance_mm > 120.0 {
+        >> errors.new("nexus garment: particle_distance_mm must be in 5..120 mm")
+    }
+    if pat.seams.len > PATTERN_MAX_SEAMS {
+        >> errors.new("nexus garment: seam count exceeds 1024")
+    }
+    for pi in 0:np {
+        validate_panel_2d(&pat.panels[pi]) >>>
+    }
+    for si in 0:pat.seams.len {
+        s := &pat.seams[si]
+        if s.panel_a < 0 || s.panel_a >= np || s.panel_b < 0 || s.panel_b >= np {
+            >> errors.new("nexus garment: seam references out-of-range panel")
+        }
+        na := pat.panels[s.panel_a].points.len
+        nb := pat.panels[s.panel_b].points.len
+        if s.edge_a < 0 || s.edge_a >= na || s.edge_b < 0 || s.edge_b >= nb {
+            >> errors.new("nexus garment: seam references out-of-range panel edge")
+        }
+        if s.panel_a == s.panel_b && s.edge_a == s.edge_b {
+            >> errors.new("nexus garment: seam cannot sew an edge to itself")
+        }
+        if !fm.finite(s.from_a) || !fm.finite(s.to_a) || s.from_a < 0.0 || s.to_a > 1.0 || s.from_a >= s.to_a ||
+            !fm.finite(s.from_b) || !fm.finite(s.to_b) || s.from_b < 0.0 || s.to_b > 1.0 || s.from_b >= s.to_b {
+            >> errors.new("nexus garment: seam [from, to] range must satisfy 0 <= from < to <= 1")
+        }
+    }
+    << 0
+}
+
+// Operator 1: Draw — append a validated 2D polygon panel in millimeter coordinates.
+pub fn (pat $&GarmentPattern2D) op_draw_panel(
+    name string,
+    coords_xy_mm &[]fm.Vec2,
+    placement_origin fm.Vec3,
+    wrap_radius_m f64,
+    wrap_angle_offset_rad f64,
+    is_back bool
+) int {
+    if pat.panels.len >= PATTERN_MAX_PANELS {
+        >> errors.new("nexus garment: maximum 64 panels reached")
+    }
+    $pts := []PatternPoint2D{}
+    for i in 0:coords_xy_mm.len {
+        pts.push(PatternPoint2D{
+            x_mm: coords_xy_mm[i].x,
+            y_mm: coords_xy_mm[i].y,
+            curve_bulge_mm: 0.0,
+            pinned: false,
+            pin_world: fm.vec3(0.0, 0.0, 0.0)
+        })
+    }
+    panel := PatternPanel2D{
+        name: name + "",
+        points: pts,
+        elastic_edges: []PatternElasticEdge2D{},
+        folds: []PatternFoldLine2D{},
+        placement_origin: placement_origin,
+        wrap_radius_m: wrap_radius_m,
+        wrap_angle_offset_rad: wrap_angle_offset_rad,
+        is_back: is_back
+    }
+    validate_panel_2d(&panel) >>>
+    pat.panels.push(panel)
+    << pat.panels.len - 1
+}
+
+// Operator 2: Edit — move a 2D point with optional 1/5/10/25/50 mm grid snap and re-verify panel invariants.
+pub fn (pat $&GarmentPattern2D) op_edit_point(panel_idx int, pt_idx int, new_x_mm f64, new_y_mm f64, snap_grid_mm int) int {
+    if panel_idx < 0 || panel_idx >= pat.panels.len {
+        >> errors.new("nexus garment: edit panel index out of range")
+    }
+    if pt_idx < 0 || pt_idx >= pat.panels[panel_idx].points.len {
+        >> errors.new("nexus garment: edit point index out of range")
+    }
+    old_x := pat.panels[panel_idx].points[pt_idx].x_mm
+    old_y := pat.panels[panel_idx].points[pt_idx].y_mm
+    pat.panels[panel_idx].points[pt_idx].x_mm = snap_mm_value(new_x_mm, snap_grid_mm)
+    pat.panels[panel_idx].points[pt_idx].y_mm = snap_mm_value(new_y_mm, snap_grid_mm)
+    validate_panel_2d(&pat.panels[panel_idx]) >>> (err) {
+        pat.panels[panel_idx].points[pt_idx].x_mm = old_x
+        pat.panels[panel_idx].points[pt_idx].y_mm = old_y
+        >> err
+    }
+    pat.recompute_seam_deltas()
+    << 0
+}
+
+// Operator 3: Curve — set outward/inward arc bulge in millimeters on an edge.
+pub fn (pat $&GarmentPattern2D) op_curve_edge(panel_idx int, edge_idx int, bulge_mm f64) int {
+    if panel_idx < 0 || panel_idx >= pat.panels.len {
+        >> errors.new("nexus garment: curve panel index out of range")
+    }
+    if edge_idx < 0 || edge_idx >= pat.panels[panel_idx].points.len || !fm.finite(bulge_mm) || math.abs(bulge_mm) > 500.0 {
+        >> errors.new("nexus garment: invalid curve edge or bulge_mm")
+    }
+    pat.panels[panel_idx].points[edge_idx].curve_bulge_mm = bulge_mm
+    pat.recompute_seam_deltas()
+    << 0
+}
+
+fn shift_seam_edges_on_split(pat $&GarmentPattern2D, panel_idx int, split_edge int) {
+    for si in 0:pat.seams.len {
+        if pat.seams[si].panel_a == panel_idx && pat.seams[si].edge_a > split_edge {
+            pat.seams[si].edge_a += 1
+        }
+        if pat.seams[si].panel_b == panel_idx && pat.seams[si].edge_b > split_edge {
+            pat.seams[si].edge_b += 1
+        }
+    }
+    for ei in 0:pat.panels[panel_idx].elastic_edges.len {
+        if pat.panels[panel_idx].elastic_edges[ei].edge_index > split_edge {
+            pat.panels[panel_idx].elastic_edges[ei].edge_index += 1
+        }
+    }
+}
+
+// Operator 4: Cut / Subdivide Edge & Split Panel — splits an edge at ratio t in (0.05..0.95) and remaps all downstream seam indices automatically.
+pub fn (pat $&GarmentPattern2D) op_cut_edge_remap(panel_idx int, edge_idx int, t_ratio f64) int {
+    if panel_idx < 0 || panel_idx >= pat.panels.len {
+        >> errors.new("nexus garment: cut panel index out of range")
+    }
+    n := pat.panels[panel_idx].points.len
+    if n >= PANEL_MAX_POINTS {
+        >> errors.new("nexus garment: panel already at 256-point limit")
+    }
+    if edge_idx < 0 || edge_idx >= n || !fm.finite(t_ratio) || t_ratio <= 0.02 || t_ratio >= 0.98 {
+        >> errors.new("nexus garment: cut edge index invalid or ratio outside (0.02, 0.98)")
+    }
+    next_edge := wrap_ring_next(edge_idx, n)
+    a := pat.panels[panel_idx].points[edge_idx]
+    b := pat.panels[panel_idx].points[next_edge]
+    mx := a.x_mm + (b.x_mm - a.x_mm) * t_ratio
+    my := a.y_mm + (b.y_mm - a.y_mm) * t_ratio
+
+    $next_pts := []PatternPoint2D{}
+    for i in 0:n {
+        $pt := pat.panels[panel_idx].points[i]
+        if i == edge_idx {
+            pt.curve_bulge_mm = a.curve_bulge_mm * t_ratio
+            next_pts.push(pt)
+            next_pts.push(PatternPoint2D{
+                x_mm: mx,
+                y_mm: my,
+                curve_bulge_mm: a.curve_bulge_mm * (1.0 - t_ratio),
+                pinned: false,
+                pin_world: fm.vec3(0.0, 0.0, 0.0)
+            })
+        } else {
+            next_pts.push(pt)
+        }
+    }
+    old_pts := clone_pattern_points(&pat.panels[panel_idx].points)
+    pat.panels[panel_idx].points = next_pts
+    validate_panel_2d(&pat.panels[panel_idx]) >>> (err) {
+        pat.panels[panel_idx].points = old_pts
+        >> err
+    }
+
+    shift_seam_edges_on_split(pat, panel_idx, edge_idx)
+
+    inv_t := 1.0 / math.max(t_ratio, 1e-6)
+    inv_one_m_t := 1.0 / math.max(1.0 - t_ratio, 1e-6)
+    orig_seams_len := pat.seams.len
+    for si in 0:orig_seams_len {
+        s := pat.seams[si]
+        if s.panel_a == panel_idx && s.edge_a == edge_idx {
+            if s.to_a <= t_ratio {
+                pat.seams[si].from_a = s.from_a * inv_t
+                pat.seams[si].to_a = s.to_a * inv_t
+            } else if s.from_a >= t_ratio {
+                pat.seams[si].edge_a = edge_idx + 1
+                pat.seams[si].from_a = (s.from_a - t_ratio) * inv_one_m_t
+                pat.seams[si].to_a = (s.to_a - t_ratio) * inv_one_m_t
+            } else {
+                span_a := math.max(s.to_a - s.from_a, 1e-6)
+                frac_first := (t_ratio - s.from_a) / span_a
+                $mid_b := s.from_b + (s.to_b - s.from_b) * frac_first
+                if s.flipped {
+                    mid_b = s.to_b - (s.to_b - s.from_b) * frac_first
+                }
+                pat.seams[si].from_a = s.from_a * inv_t
+                pat.seams[si].to_a = 1.0
+                if !s.flipped {
+                    pat.seams[si].to_b = mid_b
+                } else {
+                    pat.seams[si].from_b = mid_b
+                }
+                if pat.seams.len < PATTERN_MAX_SEAMS {
+                    $fb2 := mid_b
+                    $tb2 := s.to_b
+                    if s.flipped {
+                        fb2 = s.from_b
+                        tb2 = mid_b
+                    }
+                    pat.seams.push(PatternSeam2D{
+                        panel_a: panel_idx, edge_a: edge_idx + 1,
+                        panel_b: s.panel_b, edge_b: s.edge_b,
+                        flipped: s.flipped,
+                        from_a: 0.0, to_a: (s.to_a - t_ratio) * inv_one_m_t,
+                        from_b: fb2, to_b: tb2,
+                        delta_length_mm: 0.0
+                    })
+                }
+            }
+        }
+    }
+    pat.recompute_seam_deltas()
+    << edge_idx + 1
+}
+
+pub fn (pat $&GarmentPattern2D) recompute_seam_deltas() {
+    for si in 0:pat.seams.len {
+        pa := pat.seams[si].panel_a
+        ea := pat.seams[si].edge_a
+        pb := pat.seams[si].panel_b
+        eb := pat.seams[si].edge_b
+        fa := pat.seams[si].from_a
+        ta := pat.seams[si].to_a
+        fb := pat.seams[si].from_b
+        tb := pat.seams[si].from_b + (pat.seams[si].to_b - pat.seams[si].from_b)
+        la := panel_edge_length_mm(&pat.panels[pa], ea) * (ta - fa)
+        lb := panel_edge_length_mm(&pat.panels[pb], eb) * (tb - fb)
+        pat.seams[si].delta_length_mm = la - lb
+    }
+}
+
+// Operator 5: Sew — connect two panel edges with optional `flipped` orientation and partial `[from, to]` ranges, returning seam index and computing Delta length mismatch in mm.
+pub fn (pat $&GarmentPattern2D) op_sew_edges(
+    panel_a int, edge_a int,
+    panel_b int, edge_b int,
+    flipped bool,
+    from_a f64, to_a f64,
+    from_b f64, to_b f64
+) int {
+    if pat.seams.len >= PATTERN_MAX_SEAMS {
+        >> errors.new("nexus garment: maximum 1024 seams reached")
+    }
+    if panel_a < 0 || panel_a >= pat.panels.len || panel_b < 0 || panel_b >= pat.panels.len {
+        >> errors.new("nexus garment: sew panel index out of range")
+    }
+    if edge_a < 0 || edge_a >= pat.panels[panel_a].points.len ||
+        edge_b < 0 || edge_b >= pat.panels[panel_b].points.len ||
+        (panel_a == panel_b && edge_a == edge_b) {
+        >> errors.new("nexus garment: invalid sew edge indices")
+    }
+    if !fm.finite(from_a) || !fm.finite(to_a) || from_a < 0.0 || to_a > 1.0 || from_a >= to_a ||
+        !fm.finite(from_b) || !fm.finite(to_b) || from_b < 0.0 || to_b > 1.0 || from_b >= to_b {
+        >> errors.new("nexus garment: invalid sew [from, to] sub-range")
+    }
+    la := panel_edge_length_mm(&pat.panels[panel_a], edge_a) * (to_a - from_a)
+    lb := panel_edge_length_mm(&pat.panels[panel_b], edge_b) * (to_b - from_b)
+    pat.seams.push(PatternSeam2D{
+        panel_a: panel_a, edge_a: edge_a,
+        panel_b: panel_b, edge_b: edge_b,
+        flipped: flipped,
+        from_a: from_a, to_a: to_a,
+        from_b: from_b, to_b: to_b,
+        delta_length_mm: la - lb
+    })
+    << pat.seams.len - 1
+}
+
+pub fn (pat $&GarmentPattern2D) op_set_elastic_edge(panel_idx int, edge_idx int, rest_ratio f64, strength f64) int {
+    if panel_idx < 0 || panel_idx >= pat.panels.len {
+        >> errors.new("nexus garment: elastic panel index out of range")
+    }
+    if edge_idx < 0 || edge_idx >= pat.panels[panel_idx].points.len ||
+        !fm.finite(rest_ratio) || rest_ratio < 0.15 || rest_ratio > 1.5 ||
+        !fm.finite(strength) || strength < 0.0 || strength > 1.0 {
+        >> errors.new("nexus garment: invalid elastic edge rest_ratio (0.15..1.5) or strength (0..1)")
+    }
+    for i in 0:pat.panels[panel_idx].elastic_edges.len {
+        if pat.panels[panel_idx].elastic_edges[i].edge_index == edge_idx {
+            pat.panels[panel_idx].elastic_edges[i].rest_ratio = rest_ratio
+            pat.panels[panel_idx].elastic_edges[i].strength = strength
+            << i
+        }
+    }
+    pat.panels[panel_idx].elastic_edges.push(PatternElasticEdge2D{
+        edge_index: edge_idx,
+        rest_ratio: rest_ratio,
+        strength: strength
+    })
+    << pat.panels[panel_idx].elastic_edges.len - 1
+}
+
+// Operator 6: Pin — anchor or release a panel corner point in 3D drape space.
+pub fn (pat $&GarmentPattern2D) op_pin_point(panel_idx int, pt_idx int, pinned bool, world_pos fm.Vec3) int {
+    if panel_idx < 0 || panel_idx >= pat.panels.len ||
+        pt_idx < 0 || pt_idx >= pat.panels[panel_idx].points.len || !world_pos.is_finite() {
+        >> errors.new("nexus garment: invalid pin panel/point or world position")
+    }
+    pat.panels[panel_idx].points[pt_idx].pinned = pinned
+    pat.panels[panel_idx].points[pt_idx].pin_world = world_pos
+    << 0
+}
+
+// Operator 7: Mirror — create a symmetric mirrored panel across X = axis_x_mm (with optional 1/5/10/25/50 mm snap) and optional center seam.
+pub fn (pat $&GarmentPattern2D) op_mirror_panel(src_panel int, new_name string, axis_x_mm f64, snap_grid_mm int, auto_sew_edge int) int {
+    if pat.panels.len >= PATTERN_MAX_PANELS {
+        >> errors.new("nexus garment: maximum 64 panels reached")
+    }
+    if src_panel < 0 || src_panel >= pat.panels.len {
+        >> errors.new("nexus garment: mirror source panel out of range")
+    }
+    src := &pat.panels[src_panel]
+    n := src.points.len
+    $mpts := []PatternPoint2D{}
+    // Reverse winding on X-reflection so positive CCW signed area and outward normals are preserved.
+    for k in 0:n {
+        ri := n - 1 - k
+        sp := &src.points[ri]
+        prev_edge := wrap_ring_prev(ri, n)
+        mx := snap_mm_value(2.0 * axis_x_mm - sp.x_mm, snap_grid_mm)
+        my := snap_mm_value(sp.y_mm, snap_grid_mm)
+        mpts.push(PatternPoint2D{
+            x_mm: mx,
+            y_mm: my,
+            curve_bulge_mm: -src.points[prev_edge].curve_bulge_mm,
+            pinned: sp.pinned,
+            pin_world: fm.vec3(-sp.pin_world.x, sp.pin_world.y, sp.pin_world.z)
+        })
+    }
+    $mel := []PatternElasticEdge2D{}
+    for ei in 0:src.elastic_edges.len {
+        ee := &src.elastic_edges[ei]
+        $mapped_e := n - 1 - ee.edge_index
+        if mapped_e < 0 { mapped_e += n }
+        mel.push(PatternElasticEdge2D{edge_index: mapped_e, rest_ratio: ee.rest_ratio, strength: ee.strength})
+    }
+    $mfolds := []PatternFoldLine2D{}
+    for fi in 0:src.folds.len {
+        fl := &src.folds[fi]
+        mfolds.push(PatternFoldLine2D{
+            u_ratio: 1.0 - fl.u_ratio,
+            target_angle_rad: -fl.target_angle_rad,
+            strength: fl.strength,
+            stitch_down_mm: fl.stitch_down_mm
+        })
+    }
+    mpanel := PatternPanel2D{
+        name: new_name + "",
+        points: mpts,
+        elastic_edges: mel,
+        folds: mfolds,
+        placement_origin: fm.vec3(-src.placement_origin.x, src.placement_origin.y, src.placement_origin.z),
+        wrap_radius_m: src.wrap_radius_m,
+        wrap_angle_offset_rad: -src.wrap_angle_offset_rad,
+        is_back: src.is_back
+    }
+    validate_panel_2d(&mpanel) >>>
+    new_idx := pat.panels.len
+    pat.panels.push(mpanel)
+    if auto_sew_edge >= 0 && auto_sew_edge < n {
+        $mapped_sew := n - 1 - auto_sew_edge
+        if mapped_sew < 0 { mapped_sew += n }
+        _ := pat.op_sew_edges(src_panel, auto_sew_edge, new_idx, mapped_sew, true, 0.0, 1.0, 0.0, 1.0) >>>
+    }
+    << new_idx
+}
+
+// Computes geometry-only SHA-256 digest (excluding GarmentDyeSpec) so dye-only edits reuse baked 3D drape cache in O(N).
+pub fn (pat &GarmentPattern2D) geometry_drape_digest() string {
+    $b := strings.new_byte_builder(1024)
+    b.write_str("pd=" + char_fmt_num(pat.particle_distance_mm) + ";p=" + str(pat.panels.len))
+    for pi in 0:pat.panels.len {
+        pn := &pat.panels[pi]
+        b.write_str("|o=" + char_fmt_num(pn.placement_origin.x) + "," + char_fmt_num(pn.placement_origin.y) + "," + char_fmt_num(pn.placement_origin.z))
+        b.write_str(",r=" + char_fmt_num(pn.wrap_radius_m) + ",a=" + char_fmt_num(pn.wrap_angle_offset_rad) + ",bk=" + str(pn.is_back))
+        for vi in 0:pn.points.len {
+            pt := &pn.points[vi]
+            b.write_str(";(" + char_fmt_num(pt.x_mm) + "," + char_fmt_num(pt.y_mm) + "," + char_fmt_num(pt.curve_bulge_mm) + "," + str(pt.pinned) + ")")
+        }
+        for ei in 0:pn.elastic_edges.len {
+            ee := &pn.elastic_edges[ei]
+            b.write_str(";e=" + str(ee.edge_index) + ":" + char_fmt_num(ee.rest_ratio) + ":" + char_fmt_num(ee.strength))
+        }
+        for fi in 0:pn.folds.len {
+            fl := &pn.folds[fi]
+            b.write_str(";f=" + char_fmt_num(fl.u_ratio) + ":" + char_fmt_num(fl.target_angle_rad) + ":" + char_fmt_num(fl.strength) + ":" + char_fmt_num(fl.stitch_down_mm))
+        }
+    }
+    for si in 0:pat.seams.len {
+        s := &pat.seams[si]
+        b.write_str("|s=" + str(s.panel_a) + ":" + str(s.edge_a) + "->" + str(s.panel_b) + ":" + str(s.edge_b) +
+            ":" + str(s.flipped) + ":" + char_fmt_num(s.from_a) + ":" + char_fmt_num(s.to_a) + ":" + char_fmt_num(s.from_b) + ":" + char_fmt_num(s.to_b))
+    }
+    raw := b.to_string()
+    $h := sha256.new()
+    _ := h.write(&raw)
+    << h.sum()
+}
+
+pub fn (pat &GarmentPattern2D) encode_json() string {
+    pat.validate() >>>
+    $b := strings.new_byte_builder(2048)
+    nm := pat.name + ""
+    dnm := pat.dye.name + ""
+    b.write_str("{\"format\":\"nexus.garment_pattern\",\"version\":1,\"name\":" + json.quote(&nm))
+    b.write_str(",\"particle_distance_mm\":" + char_fmt_num(pat.particle_distance_mm))
+    b.write_str(",\"dye\":{\"name\":" + json.quote(&dnm) +
+        ",\"base_color\":[" + char_fmt_num(pat.dye.base_color.x) + "," + char_fmt_num(pat.dye.base_color.y) + "," + char_fmt_num(pat.dye.base_color.z) + "]" +
+        ",\"roughness\":" + char_fmt_num(pat.dye.roughness) +
+        ",\"sheen_color\":[" + char_fmt_num(pat.dye.sheen_color.x) + "," + char_fmt_num(pat.dye.sheen_color.y) + "," + char_fmt_num(pat.dye.sheen_color.z) + "]" +
+        ",\"hem_trim_color\":[" + char_fmt_num(pat.dye.hem_trim_color.x) + "," + char_fmt_num(pat.dye.hem_trim_color.y) + "," + char_fmt_num(pat.dye.hem_trim_color.z) + "]}")
+    b.write_str(",\"panels\":[")
+    for pi in 0:pat.panels.len {
+        if pi > 0 { b.write_str(",") }
+        pn := &pat.panels[pi]
+        pnm := pn.name + ""
+        b.write_str("{\"name\":" + json.quote(&pnm) +
+            ",\"placement_origin\":[" + char_fmt_num(pn.placement_origin.x) + "," + char_fmt_num(pn.placement_origin.y) + "," + char_fmt_num(pn.placement_origin.z) + "]" +
+            ",\"wrap_radius_m\":" + char_fmt_num(pn.wrap_radius_m) +
+            ",\"wrap_angle_offset_rad\":" + char_fmt_num(pn.wrap_angle_offset_rad) +
+            ",\"is_back\":" + char_bool_js(pn.is_back) + ",\"points\":[")
+        for vi in 0:pn.points.len {
+            if vi > 0 { b.write_str(",") }
+            pt := &pn.points[vi]
+            b.write_str("{\"x\":" + char_fmt_num(pt.x_mm) + ",\"y\":" + char_fmt_num(pt.y_mm) +
+                ",\"bulge\":" + char_fmt_num(pt.curve_bulge_mm) + ",\"pinned\":" + char_bool_js(pt.pinned) +
+                ",\"pin_world\":[" + char_fmt_num(pt.pin_world.x) + "," + char_fmt_num(pt.pin_world.y) + "," + char_fmt_num(pt.pin_world.z) + "]}")
+        }
+        b.write_str("],\"elastic_edges\":[")
+        for ei in 0:pn.elastic_edges.len {
+            if ei > 0 { b.write_str(",") }
+            ee := &pn.elastic_edges[ei]
+            b.write_str("{\"edge\":" + str(ee.edge_index) + ",\"rest_ratio\":" + char_fmt_num(ee.rest_ratio) + ",\"strength\":" + char_fmt_num(ee.strength) + "}")
+        }
+        b.write_str("],\"folds\":[")
+        for fi in 0:pn.folds.len {
+            if fi > 0 { b.write_str(",") }
+            fl := &pn.folds[fi]
+            b.write_str("{\"u\":" + char_fmt_num(fl.u_ratio) + ",\"angle\":" + char_fmt_num(fl.target_angle_rad) +
+                ",\"strength\":" + char_fmt_num(fl.strength) + ",\"stitch_down_mm\":" + char_fmt_num(fl.stitch_down_mm) + "}")
+        }
+        b.write_str("]}")
+    }
+    b.write_str("],\"seams\":[")
+    for si in 0:pat.seams.len {
+        if si > 0 { b.write_str(",") }
+        s := &pat.seams[si]
+        b.write_str("{\"pa\":" + str(s.panel_a) + ",\"ea\":" + str(s.edge_a) +
+            ",\"pb\":" + str(s.panel_b) + ",\"eb\":" + str(s.edge_b) +
+            ",\"flipped\":" + char_bool_js(s.flipped) +
+            ",\"fa\":" + char_fmt_num(s.from_a) + ",\"ta\":" + char_fmt_num(s.to_a) +
+            ",\"fb\":" + char_fmt_num(s.from_b) + ",\"tb\":" + char_fmt_num(s.to_b) +
+            ",\"delta_mm\":" + char_fmt_num(s.delta_length_mm) + "}")
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
+
+pub fn decode_garment_pattern_json(raw &string) GarmentPattern2D {
+    if raw.len < 2 || raw.len > 2097152 {
+        >> errors.new("nexus garment: pattern JSON empty or exceeds 2 MiB")
+    }
+    doc := json.parse_max(raw, 2097152)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("nexus garment: invalid JSON document")
+    }
+    root := doc.root()
+    if (doc.as_string(doc.get(root, "format")) >>>) != "nexus.garment_pattern" {
+        >> errors.new("nexus garment: unsupported pattern format")
+    }
+    nm := doc.as_string(doc.get(root, "name")) >>>
+    pd := doc.as_f64(doc.get(root, "particle_distance_mm")) >>>
+    $pat := new_garment_pattern(nm, pd)
+    if doc.has(root, "dye") {
+        dn := doc.get(root, "dye")
+        pat.dye = GarmentDyeSpec{
+            name: doc.as_string(doc.get(dn, "name")) >>>,
+            base_color: read_vec3_field(&doc, dn, "base_color") >>>,
+            roughness: doc.as_f64(doc.get(dn, "roughness")) >>>,
+            sheen_color: read_vec3_field(&doc, dn, "sheen_color") >>>,
+            hem_trim_color: read_vec3_field(&doc, dn, "hem_trim_color") >>>
+        }
+    }
+    parr := doc.get(root, "panels")
+    if parr < 0 || !doc.is_list(parr) {
+        >> errors.new("nexus garment: missing panels array")
+    }
+    for pi in 0:doc.count(parr) {
+        pnode := doc.at(parr, pi)
+        pt_arr := doc.get(pnode, "points")
+        $pts := []PatternPoint2D{}
+        for vi in 0:doc.count(pt_arr) {
+            vn := doc.at(pt_arr, vi)
+            pts.push(PatternPoint2D{
+                x_mm: doc.as_f64(doc.get(vn, "x")) >>>,
+                y_mm: doc.as_f64(doc.get(vn, "y")) >>>,
+                curve_bulge_mm: doc.as_f64(doc.get(vn, "bulge")) >>>,
+                pinned: doc.as_bool(doc.get(vn, "pinned")) >>>,
+                pin_world: read_vec3_field(&doc, vn, "pin_world") >>>
+            })
+        }
+        $el_list := []PatternElasticEdge2D{}
+        if doc.has(pnode, "elastic_edges") {
+            ea := doc.get(pnode, "elastic_edges")
+            for ei in 0:doc.count(ea) {
+                en := doc.at(ea, ei)
+                el_list.push(PatternElasticEdge2D{
+                    edge_index: doc.as_int(doc.get(en, "edge")) >>>,
+                    rest_ratio: doc.as_f64(doc.get(en, "rest_ratio")) >>>,
+                    strength: doc.as_f64(doc.get(en, "strength")) >>>
+                })
+            }
+        }
+        $fl_list := []PatternFoldLine2D{}
+        if doc.has(pnode, "folds") {
+            fa := doc.get(pnode, "folds")
+            for fi in 0:doc.count(fa) {
+                fn_node := doc.at(fa, fi)
+                fl_list.push(PatternFoldLine2D{
+                    u_ratio: doc.as_f64(doc.get(fn_node, "u")) >>>,
+                    target_angle_rad: doc.as_f64(doc.get(fn_node, "angle")) >>>,
+                    strength: doc.as_f64(doc.get(fn_node, "strength")) >>>,
+                    stitch_down_mm: doc.as_f64(doc.get(fn_node, "stitch_down_mm")) >>>
+                })
+            }
+        }
+        pat.panels.push(PatternPanel2D{
+            name: doc.as_string(doc.get(pnode, "name")) >>>,
+            points: pts,
+            elastic_edges: el_list,
+            folds: fl_list,
+            placement_origin: read_vec3_field(&doc, pnode, "placement_origin") >>>,
+            wrap_radius_m: doc.as_f64(doc.get(pnode, "wrap_radius_m")) >>>,
+            wrap_angle_offset_rad: doc.as_f64(doc.get(pnode, "wrap_angle_offset_rad")) >>>,
+            is_back: doc.as_bool(doc.get(pnode, "is_back")) >>>
+        })
+    }
+    if doc.has(root, "seams") {
+        sarr := doc.get(root, "seams")
+        for si in 0:doc.count(sarr) {
+            sn := doc.at(sarr, si)
+            pat.seams.push(PatternSeam2D{
+                panel_a: doc.as_int(doc.get(sn, "pa")) >>>,
+                edge_a: doc.as_int(doc.get(sn, "ea")) >>>,
+                panel_b: doc.as_int(doc.get(sn, "pb")) >>>,
+                edge_b: doc.as_int(doc.get(sn, "eb")) >>>,
+                flipped: doc.as_bool(doc.get(sn, "flipped")) >>>,
+                from_a: doc.as_f64(doc.get(sn, "fa")) >>>,
+                to_a: doc.as_f64(doc.get(sn, "ta")) >>>,
+                from_b: doc.as_f64(doc.get(sn, "fb")) >>>,
+                to_b: doc.as_f64(doc.get(sn, "tb")) >>>,
+                delta_length_mm: doc.as_f64(doc.get(sn, "delta_mm")) >>>
+            })
+        }
+    }
+    pat.validate() >>>
+    << pat
+}

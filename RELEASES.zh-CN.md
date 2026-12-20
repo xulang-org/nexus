@@ -1,5 +1,17 @@
 # Nexus Engine 发布说明
 
+## v0.1.9
+
+新增受 Talos Engine 启发的 AI-Native 开发闭环（覆盖 `input`、`integration/world`、`xacp`、`integration/inspect`、`integration/agent`、`cmd/nexus_mcp`、`cmd/project` 与 `cmd/project_editor`），保持对齐 **Xu SDK v0.19.0**。
+
+### 核心亮点
+
+- **确定性仿真、状态指纹与 `InputTape` v2**：`input/replay.xu` 新增 `TAPE_VERSION_V2` 元数据与检查点（兼容 v1）；`integration/world` 新增确定性 PRNG、`step_fixed()`、规范 SHA-256 `state_fingerprint()` 与 `DeterministicReplaySession` 逐步校验回放。
+- **Argus 深度子系统自省与无头并行 XACP**：新增 `integration/inspect` 解耦采集器、7 个新 XACP 操作（物理/动画/ECS/帧 Profile/确定性状态查询及回放加载与步进），以及支持 `--xacp-port 0` 动态端口的 `xacp.parse_headless_cli()`。
+- **AI Agent 核心库（`integration/agent`）**：新增语义级 `scene.patch`（支持 `dry_run` 差异预览与附件索引重映射）、统一 `critic.check`（Doctor + 退化变换 + PBR 能量守恒 + 物理掩码 + 预算检查）、基于 `NavMesh3D` 的确定性无头 `critic.play`（目标不可达/软锁/越界/静音/非确定性检测）与纯 CPU 三光照 HDR `material.compare`。
+- **原生 MCP 服务（`cmd/nexus_mcp`）与 CLI 子命令**：新增零外部依赖 stdio JSON-RPC 2.0 `nexus-mcp`（8 项工具 + 4 份 Recipe 资源），并在 `nexus-project` 新增 `critic`、`scene-patch`、`material-compare`。
+- **编辑器 Activity Feed 与一键回滚（`cmd/project_editor`）**：新增上限 64 条的 `ActivityFeed` 变更审计流与语义级 `.xuscene` Diff，并通过 XACP 节点 `900025`（`activity:revert_last`）支持幂等一键回滚。
+
 ## v0.1.8
 
 对齐 **Xu SDK v0.19.0**，完成不依赖 SDL3 原生绑定的纯 Xu 平台/音频/GPU 迁移，新增 `XUPERCP1` 多模态感知桥接与 `nx2d` 矢量/音频/合规 UI 管线，加固小游戏抗反编译保护与鸿蒙宿主支持，并完成全仓 62 项静态检查目标与 69 套无头回归测试的 NLL 借用检查对齐。

@@ -1,0 +1,412 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+mdl #"github.com/xulang-org/nexus/modeling"
+proj #"github.com/xulang-org/nexus/integration/project"
+resource #"github.com/xulang-org/nexus/resources/scene"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+scene_fmt #"github.com/xulang-org/nexus/formats/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#math
+#path/filepath
+#strings
+
+pub struct CriticIssue {
+    pub code string
+    pub severity string
+    pub category string
+    pub target string
+    pub message string
+    pub suggested_fix string
+}
+
+pub struct CriticReport {
+    pub target string
+    pub passed bool
+    pub error_count int
+    pub warning_count int
+    pub checks_run int
+    pub issues []CriticIssue
+}
+
+fn push_critic_issue(
+    issues $&[]CriticIssue,
+    errs $&int,
+    warns $&int,
+    code string,
+    severity string,
+    category string,
+    target string,
+    message string,
+    suggested_fix string
+) {
+    if severity == "error" {
+        *errs = *errs + 1
+    } else if severity == "warning" {
+        *warns = *warns + 1
+    }
+    issues.push(CriticIssue{
+        code: code + "",
+        severity: severity + "",
+        category: category + "",
+        target: target + "",
+        message: message + "",
+        suggested_fix: suggested_fix + ""
+    })
+}
+
+fn max3(a f64, b f64, c f64) f64 {
+    $m := a
+    if b > m { m = b }
+    if c > m { m = c }
+    << m
+}
+
+fn scene_node_label(doc &resource.Document, node_idx int) string {
+    nd := doc.node_at_ref(node_idx) >>> (err) {
+        _ := err
+        << "node:" + str(node_idx)
+    }
+    << nd.name + ""
+}
+
+fn audit_critic_editable_mesh(
+    issues $&[]CriticIssue,
+    errs $&int,
+    warns $&int,
+    target string,
+    mesh &rm.EditableMesh,
+    strict_solid bool
+) {
+    rep := mdl.audit_editable_topology(mesh)
+    if rep.non_manifold_edges > 0 || rep.non_manifold_vertices > 0 {
+        push_critic_issue(issues, errs, warns, "SOLID_NON_MANIFOLD", "error", "topology", target,
+            "solid '" + target + "' has non-manifold defects (edges=" + str(rep.non_manifold_edges) +
+            ", pinch_vertices=" + str(rep.non_manifold_vertices) + ")",
+            "overlap touching boolean solids by >= 0.5 mm or add fillet/weld")
+    }
+    if rep.inconsistent_winding_edges > 0 || rep.inverted_winding {
+        push_critic_issue(issues, errs, warns, "SOLID_INVERTED_WINDING", "error", "topology", target,
+            "solid '" + target + "' has inconsistent or inside-out winding (conflicts=" +
+            str(rep.inconsistent_winding_edges) + ", inverted=" + bool_json(rep.inverted_winding) + ")",
+            "flip face normals or avoid negative scale without winding correction")
+    }
+    if rep.degenerate_faces > 0 {
+        push_critic_issue(issues, errs, warns, "SOLID_DEGENERATE_FACES", "warning", "topology", target,
+            "solid '" + target + "' contains " + str(rep.degenerate_faces) + " zero-area or degenerate face(s)",
+            "increase bevel/extrude clearance or weld coincident vertices")
+    }
+    if rep.boundary_edges > 0 {
+        // Single-quad / 2-tri open sheet (e.g. ground plane) in a scene is reported as a warning unless strict_solid is true.
+        if !strict_solid && rep.faces <= 2 && rep.non_manifold_edges == 0 && rep.inconsistent_winding_edges == 0 {
+            push_critic_issue(issues, errs, warns, "SOLID_OPEN_SURFACE", "warning", "topology", target,
+                "surface '" + target + "' is open (" + str(rep.boundary_edges) + " boundary edges)",
+                "use a thin box solid if watertight volume or boolean CSG is needed")
+        } else {
+            push_critic_issue(issues, errs, warns, "SOLID_NON_WATERTIGHT", "error", "topology", target,
+                "solid '" + target + "' is not watertight (" + str(rep.boundary_edges) + " open boundary edges)",
+                "cap open boundary loops or ensure boolean cutters close all faces")
+        }
+    }
+    if rep.shell_count > 1 {
+        push_critic_issue(issues, errs, warns, "SOLID_FLOATING_SHELLS", "warning", "topology", target,
+            "solid '" + target + "' has " + str(rep.shell_count) + " disconnected shells",
+            "verify union/move/at offsets if a single connected solid was intended")
+    }
+}
+
+fn audit_critic_csg_attachment(
+    issues $&[]CriticIssue,
+    errs $&int,
+    warns $&int,
+    target string,
+    ct &resource.CsgTreeAttachment
+) {
+    em := mdl.evaluate_csg_tree(target + "", &ct.tree) >>> (err) {
+        push_critic_issue(issues, errs, warns, "CSG_EVAL_ERROR", "error", "topology", target,
+            "CSG evaluation failed on '" + target + "': " + err.msg(),
+            "inspect brush dimensions and boolean operations")
+        <<
+    }
+    audit_critic_editable_mesh(issues, errs, warns, target, &em, true)
+}
+
+fn audit_critic_xupipe_file(
+    issues $&[]CriticIssue,
+    errs $&int,
+    warns $&int,
+    rel_path string,
+    abs_path string
+) {
+    raw := snapshot.read(abs_path + "", rm.MAX_PIPE_SCRIPT_BYTES) >>> (err) {
+        push_critic_issue(issues, errs, warns, "XUPIPE_READ_ERROR", "error", "topology", rel_path,
+            "cannot read .xupipe asset: " + err.msg(), "verify asset path exists")
+        <<
+    }
+    ev := mdl.evaluate_pipe_script(&raw, 0.0) >>> (err) {
+        push_critic_issue(issues, errs, warns, "XUPIPE_EVAL_ERROR", "error", "topology", rel_path,
+            ".xupipe evaluation failed: " + err.msg(), "fix .xupipe syntax or primitive parameters")
+        <<
+    }
+    for i in 0:ev.parts.len {
+        pt := &ev.parts[i]
+        tgt := rel_path + "#" + pt.name
+        audit_critic_editable_mesh(issues, errs, warns, tgt, &pt.editable, true)
+    }
+}
+
+fn audit_critic_xuhuman_file(
+    issues $&[]CriticIssue,
+    errs $&int,
+    warns $&int,
+    rel_path string,
+    abs_path string
+) {
+    raw := snapshot.read(abs_path + "", rm.MAX_XUHUMAN_JSON_BYTES) >>> (err) {
+        push_critic_issue(issues, errs, warns, "XUHUMAN_READ_ERROR", "error", "character", rel_path,
+            "cannot read .xuhuman asset: " + err.msg(), "verify asset path exists")
+        <<
+    }
+    _ := rm.decode_xuhuman_json(&raw) >>> (err) {
+        push_critic_issue(issues, errs, warns, "XUHUMAN_DECODE_ERROR", "error", "character", rel_path,
+            ".xuhuman schema validation failed: " + err.msg(), "fix .xuhuman JSON or update via character.patch")
+        <<
+    }
+}
+
+pub fn run_scene_critic(scene_path string) CriticReport {
+    $issues := []CriticIssue{}
+    $errs := 0
+    $warns := 0
+    $checks := 0
+
+    checks += 1
+    raw := snapshot.read(scene_path + "", scene_fmt.MAX_BYTES) >>> (err) {
+        push_critic_issue($&issues, $&errs, $&warns, "SCENE_READ_ERROR", "error", "scene", scene_path,
+            "cannot read scene file: " + err.msg(), "verify path exists and is readable")
+        << CriticReport{target: scene_path + "", passed: false, error_count: errs, warning_count: warns, checks_run: checks, issues: issues}
+    }
+
+    checks += 1
+    doc := scene_fmt.decode(&raw) >>> (err) {
+        push_critic_issue($&issues, $&errs, $&warns, "SCENE_DECODE_ERROR", "error", "scene", scene_path,
+            "scene decode failed: " + err.msg(), "fix scene JSON via scene.patch or re-save from editor")
+        << CriticReport{target: scene_path + "", passed: false, error_count: errs, warning_count: warns, checks_run: checks, issues: issues}
+    }
+
+    // 1. Transform sanity (degenerate scale / extreme world coordinates).
+    checks += 1
+    for i in 0:doc.node_count() {
+        nd := doc.node_at_ref(i) >>> (err) {
+            _ := err
+            ->
+        }
+        if nd.kind == resource.NODE_3D {
+            m := &nd.local_3d
+            sx := m.c0.xyz().length()
+            sy := m.c1.xyz().length()
+            sz := m.c2.xyz().length()
+            if !fm.finite(sx) || !fm.finite(sy) || !fm.finite(sz) || sx < 1e-6 || sy < 1e-6 || sz < 1e-6 {
+                push_critic_issue($&issues, $&errs, $&warns, "DEGENERATE_TRANSFORM", "error", "transform", nd.name,
+                    "node '" + nd.name + "' has zero or non-finite 3D scale",
+                    "set non-zero scale via scene.patch set_trs_3d (e.g. [1,1,1])")
+            }
+            p := m.c3
+            if math.abs(p.x) > 1e6 || math.abs(p.y) > 1e6 || math.abs(p.z) > 1e6 {
+                push_critic_issue($&issues, $&errs, $&warns, "EXTREME_COORDINATES", "warning", "transform", nd.name,
+                    "node '" + nd.name + "' position exceeds 1e6 units",
+                    "keep world coordinates near origin for float precision")
+            }
+        }
+    }
+
+    // 2. PBR material energy conservation & physical range checks.
+    checks += 1
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>> (err) {
+            _ := err
+            ->
+        }
+        m := &mo.material
+        peak := max3(m.base_color.x, m.base_color.y, m.base_color.z)
+        if m.metallic < 0.5 && peak > 0.96 {
+            push_critic_issue($&issues, $&errs, $&warns, "PBR_ALBEDO_TOO_BRIGHT", "warning", "material", m.name,
+                "dielectric material '" + m.name + "' base_color peak exceeds 0.96 (breaks energy conservation)",
+                "scale base_color down below 0.92 or run material.compare")
+        }
+        if peak < 0.02 && max3(m.emission.x, m.emission.y, m.emission.z) <= 0.0 {
+            push_critic_issue($&issues, $&errs, $&warns, "PBR_ALBEDO_TOO_DARK", "warning", "material", m.name,
+                "material '" + m.name + "' base_color peak below 0.02 (near-black charcoal clamp)",
+                "raise base_color above 0.03 unless intentionally pure soot")
+        }
+        if m.roughness < 0.06 {
+            push_critic_issue($&issues, $&errs, $&warns, "PBR_MIRROR_ROUGHNESS", "warning", "material", m.name,
+                "material '" + m.name + "' roughness < 0.06 can cause specular aliasing",
+                "raise roughness >= 0.08 unless intentional mirror")
+        }
+        if m.ior < 1.0 || m.ior > 3.0 {
+            push_critic_issue($&issues, $&errs, $&warns, "PBR_INVALID_IOR", "error", "material", m.name,
+                "material '" + m.name + "' IOR outside physical range [1.0, 3.0]",
+                "use ~1.5 for plastics/glass/dielectrics")
+        }
+    }
+
+    // 3. Physics3D body sanity checks.
+    checks += 1
+    for i in 0:doc.rigid_body_3d_count() {
+        rb := doc.rigid_body_3d(i) >>> (err) {
+            _ := err
+            ->
+        }
+        tgt := "node:" + str(rb.node)
+        if rb.body_type == resource.BODY_DYNAMIC && rb.mass <= 0.0 {
+            push_critic_issue($&issues, $&errs, $&warns, "PHYSICS_INVALID_BODY", "error", "physics", tgt,
+                "dynamic rigid body has non-positive mass", "set mass > 0.0")
+        }
+        if rb.mask == 0 {
+            push_critic_issue($&issues, $&errs, $&warns, "PHYSICS_MASK_ZERO", "warning", "physics", tgt,
+                "rigid body collision mask is 0 (will never collide)", "set non-zero layer/mask bitfield")
+        }
+    }
+
+    // 4. Engine budget proximity warnings.
+    checks += 1
+    if doc.node_count() > 3072 {
+        push_critic_issue($&issues, $&errs, $&warns, "BUDGET_NODES", "warning", "budget", scene_path,
+            "node count " + str(doc.node_count()) + " approaching MAX_NODES (4096)", "split scene or use WorldPartitionGrid")
+    }
+    if doc.light_count() > 24 {
+        push_critic_issue($&issues, $&errs, $&warns, "BUDGET_LIGHTS", "warning", "budget", scene_path,
+            "light count " + str(doc.light_count()) + " exceeds 24", "audit light culling radii")
+    }
+    if doc.rigid_body_3d_count() > 768 {
+        push_critic_issue($&issues, $&errs, $&warns, "BUDGET_RIGID_BODIES", "warning", "budget", scene_path,
+            "rigid body count " + str(doc.rigid_body_3d_count()) + " approaching MAX_RIGID_BODIES (1024)", "convert static props to static colliders")
+    }
+
+    // 5. 2-Manifold & Watertight Solid Topology Audit (EditableMeshAttachment & CsgTreeAttachment).
+    if doc.editable_mesh_count() > 0 || doc.csg_tree_count() > 0 {
+        checks += 1
+        for i in 0:doc.editable_mesh_count() {
+            em := doc.editable_mesh(i) >>> (err) {
+                _ := err
+                ->
+            }
+            lbl := scene_node_label(&doc, em.node)
+            audit_critic_editable_mesh($&issues, $&errs, $&warns, lbl, &em.mesh, false)
+        }
+        for i in 0:doc.csg_tree_count() {
+            ct := doc.csg_tree(i) >>> (err) {
+                _ := err
+                ->
+            }
+            lbl := scene_node_label(&doc, ct.node)
+            audit_critic_csg_attachment($&issues, $&errs, $&warns, lbl, &ct)
+        }
+    }
+
+    << CriticReport{
+        target: scene_path + "",
+        passed: errs == 0,
+        error_count: errs,
+        warning_count: warns,
+        checks_run: checks,
+        issues: issues
+    }
+}
+
+pub fn run_project_critic(project_path string, strict bool) CriticReport {
+    opts := proj.default_doctor_options()
+    rep := proj.diagnose_project_with_options(project_path + "", &opts) >>> (err) {
+        $issues := []CriticIssue{}
+        $errs := 0
+        $warns := 0
+        push_critic_issue($&issues, $&errs, $&warns, "PROJECT_DOCTOR_ERROR", "error", "project", project_path,
+            err.msg(), "verify project.json path and schema")
+        << CriticReport{target: project_path + "", passed: false, error_count: errs, warning_count: warns, checks_run: 1, issues: issues}
+    }
+
+    $issues := []CriticIssue{}
+    $errs := 0
+    $warns := 0
+    $checks := rep.checks_run
+    for i in 0:rep.issues.len {
+        di := &rep.issues[i]
+        push_critic_issue($&issues, $&errs, $&warns, di.code + "", di.severity + "", di.category + "",
+            di.path + "", di.message + "", di.hint + "")
+    }
+
+    // Run deep scene critic on every registered scene, plus 2-manifold & schema checks on .xupipe / .xuhuman assets.
+    loaded := proj.load_project(project_path + "") >>> (err) {
+        _ := err
+        $passed := errs == 0
+        if strict && warns > 0 { passed = false }
+        << CriticReport{target: project_path + "", passed: passed, error_count: errs, warning_count: warns, checks_run: checks, issues: issues}
+    }
+    for i in 0:loaded.scenes.len {
+        srep := run_scene_critic(loaded.scenes[i].resolved + "")
+        checks += srep.checks_run
+        for j in 0:srep.issues.len {
+            si := &srep.issues[j]
+            if si.code != "SCENE_READ_ERROR" && si.code != "SCENE_DECODE_ERROR" {
+                push_critic_issue($&issues, $&errs, $&warns, si.code + "", si.severity + "", si.category + "",
+                    si.target + "", si.message + "", si.suggested_fix + "")
+            }
+        }
+    }
+    for i in 0:loaded.assets.len {
+        rel := loaded.assets[i].path + ""
+        abs := loaded.assets[i].resolved + ""
+        ext := strings.to_lower(&filepath.ext(&rel))
+        if ext == ".xupipe" {
+            checks += 1
+            audit_critic_xupipe_file($&issues, $&errs, $&warns, rel, abs)
+        } else if ext == ".xuhuman" {
+            checks += 1
+            audit_critic_xuhuman_file($&issues, $&errs, $&warns, rel, abs)
+        }
+    }
+
+    $passed := errs == 0
+    if strict && warns > 0 { passed = false }
+    << CriticReport{
+        target: project_path + "",
+        passed: passed,
+        error_count: errs,
+        warning_count: warns,
+        checks_run: checks,
+        issues: issues
+    }
+}
+
+pub fn (r &CriticReport) to_json() string {
+    $b := strings.new_byte_builder(512)
+    tgt := r.target + ""
+    $p_s := "false"
+    if r.passed { p_s = "true" }
+    b.write_str("{\"target\":" + json.quote(&tgt) +
+        ",\"passed\":" + p_s +
+        ",\"error_count\":" + str(r.error_count) +
+        ",\"warning_count\":" + str(r.warning_count) +
+        ",\"checks_run\":" + str(r.checks_run) +
+        ",\"issues\":[")
+    for i in 0:r.issues.len {
+        if i > 0 { b.write_str(",") }
+        it := &r.issues[i]
+        c_s := it.code + ""
+        sv_s := it.severity + ""
+        ca_s := it.category + ""
+        tg_s := it.target + ""
+        m_s := it.message + ""
+        h_s := it.suggested_fix + ""
+        b.write_str("{\"code\":" + json.quote(&c_s) +
+            ",\"severity\":" + json.quote(&sv_s) +
+            ",\"category\":" + json.quote(&ca_s) +
+            ",\"target\":" + json.quote(&tg_s) +
+            ",\"message\":" + json.quote(&m_s) +
+            ",\"suggested_fix\":" + json.quote(&h_s) + "}")
+    }
+    b.write_str("]}")
+    << b.to_string()
+}

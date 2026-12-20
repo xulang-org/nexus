@@ -1,0 +1,384 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+mdl #"github.com/xulang-org/nexus/modeling"
+resource #"github.com/xulang-org/nexus/resources/scene"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#math
+#path/filepath
+#strings
+
+fn clamp01_solid(v f64) f64 {
+    << math.max(0.0, math.min(1.0, v))
+}
+
+fn solid_spec_to_scene_material(part_name &string, sm &rm.SolidMaterialSpec) rm.MaterialAsset {
+    $mat := rm.default_material_asset(*part_name + "_mat")
+    mat.base_color = fm.vec3(
+        clamp01_solid(sm.base_color.x),
+        clamp01_solid(sm.base_color.y),
+        clamp01_solid(sm.base_color.z)
+    )
+    mat.metallic = clamp01_solid(sm.metallic)
+    mat.roughness = math.max(0.045, math.min(1.0, sm.roughness))
+    mat.emission = fm.vec3(
+        math.max(0.0, math.min(16.0, sm.emission.x)),
+        math.max(0.0, math.min(16.0, sm.emission.y)),
+        math.max(0.0, math.min(16.0, sm.emission.z))
+    )
+    mat.clearcoat = clamp01_solid(sm.clearcoat)
+    mat.clearcoat_roughness = math.max(0.045, math.min(1.0, sm.clearcoat_roughness))
+    if sm.sheen > 0.01 {
+        mat.sheen_color = fm.vec3(
+            clamp01_solid(sm.base_color.x * sm.sheen),
+            clamp01_solid(sm.base_color.y * sm.sheen),
+            clamp01_solid(sm.base_color.z * sm.sheen)
+        )
+        mat.sheen_roughness = 0.45
+    }
+    mat.ior = math.max(1.0, math.min(2.5, sm.ior))
+    if sm.transmission > 0.05 {
+        mat.alpha_mode = rm.ALPHA_BLEND
+        mat.alpha = math.max(0.08, math.min(0.95, 1.0 - sm.transmission * 0.82))
+    }
+    << mat
+}
+
+fn merge_editable_meshes_inline(name string, parts &[]mdl.EvaluatedPipePart) rm.EditableMesh {
+    if parts.len == 1 {
+        $single := parts[0].editable.clone()
+        single.name = name + ""
+        << single
+    }
+    $out := rm.new_editable_mesh(name + "")
+    for pi in 0:parts.len {
+        src := &parts[pi].editable
+        v_off := out.vertices.len
+        c_off := out.corners.len
+        for vi in 0:src.vertices.len {
+            sv := &src.vertices[vi]
+            out.vertices.push(rm.PolyVertex{position: sv.position, color: sv.color})
+        }
+        for ci in 0:src.corners.len {
+            sc := &src.corners[ci]
+            out.corners.push(rm.PolyCorner{
+                vertex: sc.vertex + v_off,
+                uv: sc.uv,
+                has_uv: sc.has_uv,
+                normal: sc.normal,
+                has_normal: sc.has_normal
+            })
+        }
+        for fi in 0:src.faces.len {
+            sf := &src.faces[fi]
+            $fc := []int{}
+            fc.reserve(sf.corners.len)
+            for k in 0:sf.corners.len {
+                fc.push(sf.corners[k] + c_off)
+            }
+            out.faces.push(rm.PolyFace{
+                corners: fc,
+                material_slot: 0,
+                smoothing_group: sf.smoothing_group
+            })
+        }
+    }
+    out.validate() >>>
+    << out
+}
+
+fn load_patch_pipe_script(ops_doc &json.Doc, op_obj int, scene_path &string) string {
+    if ops_doc.has(op_obj, "script") {
+        << ops_doc.as_string(ops_doc.get(op_obj, "script")) >>>
+    }
+    if ops_doc.has(op_obj, "pipe_path") {
+        raw_p := ops_doc.as_string(ops_doc.get(op_obj, "pipe_path")) >>>
+        $resolved := raw_p + ""
+        if !filepath.is_abs(&resolved) {
+            sp_copy := *scene_path + ""
+            sdir := filepath.dir(sp_copy)
+            if sdir.len > 0 && sdir != "." {
+                resolved = filepath.join([sdir, resolved])
+            }
+        }
+        << snapshot.read(resolved, rm.MAX_PIPE_SCRIPT_BYTES) >>>
+    }
+    >> errors.new("scene.patch: solid pipe op requires 'script' or 'pipe_path'")
+}
+
+fn verify_pipe_parts_for_scene(ev &mdl.EvaluatedPipeScene, require_manifold bool) int {
+    if ev.parts.len == 0 {
+        >> errors.new("scene.patch: .xupipe program produced zero parts")
+    }
+    for i in 0:ev.parts.len {
+        pt := &ev.parts[i]
+        if pt.editable.vertices.len > resource.MAX_INLINE_EDITABLE_VERTICES {
+            >> errors.new("scene.patch: part '" + pt.name + "' has " + str(pt.editable.vertices.len) +
+                " vertices (> 8192 inline scene limit); export to .glb via solid.eval for dense meshes")
+        }
+        if require_manifold && (!pt.topology.watertight || !pt.topology.manifold) {
+            $hint := "non-watertight or non-manifold solid"
+            if pt.topology.hints.len > 0 { hint = pt.topology.hints[0] + "" }
+            >> errors.new("scene.patch: part '" + pt.name + "' failed 2-manifold topology gate (" + hint + ")")
+        }
+    }
+    << 0
+}
+
+fn upsert_node_editable_and_mat(
+    doc &resource.Document,
+    node_idx int,
+    mesh rm.EditableMesh,
+    mat rm.MaterialAsset
+) resource.Document {
+    $edit_meshes := []resource.EditableMeshAttachment{}
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>>
+        if em.node == node_idx { -> }
+        edit_meshes.push(em)
+    }
+    edit_meshes.push(resource.editable_mesh_attachment(node_idx, mesh))
+
+    $csgs := []resource.CsgTreeAttachment{}
+    for i in 0:doc.csg_tree_count() {
+        ct := doc.csg_tree(i) >>>
+        if ct.node == node_idx { -> }
+        csgs.push(ct)
+    }
+
+    $mats := []resource.MaterialOverrideAttachment{}
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>>
+        if mo.node == node_idx && mo.slot == 0 { -> }
+        mats.push(mo)
+    }
+    mats.push(resource.material_override_attachment(node_idx, 0, mat))
+    << resource.with_modeling_attachments(doc, edit_meshes, csgs, mats) >>>
+}
+
+fn insert_single_node_into_doc(
+    doc &resource.Document,
+    parent_idx int,
+    new_name string,
+    local_3d fm.Mat4,
+    out_idx $&int
+) resource.Document {
+    $nodes := []resource.NodeData{}
+    for ni in 0:doc.node_count() {
+        nodes.push(doc.describe_node(ni) >>>)
+    }
+    ins_at := subtree_end(&nodes, parent_idx)
+    *out_idx = ins_at
+    $next_nodes := []resource.NodeData{}
+    $next_map := []int{}
+    $inserted := false
+    for i in 0:nodes.len {
+        if i == ins_at && !inserted {
+            $ins := resource.node(parent_idx, new_name + "", resource.NODE_3D)
+            ins.local_3d = local_3d
+            next_nodes.push(ins)
+            inserted = true
+        }
+        $shifted := nodes[i]
+        if shifted.parent >= ins_at {
+            shifted.parent = shifted.parent + 1
+        }
+        next_nodes.push(shifted)
+        if i >= ins_at {
+            next_map.push(i + 1)
+        } else {
+            next_map.push(i)
+        }
+    }
+    if !inserted {
+        $ins2 := resource.node(parent_idx, new_name + "", resource.NODE_3D)
+        ins2.local_3d = local_3d
+        next_nodes.push(ins2)
+    }
+    << rebuild_document_remapped(doc, &next_nodes, &next_map) >>>
+}
+
+fn apply_set_solid_pipe_op(
+    doc &resource.Document,
+    nodes &[]resource.NodeData,
+    ops_doc &json.Doc,
+    op_obj int,
+    scene_path &string,
+    diffs $&[]string
+) resource.Document {
+    idx := resolve_node_ref(nodes, ops_doc, op_obj, "node") >>>
+    if nodes[idx].kind != resource.NODE_3D {
+        >> errors.new("scene.patch: set_solid_pipe requires Node3D")
+    }
+    script := load_patch_pipe_script(ops_doc, op_obj, scene_path) >>>
+    time_t := read_f64_field(ops_doc, op_obj, "time", 0.0) >>>
+    $req_mf := true
+    if ops_doc.has(op_obj, "require_manifold") {
+        req_mf = ops_doc.as_bool(ops_doc.get(op_obj, "require_manifold")) >>>
+    }
+    ev := mdl.evaluate_pipe_script(&script, time_t) >>>
+    verify_pipe_parts_for_scene(&ev, req_mf) >>>
+
+    $sel_idx := -1
+    if ops_doc.has(op_obj, "part") {
+        want := ops_doc.as_string(ops_doc.get(op_obj, "part")) >>>
+        for pi in 0:ev.parts.len {
+            if ev.parts[pi].name == want {
+                sel_idx = pi
+                <-
+            }
+        }
+        if sel_idx < 0 {
+            >> errors.new("scene.patch: part '" + want + "' not found in .xupipe output")
+        }
+    } else if ev.parts.len == 1 {
+        sel_idx = 0
+    }
+
+    nm := nodes[idx].name + ""
+    $mesh := rm.new_editable_mesh(nm + "")
+    $mat := rm.default_material_asset(nm + "_mat")
+    if sel_idx >= 0 {
+        pt := &ev.parts[sel_idx]
+        mesh = pt.editable.clone()
+        mesh.name = nm + ""
+        mat = solid_spec_to_scene_material(&nm, &pt.material)
+    } else {
+        mesh = merge_editable_meshes_inline(nm + "", &ev.parts) >>>
+        if mesh.vertices.len > resource.MAX_INLINE_EDITABLE_VERTICES {
+            >> errors.new("scene.patch: merged .xupipe parts exceed 8192 inline vertices; use spawn_solid_pipe")
+        }
+        mat = solid_spec_to_scene_material(&nm, &ev.parts[0].material)
+    }
+    mat.validate() >>>
+    rep := mdl.audit_editable_topology(&mesh)
+    next_doc := upsert_node_editable_and_mat(doc, idx, mesh, mat) >>>
+    diffs.push("~solid_pipe " + nm + " (" + str(rep.vertices) + "v/" + str(rep.faces) +
+        "f, watertight=" + bool_json(rep.watertight) + ", manifold=" + bool_json(rep.manifold) + ")")
+    << next_doc
+}
+
+fn apply_spawn_solid_pipe_op(
+    doc &resource.Document,
+    nodes &[]resource.NodeData,
+    ops_doc &json.Doc,
+    op_obj int,
+    scene_path &string,
+    diffs $&[]string
+) resource.Document {
+    $parent_idx := 0
+    if ops_doc.has(op_obj, "parent") {
+        parent_idx = resolve_node_ref(nodes, ops_doc, op_obj, "parent") >>>
+    }
+    script := load_patch_pipe_script(ops_doc, op_obj, scene_path) >>>
+    time_t := read_f64_field(ops_doc, op_obj, "time", 0.0) >>>
+    $req_mf := true
+    if ops_doc.has(op_obj, "require_manifold") {
+        req_mf = ops_doc.as_bool(ops_doc.get(op_obj, "require_manifold")) >>>
+    }
+    pos := read_vec3_field(ops_doc, op_obj, "position", fm.vec3(0.0, 0.0, 0.0)) >>>
+    rot := read_vec3_field(ops_doc, op_obj, "rotation_deg", fm.vec3(0.0, 0.0, 0.0)) >>>
+    scl := read_vec3_field(ops_doc, op_obj, "scale", fm.vec3(1.0, 1.0, 1.0)) >>>
+    trs := compose_trs_mat4(pos, rot, scl)
+
+    ev := mdl.evaluate_pipe_script(&script, time_t) >>>
+    verify_pipe_parts_for_scene(&ev, req_mf) >>>
+
+    $base_name := ""
+    if ops_doc.has(op_obj, "name") {
+        base_name = ops_doc.as_string(ops_doc.get(op_obj, "name")) >>>
+    }
+
+    if ev.parts.len == 1 {
+        pt := &ev.parts[0]
+        $nm := pt.name + ""
+        if base_name.len > 0 { nm = base_name + "" }
+        $new_idx := 0
+        $cur := insert_single_node_into_doc(doc, parent_idx, nm + "", trs, $&new_idx) >>>
+        $em := pt.editable.clone()
+        em.name = nm + ""
+        mat := solid_spec_to_scene_material(&nm, &pt.material)
+        mat.validate() >>>
+        cur = upsert_node_editable_and_mat(&cur, new_idx, em, mat) >>>
+        diffs.push("+solid_pipe " + nm + " (index=" + str(new_idx) + ", " +
+            str(pt.topology.vertices) + "v/" + str(pt.topology.triangles) + "t, manifold=" +
+            bool_json(pt.topology.manifold) + ")")
+        << cur
+    }
+
+    $grp_name := "SolidPipeAssembly"
+    if base_name.len > 0 { grp_name = base_name + "" }
+    $grp_idx := 0
+    $cur := insert_single_node_into_doc(doc, parent_idx, grp_name + "", trs, $&grp_idx) >>>
+    $tot_t := 0
+    for pi in 0:ev.parts.len {
+        pt := &ev.parts[pi]
+        cnm := grp_name + "_" + pt.name
+        $cidx := 0
+        cur = insert_single_node_into_doc(&cur, grp_idx, cnm + "", fm.identity_3d(), $&cidx) >>>
+        $em := pt.editable.clone()
+        em.name = cnm + ""
+        mat := solid_spec_to_scene_material(&cnm, &pt.material)
+        mat.validate() >>>
+        cur = upsert_node_editable_and_mat(&cur, cidx, em, mat) >>>
+        tot_t += pt.topology.triangles
+    }
+    diffs.push("+solid_pipe_assembly " + grp_name + " (parts=" + str(ev.parts.len) +
+        ", tris=" + str(tot_t) + ", all_manifold=" + bool_json(ev.all_manifold) + ")")
+    << cur
+}
+
+fn write_scene_solid_summary_json(doc &resource.Document, b $&strings.ByteBuilder) {
+    b.write_str(",\"editable_mesh_count\":" + str(doc.editable_mesh_count()) +
+        ",\"csg_tree_count\":" + str(doc.csg_tree_count()) +
+        ",\"solids\":[")
+    $written := 0
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>> (err) {
+            _ := err
+            ->
+        }
+        if written > 0 { b.write_str(",") }
+        rep := mdl.audit_editable_topology(&em.mesh)
+        nm := scene_node_label(doc, em.node)
+        b.write_str("{\"node\":" + str(em.node) +
+            ",\"name\":" + json.quote(&nm) +
+            ",\"kind\":\"editable_mesh\"" +
+            ",\"vertices\":" + str(rep.vertices) +
+            ",\"faces\":" + str(rep.faces) +
+            ",\"triangles\":" + str(rep.triangles) +
+            ",\"watertight\":" + bool_json(rep.watertight) +
+            ",\"manifold\":" + bool_json(rep.manifold) +
+            ",\"genus\":" + str(rep.genus) +
+            ",\"volume_m3\":" + fmt_num(rep.volume_m3) + "}")
+        written += 1
+    }
+    for i in 0:doc.csg_tree_count() {
+        ct := doc.csg_tree(i) >>> (err) {
+            _ := err
+            ->
+        }
+        nm := scene_node_label(doc, ct.node)
+        eval_m := mdl.evaluate_csg_tree(nm + "", &ct.tree) >>> (err) {
+            _ := err
+            ->
+        }
+        if written > 0 { b.write_str(",") }
+        rep := mdl.audit_editable_topology(&eval_m)
+        b.write_str("{\"node\":" + str(ct.node) +
+            ",\"name\":" + json.quote(&nm) +
+            ",\"kind\":\"csg_tree\"" +
+            ",\"vertices\":" + str(rep.vertices) +
+            ",\"faces\":" + str(rep.faces) +
+            ",\"triangles\":" + str(rep.triangles) +
+            ",\"watertight\":" + bool_json(rep.watertight) +
+            ",\"manifold\":" + bool_json(rep.manifold) +
+            ",\"genus\":" + str(rep.genus) +
+            ",\"volume_m3\":" + fmt_num(rep.volume_m3) + "}")
+        written += 1
+    }
+    b.write_str("]")
+}

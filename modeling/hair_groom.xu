@@ -1,0 +1,354 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#errors
+#math
+
+pub const SINGLE_MESH_MAX_VERTS = 240000
+pub const SINGLE_MESH_MAX_TRIS = 330000
+
+pub struct HairBuildResult {
+    pub primitives []meshes.MeshData3D
+    pub active_tri_budget int
+    pub total_triangles int
+    pub total_vertices int
+    pub effective_strands int
+    pub segments_per_strand int
+    pub sides_per_strand int
+    pub moving_mode bool
+}
+
+pub struct HairCardBakeResult {
+    pub mesh meshes.MeshData3D
+    pub card_count int
+    pub triangle_count int
+}
+
+fn hair_pack_rgba8_opaque(rgb fm.Vec3) int {
+    r := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.x)) * 255.0 + 0.5))))
+    g := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.y)) * 255.0 + 0.5))))
+    b := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.z)) * 255.0 + 0.5))))
+    << (r << 24) | (g << 16) | (b << 8) | 255
+}
+
+fn hair_unit_or(v fm.Vec3, fb fm.Vec3) fm.Vec3 {
+    lsq := v.length_sq()
+    if !v.is_finite() || lsq <= 1e-12 { << fb }
+    << v.scaled(1.0 / math.sqrt(lsq))
+}
+
+fn hair_bishop_transport(prev_t fm.Vec3, cur_t fm.Vec3, prev_n fm.Vec3) fm.Vec3 {
+    c := prev_t.dot(cur_t)
+    $cand := prev_n
+    if c > -0.998 {
+        axis := prev_t.cross(cur_t)
+        cand = prev_n.scaled(c).add(axis.cross(prev_n)).add(axis.scaled(axis.dot(prev_n) / math.max(1e-6, 1.0 + c)))
+    }
+    proj := cand.sub(cur_t.scaled(cand.dot(cur_t)))
+    << hair_unit_or(proj, prev_n)
+}
+
+fn sample_guide_catmull_point(pts &[]fm.Vec3, t_norm f64) fm.Vec3 {
+    n := pts.len
+    if n == 0 { << fm.vec3(0.0, 0.0, 0.0) }
+    if n == 1 || t_norm <= 0.0 { << pts[0] }
+    if t_norm >= 1.0 { << pts[n - 1] }
+    scaled := t_norm * f64(n - 1)
+    $i1 := int(math.floor(scaled))
+    if i1 >= n - 1 { i1 = n - 2 }
+    u := scaled - f64(i1)
+    $i0 := i1 - 1
+    if i0 < 0 { i0 = 0 }
+    i2 := i1 + 1
+    $i3 := i1 + 2
+    if i3 >= n { i3 = n - 1 }
+
+    p0 := pts[i0]
+    p1 := pts[i1]
+    p2 := pts[i2]
+    p3 := pts[i3]
+    u2 := u * u
+    u3 := u2 * u
+
+    x := 0.5 * ((2.0 * p1.x) + (-p0.x + p2.x) * u + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * u2 + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * u3)
+    y := 0.5 * ((2.0 * p1.y) + (-p0.y + p2.y) * u + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * u2 + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * u3)
+    z := 0.5 * ((2.0 * p1.z) + (-p0.z + p2.z) * u + (2.0 * p0.z - 5.0 * p1.z + 4.0 * p2.z - p3.z) * u2 + (-p0.z + 3.0 * p1.z - 3.0 * p2.z + p3.z) * u3)
+    << fm.vec3(x, y, z)
+}
+
+// Parallel-transport Bishop-frame strand tube tessellator with dual-threshold adaptive viewport decimation:
+// - `moving == true`: interactive motion budget (`<= spec.moving_tri_budget`, default 498,000 tris)
+// - `moving == false`: settled rest budget (`<= spec.settled_tri_budget`, default 298,000 tris)
+// Also supports Anime lock clustering (`spec.anime_lock_cluster` in 0..1) merging strands into crisp tapered locks.
+pub fn build_hair_strand_mesh(spec &rm.HairGroomSpec, moving bool) HairBuildResult {
+    spec.validate() >>>
+    $budget := spec.settled_tri_budget
+    if moving { budget = spec.moving_tri_budget }
+    if spec.strands.len == 0 {
+        >> errors.new("nexus hair: groom contains zero guide strands")
+    }
+
+    guide_cnt := spec.strands.len
+    $base_children := spec.children_per_guide
+    if base_children < 1 { base_children = 1 }
+    if base_children > 48 { base_children = 48 }
+
+    // Dual-threshold fidelity split: moving viewport keeps dense temporal strand silhouette; settled viewport decimates
+    // redundant sub-pixel interior strands/rings cleanly to <= settled_tri_budget (298k).
+    $sides := 3
+    $segs := 7
+    $children := base_children
+    if moving {
+        sides = 4
+        segs = 9
+        children = base_children + 2
+    }
+
+    // Enforce `total_strands * segs * sides * 2 <= budget` strictly via adaptive decimation.
+    while guide_cnt * children * segs * sides * 2 > budget && children > 1 {
+        children -= 1
+    }
+    while guide_cnt * children * segs * sides * 2 > budget && segs > 3 {
+        segs -= 1
+    }
+    while guide_cnt * children * segs * sides * 2 > budget && sides > 2 {
+        sides -= 1
+    }
+
+    $tris_per_strand := segs * sides * 2
+    if tris_per_strand < 1 { tris_per_strand = 1 }
+    verts_per_strand := (segs + 1) * sides + 1
+    $max_strands := budget / tris_per_strand
+    if max_strands < 1 { max_strands = 1 }
+
+    anime_clump := math.max(0.0, math.min(1.0, spec.anime_lock_cluster))
+    clump := math.max(0.0, math.min(1.0, spec.clump_strength + 0.45 * anime_clump))
+
+    $prims := []meshes.MeshData3D{}
+    $cur_mesh := meshes.new_mesh_data_3d()
+    $tot_tris := 0
+    $tot_verts := 0
+    $emitted_strands := 0
+
+    two_pi := 2.0 * math.pi()
+    for gi in 0:guide_cnt {
+        if emitted_strands >= max_strands { <- }
+        guide := &spec.strands[gi]
+        g_tan0 := hair_unit_or(guide.points[1].sub(guide.points[0]), fm.vec3(0.0, -1.0, 0.0))
+        $ref_up := fm.vec3(0.0, 0.0, 1.0)
+        if math.abs(g_tan0.dot(ref_up)) > 0.9 { ref_up = fm.vec3(1.0, 0.0, 0.0) }
+        g_side0 := hair_unit_or(g_tan0.cross(ref_up), fm.vec3(1.0, 0.0, 0.0))
+        g_bin0 := hair_unit_or(g_tan0.cross(g_side0), fm.vec3(0.0, 0.0, 1.0))
+
+        for ci in 0:children {
+            if emitted_strands >= max_strands { <- }
+            if cur_mesh.vertex_count() + verts_per_strand > SINGLE_MESH_MAX_VERTS ||
+                cur_mesh.triangle_count() + tris_per_strand > SINGLE_MESH_MAX_TRIS {
+                cur_mesh.validate() >>>
+                prims.push(~cur_mesh)
+                cur_mesh = meshes.new_mesh_data_3d()
+            }
+
+            // Deterministic golden-angle disk offset around guide root.
+            $off_r := 0.0
+            $off_ang := 0.0
+            if ci > 0 {
+                off_r = guide.base_radius_m * (2.6 - 1.2 * anime_clump) * math.sqrt(f64(ci) / f64(children))
+                off_ang = f64(gi * 17 + ci) * 2.399963229728653
+            }
+            disk_dx := off_r * math.cos(off_ang)
+            disk_dz := off_r * math.sin(off_ang)
+
+            $centers := []fm.Vec3{}
+            for si in 0:(segs + 1) {
+                t := f64(si) / f64(segs)
+                gp := sample_guide_catmull_point(&guide.points, t)
+                clump_atten := 1.0 - clump * math.pow_f64(t, 0.75)
+                off := g_side0.scaled(disk_dx * clump_atten).add(g_bin0.scaled(disk_dz * clump_atten))
+                centers.push(gp.add(off))
+            }
+
+            base_v := cur_mesh.vertex_count()
+            $prev_t := hair_unit_or(centers[1].sub(centers[0]), fm.vec3(0.0, -1.0, 0.0))
+            $init_n := guide.root_normal.sub(prev_t.scaled(guide.root_normal.dot(prev_t)))
+            if init_n.length_sq() <= 1e-10 {
+                init_n = prev_t.cross(ref_up)
+            }
+            $frame_n := hair_unit_or(init_n, g_side0)
+
+            for si in 0:(segs + 1) {
+                t := f64(si) / f64(segs)
+                $cur_t := prev_t
+                if si < segs {
+                    cur_t = hair_unit_or(centers[si + 1].sub(centers[si]), prev_t)
+                }
+                if si > 0 {
+                    frame_n = hair_bishop_transport(prev_t, cur_t, frame_n)
+                }
+                frame_b := hair_unit_or(cur_t.cross(frame_n), g_bin0)
+                prev_t = cur_t
+
+                // Anime lock clustering widens mid-body rib and sharpens tip taper.
+                $rad := guide.base_radius_m * (1.0 - t) + guide.tip_radius_m * t
+                if anime_clump > 0.01 {
+                    lock_profile := math.sin(math.min(1.0, t * 1.12) * math.pi() * 0.88)
+                    rad = rad * (1.0 - 0.5 * anime_clump) + (guide.base_radius_m * 1.65 * lock_profile + 0.0003) * anime_clump
+                }
+                rad = math.max(0.0002, rad)
+
+                col_lin := guide.root_color.lerp(guide.tip_color, t)
+                rgba8 := hair_pack_rgba8_opaque(col_lin)
+
+                for ri in 0:sides {
+                    ang := (f64(ri) / f64(sides)) * two_pi
+                    ca := math.cos(ang)
+                    sa := math.sin(ang)
+                    // Slight ribbon flattening along scalp normal when anime_clump > 0.
+                    flat_b := 1.0 - 0.42 * anime_clump
+                    radial := frame_n.scaled(ca).add(frame_b.scaled(sa * flat_b))
+                    nrm := hair_unit_or(radial, frame_n)
+                    vpos := centers[si].add(frame_n.scaled(ca * rad)).add(frame_b.scaled(sa * rad * flat_b))
+                    // Tangent aligned with strand flow `cur_t` so `soft_hdr_hair3d` Marschner R+TRT highlights align along strand!
+                    tan_raw := cur_t.sub(nrm.scaled(cur_t.dot(nrm)))
+                    tan_u := hair_unit_or(tan_raw, frame_b)
+                    cur_mesh.vertex_tangent(
+                        vpos, rgba8, nrm,
+                        fm.vec2(f64(ri) / f64(sides), t),
+                        fm.vec4(tan_u.x, tan_u.y, tan_u.z, 1.0)
+                    ) >>>
+                }
+            }
+
+            // Tip cap vertex for closed silhouette
+            tip_col := hair_pack_rgba8_opaque(guide.tip_color)
+            tip_n := prev_t
+            tip_tan_raw := frame_n.sub(tip_n.scaled(frame_n.dot(tip_n)))
+            tip_tan := hair_unit_or(tip_tan_raw, g_side0)
+            tip_vid := cur_mesh.vertex_count()
+            cur_mesh.vertex_tangent(
+                centers[segs].add(prev_t.scaled(guide.tip_radius_m * 1.5)),
+                tip_col, tip_n, fm.vec2(0.5, 1.0),
+                fm.vec4(tip_tan.x, tip_tan.y, tip_tan.z, 1.0)
+            ) >>>
+
+            for si in 0:(segs - 1) {
+                r0 := base_v + si * sides
+                r1 := base_v + (si + 1) * sides
+                for ri in 0:sides {
+                    $ri_next := ri + 1
+                    if ri_next >= sides { ri_next = 0 }
+                    cur_mesh.triangle(r0 + ri, r1 + ri, r1 + ri_next) >>>
+                    cur_mesh.triangle(r0 + ri, r1 + ri_next, r0 + ri_next) >>>
+                }
+            }
+            // Final segment tapers cleanly into tip_vid (sides triangles + previous segments, keeping <= tris_per_strand).
+            last_ring := base_v + (segs - 1) * sides
+            for ri in 0:sides {
+                $ri_next := ri + 1
+                if ri_next >= sides { ri_next = 0 }
+                cur_mesh.triangle(last_ring + ri, tip_vid, last_ring + ri_next) >>>
+            }
+
+            emitted_strands += 1
+        }
+    }
+
+    if cur_mesh.triangle_count() > 0 {
+        cur_mesh.validate() >>>
+        prims.push(~cur_mesh)
+    }
+    for i in 0:prims.len {
+        tot_tris += prims[i].triangle_count()
+        tot_verts += prims[i].vertex_count()
+    }
+
+    << HairBuildResult{
+        primitives: prims,
+        active_tri_budget: budget,
+        total_triangles: tot_tris,
+        total_vertices: tot_verts,
+        effective_strands: emitted_strands,
+        segments_per_strand: segs,
+        sides_per_strand: sides,
+        moving_mode: moving
+    }
+}
+
+// Mobile / Wasm mini-game hair-card baker: converts guide strands into scalp-aligned quad-strip hair cards
+// strictly within `spec.card_tri_budget` (default <= 1,800 triangles) with strand-flow tangents and UVs.
+pub fn bake_hair_cards(spec &rm.HairGroomSpec) HairCardBakeResult {
+    spec.validate() >>>
+    if spec.strands.len == 0 {
+        >> errors.new("nexus hair: cannot bake hair cards from empty groom")
+    }
+    $tri_budget := spec.card_tri_budget
+    if tri_budget < 32 { tri_budget = 32 }
+
+    segs := 6
+    tris_per_card := 12
+    $max_cards := tri_budget / tris_per_card
+    if max_cards < 1 { max_cards = 1 }
+    $stride := 1
+    if spec.strands.len > max_cards {
+        stride = (spec.strands.len + max_cards - 1) / max_cards
+        if stride < 1 { stride = 1 }
+    }
+
+    $mesh := meshes.new_mesh_data_3d()
+    $cards := 0
+    $next_pick := 0
+    for gi in 0:spec.strands.len {
+        if gi < next_pick { -> }
+        next_pick = gi + stride
+        if cards >= max_cards { <- }
+        st := &spec.strands[gi]
+        base_v := mesh.vertex_count()
+        card_half_w := math.max(0.008, st.base_radius_m * 4.2)
+
+        $prev_t := hair_unit_or(st.points[1].sub(st.points[0]), fm.vec3(0.0, -1.0, 0.0))
+        $out_n := hair_unit_or(st.root_normal.sub(prev_t.scaled(st.root_normal.dot(prev_t))), fm.vec3(0.0, 1.0, 0.0))
+
+        for si in 0:(segs + 1) {
+            t := f64(si) / f64(segs)
+            cp := sample_guide_catmull_point(&st.points, t)
+            $cur_t := prev_t
+            if si < segs {
+                next_p := sample_guide_catmull_point(&st.points, f64(si + 1) / f64(segs))
+                cur_t = hair_unit_or(next_p.sub(cp), prev_t)
+            }
+            if si > 0 {
+                out_n = hair_bishop_transport(prev_t, cur_t, out_n)
+            }
+            side := hair_unit_or(cur_t.cross(out_n), fm.vec3(1.0, 0.0, 0.0))
+            nrm := hair_unit_or(side.cross(cur_t), out_n)
+            tan_u := hair_unit_or(cur_t.sub(nrm.scaled(cur_t.dot(nrm))), cur_t)
+            prev_t = cur_t
+
+            taper := math.sin(math.min(1.0, 0.18 + t * 0.82) * math.pi() * 0.92)
+            hw := card_half_w * (0.35 + 0.65 * taper) * (1.0 - 0.55 * t * t)
+            rgba8 := hair_pack_rgba8_opaque(st.root_color.lerp(st.tip_color, t))
+
+            pl := cp.sub(side.scaled(hw))
+            pr := cp.add(side.scaled(hw))
+            mesh.vertex_tangent(pl, rgba8, nrm, fm.vec2(0.0, t), fm.vec4(tan_u.x, tan_u.y, tan_u.z, 1.0)) >>>
+            mesh.vertex_tangent(pr, rgba8, nrm, fm.vec2(1.0, t), fm.vec4(tan_u.x, tan_u.y, tan_u.z, 1.0)) >>>
+        }
+        for si in 0:segs {
+            r0 := base_v + si * 2
+            r1 := base_v + (si + 1) * 2
+            mesh.triangle(r0, r1, r1 + 1) >>>
+            mesh.triangle(r0, r1 + 1, r0 + 1) >>>
+        }
+        cards += 1
+    }
+
+    mesh.validate() >>>
+    tri_cnt := mesh.triangle_count()
+    << HairCardBakeResult{
+        mesh: mesh,
+        card_count: cards,
+        triangle_count: tri_cnt
+    }
+}

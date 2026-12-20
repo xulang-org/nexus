@@ -10,7 +10,7 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.8` (aligned with **Xu SDK v0.19.0**).
+Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.9` (aligned with **Xu SDK v0.19.0**).
 
 The engine is built around composition and explicit lifetimes: 2D/3D rendering and windowing sit directly on top of the Xu standard library `gpu` and `window` packages, while Nexus independently provides the scene tree (`SceneTree` + `RuntimeWorld`), explicit frame graph (`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`), Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer, Clustered Forward (`16×16×24`, up to 1,024 lights), Split-Sum GGX IBL, L1 SH + DDGI, GTAO / SSR / Karis Bloom / ACES / TAA, modular software HDR/raster rendering (`soft_hdr_*3d` / `software_*3d`), GPU Compute 3×4 linear skinning and animation state machines, 6-DOF rigid bodies (`MAX_RIGID_BODIES = 1024`) / XPBD / articulated ragdolls / vehicle physics, tiled NavMesh + RVO crowd avoidance, zero-allocation XuScript VM + dual-track C99/Xu AOT, the signed `AssetVfs` / `AssetServer` asset pipeline, Audio DSP and Spatial 2.0, XACP automation control, the XUUI editor (`cmd/project_editor`), and multi-platform export. All 56 3D shaders provide MSL / GLSL 450 / HLSL SM 6.0 source parity and verification (hardware GPU pixel verification currently covers macOS arm64 / Metal, alongside project export for iOS / Android / WeChat Mini Games / Douyin Mini Games).
 
@@ -40,7 +40,7 @@ module: example/my_game
 version: !ver 0.1.0
 xu: !ver 0.19.0
 deps:
-  nexus: github.com/xulang-org/nexus@^0.1.8
+  nexus: github.com/xulang-org/nexus@^0.1.9
 ```
 
 Common targeted and regression verification targets (see [Node Scenes, Project Scaffolding & Verification Contracts Guide](guides/SCENES_AND_PROJECTS.md#core-contracts) for the full test list):
@@ -62,6 +62,7 @@ To keep the main README concise, detailed examples, CLI flags, and technical spe
 | [guides/SCENES_AND_PROJECTS.md](guides/SCENES_AND_PROJECTS.md) | `.xuscene` v1–v10 format, scene & GLB surface restoration, standard game project layout (`nexus-project init/doctor/layout`), asset indexing & editing, scene service composition, core contracts, and local verification |
 | [guides/AUDIO_SCRIPT_AND_SYSTEMS.md](guides/AUDIO_SCRIPT_AND_SYSTEMS.md) | Scene audio & script attachments, WAV/ADPCM/bus DSP/Spatial Audio 2.0, XuScript VM & AOT hot reload, 3D physics & playable course baseline, XACP agent control, multi-gamepad & i18n |
 | [guides/PLATFORMS.md](guides/PLATFORMS.md) | Native iOS / Android Phone 2D/3D examples, WeChat Mini Program & Douyin Mini Game 2D/3D WebGL export, Steamworks, consoles (Xbox/PS/Switch), and TapTap v4 integration |
+| [guides/AI_AGENT_WORKFLOW.md](guides/AI_AGENT_WORKFLOW.md) | AI-Native closed-loop workflow: `nexus-mcp` server, `scene.patch`, `critic.check`/`critic.play`, pure-CPU HDR `material.compare`, deterministic replay fingerprinting, Argus XACP inspection, and editor Activity Feed |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution workflow and development constraints |
 | [RELEASES.md](RELEASES.md) / [RELEASES.zh-CN.md](RELEASES.zh-CN.md) | Release notes (English & Simplified Chinese) |
 
@@ -125,8 +126,8 @@ For GPU and window stdlib details and cross-backend samples, see [guides/RENDERI
 
 ## CI & Releases
 
-- `python3 tools/ci_run.py --modes all`: cross-platform CI entry point covering architecture/boundary/cross-backend shader & release-identity contract checks (`contracts`), 3 native `.xulib` bridge builds (`native`: `nexus_steam` / `nexus_console` / `nexus_taptap`), per-backend shader generation (`shaders`), static checks on core entry points (`check`), windowless/GPU-free core regression suite (`test`), and 6 distributable CLI/Studio tool builds (`build-tools`).
-- `python3 tools/check_release_identity.py` (or `make release-identity-check`): verifies version consistency across root `xu.xun`, all 49 submodule `xu:` manifests, `resources/project/mod.xu`, `README.md`, `guides/`, and `RELEASES*.md`.
+- `python3 tools/ci_run.py --modes all`: cross-platform CI entry point covering architecture/boundary/cross-backend shader & release-identity contract checks (`contracts`), 3 native `.xulib` bridge builds (`native`: `nexus_steam` / `nexus_console` / `nexus_taptap`), per-backend shader generation (`shaders`), static checks on core entry points (`check`), windowless/GPU-free core regression suite (`test`), and 7 distributable CLI/Studio tool builds (`build-tools`).
+- `python3 tools/check_release_identity.py` (or `make release-identity-check`): verifies version consistency across root `xu.xun`, all 50 `xu:` manifests, `resources/project/mod.xu`, `README.md`, `guides/`, and `RELEASES*.md`.
 - `.github/workflows/ci.yml` runs architecture contracts, native bridges, shader generation, static checks, windowless/GPU-free core regressions, and release tool builds across `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, and `windows-x64` (GPU pixel verification runs on `macos-arm64` Metal and in the `gpu-metal-smoke` job); `.github/workflows/release.yml` uses a split build-and-publish workflow that builds tools and multi-platform `.xulib` archives on `v*` tags or manual dispatch, verifies `SHA256SUMS` and `validation.json`, and publishes the GitHub Release (see [RELEASES.zh-CN.md](RELEASES.zh-CN.md) and [RELEASES.md](RELEASES.md)).
 
 ## References & Acknowledgments

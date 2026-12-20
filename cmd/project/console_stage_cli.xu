@@ -1,0 +1,398 @@
+@main
+
+bm #"github.com/xulang-org/nexus/integration/bundle"
+proj #"github.com/xulang-org/nexus/integration/project"
+rc #"github.com/xulang-org/nexus/resources/console"
+rt #"github.com/xulang-org/nexus/resources/taptap"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#os
+#path/filepath
+#strings
+
+fn copy_project_into_content(project &proj.Project, content_dir &string, bin_path &string,
+        manifest_entries $&[]string, rel_list $&[]string) int {
+    proj_raw := snapshot.read(project.path + "", bm.MAX_ASSET_BYTES) >>>
+    write_staged_file(content_dir, &"project.json", &proj_raw, manifest_entries) >>>
+    rel_list.push("project.json")
+    for si in 0:project.scenes.len {
+        ent := &project.scenes[si]
+        raw := snapshot.read(ent.resolved + "", bm.MAX_ASSET_BYTES) >>>
+        write_staged_file(content_dir, &ent.path, &raw, manifest_entries) >>>
+        rel_list.push(ent.path + "")
+    }
+    for ai in 0:project.assets.len {
+        ent := &project.assets[ai]
+        raw := snapshot.read(ent.resolved + "", bm.MAX_ASSET_BYTES) >>>
+        write_staged_file(content_dir, &ent.path, &raw, manifest_entries) >>>
+        rel_list.push(ent.path + "")
+    }
+    cfgs := collect_project_runtime_configs(project)
+    for ci in 0:cfgs.len {
+        ent := &cfgs[ci]
+        raw := snapshot.read(ent.resolved + "", bm.MAX_ASSET_BYTES) >>>
+        write_staged_file(content_dir, &ent.path, &raw, manifest_entries) >>>
+        rel_list.push(ent.path + "")
+    }
+    if bin_path.len > 0 {
+        b_raw := snapshot.read(bin_path + "", bm.MAX_ASSET_BYTES) >>>
+        bin_arg := bin_path + ""
+        b_name := filepath.base(bin_arg)
+        write_staged_file(content_dir, &b_name, &b_raw, manifest_entries) >>>
+        rel_list.push(b_name)
+    }
+    << 0
+}
+
+fn run_xbox_validate(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project xbox-validate <xbox.json>")
+        << 0
+    }
+    if args.len != 3 { >> errors.new("usage: nexus-project xbox-validate <xbox.json>") }
+    raw := snapshot.read(args[2] + "", 1048576) >>>
+    cfg := rc.decode_xbox_config_json(&raw) >>>
+    rep := rc.audit_xbox_certification(&cfg, 90)
+    if !rep.passed {
+        >> errors.new("nexus xbox: certification audit failed: " + rep.issues[0].message)
+    }
+    println("VALID_XBOX store_id=" + cfg.store_id + " title_id=" + cfg.title_id_hex +
+        " achievements=" + str(cfg.achievement_ids.len) + " dlcs=" + str(cfg.dlc_store_ids.len) + " xr_pass=true")
+    << 0
+}
+
+fn run_xbox_stage(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project xbox-stage <project.json> --xbox <xbox.json> --output <dir> [--binary <path>]")
+        << 0
+    }
+    $project_path := ""
+    $xbox_path := ""
+    $output_dir := ""
+    $bin_path := ""
+    $i := 2
+    while i < args.len {
+        arg := args[i] + ""
+        if arg == "--xbox" && i + 1 < args.len {
+            xbox_path = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--output" && i + 1 < args.len {
+            output_dir = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--binary" && i + 1 < args.len {
+            bin_path = args[i + 1] + ""
+            i = i + 2
+        } else if project_path.len == 0 {
+            project_path = arg
+            i = i + 1
+        } else {
+            >> errors.new("unexpected argument in xbox-stage: " + arg)
+        }
+    }
+    if project_path.len == 0 || output_dir.len == 0 {
+        >> errors.new("usage: nexus-project xbox-stage <project.json> [--xbox <xbox.json>] --output <dir> [--binary <path>]")
+    }
+    project := proj.load_project(project_path + "") >>>
+    resolved_xbox := resolve_platform_cfg(&project, &xbox_path, &project.platforms.xbox, "--xbox") >>>
+    xraw := snapshot.read(resolved_xbox + "", 1048576) >>>
+    cfg := rc.decode_xbox_config_json(&xraw) >>>
+    rep := rc.audit_xbox_certification(&cfg, 90)
+    if !rep.passed { >> errors.new("nexus xbox: XR certification failed") }
+
+    content_dir := filepath.join([output_dir + "", "content"])
+    os.mkdir_all(content_dir + "") >>>
+    $manifest_entries := []string{}
+    $rel_list := []string{}
+    copy_project_into_content(&project, &content_dir, &bin_path, $&manifest_entries, $&rel_list) >>>
+
+    game_cfg_xml := rc.generate_microsoft_game_config_xml(&cfg) >>>
+    write_staged_file(&content_dir, &"MicrosoftGame.config", &game_cfg_xml, $&manifest_entries) >>>
+    rel_list.push("MicrosoftGame.config")
+
+    layout_xml := rc.generate_xbox_layout_xml(&cfg, &rel_list) >>>
+    snapshot.write_atomic(filepath.join([output_dir + "", "layout.xml"]), &layout_xml) >>>
+
+    tid_s := cfg.title_id_hex + ""
+    sid_s := cfg.store_id + ""
+    staged_count := manifest_entries.len
+    $mb := strings.new_byte_builder(512)
+    mb.write_str("{\n")
+    mb.write_str("  \"title_id\": " + json.quote(&tid_s) + ",\n")
+    mb.write_str("  \"store_id\": " + json.quote(&sid_s) + ",\n")
+    mb.write_str("  \"xr_passed\": true,\n")
+    mb.write_str("  \"files\": [\n" + strings.join(manifest_entries, ",\n") + "\n  ]\n}\n")
+    mraw := mb.to_string()
+    snapshot.write_atomic(filepath.join([output_dir + "", "xbox_stage_manifest.json"]), &mraw) >>>
+
+    println("STAGED_XBOX title_id=" + cfg.title_id_hex + " files=" + str(staged_count))
+    << 0
+}
+
+fn run_ps_validate(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project ps-validate <ps.json>")
+        << 0
+    }
+    if args.len != 3 { >> errors.new("usage: nexus-project ps-validate <ps.json>") }
+    raw := snapshot.read(args[2] + "", 1048576) >>>
+    cfg := rc.decode_ps_config_json(&raw) >>>
+    rep := rc.audit_ps_certification(&cfg, 90)
+    if !rep.passed {
+        >> errors.new("nexus ps: certification audit failed: " + rep.issues[0].message)
+    }
+    println("VALID_PS title_id=" + cfg.title_id + " content_id=" + cfg.content_id +
+        " trophies=" + str(cfg.trophies.len) + " activities=" + str(cfg.activities.len) + " trc_pass=true")
+    << 0
+}
+
+fn run_ps_stage(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project ps-stage <project.json> --ps <ps.json> --output <dir> [--binary <path>]")
+        << 0
+    }
+    $project_path := ""
+    $ps_path := ""
+    $output_dir := ""
+    $bin_path := ""
+    $i := 2
+    while i < args.len {
+        arg := args[i] + ""
+        if arg == "--ps" && i + 1 < args.len {
+            ps_path = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--output" && i + 1 < args.len {
+            output_dir = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--binary" && i + 1 < args.len {
+            bin_path = args[i + 1] + ""
+            i = i + 2
+        } else if project_path.len == 0 {
+            project_path = arg
+            i = i + 1
+        } else {
+            >> errors.new("unexpected argument in ps-stage: " + arg)
+        }
+    }
+    if project_path.len == 0 || output_dir.len == 0 {
+        >> errors.new("usage: nexus-project ps-stage <project.json> [--ps <ps.json>] --output <dir> [--binary <path>]")
+    }
+    project := proj.load_project(project_path + "") >>>
+    resolved_ps := resolve_platform_cfg(&project, &ps_path, &project.platforms.playstation, "--ps") >>>
+    praw := snapshot.read(resolved_ps + "", 1048576) >>>
+    cfg := rc.decode_ps_config_json(&praw) >>>
+    rep := rc.audit_ps_certification(&cfg, 90)
+    if !rep.passed { >> errors.new("nexus ps: TRC certification failed") }
+
+    content_dir := filepath.join([output_dir + "", "content"])
+    os.mkdir_all(content_dir + "") >>>
+    $manifest_entries := []string{}
+    $rel_list := []string{}
+    copy_project_into_content(&project, &content_dir, &bin_path, $&manifest_entries, $&rel_list) >>>
+
+    param_json := rc.generate_ps_param_json(&cfg) >>>
+    write_staged_file(&content_dir, &"sce_sys/param.json", &param_json, $&manifest_entries) >>>
+    rel_list.push("sce_sys/param.json")
+
+    uds_json := rc.generate_ps_uds_schema_json(&cfg) >>>
+    write_staged_file(&content_dir, &"sce_sys/trophy2/uds_schema.json", &uds_json, $&manifest_entries) >>>
+    rel_list.push("sce_sys/trophy2/uds_schema.json")
+
+    gp5_xml := rc.generate_ps_gp5_xml(&cfg, &rel_list) >>>
+    snapshot.write_atomic(filepath.join([output_dir + "", "package.gp5"]), &gp5_xml) >>>
+
+    tid_s := cfg.title_id + ""
+    cid_s := cfg.content_id + ""
+    staged_count := manifest_entries.len
+    $mb := strings.new_byte_builder(512)
+    mb.write_str("{\n")
+    mb.write_str("  \"title_id\": " + json.quote(&tid_s) + ",\n")
+    mb.write_str("  \"content_id\": " + json.quote(&cid_s) + ",\n")
+    mb.write_str("  \"trc_passed\": true,\n")
+    mb.write_str("  \"files\": [\n" + strings.join(manifest_entries, ",\n") + "\n  ]\n}\n")
+    mraw := mb.to_string()
+    snapshot.write_atomic(filepath.join([output_dir + "", "ps_stage_manifest.json"]), &mraw) >>>
+
+    println("STAGED_PS title_id=" + cfg.title_id + " files=" + str(staged_count))
+    << 0
+}
+
+fn run_switch_validate(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project switch-validate <switch.json>")
+        << 0
+    }
+    if args.len != 3 { >> errors.new("usage: nexus-project switch-validate <switch.json>") }
+    raw := snapshot.read(args[2] + "", 1048576) >>>
+    cfg := rc.decode_switch_config_json(&raw) >>>
+    rep := rc.audit_switch_certification(&cfg, 90, 100)
+    if !rep.passed {
+        >> errors.new("nexus switch: Lotcheck audit failed: " + rep.issues[0].message)
+    }
+    println("VALID_SWITCH app_id=" + cfg.application_id_hex + " gen=" + str(cfg.target_generation) +
+        " save_mb=" + str(cfg.save_quota_mb) + " aocs=" + str(cfg.aoc_indices.len) + " lotcheck_pass=true")
+    << 0
+}
+
+fn run_switch_stage(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project switch-stage <project.json> --switch <switch.json> --output <dir> [--binary <path>]")
+        << 0
+    }
+    $project_path := ""
+    $switch_path := ""
+    $output_dir := ""
+    $bin_path := ""
+    $i := 2
+    while i < args.len {
+        arg := args[i] + ""
+        if arg == "--switch" && i + 1 < args.len {
+            switch_path = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--output" && i + 1 < args.len {
+            output_dir = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--binary" && i + 1 < args.len {
+            bin_path = args[i + 1] + ""
+            i = i + 2
+        } else if project_path.len == 0 {
+            project_path = arg
+            i = i + 1
+        } else {
+            >> errors.new("unexpected argument in switch-stage: " + arg)
+        }
+    }
+    if project_path.len == 0 || output_dir.len == 0 {
+        >> errors.new("usage: nexus-project switch-stage <project.json> [--switch <switch.json>] --output <dir> [--binary <path>]")
+    }
+    project := proj.load_project(project_path + "") >>>
+    resolved_sw := resolve_platform_cfg(&project, &switch_path, &project.platforms.switch_cfg, "--switch") >>>
+    sraw := snapshot.read(resolved_sw + "", 1048576) >>>
+    cfg := rc.decode_switch_config_json(&sraw) >>>
+    rep := rc.audit_switch_certification(&cfg, 90, 100)
+    if !rep.passed { >> errors.new("nexus switch: Lotcheck audit failed") }
+
+    romfs_dir := filepath.join([output_dir + "", "romfs"])
+    meta_dir := filepath.join([output_dir + "", "meta"])
+    os.mkdir_all(romfs_dir + "") >>>
+    os.mkdir_all(meta_dir + "") >>>
+    $manifest_entries := []string{}
+    $rel_list := []string{}
+    copy_project_into_content(&project, &romfs_dir, &bin_path, $&manifest_entries, $&rel_list) >>>
+
+    nmeta_xml := rc.generate_switch_nmeta_xml(&cfg) >>>
+    snapshot.write_atomic(filepath.join([meta_dir + "", "application.nmeta"]), &nmeta_xml) >>>
+
+    aid_s := cfg.application_id_hex + ""
+    staged_count := manifest_entries.len
+    $mb := strings.new_byte_builder(512)
+    mb.write_str("{\n")
+    mb.write_str("  \"application_id_hex\": " + json.quote(&aid_s) + ",\n")
+    mb.write_str("  \"target_generation\": " + str(cfg.target_generation) + ",\n")
+    mb.write_str("  \"lotcheck_passed\": true,\n")
+    mb.write_str("  \"files\": [\n" + strings.join(manifest_entries, ",\n") + "\n  ]\n}\n")
+    mraw := mb.to_string()
+    snapshot.write_atomic(filepath.join([output_dir + "", "switch_stage_manifest.json"]), &mraw) >>>
+
+    println("STAGED_SWITCH app_id=" + cfg.application_id_hex + " files=" + str(staged_count))
+    << 0
+}
+
+fn run_taptap_validate(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project taptap-validate <taptap.json>")
+        << 0
+    }
+    if args.len != 3 { >> errors.new("usage: nexus-project taptap-validate <taptap.json>") }
+    raw := snapshot.read(args[2] + "", 1048576) >>>
+    cfg := rt.decode_config_json(&raw) >>>
+    rep := rt.audit_taptap_submission(&cfg)
+    if !rep.passed {
+        >> errors.new("nexus taptap: submission audit failed: " + rep.issues[0].message)
+    }
+    $reg_s := "cn"
+    if cfg.region == rt.REGION_GLOBAL { reg_s = "global" }
+    $tgt_s := "android"
+    if cfg.target_platform == rt.TARGET_IOS { tgt_s = "ios" }
+    else if cfg.target_platform == rt.TARGET_PC { tgt_s = "pc" }
+    println("VALID_TAPTAP client_id=" + cfg.client_id + " region=" + reg_s +
+        " target=" + tgt_s + " age_rating=" + str(cfg.age_rating))
+    << 0
+}
+
+fn run_taptap_stage(args &[]string) int {
+    if has_help_flag(args, 2) {
+        println("usage: nexus-project taptap-stage <project.json> --taptap <taptap.json> --output <dir> [--binary <path>]")
+        << 0
+    }
+    $project_path := ""
+    $taptap_path := ""
+    $output_dir := ""
+    $bin_path := ""
+    $i := 2
+    while i < args.len {
+        arg := args[i] + ""
+        if arg == "--taptap" && i + 1 < args.len {
+            taptap_path = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--output" && i + 1 < args.len {
+            output_dir = args[i + 1] + ""
+            i = i + 2
+        } else if arg == "--binary" && i + 1 < args.len {
+            bin_path = args[i + 1] + ""
+            i = i + 2
+        } else if project_path.len == 0 {
+            project_path = arg
+            i = i + 1
+        } else {
+            >> errors.new("unexpected argument in taptap-stage: " + arg)
+        }
+    }
+    if project_path.len == 0 || output_dir.len == 0 {
+        >> errors.new("usage: nexus-project taptap-stage <project.json> [--taptap <taptap.json>] --output <dir> [--binary <path>]")
+    }
+    project := proj.load_project(project_path + "") >>>
+    resolved_tap := resolve_platform_cfg(&project, &taptap_path, &project.platforms.taptap, "--taptap") >>>
+    traw := snapshot.read(resolved_tap + "", 1048576) >>>
+    cfg := rt.decode_config_json(&traw) >>>
+    rep := rt.audit_taptap_submission(&cfg)
+    if !rep.passed { >> errors.new("nexus taptap: submission audit failed") }
+
+    content_dir := filepath.join([output_dir + "", "content"])
+    tap_dir := filepath.join([output_dir + "", "taptap"])
+    os.mkdir_all(content_dir + "") >>>
+    os.mkdir_all(tap_dir + "") >>>
+    $manifest_entries := []string{}
+    $rel_list := []string{}
+    copy_project_into_content(&project, &content_dir, &bin_path, $&manifest_entries, $&rel_list) >>>
+
+    sdk_cfg := rt.generate_taptap_sdk_config_json(&cfg) >>>
+    snapshot.write_atomic(filepath.join([tap_dir + "", "taptap_sdk_config.json"]), &sdk_cfg) >>>
+
+    if cfg.target_platform == rt.TARGET_ANDROID {
+        man := rt.generate_android_manifest_snippet(&cfg) >>>
+        snapshot.write_atomic(filepath.join([tap_dir + "", "TapTapAndroidManifest.xml"]), &man) >>>
+    } else if cfg.target_platform == rt.TARGET_IOS {
+        plist := rt.generate_ios_info_plist_snippet(&cfg) >>>
+        snapshot.write_atomic(filepath.join([tap_dir + "", "TapTapInfo.plist"]), &plist) >>>
+    } else {
+        appid := rt.generate_pc_appid_txt(&cfg) >>>
+        snapshot.write_atomic(filepath.join([tap_dir + "", "taptap_client_id.txt"]), &appid) >>>
+    }
+
+    cid_s := cfg.client_id + ""
+    pkg_s := cfg.package_name + ""
+    staged_count := manifest_entries.len
+    $mb := strings.new_byte_builder(512)
+    mb.write_str("{\n")
+    mb.write_str("  \"client_id\": " + json.quote(&cid_s) + ",\n")
+    mb.write_str("  \"region\": " + str(cfg.region) + ",\n")
+    mb.write_str("  \"target_platform\": " + str(cfg.target_platform) + ",\n")
+    mb.write_str("  \"package_name\": " + json.quote(&pkg_s) + ",\n")
+    mb.write_str("  \"files\": [\n" + strings.join(manifest_entries, ",\n") + "\n  ]\n}\n")
+    mraw := mb.to_string()
+    snapshot.write_atomic(filepath.join([output_dir + "", "taptap_stage_manifest.json"]), &mraw) >>>
+
+    println("STAGED_TAPTAP client_id=" + cfg.client_id + " files=" + str(staged_count))
+    << 0
+}

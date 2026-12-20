@@ -24,6 +24,7 @@ RELEASE_TOOLS: tuple[tuple[str, str, tuple[str, ...], bool], ...] = (
     ("cmd/scriptc/main.xu", "xu-nexus-script", (), False),
     ("cmd/project_editor", "nexus-project-editor", ("--desktop", "--no-webview"), True),
     ("cmd/tilemap_editor", "nexus-tilemap-editor", ("--desktop",), False),
+    ("cmd/nexus_mcp", "nexus-mcp", (), False),
 )
 
 # (source_path, requires_xu_ui_pack, extra_flags)
@@ -52,6 +53,8 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("examples/audio/main.xu", False, None),
     ("examples/audio_stream/main.xu", False, None),
     ("examples/face_sculpt_3d", False, None),
+    ("examples/character_studio_3d", False, None),
+    ("examples/solid_pipe_3d", False, None),
     ("examples/generated_tangents/main.xu", False, None),
     ("examples/glb_materials/main.xu", False, None),
     ("examples/gpu_transfer/main.xu", False, None),
@@ -74,6 +77,7 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("cmd/project", False, None),
     ("cmd/project_editor", True, None),
     ("cmd/tilemap_editor", False, None),
+    ("cmd/nexus_mcp", False, None),
     ("tests/project_import_checks.xu", False, None),
     ("tests/project_editor_checks.xu", False, None),
     ("tests/scene_v10_modeling_checks.xu", False, None),
@@ -90,6 +94,12 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("tests/tetris_3d_checks.xu", False, None),
     ("tests/face_sculpt_3d_checks.xu", False, None),
     ("tests/nexus_v016_upgrades_checks.xu", False, None),
+    ("tests/character_anatomy_checks.xu", False, None),
+    ("tests/garment_drape_checks.xu", False, None),
+    ("tests/hair_studio_checks.xu", False, None),
+    ("tests/solid_pipe_checks.xu", False, None),
+    ("tests/pathtrace_agx_checks.xu", False, None),
+    ("tests/solid_pipe_bench_checks.xu", False, None),
 )
 
 # Pure-CPU headless tests that run across all 5 CI platforms without GPU/display.
@@ -97,6 +107,9 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
 HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/core_checks.xu", "core-tests", (), {}),
     ("tests/xacp_checks.xu", "xacp-tests", (), {}),
+    ("tests/argus_xacp_checks.xu", "argus-xacp-checks", (), {}),
+    ("tests/determinism_replay_checks.xu", "determinism-replay-checks", (), {}),
+    ("tests/agent_workflow_checks.xu", "agent-workflow-checks", (), {}),
     ("tests/canvas_checks.xu", "canvas-tests", (), {}),
     ("tests/lighting_checks.xu", "lighting-tests", (), {}),
     ("tests/lod_checks.xu", "lod-tests", (), {}),
@@ -164,4 +177,10 @@ HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/phase2_world_script_assets_checks.xu", "phase2-world-script-assets-checks", (), {}),
     ("tests/phase3_consolidation_checks.xu", "phase3-consolidation-checks", (), {}),
     ("tests/nexus_v016_upgrades_checks.xu", "nexus-v016-cpu-checks", (), {"NEXUS_V016_CPU_ONLY": "1"}),
+    ("tests/character_anatomy_checks.xu", "character-anatomy-checks", (), {}),
+    ("tests/garment_drape_checks.xu", "garment-drape-checks", (), {}),
+    ("tests/hair_studio_checks.xu", "hair-studio-checks", (), {}),
+    ("tests/solid_pipe_checks.xu", "solid-pipe-checks", (), {}),
+    ("tests/pathtrace_agx_checks.xu", "pathtrace-agx-checks", (), {}),
+    ("tests/solid_pipe_bench_checks.xu", "solid-pipe-bench-checks", (), {}),
 )

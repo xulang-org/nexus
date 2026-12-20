@@ -1,0 +1,559 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#encoding/json
+#errors
+#math
+#strconv
+#strings
+
+pub const DEFAULT_TOPOLOGY_WELD_EPS = 0.000001
+
+pub struct SolidTopologyReport {
+    pub name string
+    pub vertices int
+    pub edges int
+    pub faces int
+    pub triangles int
+    pub watertight bool
+    pub manifold bool
+    pub boundary_edges int
+    pub non_manifold_edges int
+    pub non_manifold_vertices int
+    pub inconsistent_winding_edges int
+    pub degenerate_faces int
+    pub inverted_winding bool
+    pub shell_count int
+    pub euler_characteristic int
+    pub genus int
+    pub volume_m3 f64
+    pub signed_volume_m3 f64
+    pub area_m2 f64
+    pub bbox_min fm.Vec3
+    pub bbox_max fm.Vec3
+    pub hints []string
+}
+
+struct AuditEdgeRecord {
+    u int
+    v int
+    fwd_count int
+    rev_count int
+    faces []int
+}
+
+fn topo_spatial_hash(qx int, qy int, qz int) int {
+    << ((qx * 73856093) ^ (qy * 19349663) ^ (qz * 83492791)) & 0x7FFFFFFF
+}
+
+fn topo_edge_key(lo int, hi int) int {
+    << (lo << 30) | hi
+}
+
+fn topo_find_inc_slot(inc &[]int, target_vfi int) int {
+    for m in 0:inc.len {
+        if inc[m] == target_vfi { << m }
+    }
+    << -1
+}
+
+fn topo_uf_find(parent $&[]int, x int) int {
+    $r := x
+    while parent[r] != r {
+        r = parent[r]
+    }
+    $cur := x
+    while cur != r {
+        nxt := parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    << r
+}
+
+fn topo_uf_union(parent $&[]int, a int, b int) {
+    ra := topo_uf_find(parent, a)
+    rb := topo_uf_find(parent, b)
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra
+        } else {
+            parent[ra] = rb
+        }
+    }
+}
+
+fn topo_fmt_num(v f64) string {
+    if !fm.finite(v) { << "0" }
+    $clean := v
+    if math.abs(clean) < 1e-12 { clean = 0.0 }
+    $s := ""
+    strconv.append_float_into($&s, clean, 103, 6)
+    << s
+}
+
+fn topo_bool_str(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+// Audits an EditableMesh for 2-manifold watertightness, kissing-edge / pinch-vertex non-manifold defects,
+// connected shell count, Euler characteristic (V - E + F), genus, divergence-theorem signed volume, and surface area.
+pub fn audit_editable_topology_welded(m &rm.EditableMesh, weld_eps f64) SolidTopologyReport {
+    if m.vertices.len == 0 || m.faces.len == 0 {
+        z := fm.vec3(0.0, 0.0, 0.0)
+        << SolidTopologyReport{
+            name: m.name + "",
+            vertices: 0,
+            edges: 0,
+            faces: 0,
+            triangles: 0,
+            watertight: false,
+            manifold: false,
+            boundary_edges: 0,
+            non_manifold_edges: 0,
+            non_manifold_vertices: 0,
+            inconsistent_winding_edges: 0,
+            degenerate_faces: m.faces.len,
+            inverted_winding: false,
+            shell_count: 0,
+            euler_characteristic: 0,
+            genus: -1,
+            volume_m3: 0.0,
+            signed_volume_m3: 0.0,
+            area_m2: 0.0,
+            bbox_min: z,
+            bbox_max: z,
+            hints: ["EMPTY_SOLID: mesh has zero vertices or faces"]
+        }
+    }
+
+    $eps := weld_eps
+    if !fm.finite(eps) || eps < 1e-9 { eps = DEFAULT_TOPOLOGY_WELD_EPS }
+    eps_sq := eps * eps
+    inv_eps := 1.0 / eps
+
+    $welded_pos := []fm.Vec3{}
+    $vert_to_welded := []int{}
+    vert_to_welded.reserve(m.vertices.len)
+    $cell_head := map[int]int{}
+    $cell_next := []int{}
+    cell_next.reserve(m.vertices.len)
+
+    $bmin := m.vertices[0].position
+    $bmax := bmin
+
+    for vi in 0:m.vertices.len {
+        p := m.vertices[vi].position
+        bmin = fm.min_vec3(bmin, p)
+        bmax = fm.max_vec3(bmax, p)
+        qx := int(math.round_to_even(p.x * inv_eps))
+        qy := int(math.round_to_even(p.y * inv_eps))
+        qz := int(math.round_to_even(p.z * inv_eps))
+        $found := -1
+        for dx in -1:2 {
+            if found >= 0 { <- }
+            for dy in -1:2 {
+                if found >= 0 { <- }
+                for dz in -1:2 {
+                    hkey := topo_spatial_hash(qx + dx, qy + dy, qz + dz)
+                    if cell_head.has(hkey) {
+                        $cand := cell_head[hkey]
+                        while cand >= 0 {
+                            if welded_pos[cand].distance_sq(p) <= eps_sq {
+                                found = cand
+                                <-
+                            }
+                            cand = cell_next[cand]
+                        }
+                        if found >= 0 { <- }
+                    }
+                }
+            }
+        }
+        if found < 0 {
+            found = welded_pos.len
+            welded_pos.push(p)
+            key0 := topo_spatial_hash(qx, qy, qz)
+            $prev_h := -1
+            if cell_head.has(key0) { prev_h = cell_head[key0] }
+            cell_next.push(prev_h)
+            cell_head[key0] = found
+        }
+        vert_to_welded.push(found)
+    }
+
+    w_count := welded_pos.len
+    $vert_active := []bool{}
+    vert_active.resize_zero(w_count)
+    $face_vert_stamp := []int{}
+    face_vert_stamp.resize_zero(w_count)
+    $vert_faces := [][]int{}
+    for _ in 0:w_count { vert_faces.push([]int{}) }
+
+    $edge_index := map[int]int{}
+    $edges := []AuditEdgeRecord{}
+
+    $valid_face_ids := []int{}
+    $degen_faces := 0
+    $tri_total := 0
+    $area_sum := 0.0
+    $vol6_sum := 0.0
+
+    for fi in 0:m.faces.len {
+        fc := &m.faces[fi].corners
+        nc := fc.len
+        if nc < 3 {
+            degen_faces += 1
+            ->
+        }
+        $loop := []int{}
+        loop.reserve(nc)
+        for ci in 0:nc {
+            cid_i := fc[ci]
+            wv := vert_to_welded[m.corners[cid_i].vertex]
+            if loop.len == 0 || loop[loop.len - 1] != wv {
+                loop.push(wv)
+            }
+        }
+        if loop.len >= 2 && loop[0] == loop[loop.len - 1] {
+            $trimmed := []int{}
+            for li in 0:(loop.len - 1) { trimmed.push(loop[li]) }
+            loop = ~trimmed
+        }
+        $nx := 0.0
+        $ny := 0.0
+        $nz := 0.0
+        ln := loop.len
+        for li in 0:ln {
+            $lni := li + 1
+            if lni >= ln { lni = 0 }
+            pa := welded_pos[loop[li]]
+            pb := welded_pos[loop[lni]]
+            nx += (pa.y - pb.y) * (pa.z + pb.z)
+            ny += (pa.z - pb.z) * (pa.x + pb.x)
+            nz += (pa.x - pb.x) * (pa.y + pb.y)
+        }
+        newell_len_sq := nx * nx + ny * ny + nz * nz
+        if ln < 3 || newell_len_sq <= 1e-20 {
+            degen_faces += 1
+            ->
+        }
+
+        vfi := valid_face_ids.len
+        valid_face_ids.push(fi)
+
+        f_stamp := fi + 1
+        for li in 0:ln {
+            wv := loop[li]
+            vert_active[wv] = true
+            if face_vert_stamp[wv] != f_stamp {
+                face_vert_stamp[wv] = f_stamp
+                vert_faces[wv].push(vfi)
+            }
+            $lni := li + 1
+            if lni >= ln { lni = 0 }
+            wa := loop[li]
+            wb := loop[lni]
+            if wa == wb { -> }
+            $lo := wa
+            $hi := wb
+            $is_fwd := true
+            if wb < wa {
+                lo = wb
+                hi = wa
+                is_fwd = false
+            }
+            ekey := topo_edge_key(lo, hi)
+            if edge_index.has(ekey) {
+                eidx := edge_index[ekey]
+                if is_fwd {
+                    edges[eidx].fwd_count += 1
+                } else {
+                    edges[eidx].rev_count += 1
+                }
+                edges[eidx].faces.push(vfi)
+            } else {
+                eidx := edges.len
+                edge_index[ekey] = eidx
+                $fw := 0
+                $rv := 0
+                if is_fwd { fw = 1 } else { rv = 1 }
+                edges.push(AuditEdgeRecord{
+                    u: lo,
+                    v: hi,
+                    fwd_count: fw,
+                    rev_count: rv,
+                    faces: [vfi]
+                })
+            }
+        }
+
+        tris := triangulate_face_indices(m, fi)
+        tcnt := tris.len / 3
+        tri_total += tcnt
+        for ti in 0:tcnt {
+            c0 := fc[tris[ti * 3]]
+            c1 := fc[tris[ti * 3 + 1]]
+            c2 := fc[tris[ti * 3 + 2]]
+            ia := vert_to_welded[m.corners[c0].vertex]
+            ib := vert_to_welded[m.corners[c1].vertex]
+            ic := vert_to_welded[m.corners[c2].vertex]
+            p0 := welded_pos[ia]
+            p1 := welded_pos[ib]
+            p2 := welded_pos[ic]
+            cr := p1.sub(p0).cross(p2.sub(p0))
+            area_sum += 0.5 * cr.length()
+            vol6_sum += p0.dot(p1.cross(p2))
+        }
+    }
+
+    $active_v := 0
+    for wi in 0:w_count {
+        if vert_active[wi] { active_v += 1 }
+    }
+    active_e := edges.len
+    active_f := valid_face_ids.len
+
+    $uf_faces := []int{}
+    uf_faces.reserve(active_f)
+    for idx in 0:active_f { uf_faces.push(idx) }
+
+    $boundary_e := 0
+    $non_manifold_e := 0
+    $bad_winding_e := 0
+
+    for ei in 0:edges.len {
+        er := &edges[ei]
+        deg := er.fwd_count + er.rev_count
+        if deg == 1 {
+            boundary_e += 1
+        } else if deg > 2 {
+            non_manifold_e += 1
+        } else if deg == 2 {
+            if er.fwd_count != 1 || er.rev_count != 1 {
+                bad_winding_e += 1
+            }
+        }
+        if er.faces.len >= 2 {
+            f0 := er.faces[0]
+            for k in 1:er.faces.len {
+                topo_uf_union($&uf_faces, f0, er.faces[k])
+            }
+        }
+    }
+
+    $non_manifold_v := 0
+    $loc_uf := []int{}
+    for wi in 0:w_count {
+        if !vert_active[wi] { -> }
+        inc := &vert_faces[wi]
+        klen := inc.len
+        if klen <= 1 { -> }
+        loc_uf.resize_zero(0)
+        for ki in 0:klen {
+            loc_uf.push(ki)
+        }
+        for ki in 0:klen {
+            orig_fi := valid_face_ids[inc[ki]]
+            fc := &m.faces[orig_fi].corners
+            nc := fc.len
+            for ci in 0:nc {
+                $cni := ci + 1
+                if cni >= nc { cni = 0 }
+                ca := fc[ci]
+                cb := fc[cni]
+                wa := vert_to_welded[m.corners[ca].vertex]
+                wb := vert_to_welded[m.corners[cb].vertex]
+                if (wa == wi || wb == wi) && wa != wb {
+                    $lo := wa
+                    $hi := wb
+                    if wb < wa {
+                        lo = wb
+                        hi = wa
+                    }
+                    ek := topo_edge_key(lo, hi)
+                    if edge_index.has(ek) {
+                        eid := edge_index[ek]
+                        efaces := &edges[eid].faces
+                        for o_vfi in efaces {
+                            slot := topo_find_inc_slot(inc, o_vfi)
+                            if slot >= 0 {
+                                topo_uf_union($&loc_uf, ki, slot)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        $umbrellas := 0
+        for ki in 0:klen {
+            if topo_uf_find($&loc_uf, ki) == ki {
+                umbrellas += 1
+            }
+        }
+        if umbrellas > 1 {
+            non_manifold_v += 1
+        }
+    }
+
+    $shells := 0
+    for idx in 0:active_f {
+        if topo_uf_find($&uf_faces, idx) == idx {
+            shells += 1
+        }
+    }
+
+    signed_vol := vol6_sum / 6.0
+    vol_abs := math.abs(signed_vol)
+    euler := active_v - active_e + active_f
+
+    closed_edges := active_f > 0 && boundary_e == 0 && non_manifold_e == 0 && bad_winding_e == 0
+    inverted := closed_edges && signed_vol < -1e-12
+    is_watertight := closed_edges && !inverted
+    is_manifold := is_watertight && non_manifold_v == 0 && degen_faces == 0
+
+    $genus := -1
+    if is_manifold && ((2 * shells - euler) % 2 == 0) {
+        g := (2 * shells - euler) / 2
+        if g >= 0 { genus = g }
+    }
+
+    $hints := []string{}
+    if boundary_e > 0 {
+        hints.push("NON_WATERTIGHT_BOUNDARY: " + str(boundary_e) + " open boundary edges detected; cap open loops or ensure cutter does not leave unclosed faces")
+    }
+    if non_manifold_e > 0 {
+        hints.push("NON_MANIFOLD_KISSING_EDGE: " + str(non_manifold_e) + " edges shared by >2 faces; overlap touching boolean solids by >= 0.5 mm or add fillet")
+    }
+    if non_manifold_v > 0 {
+        hints.push("NON_MANIFOLD_PINCH_VERTEX: " + str(non_manifold_v) + " vertices have split face umbrellas (kissing corner); separate or overlap solids")
+    }
+    if bad_winding_e > 0 || inverted {
+        hints.push("INCONSISTENT_FACE_WINDING: " + str(bad_winding_e) + " half-edge winding conflicts (inverted=" + topo_bool_str(inverted) + "); check flip_face_normals or negative scale")
+    }
+    if shells > 1 {
+        hints.push("DISCONNECTED_FLOATING_SHELLS: solid has " + str(shells) + " separate shells; verify move/at offsets if single connected part was intended")
+    }
+    if degen_faces > 0 {
+        hints.push("DEGENERATE_SLIVER_FACES: " + str(degen_faces) + " zero-area or <3-vertex faces detected; increase bevel/extrude clearance")
+    }
+
+    << SolidTopologyReport{
+        name: m.name + "",
+        vertices: active_v,
+        edges: active_e,
+        faces: active_f,
+        triangles: tri_total,
+        watertight: is_watertight,
+        manifold: is_manifold,
+        boundary_edges: boundary_e,
+        non_manifold_edges: non_manifold_e,
+        non_manifold_vertices: non_manifold_v,
+        inconsistent_winding_edges: bad_winding_e,
+        degenerate_faces: degen_faces,
+        inverted_winding: inverted,
+        shell_count: shells,
+        euler_characteristic: euler,
+        genus: genus,
+        volume_m3: vol_abs,
+        signed_volume_m3: signed_vol,
+        area_m2: area_sum,
+        bbox_min: bmin,
+        bbox_max: bmax,
+        hints: hints
+    }
+}
+
+pub fn audit_editable_topology(m &rm.EditableMesh) SolidTopologyReport {
+    << audit_editable_topology_welded(m, DEFAULT_TOPOLOGY_WELD_EPS)
+}
+
+pub fn audit_mesh_data_topology(name string, md &meshes.MeshData3D, weld_eps f64) SolidTopologyReport {
+    $eps := weld_eps
+    if !fm.finite(eps) || eps < 1e-8 { eps = DEFAULT_TOPOLOGY_WELD_EPS }
+    em := from_mesh_data(name + "", md, eps) >>> (err) {
+        z := fm.vec3(0.0, 0.0, 0.0)
+        << SolidTopologyReport{
+            name: name + "",
+            vertices: 0,
+            edges: 0,
+            faces: 0,
+            triangles: 0,
+            watertight: false,
+            manifold: false,
+            boundary_edges: 0,
+            non_manifold_edges: 0,
+            non_manifold_vertices: 0,
+            inconsistent_winding_edges: 0,
+            degenerate_faces: 0,
+            inverted_winding: false,
+            shell_count: 0,
+            euler_characteristic: 0,
+            genus: -1,
+            volume_m3: 0.0,
+            signed_volume_m3: 0.0,
+            area_m2: 0.0,
+            bbox_min: z,
+            bbox_max: z,
+            hints: ["INVALID_MESH_DATA: " + err.msg()]
+        }
+    }
+    << audit_editable_topology_welded(&em, eps)
+}
+
+pub fn (r &SolidTopologyReport) to_json() string {
+    $b := strings.new_byte_builder(512)
+    nm := r.name + ""
+    b.write_str("{\"name\":" + json.quote(&nm) +
+        ",\"vertices\":" + str(r.vertices) +
+        ",\"edges\":" + str(r.edges) +
+        ",\"faces\":" + str(r.faces) +
+        ",\"triangles\":" + str(r.triangles) +
+        ",\"watertight\":" + topo_bool_str(r.watertight) +
+        ",\"manifold\":" + topo_bool_str(r.manifold) +
+        ",\"boundary_edges\":" + str(r.boundary_edges) +
+        ",\"non_manifold_edges\":" + str(r.non_manifold_edges) +
+        ",\"non_manifold_vertices\":" + str(r.non_manifold_vertices) +
+        ",\"inconsistent_winding_edges\":" + str(r.inconsistent_winding_edges) +
+        ",\"degenerate_faces\":" + str(r.degenerate_faces) +
+        ",\"inverted_winding\":" + topo_bool_str(r.inverted_winding) +
+        ",\"shell_count\":" + str(r.shell_count) +
+        ",\"euler_characteristic\":" + str(r.euler_characteristic) +
+        ",\"genus\":" + str(r.genus) +
+        ",\"volume_m3\":" + topo_fmt_num(r.volume_m3) +
+        ",\"signed_volume_m3\":" + topo_fmt_num(r.signed_volume_m3) +
+        ",\"area_m2\":" + topo_fmt_num(r.area_m2) +
+        ",\"bbox_min\":[" + topo_fmt_num(r.bbox_min.x) + "," + topo_fmt_num(r.bbox_min.y) + "," + topo_fmt_num(r.bbox_min.z) + "]" +
+        ",\"bbox_max\":[" + topo_fmt_num(r.bbox_max.x) + "," + topo_fmt_num(r.bbox_max.y) + "," + topo_fmt_num(r.bbox_max.z) + "]" +
+        ",\"hints\":[")
+    for i in 0:r.hints.len {
+        if i > 0 { b.write_str(",") }
+        hs := r.hints[i] + ""
+        b.write_str(json.quote(&hs))
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
+
+pub fn audit_reports_to_json(reports &[]SolidTopologyReport) string {
+    $b := strings.new_byte_builder(1024)
+    $all_wt := reports.len > 0
+    $all_mf := reports.len > 0
+    for i in 0:reports.len {
+        if !reports[i].watertight { all_wt = false }
+        if !reports[i].manifold { all_mf = false }
+    }
+    b.write_str("{\"part_count\":" + str(reports.len) +
+        ",\"all_watertight\":" + topo_bool_str(all_wt) +
+        ",\"all_manifold\":" + topo_bool_str(all_mf) +
+        ",\"parts\":[")
+    for i in 0:reports.len {
+        if i > 0 { b.write_str(",") }
+        b.write_str(reports[i].to_json())
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
