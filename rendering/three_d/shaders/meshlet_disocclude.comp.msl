@@ -1,0 +1,166 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct CullMeshletParams {
+    float4x4 view_proj;
+    float4 eye_info;
+    float4 hiz_info;
+    float4 mip_sizes[8];
+};
+
+struct MeshletGpu {
+    float4 bound_sphere;
+    float4 cone;
+    uint4 info;
+};
+
+struct MeshletInstanceGpu {
+    float4x4 model;
+    float4x4 normals;
+    float4 scale_info;
+    float4 base_metallic;
+    float4 emission_roughness;
+    float4 maps_normal;
+    float4 surface;
+    float4 uv_rect;
+};
+
+struct IndexedIndirectCmd {
+    uint num_indices;
+    uint num_instances;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+static inline float sample_hiz_level(
+    int lvl, float2 uv,
+    texture2d<float> h0, texture2d<float> h1, texture2d<float> h2, texture2d<float> h3,
+    texture2d<float> h4, texture2d<float> h5, texture2d<float> h6, texture2d<float> h7,
+    sampler s0, sampler s1, sampler s2, sampler s3,
+    sampler s4, sampler s5, sampler s6, sampler s7
+) {
+    if (lvl == 0) return h0.sample(s0, uv, level(0.0)).r;
+    if (lvl == 1) return h1.sample(s1, uv, level(0.0)).r;
+    if (lvl == 2) return h2.sample(s2, uv, level(0.0)).r;
+    if (lvl == 3) return h3.sample(s3, uv, level(0.0)).r;
+    if (lvl == 4) return h4.sample(s4, uv, level(0.0)).r;
+    if (lvl == 5) return h5.sample(s5, uv, level(0.0)).r;
+    if (lvl == 6) return h6.sample(s6, uv, level(0.0)).r;
+    return h7.sample(s7, uv, level(0.0)).r;
+}
+
+kernel void main0(
+    texture2d<float> hiz0 [[texture(0)]],
+    texture2d<float> hiz1 [[texture(1)]],
+    texture2d<float> hiz2 [[texture(2)]],
+    texture2d<float> hiz3 [[texture(3)]],
+    texture2d<float> hiz4 [[texture(4)]],
+    texture2d<float> hiz5 [[texture(5)]],
+    texture2d<float> hiz6 [[texture(6)]],
+    texture2d<float> hiz7 [[texture(7)]],
+    sampler s0 [[sampler(0)]],
+    sampler s1 [[sampler(1)]],
+    sampler s2 [[sampler(2)]],
+    sampler s3 [[sampler(3)]],
+    sampler s4 [[sampler(4)]],
+    sampler s5 [[sampler(5)]],
+    sampler s6 [[sampler(6)]],
+    sampler s7 [[sampler(7)]],
+    constant CullMeshletParams& params [[buffer(0)]],
+    device const MeshletGpu* meshlets [[buffer(1)]],
+    device const MeshletInstanceGpu* instances [[buffer(2)]],
+    device const uint* dispatch_args [[buffer(3)]],
+    device const uint* candidate_ids [[buffer(4)]],
+    device IndexedIndirectCmd* commands [[buffer(5)]],
+    device uint* results [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint cand_count = dispatch_args[3];
+    if (tid >= cand_count) return;
+
+    uint gid = candidate_ids[tid];
+    MeshletGpu m = meshlets[gid];
+    MeshletInstanceGpu inst = instances[m.info.x];
+
+    float3 center_w = (inst.model * float4(m.bound_sphere.xyz, 1.0)).xyz;
+    float radius_w = m.bound_sphere.w * max(inst.scale_info.x, 1e-4);
+
+    float3 bmin = center_w - float3(radius_w);
+    float3 bmax = center_w + float3(radius_w);
+    uint any_near_straddle = 0u;
+    float min_nx = 1e30, max_nx = -1e30;
+    float min_ny = 1e30, max_ny = -1e30;
+    float max_nz = -1e30;
+
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        float3 p = float3(
+            (corner & 1u) != 0u ? bmax.x : bmin.x,
+            (corner & 2u) != 0u ? bmax.y : bmin.y,
+            (corner & 4u) != 0u ? bmax.z : bmin.z
+        );
+        float4 c = params.view_proj * float4(p, 1.0);
+        if (c.w <= 1e-5) {
+            any_near_straddle = 1u;
+        } else {
+            float inv_w = 1.0 / c.w;
+            float nx = c.x * inv_w;
+            float ny = c.y * inv_w;
+            float nz = c.z * inv_w;
+            min_nx = min(min_nx, nx);
+            max_nx = max(max_nx, nx);
+            min_ny = min(min_ny, ny);
+            max_ny = max(max_ny, ny);
+            max_nz = max(max_nz, nz);
+        }
+    }
+
+    if (params.hiz_info.x > 0.5 && any_near_straddle == 0u && max_nz <= 1.0) {
+        int levels = clamp(int(params.hiz_info.y), 1, 8);
+        float u0 = clamp(min_nx * 0.5 + 0.5, 0.0, 1.0);
+        float u1 = clamp(max_nx * 0.5 + 0.5, 0.0, 1.0);
+        float v0 = clamp(0.5 - max_ny * 0.5, 0.0, 1.0);
+        float v1 = clamp(0.5 - min_ny * 0.5, 0.0, 1.0);
+
+        int chosen = levels - 1;
+        for (int k = 0; k < levels; ++k) {
+            float mw = params.mip_sizes[k].x;
+            float mh = params.mip_sizes[k].y;
+            if ((u1 - u0) * mw <= 3.0 && (v1 - v0) * mh <= 3.0) {
+                chosen = k;
+                break;
+            }
+        }
+
+        float mw = params.mip_sizes[chosen].x;
+        float mh = params.mip_sizes[chosen].y;
+        int tx0 = clamp(int(floor(u0 * mw)), 0, int(mw) - 1);
+        int tx1 = clamp(int(floor(max(u1 * mw - 1e-5, u0 * mw))), tx0, int(mw) - 1);
+        int ty0 = clamp(int(floor(v0 * mh)), 0, int(mh) - 1);
+        int ty1 = clamp(int(floor(max(v1 * mh - 1e-5, v0 * mh))), ty0, int(mh) - 1);
+
+        if ((tx1 - tx0) <= 15 && (ty1 - ty0) <= 15) {
+            float hiz_min = 1.0;
+            float2 inv_m = float2(1.0 / mw, 1.0 / mh);
+            for (int y = ty0; y <= ty1; ++y) {
+                for (int x = tx0; x <= tx1; ++x) {
+                    float2 uv = (float2(float(x), float(y)) + 0.5) * inv_m;
+                    float d = sample_hiz_level(chosen, uv, hiz0, hiz1, hiz2, hiz3, hiz4, hiz5, hiz6, hiz7,
+                        s0, s1, s2, s3, s4, s5, s6, s7);
+                    hiz_min = min(hiz_min, d);
+                }
+            }
+            float obj_nearest_z = clamp(max_nz, 0.0, 1.0);
+            if (obj_nearest_z + params.hiz_info.z < hiz_min) {
+                return; // Still occluded in current-frame Hi-Z
+            }
+        }
+    }
+
+    commands[gid].num_indices = m.info.z;
+    commands[gid].num_instances = 1u;
+    commands[gid].first_index = m.info.y;
+    commands[gid].vertex_offset = 0;
+    commands[gid].first_instance = gid;
+    results[gid] = 5u; // Phase-2 disoccluded visible
+}

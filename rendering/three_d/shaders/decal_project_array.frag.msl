@@ -1,0 +1,232 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint MAX_LIGHTS_PER_CLUSTER = 64u;
+
+struct LightGpu {
+    float4 position_kind;
+    float4 direction_range;
+    float4 radiance_inner;
+    float4 cone;
+};
+
+struct ClusteredLighting {
+    float4 ambient_count;
+    float4 eye_exposure;
+    float4 screen_depth;
+    float4 grid_mode;
+    float4 log_info;
+};
+
+struct IrradianceUniform {
+    float4 origin_nx;
+    float4 spacing_ny;
+    float4 dims_mode;
+    float4 ao_bent_params;     // x=ao_strength, y=bent_strength, z=0, w=ao_enabled
+    float4 shadow_mask_params; // x=shadow_enabled, y=shadow_light_idx, z=0, w=0
+};
+
+struct ProbeShGpu {
+    float4 dc;
+    float4 px;
+    float4 py;
+    float4 pz;
+};
+
+struct DecalInstanceGpu {
+    float4x4 model;
+    float4x4 inv_model;
+    float4 decal_up_angle; // xyz=decal_up, w=angle_fade_min
+    float4 albedo_opacity; // rgb=albedo, w=opacity
+    float4 emission_rough; // rgb=emission, w=roughness
+    float4 meta0;          // x=metallic, y=blend_mode, z=shape_mode, w=edge_fade
+    float4 shape_layer;    // x=ring_inner, y=radial_power, z=array_layer (-1=white), w=pad
+};
+
+struct DecalBatchFragUniform {
+    float4x4 inv_vp;
+    float4 viewport_layers; // x=width, y=height, z=array_layer_count, w=0
+    float4 view_row2;
+};
+
+struct FragIn {
+    float4 position [[position]];
+    uint decal_idx [[flat]];
+};
+
+#define XU_INLINE static inline
+#define XU_VEC2 float2
+#define XU_VEC3 float3
+#define XU_VEC4 float4
+#define XU_MIX mix
+#define XU_FINITE isfinite
+#define XU_PROBE_PARAMS , device const ProbeShGpu* probes
+#define XU_PROBE_AT(idx) probes[idx]
+#include "pbr_common.inc"
+#include "cluster_common.inc"
+#include "irradiance_common.inc"
+
+fragment float4 main0(
+    FragIn in [[stage_in]],
+    texture2d_array<float> albedo_array_tex [[texture(0)]],
+    depth2d<float> scene_depth_tex [[texture(1)]],
+    texture2d<float> scene_normal_tex [[texture(2)]],
+    texture2d<float> ao_bent_tex [[texture(3)]],
+    texture2d<float> shadow_mask_tex [[texture(4)]],
+    sampler albedo_samp [[sampler(0)]],
+    sampler depth_samp [[sampler(1)]],
+    sampler norm_samp [[sampler(2)]],
+    sampler ao_bent_samp [[sampler(3)]],
+    sampler shadow_mask_samp [[sampler(4)]],
+    constant DecalBatchFragUniform& u [[buffer(0)]],
+    constant ClusteredLighting& l [[buffer(1)]],
+    constant IrradianceUniform& irr [[buffer(2)]],
+    device const DecalInstanceGpu* decals [[buffer(3)]],
+    device const LightGpu* lights [[buffer(4)]],
+    device const uint* cluster_counts [[buffer(5)]],
+    device const uint* cluster_indices [[buffer(6)]],
+    device const ProbeShGpu* probes [[buffer(7)]]
+) {
+    DecalInstanceGpu d = decals[in.decal_idx];
+
+    float2 screen_uv = clamp(in.position.xy / max(u.viewport_layers.xy, float2(1.0)), float2(0.0), float2(1.0));
+    float scene_d = scene_depth_tex.sample(depth_samp, screen_uv);
+    float safe_d = max(scene_d, 1e-6);
+
+    float ndc_x = screen_uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - screen_uv.y * 2.0;
+    float4 wp4 = u.inv_vp * float4(ndc_x, ndc_y, safe_d, 1.0);
+    float3 world_pos = wp4.xyz / max(wp4.w, 1e-6);
+
+    float3 local = (d.inv_model * float4(world_pos, 1.0)).xyz;
+    float2 duv = float2(local.x + 0.5, local.z + 0.5);
+    float2 grad_x = dfdx(duv);
+    float2 grad_y = dfdy(duv);
+    float gx_len = length(grad_x);
+    if (!isfinite(gx_len)) grad_x = float2(0.0);
+    else if (gx_len > 0.125) grad_x *= (0.125 / gx_len);
+    float gy_len = length(grad_y);
+    if (!isfinite(gy_len)) grad_y = float2(0.0);
+    else if (gy_len > 0.125) grad_y *= (0.125 / gy_len);
+
+    if (scene_d <= 1e-6) discard_fragment();
+    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) {
+        discard_fragment();
+    }
+    float3 scene_n_raw = scene_normal_tex.sample(norm_samp, screen_uv, level(0.0)).xyz;
+    float3 decal_up = unit_safe(d.decal_up_angle.xyz);
+    float3 n = length(scene_n_raw) > 1e-4 ? unit_safe(scene_n_raw) : decal_up;
+
+    float angle_min = d.decal_up_angle.w;
+    float afade = 1.0;
+    if (angle_min > 0.0) {
+        float ndot = max(0.0, dot(n, decal_up));
+        afade = smoothstep(angle_min, min(angle_min + 0.15, 0.999), ndot);
+        if (afade <= 1e-4) discard_fragment();
+    }
+
+    float edge_fade = d.meta0.w;
+    float yfade = 1.0;
+    if (edge_fade > 0.0) {
+        yfade = 1.0 - smoothstep(max(0.0, 0.5 - edge_fade), 0.5, abs(local.y));
+        if (yfade <= 1e-4) discard_fragment();
+    }
+
+    int smode = int(d.meta0.z + 0.5);
+    float shape_a = 1.0;
+    float2 centered = duv * 2.0 - 1.0;
+    float r2 = dot(centered, centered);
+    if (smode == 1) {
+        shape_a = pow(clamp(1.0 - r2, 0.0, 1.0), max(d.shape_layer.y, 0.25));
+    } else if (smode == 2) {
+        float r = sqrt(r2);
+        float inner = clamp(d.shape_layer.x, 0.05, 0.9);
+        shape_a = smoothstep(inner, inner + 0.10, r) * (1.0 - smoothstep(0.88, 1.0, r));
+    }
+
+    float4 texel = float4(1.0);
+    if (d.shape_layer.z >= 0.0 && u.viewport_layers.z > 0.5) {
+        uint max_layer = max(albedo_array_tex.get_array_size(), 1u) - 1u;
+        uint layer_idx = min(uint(d.shape_layer.z + 0.5), max_layer);
+        texel = albedo_array_tex.sample(albedo_samp, duv, layer_idx, gradient2d(grad_x, grad_y));
+    }
+    float alpha = clamp(d.albedo_opacity.w * texel.a * shape_a * afade * yfade, 0.0, 1.0);
+    if (alpha <= 1e-4) discard_fragment();
+
+    float3 base = d.albedo_opacity.rgb * texel.rgb;
+    float3 emission = d.emission_rough.rgb;
+    int bmode = int(d.meta0.y + 0.5);
+    if (bmode == 1) {
+        return float4((base + emission) * alpha, 0.0);
+    }
+
+    float roughness = (bmode == 2) ? 0.9 : max(0.045, d.emission_rough.w);
+    float metallic = (bmode == 2) ? 0.0 : clamp(d.meta0.x, 0.0, 1.0);
+
+    float3 n_gi = n;
+    float3 diff_ao = float3(1.0);
+    if (irr.ao_bent_params.w > 0.5) {
+        float4 ab = ao_bent_tex.sample(ao_bent_samp, screen_uv, level(0.0));
+        float ao_val = clamp(ab.x, 0.0, 1.0);
+        float b_l2 = dot(ab.yzw, ab.yzw);
+        if (b_l2 > 1e-8) {
+            float3 b_unit = ab.yzw * rsqrt(b_l2);
+            float bent_str = clamp(irr.ao_bent_params.y, 0.0, 1.0);
+            n_gi = unit_safe(mix(n, b_unit, bent_str));
+            float ndb = dot(n_gi, n);
+            if (ndb < 0.05) {
+                n_gi = unit_safe(n_gi + n * (0.05 - ndb));
+            }
+        }
+        if (irr.ao_bent_params.x > 1e-4) {
+            float ao_eff = mix(1.0, ao_val, clamp(irr.ao_bent_params.x, 0.0, 1.0));
+            float3 base_c = clamp(base, float3(0.0), float3(1.0));
+            float3 mb_a = 2.0404 * base_c - 0.3324;
+            float3 mb_b = -4.7951 * base_c + 0.6417;
+            float3 mb_c = 2.7552 * base_c + 0.6903;
+            float3 ao_mb = ((ao_eff * mb_a + mb_b) * ao_eff + mb_c) * ao_eff;
+            diff_ao = clamp(max(float3(ao_eff), ao_mb), float3(0.0), float3(1.0));
+        }
+    }
+
+    float3 indirect_ambient = l.ambient_count.xyz;
+    if (irr.dims_mode.y > 0.5) {
+        indirect_ambient += xu_sample_irradiance(world_pos, n_gi, irr.origin_nx, irr.spacing_ny, irr.dims_mode, probes) * irr.dims_mode.z;
+    }
+    float3 linear_color = indirect_ambient * base * (1.0 - metallic) * diff_ao + ((bmode == 2) ? float3(0.0) : emission);
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (irr.shadow_mask_params.x > 0.5) {
+        shadow_light_idx = int(irr.shadow_mask_params.y + 0.5);
+        shadow_vis = clamp(shadow_mask_tex.sample(shadow_mask_samp, screen_uv, level(0.0)).r, 0.0, 1.0);
+    }
+
+    uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
+    uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
+    for (uint di = 0u; di < dir_count; ++di) {
+        uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+        linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+    }
+
+    if (l.ambient_count.w > 0.5) {
+        float view_depth = -(dot(u.view_row2.xyz, world_pos) + u.view_row2.w);
+        uint cid = xu_cluster_index(in.position.xy, view_depth, l.screen_depth, l.grid_mode, l.log_info);
+        uint local_count = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER);
+        uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
+        for (uint ci = 0u; ci < local_count; ++ci) {
+            uint li = cluster_indices[base_idx + ci];
+            float vis = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+            linear_color += pbr_source_direct(base, metallic, roughness, n, world_pos, l.eye_exposure.xyz,
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * vis;
+        }
+    }
+
+    if (bmode == 2) {
+        return float4(max(linear_color, float3(0.0)) * 0.20 * alpha, alpha);
+    }
+
+    return float4(max(linear_color, float3(0.0)) * alpha, alpha);
+}

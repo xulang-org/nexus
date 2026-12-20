@@ -1,0 +1,239 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct SsrParams {
+    float4x4 view;
+    float4x4 proj;
+    float4x4 inv_proj;
+    float4 info;  // x=width, y=height, z=max_roughness, w=max_distance
+    float4 zinfo; // x=z_near, y=z_far, z=thickness, w=enabled + spec_occ_strength
+};
+
+static inline float3 reconstruct_view(float4x4 inv_proj, float2 uv, float depth) {
+    float ndc_x = uv.x * 2.0 - 1.0;
+    float ndc_y = 1.0 - uv.y * 2.0;
+    float4 v = inv_proj * float4(ndc_x, ndc_y, depth, 1.0);
+    return v.xyz / max(v.w, 1e-6);
+}
+
+static inline float3 project_uv_z(float4x4 proj, float3 vp) {
+    float4 c = proj * float4(vp, 1.0);
+    if (c.w <= 1e-5) return float3(-1.0, -1.0, -1.0);
+    float3 ndc = c.xyz / c.w;
+    return float3(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+}
+
+static inline float view_depth_from_ndc(float4x4 inv_proj, float2 uv, float depth) {
+    return -reconstruct_view(inv_proj, uv, depth).z;
+}
+
+kernel void main0(
+    texture2d<float> src_color [[texture(0)]],
+    texture2d<float> src_normal [[texture(1)]],
+    depth2d<float> src_depth [[texture(2)]],
+    texture2d<float> hiz0 [[texture(3)]],
+    texture2d<float> src_ao_bent [[texture(4)]],
+    texture2d<float, access::write> dst_ssr [[texture(5)]],
+    sampler color_sampler [[sampler(0)]],
+    sampler normal_sampler [[sampler(1)]],
+    sampler depth_sampler [[sampler(2)]],
+    sampler hiz_sampler [[sampler(3)]],
+    sampler ao_bent_sampler [[sampler(4)]],
+    constant SsrParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = uint(params.info.x);
+    uint h = uint(params.info.y);
+    if (gid.x >= w || gid.y >= h) return;
+
+    if (params.zinfo.w < 0.5) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+
+    float2 inv_res = float2(1.0 / params.info.x, 1.0 / params.info.y);
+    float2 uv = (float2(gid) + 0.5) * inv_res;
+    float d = src_depth.sample(depth_sampler, uv);
+    float4 nr = src_normal.sample(normal_sampler, uv, level(0.0));
+    float roughness = abs(nr.w);
+    float nlen = length(nr.xyz);
+    if (d <= 1e-6 || nlen < 1e-4 || roughness > params.info.z) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+
+    float3 P = reconstruct_view(params.inv_proj, uv, d);
+    float3 N = normalize((params.view * float4(nr.xyz / nlen, 0.0)).xyz);
+    float3 V = normalize(-P);
+    float3 R = reflect(-V, N);
+    if (R.z > 0.333) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+
+    float max_dist = params.info.w;
+    float thickness = params.zinfo.z;
+    float z_near = params.zinfo.x;
+    float z_far = params.zinfo.y;
+    float ray_len = max_dist;
+    if (R.z > 1e-5) {
+        float dist_to_near = (-z_near - 1e-4 - P.z) / R.z;
+        if (dist_to_near <= 1e-4) {
+            dst_ssr.write(float4(0.0), gid);
+            return;
+        }
+        ray_len = min(ray_len, dist_to_near);
+    }
+    float3 end_vs = P + R * ray_len;
+
+    float4 c0 = params.proj * float4(P, 1.0);
+    float4 c1 = params.proj * float4(end_vs, 1.0);
+    if (c0.w <= 1e-5 || c1.w <= 1e-5) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+    float k0 = 1.0 / c0.w;
+    float k1 = 1.0 / c1.w;
+    float3 ndc0 = c0.xyz * k0;
+    float3 ndc1 = c1.xyz * k1;
+    float2 uv0 = float2(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
+    float2 uv1 = float2(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5);
+    float2 duv = uv1 - uv0;
+
+    float s_max = 1.0;
+    if (duv.x > 1e-6) s_max = min(s_max, (1.0 - uv0.x) / duv.x);
+    else if (duv.x < -1e-6) s_max = min(s_max, (0.0 - uv0.x) / duv.x);
+    if (duv.y > 1e-6) s_max = min(s_max, (1.0 - uv0.y) / duv.y);
+    else if (duv.y < -1e-6) s_max = min(s_max, (0.0 - uv0.y) / duv.y);
+    s_max = max(s_max, 0.0);
+    if (s_max <= 1e-5) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+
+    float2 uv_end = uv0 + duv * s_max;
+    float px_dist = length((uv_end - uv0) * params.info.xy);
+    int step_count = min(48, max(16, int(ceil(px_dist))));
+    float s_start = min(0.75 / max(px_dist, 1.0), 0.04 * s_max);
+    float jitter = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
+    float pz_k0 = P.z * k0;
+    float pz_k1 = end_vs.z * k1;
+
+    bool hit = false;
+    float2 hit_uv = float2(0.0);
+    float prev_s = s_start;
+    float hit_s = s_start;
+
+    for (int i = 1; i <= 48; ++i) {
+        if (i > step_count) break;
+        float u = (float(i) - 1.0 + max(jitter, 0.05)) / float(step_count);
+        float s = mix(s_start, s_max, u);
+        float2 cuv = uv0 + duv * s;
+        if (cuv.x <= 0.0 || cuv.x >= 1.0 || cuv.y <= 0.0 || cuv.y >= 1.0) break;
+        float k = mix(k0, k1, s);
+        float ray_dist = -mix(pz_k0, pz_k1, s) / max(k, 1e-6);
+        if (ray_dist <= z_near || ray_dist >= z_far) break;
+
+        float fine_z = src_depth.sample(depth_sampler, cuv);
+        if (fine_z <= 1e-6) {
+            prev_s = s;
+            continue;
+        }
+        float surf_dist = view_depth_from_ndc(params.inv_proj, cuv, fine_z);
+        float delta = ray_dist - surf_dist;
+        if (delta > 0.002 && delta < thickness) {
+            float3 hnw = src_normal.sample(normal_sampler, cuv, level(0.0)).xyz;
+            float hnlen = length(hnw);
+            if (hnlen > 1e-4) {
+                float3 hit_n_vs = normalize((params.view * float4(hnw / hnlen, 0.0)).xyz);
+                if (dot(R, hit_n_vs) > 0.25) {
+                    prev_s = s;
+                    continue;
+                }
+            }
+            hit = true;
+            hit_uv = cuv;
+            hit_s = s;
+            break;
+        }
+        prev_s = s;
+    }
+
+    if (!hit) {
+        dst_ssr.write(float4(0.0), gid);
+        return;
+    }
+
+    // 4-step binary refinement for crisp sub-step reflection contact.
+    float lo = prev_s;
+    float hi = hit_s;
+    for (int r = 0; r < 4; ++r) {
+        float mid = 0.5 * (lo + hi);
+        float2 cuv = uv0 + duv * mid;
+        if (cuv.x > 0.0 && cuv.x < 1.0 && cuv.y > 0.0 && cuv.y < 1.0) {
+            float fz = src_depth.sample(depth_sampler, cuv);
+            if (fz > 1e-6) {
+                float k = mix(k0, k1, mid);
+                float ray_dist = -mix(pz_k0, pz_k1, mid) / max(k, 1e-6);
+                float sd = view_depth_from_ndc(params.inv_proj, cuv, fz);
+                float delta = ray_dist - sd;
+                if (delta > 0.002 && delta < thickness) {
+                    hi = mid;
+                    hit_uv = cuv;
+                    hit_s = mid;
+                } else {
+                    lo = mid;
+                }
+            } else {
+                lo = mid;
+            }
+        }
+    }
+
+    float3 hnw_final = src_normal.sample(normal_sampler, hit_uv, level(0.0)).xyz;
+    float hnlen_final = length(hnw_final);
+    if (hnlen_final > 1e-4) {
+        float3 hit_n_vs = normalize((params.view * float4(hnw_final / hnlen_final, 0.0)).xyz);
+        if (dot(R, hit_n_vs) > 0.25) {
+            dst_ssr.write(float4(0.0), gid);
+            return;
+        }
+    }
+
+    float k_hit = mix(k0, k1, hit_s);
+    float hit_t = ((hit_s * k1) / max(k_hit, 1e-6)) * ray_len;
+    float3 refl_color = src_color.sample(color_sampler, hit_uv, level(0.0)).rgb;
+    float edge_x = min(hit_uv.x, 1.0 - hit_uv.x);
+    float edge_y = min(hit_uv.y, 1.0 - hit_uv.y);
+    float edge_fade = clamp(min(edge_x, edge_y) * 8.0, 0.0, 1.0);
+    float max_rough = max(params.info.z, 1e-4);
+    float rough_fade = 1.0 - smoothstep(max_rough * 0.25, max_rough, roughness);
+    float nv = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+    float dist_fade = 1.0 - smoothstep(max_dist * 0.75, max_dist, hit_t);
+    float vz_fade = 1.0 - smoothstep(0.05, 0.333, R.z);
+
+    // Lagarde Specular Occlusion + Jimenez Bent-Normal / GGX Specular Cone spherical-cap overlap.
+    float so_strength = clamp(params.zinfo.w - 1.0, 0.0, 1.0);
+    float spec_occ = 1.0;
+    if (so_strength > 1e-4) {
+        float4 ao_bent = src_ao_bent.sample(ao_bent_sampler, uv, level(0.0));
+        float ao = clamp(ao_bent.x, 0.0, 1.0);
+        float so_lagarde = clamp(pow(max(nv + ao, 1e-5), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+        float cone_vis = 1.0;
+        float b_len = length(ao_bent.yzw);
+        if (b_len > 1e-4 && ao < 0.995) {
+            float3 B_vs = normalize((params.view * float4(ao_bent.yzw / b_len, 0.0)).xyz);
+            float theta_v = acos(sqrt(clamp(1.0 - ao, 0.0, 1.0)));
+            float theta_s = max(0.06, roughness * 1.15);
+            float theta_rb = acos(clamp(dot(R, B_vs), -1.0, 1.0));
+            float min_edge = max(0.0, theta_v - theta_s);
+            float max_edge = max(min_edge + 1e-3, theta_v + theta_s);
+            cone_vis = 1.0 - smoothstep(min_edge, max_edge, theta_rb);
+        }
+        spec_occ = mix(1.0, so_lagarde * mix(0.25, 1.0, cone_vis), so_strength);
+    }
+
+    float weight = clamp(edge_fade * rough_fade * fresnel * dist_fade * vz_fade * spec_occ, 0.0, 1.0);
+    dst_ssr.write(float4(refl_color, weight), gid);
+}

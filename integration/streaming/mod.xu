@@ -1,0 +1,809 @@
+@"github.com/xulang-org/nexus/integration/streaming"
+
+asset_gltf #"github.com/xulang-org/nexus/assets/gltf"
+asset_img #"github.com/xulang-org/nexus/assets/image"
+asset_mesh #"github.com/xulang-org/nexus/assets/mesh"
+assets_vfs #"github.com/xulang-org/nexus/integration/assets"
+fm #"github.com/xulang-org/nexus/foundation/math"
+ren #"github.com/xulang-org/nexus/rendering/three_d"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+images #"github.com/xulang-org/nexus/resources/image"
+#errors
+#math
+
+pub const STREAM_KIND_MESH = 1
+pub const STREAM_KIND_GLB_MESH = 2
+pub const STREAM_KIND_TEXTURE = 3
+
+pub const STREAM_STATE_PENDING = 0
+pub const STREAM_STATE_READY_CPU = 1
+pub const STREAM_STATE_RESIDENT = 2
+pub const STREAM_STATE_EVICTED = 3
+pub const STREAM_STATE_FAILED = 4
+const STREAM_QUEUE_CAP = 256
+
+pub struct StreamConfig {
+    pub workers int
+    pub max_uploads_per_frame int
+    pub max_bytes_per_frame int
+    pub max_resident_bytes int
+}
+
+pub fn default_stream_config() StreamConfig {
+    << StreamConfig{
+        workers: 2,
+        max_uploads_per_frame: 4,
+        max_bytes_per_frame: 2097152,
+        max_resident_bytes: 33554432
+    }
+}
+
+pub struct StreamPumpStats {
+    pub decoded_this_frame int
+    pub uploaded_this_frame int
+    pub bytes_uploaded_this_frame int
+    pub evicted_this_frame int
+    pub failed_this_frame int
+    pub resident_bytes int
+    pub pending_decode int
+    pub ready_queue int
+}
+
+struct StreamJob {
+    handle int
+    kind int
+    path string
+    srgb bool
+    sampling ren.TextureSampling3D
+}
+
+struct DecodedMeshMsg {
+    handle int
+    ok bool
+    err string
+    byte_size int
+    data meshes.MeshData3D
+}
+
+struct DecodedTextureMsg {
+    handle int
+    ok bool
+    err string
+    byte_size int
+    srgb bool
+    sampling ren.TextureSampling3D
+    imgs []images.ImageRGBA8
+}
+
+struct StreamEntry {
+    handle int
+    kind int
+    path string
+    priority f64
+    pinned bool
+    srgb bool
+    sampling ren.TextureSampling3D
+    state int
+    err string
+    byte_size int
+    last_used_frame int
+    gpu_slot int
+    mesh_box chan DecodedMeshMsg
+    tex_box chan DecodedTextureMsg
+}
+
+pub struct StreamingManager3D {
+    owner ren.DeviceRef3D
+    config StreamConfig
+    jobs chan StreamJob
+    mesh_done chan DecodedMeshMsg
+    tex_done chan DecodedTextureMsg
+    stop chan int
+    worker_done chan int
+    entries []StreamEntry
+    pending_jobs []StreamJob
+    pending_job_count int
+    inflight_jobs int
+    ready_handles []int
+    ready_handle_count int
+    resident_meshes []ren.Mesh3D
+    resident_textures []ren.Texture3D
+    mesh_alive []bool
+    tex_alive []bool
+    refcounts []int
+    handle_keys []string
+    key_to_handle map[string]int
+    resident_bytes int
+    closed bool
+}
+
+fn glb_merged_mesh(path string) meshes.MeshData3D {
+    asset := asset_gltf.load_glb_geometry(path + "") >>>
+    << asset.merged_mesh_data(false) >>>
+}
+
+fn decode_mesh_job(job &StreamJob) DecodedMeshMsg {
+    $data := meshes.new_mesh_data_3d()
+    if job.kind == STREAM_KIND_MESH {
+        loaded := asset_mesh.load(job.path + "") >>>(err){
+            << DecodedMeshMsg{handle: job.handle, ok: false, err: err.msg(), byte_size: 0, data: meshes.new_mesh_data_3d()}
+        }
+        data = loaded
+    } else {
+        loaded := glb_merged_mesh(job.path + "") >>>(err){
+            << DecodedMeshMsg{handle: job.handle, ok: false, err: err.msg(), byte_size: 0, data: meshes.new_mesh_data_3d()}
+        }
+        data = loaded
+    }
+    bytes := data.vertices.len * 64 + data.indices.len * 4
+    << DecodedMeshMsg{handle: job.handle, ok: true, err: "", byte_size: bytes, data: data}
+}
+
+fn decode_tex_job(job &StreamJob) DecodedTextureMsg {
+    loaded := asset_img.load_image(job.path + "") >>>(err){
+        << DecodedTextureMsg{
+            handle: job.handle, ok: false, err: err.msg(), byte_size: 0,
+            srgb: job.srgb, sampling: job.sampling, imgs: []images.ImageRGBA8{}
+        }
+    }
+    $bytes := loaded.width * loaded.height * 4
+    if job.sampling.mip_filter != ren.MIP_NONE {
+        bytes = (bytes * 4 + 2) / 3
+    }
+    << DecodedTextureMsg{
+        handle: job.handle, ok: true, err: "", byte_size: bytes,
+        srgb: job.srgb, sampling: job.sampling, imgs: [loaded]
+    }
+}
+
+fn stream_worker(
+    jobs chan StreamJob,
+    mesh_done chan DecodedMeshMsg,
+    tex_done chan DecodedTextureMsg,
+    stop chan int,
+    done chan int
+) {
+    $running := true
+    while running {
+        select {
+            _ := <-stop {
+                running = false
+            }
+            job := <-jobs {
+                if job.kind == STREAM_KIND_TEXTURE {
+                    res := decode_tex_job(&job)
+                    tex_done <- res
+                } else {
+                    res := decode_mesh_job(&job)
+                    mesh_done <- res
+                }
+            }
+        }
+    }
+    done <- 1
+}
+
+pub fn new_streaming_manager(device &ren.Device3D, cfg StreamConfig) StreamingManager3D {
+    device.alive() >>>
+    if cfg.workers < 1 || cfg.workers > 8 || cfg.max_uploads_per_frame < 1 ||
+        cfg.max_bytes_per_frame < 64 || cfg.max_resident_bytes < cfg.max_bytes_per_frame {
+        >> errors.new("nexus streaming: invalid worker count or streaming memory budget")
+    }
+    jobs := chan StreamJob{cap: STREAM_QUEUE_CAP}
+    mesh_done := chan DecodedMeshMsg{cap: STREAM_QUEUE_CAP}
+    tex_done := chan DecodedTextureMsg{cap: STREAM_QUEUE_CAP}
+    stop := chan int{cap: 16}
+    worker_done := chan int{cap: 16}
+
+    for _ in 0:cfg.workers {
+        xu stream_worker(jobs, mesh_done, tex_done, stop, worker_done)
+    }
+
+    << StreamingManager3D{
+        owner: device.reference(),
+        config: cfg,
+        jobs: jobs,
+        mesh_done: mesh_done,
+        tex_done: tex_done,
+        stop: stop,
+        worker_done: worker_done,
+        entries: []StreamEntry{},
+        pending_jobs: []StreamJob{},
+        pending_job_count: 0,
+        inflight_jobs: 0,
+        ready_handles: []int{},
+        ready_handle_count: 0,
+        resident_meshes: []ren.Mesh3D{},
+        resident_textures: []ren.Texture3D{},
+        mesh_alive: []bool{},
+        tex_alive: []bool{},
+        refcounts: []int{},
+        handle_keys: []string{},
+        key_to_handle: map[string]int{},
+        resident_bytes: 0,
+        closed: false
+    }
+}
+
+fn clone_stream_job(j &StreamJob) StreamJob {
+    << StreamJob{
+        handle: j.handle,
+        kind: j.kind,
+        path: j.path + "",
+        srgb: j.srgb,
+        sampling: j.sampling
+    }
+}
+
+fn (mgr $&StreamingManager3D) push_pending_job(job StreamJob) {
+    $idx := mgr.pending_job_count
+    if idx >= mgr.pending_jobs.len {
+        mgr.pending_jobs.push(clone_stream_job(&job))
+    } else {
+        mgr.pending_jobs[idx] = clone_stream_job(&job)
+    }
+    mgr.pending_job_count = idx + 1
+}
+
+fn (mgr $&StreamingManager3D) take_pending_job(pos int) StreamJob {
+    job := clone_stream_job(&mgr.pending_jobs[pos])
+    last := mgr.pending_job_count - 1
+    if pos != last {
+        mgr.pending_jobs[pos] = clone_stream_job(&mgr.pending_jobs[last])
+    }
+    mgr.pending_job_count = last
+    << job
+}
+
+fn (mgr $&StreamingManager3D) flush_pending_jobs() {
+    while mgr.pending_job_count > 0 && mgr.inflight_jobs < STREAM_QUEUE_CAP {
+        $best_pos := 0
+        $best_prio := mgr.entries[mgr.pending_jobs[0].handle].priority
+        for i in 1:mgr.pending_job_count {
+            p := mgr.entries[mgr.pending_jobs[i].handle].priority
+            if p > best_prio {
+                best_prio = p
+                best_pos = i
+            }
+        }
+        job := mgr.take_pending_job(best_pos)
+        mgr.inflight_jobs += 1
+        mgr.jobs <- job
+    }
+}
+
+pub fn (mgr $&StreamingManager3D) request_mesh(path string, kind int, priority f64, pinned bool) int {
+    if mgr.closed { >> errors.new("nexus streaming: manager is closed") }
+    if kind != STREAM_KIND_MESH && kind != STREAM_KIND_GLB_MESH {
+        >> errors.new("nexus streaming: expected STREAM_KIND_MESH or STREAM_KIND_GLB_MESH")
+    }
+    if !fm.finite(priority) || path.len == 0 {
+        >> errors.new("nexus streaming: invalid mesh path or priority")
+    }
+    h := mgr.entries.len
+    default_samp := ren.TextureSampling3D{min_linear: false, mag_linear: false, repeat_u: false, repeat_v: false, mip_filter: 0}
+    mgr.entries.push(StreamEntry{
+        handle: h, kind: kind, path: path + "", priority: priority, pinned: pinned,
+        srgb: false, sampling: default_samp, state: STREAM_STATE_PENDING, err: "",
+        byte_size: 0, last_used_frame: 0, gpu_slot: -1,
+        mesh_box: chan DecodedMeshMsg{cap: 1}, tex_box: chan DecodedTextureMsg{cap: 1}
+    })
+    mgr.refcounts.push(0)
+    mgr.handle_keys.push("")
+    mgr.push_pending_job(StreamJob{handle: h, kind: kind, path: path + "", srgb: false, sampling: default_samp})
+    mgr.flush_pending_jobs()
+    << h
+}
+
+pub fn (mgr $&StreamingManager3D) request_texture(
+    path string, srgb bool, sampling ren.TextureSampling3D, priority f64, pinned bool
+) int {
+    if mgr.closed { >> errors.new("nexus streaming: manager is closed") }
+    if !fm.finite(priority) || path.len == 0 {
+        >> errors.new("nexus streaming: invalid texture path or priority")
+    }
+    sampling.validate() >>>
+    h := mgr.entries.len
+    mgr.entries.push(StreamEntry{
+        handle: h, kind: STREAM_KIND_TEXTURE, path: path + "", priority: priority, pinned: pinned,
+        srgb: srgb, sampling: sampling, state: STREAM_STATE_PENDING, err: "",
+        byte_size: 0, last_used_frame: 0, gpu_slot: -1,
+        mesh_box: chan DecodedMeshMsg{cap: 1}, tex_box: chan DecodedTextureMsg{cap: 1}
+    })
+    mgr.refcounts.push(0)
+    mgr.handle_keys.push("")
+    mgr.push_pending_job(StreamJob{handle: h, kind: STREAM_KIND_TEXTURE, path: path + "", srgb: srgb, sampling: sampling})
+    mgr.flush_pending_jobs()
+    << h
+}
+
+pub fn (mgr $&StreamingManager3D) acquire_mesh(path string, kind int, priority f64) int {
+    if mgr.closed { >> errors.new("nexus streaming: manager is closed") }
+    k := "m:" + str(kind) + ":" + path
+    if mgr.key_to_handle.has(k) {
+        h := mgr.key_to_handle[k]
+        mgr.refcounts[h] += 1
+        if priority > mgr.entries[h].priority { mgr.entries[h].priority = priority }
+        if mgr.entries[h].state == STREAM_STATE_EVICTED || mgr.entries[h].state == STREAM_STATE_FAILED {
+            mgr.restream(h, mgr.entries[h].priority, mgr.entries[h].last_used_frame) >>>
+        }
+        << h
+    }
+    h := mgr.request_mesh(path, kind, priority, false) >>>
+    mgr.refcounts[h] = 1
+    mgr.handle_keys[h] = k + ""
+    mgr.key_to_handle[k + ""] = h
+    << h
+}
+
+pub fn (mgr $&StreamingManager3D) acquire_texture(
+    path string, srgb bool, sampling ren.TextureSampling3D, priority f64
+) int {
+    if mgr.closed { >> errors.new("nexus streaming: manager is closed") }
+    k := "t:" + path + ":" + str(srgb) + ":" + str(sampling.mip_filter)
+    if mgr.key_to_handle.has(k) {
+        h := mgr.key_to_handle[k]
+        mgr.refcounts[h] += 1
+        if priority > mgr.entries[h].priority { mgr.entries[h].priority = priority }
+        if mgr.entries[h].state == STREAM_STATE_EVICTED || mgr.entries[h].state == STREAM_STATE_FAILED {
+            mgr.restream(h, mgr.entries[h].priority, mgr.entries[h].last_used_frame) >>>
+        }
+        << h
+    }
+    h := mgr.request_texture(path, srgb, sampling, priority, false) >>>
+    mgr.refcounts[h] = 1
+    mgr.handle_keys[h] = k + ""
+    mgr.key_to_handle[k + ""] = h
+    << h
+}
+
+pub fn (mgr $&StreamingManager3D) acquire_mesh_vfs(vfs &assets_vfs.AssetVfs, key string, kind int, priority f64) int {
+    resolved := vfs.resolve_path(key + "") >>>
+    << mgr.acquire_mesh(resolved, kind, priority) >>>
+}
+
+pub fn (mgr $&StreamingManager3D) acquire_texture_vfs(
+    vfs &assets_vfs.AssetVfs, key string, srgb bool, sampling ren.TextureSampling3D, priority f64
+) int {
+    resolved := vfs.resolve_path(key + "") >>>
+    << mgr.acquire_texture(resolved, srgb, sampling, priority) >>>
+}
+
+pub fn (mgr $&StreamingManager3D) release(handle int) int {
+    if handle < 0 || handle >= mgr.entries.len {
+        >> errors.new("nexus streaming: invalid handle")
+    }
+    if mgr.refcounts[handle] > 0 {
+        mgr.refcounts[handle] -= 1
+    }
+    << mgr.refcounts[handle]
+}
+
+pub fn (mgr &StreamingManager3D) ref_count(handle int) int {
+    if handle < 0 || handle >= mgr.entries.len {
+        >> errors.new("nexus streaming: invalid handle")
+    }
+    << mgr.refcounts[handle]
+}
+
+pub fn (mgr $&StreamingManager3D) set_priority(handle int, priority f64) int {
+    if handle < 0 || handle >= mgr.entries.len || !fm.finite(priority) {
+        >> errors.new("nexus streaming: invalid handle or priority")
+    }
+    mgr.entries[handle].priority = priority
+    << 0
+}
+
+pub fn (mgr $&StreamingManager3D) touch(handle int, frame int) int {
+    if handle < 0 || handle >= mgr.entries.len {
+        >> errors.new("nexus streaming: invalid asset handle")
+    }
+    mgr.entries[handle].last_used_frame = frame
+    << 0
+}
+
+pub fn (mgr $&StreamingManager3D) restream(handle int, priority f64, frame int) int {
+    if mgr.closed || handle < 0 || handle >= mgr.entries.len || !fm.finite(priority) {
+        >> errors.new("nexus streaming: cannot restream invalid or closed handle")
+    }
+    e := $&mgr.entries[handle]
+    if e.state == STREAM_STATE_RESIDENT {
+        e.last_used_frame = frame
+        << 0
+    }
+    if e.state != STREAM_STATE_EVICTED && e.state != STREAM_STATE_FAILED {
+        e.priority = priority
+        << 0
+    }
+    e.priority = priority
+    e.state = STREAM_STATE_PENDING
+    e.err = ""
+    job := StreamJob{handle: handle, kind: e.kind, path: e.path + "", srgb: e.srgb, sampling: e.sampling}
+    mgr.push_pending_job(job)
+    mgr.flush_pending_jobs()
+    << 0
+}
+
+fn (mgr $&StreamingManager3D) evict_one_lru(frame int, min_priority f64) bool {
+    $best := -1
+    $oldest := 2147483647
+    for i in 0:mgr.entries.len {
+        e := &mgr.entries[i]
+        if e.state == STREAM_STATE_RESIDENT && !e.pinned && mgr.refcounts[i] == 0 &&
+            e.last_used_frame != frame && e.priority <= min_priority {
+            if e.last_used_frame < oldest {
+                oldest = e.last_used_frame
+                best = i
+            }
+        }
+    }
+    if best < 0 { << false }
+    e := $&mgr.entries[best]
+    slot := e.gpu_slot
+    if e.kind == STREAM_KIND_TEXTURE {
+        if slot >= 0 && slot < mgr.resident_textures.len && mgr.tex_alive[slot] {
+            t := $&mgr.resident_textures[slot]
+            t.close() >>>
+            mgr.tex_alive[slot] = false
+        }
+    } else {
+        if slot >= 0 && slot < mgr.resident_meshes.len && mgr.mesh_alive[slot] {
+            m := $&mgr.resident_meshes[slot]
+            m.close() >>>
+            mgr.mesh_alive[slot] = false
+        }
+    }
+    mgr.resident_bytes -= e.byte_size
+    if mgr.resident_bytes < 0 { mgr.resident_bytes = 0 }
+    e.state = STREAM_STATE_EVICTED
+    e.gpu_slot = -1
+    << true
+}
+
+fn (mgr &StreamingManager3D) can_fit_vram(incoming_bytes int, frame int, min_priority f64) bool {
+    if mgr.resident_bytes + incoming_bytes <= mgr.config.max_resident_bytes { << true }
+    $evictable := 0
+    for i in 0:mgr.entries.len {
+        e := &mgr.entries[i]
+        if e.state == STREAM_STATE_RESIDENT && !e.pinned && mgr.refcounts[i] == 0 &&
+            e.last_used_frame != frame && e.priority <= min_priority {
+            evictable += e.byte_size
+        }
+    }
+    << mgr.resident_bytes - evictable + incoming_bytes <= mgr.config.max_resident_bytes
+}
+
+fn (mgr $&StreamingManager3D) ensure_vram_room(incoming_bytes int, frame int, min_priority f64) int {
+    if !mgr.can_fit_vram(incoming_bytes, frame, min_priority) { << -1 }
+    $evicted := 0
+    while mgr.resident_bytes + incoming_bytes > mgr.config.max_resident_bytes {
+        ok := mgr.evict_one_lru(frame, min_priority) >>>
+        if !ok { << -1 }
+        evicted += 1
+    }
+    << evicted
+}
+
+fn (mgr $&StreamingManager3D) alloc_tex_slot(tex ren.Texture3D) int {
+    for i in 0:mgr.tex_alive.len {
+        if !mgr.tex_alive[i] {
+            mgr.resident_textures[i] = tex
+            mgr.tex_alive[i] = true
+            << i
+        }
+    }
+    slot := mgr.resident_textures.len
+    mgr.resident_textures.push(tex)
+    mgr.tex_alive.push(true)
+    << slot
+}
+
+fn (mgr $&StreamingManager3D) alloc_mesh_slot(gm ren.Mesh3D) int {
+    for i in 0:mgr.mesh_alive.len {
+        if !mgr.mesh_alive[i] {
+            mgr.resident_meshes[i] = gm
+            mgr.mesh_alive[i] = true
+            << i
+        }
+    }
+    slot := mgr.resident_meshes.len
+    mgr.resident_meshes.push(gm)
+    mgr.mesh_alive.push(true)
+    << slot
+}
+
+fn safe_close_tex(t $&ren.Texture3D) {
+    t.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn (mgr $&StreamingManager3D) upload_ready_entry(device &ren.Device3D, h int, frame int) int {
+    if mgr.entries[h].kind == STREAM_KIND_TEXTURE {
+        item := <-mgr.entries[h].tex_box
+        $tex := device.texture_rgba_sampled(item.imgs[0].width, item.imgs[0].height, &item.imgs[0].pixels, item.srgb, item.sampling) >>> (err) {
+            mgr.entries[h].state = STREAM_STATE_FAILED
+            mgr.entries[h].err = err.msg()
+            << -1
+        }
+        actual_bytes := tex.storage_bytes() >>> (err) {
+            safe_close_tex($&tex)
+            mgr.entries[h].state = STREAM_STATE_FAILED
+            mgr.entries[h].err = err.msg()
+            << -1
+        }
+        slot := mgr.alloc_tex_slot(tex)
+        mgr.entries[h].state = STREAM_STATE_RESIDENT
+        mgr.entries[h].byte_size = actual_bytes
+        mgr.entries[h].gpu_slot = slot
+        mgr.entries[h].last_used_frame = frame
+        mgr.resident_bytes += actual_bytes
+        << actual_bytes
+    }
+    item := <-mgr.entries[h].mesh_box
+    gm := device.upload(&item.data) >>> (err) {
+        mgr.entries[h].state = STREAM_STATE_FAILED
+        mgr.entries[h].err = err.msg()
+        << -1
+    }
+    ibytes := mgr.entries[h].byte_size
+    slot := mgr.alloc_mesh_slot(gm)
+    mgr.entries[h].state = STREAM_STATE_RESIDENT
+    mgr.entries[h].gpu_slot = slot
+    mgr.entries[h].last_used_frame = frame
+    mgr.resident_bytes += ibytes
+    << ibytes
+}
+
+fn (mgr $&StreamingManager3D) push_ready_handle(h int) {
+    if mgr.ready_handle_count < mgr.ready_handles.len {
+        mgr.ready_handles[mgr.ready_handle_count] = h
+    } else {
+        mgr.ready_handles.push(h)
+    }
+    mgr.ready_handle_count += 1
+}
+
+fn (mgr $&StreamingManager3D) take_ready_handle(pos int) int {
+    h := mgr.ready_handles[pos]
+    last := mgr.ready_handle_count - 1
+    if pos != last {
+        mgr.ready_handles[pos] = mgr.ready_handles[last]
+    }
+    mgr.ready_handle_count = last
+    << h
+}
+
+fn (mgr $&StreamingManager3D) accept_mesh_msg(msg DecodedMeshMsg) int {
+    h := msg.handle
+    if h < 0 || h >= mgr.entries.len { << 0 }
+    if !msg.ok {
+        mgr.entries[h].state = STREAM_STATE_FAILED
+        mgr.entries[h].err = msg.err + ""
+        << -1
+    }
+    mgr.entries[h].state = STREAM_STATE_READY_CPU
+    mgr.entries[h].byte_size = msg.byte_size
+    box := mgr.entries[h].mesh_box
+    box <- msg
+    mgr.push_ready_handle(h)
+    << 1
+}
+
+fn (mgr $&StreamingManager3D) accept_tex_msg(msg DecodedTextureMsg) int {
+    h := msg.handle
+    if h < 0 || h >= mgr.entries.len { << 0 }
+    if !msg.ok {
+        mgr.entries[h].state = STREAM_STATE_FAILED
+        mgr.entries[h].err = msg.err + ""
+        << -1
+    }
+    mgr.entries[h].state = STREAM_STATE_READY_CPU
+    mgr.entries[h].byte_size = msg.byte_size
+    box := mgr.entries[h].tex_box
+    box <- msg
+    mgr.push_ready_handle(h)
+    << 1
+}
+
+pub fn (mgr $&StreamingManager3D) pump(device &ren.Device3D, frame int) StreamPumpStats {
+    device.alive() >>>
+    if mgr.closed || !mgr.owner.matches(device) {
+        >> errors.new("nexus streaming: closed or foreign streaming manager")
+    }
+
+    $decoded_n := 0
+    $failed_n := 0
+
+    // 1. Non-blocking drain of async worker decode results into per-entry ownership boxes.
+    $draining_m := true
+    while draining_m {
+        select {
+            msg := <-mgr.mesh_done {
+                if mgr.inflight_jobs > 0 { mgr.inflight_jobs -= 1 }
+                r := mgr.accept_mesh_msg(msg)
+                if r > 0 { decoded_n += 1 }
+                else if r < 0 { failed_n += 1 }
+            }
+            else {
+                draining_m = false
+            }
+        }
+    }
+
+    $draining_t := true
+    while draining_t {
+        select {
+            msg := <-mgr.tex_done {
+                if mgr.inflight_jobs > 0 { mgr.inflight_jobs -= 1 }
+                r := mgr.accept_tex_msg(msg)
+                if r > 0 { decoded_n += 1 }
+                else if r < 0 { failed_n += 1 }
+            }
+            else {
+                draining_t = false
+            }
+        }
+    }
+
+    // Feed highest-priority queued decode jobs after draining results.
+    mgr.flush_pending_jobs()
+
+    // 2. Priority-ordered, frame-budgeted GPU uploads + LRU cache eviction!
+    $uploaded_n := 0
+    $bytes_up := 0
+    $evicted_n := 0
+    $deferred := []int{}
+
+    while uploaded_n < mgr.config.max_uploads_per_frame && mgr.ready_handle_count > 0 {
+        $best_pos := -1
+        $best_prio := -1e30
+
+        for i in 0:mgr.ready_handle_count {
+            h := mgr.ready_handles[i]
+            prio := mgr.entries[h].priority
+            b := mgr.entries[h].byte_size
+            fits := uploaded_n == 0 || (bytes_up + b <= mgr.config.max_bytes_per_frame)
+            if fits && prio > best_prio {
+                best_prio = prio
+                best_pos = i
+            }
+        }
+        if best_pos < 0 {
+            <-
+        }
+
+        h := mgr.take_ready_handle(best_pos)
+        ibytes := mgr.entries[h].byte_size
+        ev := mgr.ensure_vram_room(ibytes, frame, mgr.entries[h].priority) >>>
+        if ev < 0 {
+            deferred.push(h)
+            ->
+        }
+        evicted_n += ev
+
+        up_bytes := mgr.upload_ready_entry(device, h, frame)
+        if up_bytes < 0 {
+            failed_n += 1
+        } else {
+            uploaded_n += 1
+            bytes_up += up_bytes
+        }
+    }
+
+    for dh in deferred {
+        mgr.push_ready_handle(dh)
+    }
+
+    << StreamPumpStats{
+        decoded_this_frame: decoded_n,
+        uploaded_this_frame: uploaded_n,
+        bytes_uploaded_this_frame: bytes_up,
+        evicted_this_frame: evicted_n,
+        failed_this_frame: failed_n,
+        resident_bytes: mgr.resident_bytes,
+        pending_decode: mgr.count_state(STREAM_STATE_PENDING),
+        ready_queue: mgr.ready_handle_count
+    }
+}
+
+fn (mgr &StreamingManager3D) count_state(state int) int {
+    $c := 0
+    for i in 0:mgr.entries.len {
+        if mgr.entries[i].state == state { c += 1 }
+    }
+    << c
+}
+
+pub fn (mgr &StreamingManager3D) state(handle int) int {
+    if handle < 0 || handle >= mgr.entries.len { >> errors.new("nexus streaming: invalid handle") }
+    << mgr.entries[handle].state
+}
+
+pub fn (mgr &StreamingManager3D) error_message(handle int) string {
+    if handle < 0 || handle >= mgr.entries.len { >> errors.new("nexus streaming: invalid handle") }
+    << mgr.entries[handle].err + ""
+}
+
+pub fn (mgr &StreamingManager3D) mesh_ref(handle int) ren.MeshRef3D {
+    if mgr.closed || handle < 0 || handle >= mgr.entries.len {
+        >> errors.new("nexus streaming: closed manager or invalid mesh handle")
+    }
+    e := &mgr.entries[handle]
+    if e.kind == STREAM_KIND_TEXTURE || e.state != STREAM_STATE_RESIDENT {
+        >> errors.new("nexus streaming: streamed mesh is not currently resident")
+    }
+    slot := e.gpu_slot
+    << mgr.resident_meshes[slot].reference()
+}
+
+pub fn (mgr &StreamingManager3D) texture_ref(handle int) ren.TextureRef3D {
+    if mgr.closed || handle < 0 || handle >= mgr.entries.len {
+        >> errors.new("nexus streaming: closed manager or invalid texture handle")
+    }
+    e := &mgr.entries[handle]
+    if e.kind != STREAM_KIND_TEXTURE || e.state != STREAM_STATE_RESIDENT {
+        >> errors.new("nexus streaming: streamed texture is not currently resident")
+    }
+    slot := e.gpu_slot
+    << mgr.resident_textures[slot].reference()
+}
+
+pub fn (mgr &StreamingManager3D) resident_bytes_used() int { << mgr.resident_bytes }
+
+pub fn (mgr $&StreamingManager3D) shutdown() int {
+    if mgr.closed { << 0 }
+    mgr.pending_jobs = []StreamJob{}
+    mgr.pending_job_count = 0
+    $draining_jobs := true
+    while draining_jobs {
+        select {
+            _ := <-mgr.jobs {
+            }
+            else {
+                draining_jobs = false
+            }
+        }
+    }
+    for _ in 0:mgr.config.workers {
+        mgr.stop <- 1
+    }
+    $remaining_workers := mgr.config.workers
+    while remaining_workers > 0 {
+        select {
+            _ := <-mgr.worker_done {
+                remaining_workers -= 1
+            }
+            _ := <-mgr.mesh_done {
+            }
+            _ := <-mgr.tex_done {
+            }
+        }
+    }
+    for i in 0:mgr.resident_meshes.len {
+        if mgr.mesh_alive[i] {
+            m := $&mgr.resident_meshes[i]
+            m.close() >>>
+            mgr.mesh_alive[i] = false
+        }
+    }
+    for i in 0:mgr.resident_textures.len {
+        if mgr.tex_alive[i] {
+            t := $&mgr.resident_textures[i]
+            t.close() >>>
+            mgr.tex_alive[i] = false
+        }
+    }
+    mgr.resident_meshes = []ren.Mesh3D{}
+    mgr.resident_textures = []ren.Texture3D{}
+    mgr.ready_handles = []int{}
+    mgr.ready_handle_count = 0
+    mgr.resident_bytes = 0
+    mgr.closed = true
+    << 0
+}
+
+fn (mgr $&StreamingManager3D) drop() {
+    mgr.shutdown() >>> (err) { << }
+}

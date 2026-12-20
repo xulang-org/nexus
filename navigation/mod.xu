@@ -1,0 +1,1275 @@
+@"github.com/xulang-org/nexus/navigation"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#errors
+#math
+
+pub const MAX_NAVMESH_POLYS = 16384
+pub const MAX_AREA_TYPES = 16
+
+pub struct NavPoint3D {
+    pub poly_id int
+    pub point fm.Vec3
+    pub distance f64
+}
+
+pub struct NavPoly3D {
+    pub v0 int
+    pub v1 int
+    pub v2 int
+    pub n0 int      // neighbor across edge v0->v1 (-1 if border)
+    pub n1 int      // neighbor across edge v1->v2 (-1 if border)
+    pub n2 int      // neighbor across edge v2->v0 (-1 if border)
+    pub center fm.Vec3
+    pub area_id int
+    pub flags int
+}
+
+pub struct NavMesh3D {
+    vertices []fm.Vec3
+    polys []NavPoly3D
+    bounds_min fm.Vec3
+    bounds_max fm.Vec3
+    flags_hash int
+    grid_w int
+    grid_h int
+    grid_inv_x f64
+    grid_inv_z f64
+    grid_offsets []int
+    grid_polys []int
+    poly_min_x []f64
+    poly_max_x []f64
+    poly_min_z []f64
+    poly_max_z []f64
+}
+
+struct NavEdgeKey {
+    a int
+    b int
+    poly int
+    edge_idx int
+}
+
+struct PortalPair {
+    left fm.Vec3
+    right fm.Vec3
+}
+
+pub struct NavPathScratch {
+    stamp []int
+    cur_stamp int
+    state []int
+    g_score []f64
+    f_score []f64
+    parent []int
+    heap_pos []int
+    entry_pt []fm.Vec3
+    open_heap []int
+    rev_corridor []int
+    corridor []int
+    portals []PortalPair
+}
+
+pub fn new_nav_path_scratch() NavPathScratch {
+    << NavPathScratch{
+        stamp: []int{},
+        cur_stamp: 0,
+        state: []int{},
+        g_score: []f64{},
+        f_score: []f64{},
+        parent: []int{},
+        heap_pos: []int{},
+        entry_pt: []fm.Vec3{},
+        open_heap: []int{},
+        rev_corridor: []int{},
+        corridor: []int{},
+        portals: []PortalPair{}
+    }
+}
+
+fn clamp_nav_i(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn max_nav_i(a int, b int) int {
+    if a > b { << a }
+    << b
+}
+
+fn min_nav_i(a int, b int) int {
+    if a < b { << a }
+    << b
+}
+
+fn nav_grid_cell(val f64, lo f64, inv f64, dim int) int {
+    if dim <= 1 { << 0 }
+    $c := int(math.floor((val - lo) * inv))
+    if c < 0 { c = 0 }
+    if c >= dim { c = dim - 1 }
+    << c
+}
+
+fn turn_xz(a fm.Vec3, b fm.Vec3, c fm.Vec3) f64 {
+    << (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+}
+
+fn dist_xz2(a fm.Vec3, b fm.Vec3) f64 {
+    dx := a.x - b.x
+    dz := a.z - b.z
+    << dx * dx + dz * dz
+}
+
+fn clamp_f(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn closest_point_tri(p fm.Vec3, a fm.Vec3, b fm.Vec3, c fm.Vec3) fm.Vec3 {
+    ab := b.sub(a)
+    ac := c.sub(a)
+    ap := p.sub(a)
+    d1 := ab.dot(ap)
+    d2 := ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { << a }
+
+    bp := p.sub(b)
+    d3 := ab.dot(bp)
+    d4 := ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { << b }
+
+    vc := d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        v := d1 / (d1 - d3)
+        << a.add(ab.scaled(v))
+    }
+
+    cp := p.sub(c)
+    d5 := ab.dot(cp)
+    d6 := ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { << c }
+
+    vb := d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        w := d2 / (d2 - d6)
+        << a.add(ac.scaled(w))
+    }
+
+    va := d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        w := (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        << b.add(c.sub(b).scaled(w))
+    }
+
+    denom := 1.0 / (va + vb + vc)
+    v := vb * denom
+    w := vc * denom
+    << a.add(ab.scaled(v)).add(ac.scaled(w))
+}
+
+fn point_in_tri_xz(p fm.Vec3, a fm.Vec3, b fm.Vec3, c fm.Vec3) bool {
+    t0 := turn_xz(a, b, p)
+    t1 := turn_xz(b, c, p)
+    t2 := turn_xz(c, a, p)
+    has_neg := (t0 < -1e-6) || (t1 < -1e-6) || (t2 < -1e-6)
+    has_pos := (t0 > 1e-6) || (t1 > 1e-6) || (t2 > 1e-6)
+    << !(has_neg && has_pos)
+}
+
+struct VertexWeldGrid {
+    heads map[int]int
+    next []int
+}
+
+fn new_vertex_weld_grid() VertexWeldGrid {
+    << VertexWeldGrid{heads: map[int]int{}, next: []int{}}
+}
+
+fn weld_cell_hash(cx int, cy int, cz int) int {
+    << ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & 0x7FFFFFFF
+}
+
+fn canonical_vertex_index(verts $&[]fm.Vec3, grid $&VertexWeldGrid, p fm.Vec3) int {
+    // Merge vertices closer than 0.5mm via O(1) 27-neighbor spatial hash grid lookup.
+    cx := int(math.floor(p.x / 5e-4))
+    cy := int(math.floor(p.y / 5e-4))
+    cz := int(math.floor(p.z / 5e-4))
+    for dx in -1:2 {
+        for dy in -1:2 {
+            for dz in -1:2 {
+                h := weld_cell_hash(cx + dx, cy + dy, cz + dz)
+                if grid.heads.has(h) {
+                    $cur := grid.heads[h]
+                    while cur >= 0 {
+                        diff := verts[cur].sub(p)
+                        if diff.dot(diff) <= 2.5e-7 {
+                            << cur
+                        }
+                        cur = grid.next[cur]
+                    }
+                }
+            }
+        }
+    }
+    idx := verts.len
+    verts.push(p)
+    h0 := weld_cell_hash(cx, cy, cz)
+    $old := -1
+    if grid.heads.has(h0) { old = grid.heads[h0] }
+    grid.next.push(old)
+    grid.heads[h0] = idx
+    << idx
+}
+
+fn sort_edges(edges $&[]NavEdgeKey, lo int, hi int) {
+    if lo >= hi { << }
+    pivot := edges[(lo + hi) / 2]
+    $i := lo
+    $j := hi
+    while i <= j {
+        while edges[i].a < pivot.a || (edges[i].a == pivot.a && edges[i].b < pivot.b) { i += 1 }
+        while edges[j].a > pivot.a || (edges[j].a == pivot.a && edges[j].b > pivot.b) { j -= 1 }
+        if i <= j {
+            tmp := edges[i]
+            edges[i] = edges[j]
+            edges[j] = tmp
+            i += 1
+            j -= 1
+        }
+    }
+    if lo < j { sort_edges(edges, lo, j) }
+    if i < hi { sort_edges(edges, i, hi) }
+}
+
+fn set_poly_neighbor(poly $&NavPoly3D, edge_idx int, nbr int) {
+    if edge_idx == 0 {
+        poly.n0 = nbr
+    } else if edge_idx == 1 {
+        poly.n1 = nbr
+    } else {
+        poly.n2 = nbr
+    }
+}
+
+fn poly_neighbor(poly &NavPoly3D, edge_idx int) int {
+    if edge_idx == 0 { << poly.n0 }
+    if edge_idx == 1 { << poly.n1 }
+    << poly.n2
+}
+
+fn poly_edge_v0(p &NavPoly3D, edge_idx int) int {
+    if edge_idx == 0 { << p.v0 }
+    if edge_idx == 1 { << p.v1 }
+    << p.v2
+}
+
+fn poly_edge_v1(p &NavPoly3D, edge_idx int) int {
+    if edge_idx == 0 { << p.v1 }
+    if edge_idx == 1 { << p.v2 }
+    << p.v0
+}
+
+fn poly_edge_verts(nav &NavMesh3D, poly_idx int, edge_idx int) []int {
+    p := &nav.polys[poly_idx]
+    << [poly_edge_v0(p, edge_idx), poly_edge_v1(p, edge_idx)]
+}
+
+fn empty_navmesh() NavMesh3D {
+    << NavMesh3D{
+        vertices: []fm.Vec3{},
+        polys: []NavPoly3D{},
+        bounds_min: fm.vec3(0.0, 0.0, 0.0),
+        bounds_max: fm.vec3(0.0, 0.0, 0.0),
+        flags_hash: 0,
+        grid_w: 0,
+        grid_h: 0,
+        grid_inv_x: 0.0,
+        grid_inv_z: 0.0,
+        grid_offsets: []int{},
+        grid_polys: []int{},
+        poly_min_x: []f64{},
+        poly_max_x: []f64{},
+        poly_min_z: []f64{},
+        poly_max_z: []f64{}
+    }
+}
+
+fn push_edge_key(edges $&[]NavEdgeKey, u0 int, u1 int, pid int, edge_idx int) {
+    if u0 > u1 {
+        edges.push(NavEdgeKey{a: u1, b: u0, poly: pid, edge_idx: edge_idx})
+    } else {
+        edges.push(NavEdgeKey{a: u0, b: u1, poly: pid, edge_idx: edge_idx})
+    }
+}
+
+// Builds a connected walkable triangle NavMesh from arbitrary 3D triangles.
+// Non-walkable steep triangles (normal.y < cos(max_slope_rad)) are filtered out automatically.
+pub fn build_navmesh(
+    vertices &[]fm.Vec3,
+    tri_indices &[]int,
+    max_slope_rad f64,
+    area_ids &[]int,
+    flags &[]int
+) NavMesh3D {
+    if vertices.len < 3 || tri_indices.len < 3 || (tri_indices.len % 3) != 0 {
+        >> errors.new("nexus nav: invalid vertex or triangle index array")
+    }
+    tri_count := tri_indices.len / 3
+    if tri_count > MAX_NAVMESH_POLYS {
+        >> errors.new("nexus nav: navmesh polygon budget exceeded")
+    }
+    if !fm.finite(max_slope_rad) || max_slope_rad < 0.0 || max_slope_rad > 1.57079632679 {
+        >> errors.new("nexus nav: invalid max slope angle")
+    }
+    if (area_ids.len > 0 && area_ids.len != tri_count) || (flags.len > 0 && flags.len != tri_count) {
+        >> errors.new("nexus nav: area_ids/flags length must match triangle count or be empty")
+    }
+    for v in vertices {
+        if !v.is_finite() { >> errors.new("nexus nav: non-finite vertex coordinate") }
+    }
+    for idx in tri_indices {
+        if idx < 0 || idx >= vertices.len { >> errors.new("nexus nav: triangle index out of range") }
+    }
+
+    min_ny := math.cos(max_slope_rad)
+    $canon_verts := []fm.Vec3{}
+    $weld_grid := new_vertex_weld_grid()
+    $polys := []NavPoly3D{}
+    $edges := []NavEdgeKey{}
+    $p_min_x := []f64{}
+    $p_max_x := []f64{}
+    $p_min_z := []f64{}
+    $p_max_z := []f64{}
+    $bmin := fm.vec3(1e30, 1e30, 1e30)
+    $bmax := fm.vec3(-1e30, -1e30, -1e30)
+
+    for t in 0:tri_count {
+        a_raw := vertices[tri_indices[t * 3]]
+        b_raw := vertices[tri_indices[t * 3 + 1]]
+        c_raw := vertices[tri_indices[t * 3 + 2]]
+        n_raw := b_raw.sub(a_raw).cross(c_raw.sub(a_raw))
+        n_len := n_raw.length()
+        if n_len <= 1e-8 { -> }
+        ny := n_raw.y / n_len
+        if ny < min_ny { -> }
+
+        va := canonical_vertex_index($&canon_verts, $&weld_grid, a_raw)
+        vb := canonical_vertex_index($&canon_verts, $&weld_grid, b_raw)
+        vc := canonical_vertex_index($&canon_verts, $&weld_grid, c_raw)
+        if va == vb || vb == vc || vc == va { -> }
+
+        $aid := 0
+        if area_ids.len > 0 { aid = area_ids[t] }
+        if aid < 0 || aid >= MAX_AREA_TYPES { >> errors.new("nexus nav: area id out of range 0..15") }
+        $flg := 1
+        if flags.len > 0 { flg = flags[t] }
+
+        center := a_raw.add(b_raw).add(c_raw).scaled(1.0 / 3.0)
+        pid := polys.len
+        polys.push(NavPoly3D{
+            v0: va, v1: vb, v2: vc,
+            n0: -1, n1: -1, n2: -1,
+            center: center, area_id: aid, flags: flg
+        })
+        push_edge_key($&edges, va, vb, pid, 0)
+        push_edge_key($&edges, vb, vc, pid, 1)
+        push_edge_key($&edges, vc, va, pid, 2)
+
+        tmin_x := math.min(a_raw.x, math.min(b_raw.x, c_raw.x))
+        tmax_x := math.max(a_raw.x, math.max(b_raw.x, c_raw.x))
+        tmin_y := math.min(a_raw.y, math.min(b_raw.y, c_raw.y))
+        tmax_y := math.max(a_raw.y, math.max(b_raw.y, c_raw.y))
+        tmin_z := math.min(a_raw.z, math.min(b_raw.z, c_raw.z))
+        tmax_z := math.max(a_raw.z, math.max(b_raw.z, c_raw.z))
+        p_min_x.push(tmin_x)
+        p_max_x.push(tmax_x)
+        p_min_z.push(tmin_z)
+        p_max_z.push(tmax_z)
+        bmin = fm.vec3(math.min(bmin.x, tmin_x), math.min(bmin.y, tmin_y), math.min(bmin.z, tmin_z))
+        bmax = fm.vec3(math.max(bmax.x, tmax_x), math.max(bmax.y, tmax_y), math.max(bmax.z, tmax_z))
+    }
+
+    if polys.len == 0 {
+        >> errors.new("nexus nav: no walkable polygons matched slope threshold")
+    }
+
+    if edges.len > 1 {
+        edge_hi := edges.len - 1
+        sort_edges($&edges, 0, edge_hi)
+        $k := 0
+        while k + 1 < edges.len {
+            e0 := edges[k]
+            e1 := edges[k + 1]
+            if e0.a == e1.a && e0.b == e1.b && e0.poly != e1.poly {
+                idx0 := e0.poly
+                idx1 := e1.poly
+                p0 := $&polys[idx0]
+                set_poly_neighbor(p0, e0.edge_idx, idx1)
+                p1 := $&polys[idx1]
+                set_poly_neighbor(p1, e1.edge_idx, idx0)
+                k += 2
+            } else {
+                k += 1
+            }
+        }
+    }
+
+    << finalize_navmesh_grid(canon_verts, polys, p_min_x, p_max_x, p_min_z, p_max_z, bmin, bmax)
+}
+
+fn finalize_navmesh_grid(
+    canon_verts []fm.Vec3,
+    polys []NavPoly3D,
+    p_min_x []f64,
+    p_max_x []f64,
+    p_min_z []f64,
+    p_max_z []f64,
+    bmin fm.Vec3,
+    bmax fm.Vec3
+) NavMesh3D {
+    $fhash := 17
+    for pi in 0:polys.len {
+        fhash = ((fhash * 1315423911) ^ (polys[pi].flags + pi * 31)) & 0x7FFFFFFF
+    }
+
+    // Build CSR uniform 2D XZ spatial grid for O(1) average nearest-polygon queries.
+    span_x := bmax.x - bmin.x
+    span_z := bmax.z - bmin.z
+    $gw := int(math.ceil(math.sqrt(f64(polys.len))))
+    if gw < 1 { gw = 1 }
+    if gw > 64 { gw = 64 }
+    $gh := gw
+    if span_x <= 1e-6 { gw = 1 }
+    if span_z <= 1e-6 { gh = 1 }
+    $inv_x := 0.0
+    if gw > 1 && span_x > 1e-6 { inv_x = f64(gw) / span_x }
+    $inv_z := 0.0
+    if gh > 1 && span_z > 1e-6 { inv_z = f64(gh) / span_z }
+    cell_count := gw * gh
+    $counts := []int{}
+    for _ in 0:cell_count { counts.push(0) }
+    for pi in 0:polys.len {
+        cx0 := nav_grid_cell(p_min_x[pi], bmin.x, inv_x, gw)
+        cx1 := nav_grid_cell(p_max_x[pi], bmin.x, inv_x, gw)
+        cz0 := nav_grid_cell(p_min_z[pi], bmin.z, inv_z, gh)
+        cz1 := nav_grid_cell(p_max_z[pi], bmin.z, inv_z, gh)
+        for cx in cx0:(cx1 + 1) {
+            base := cx * gh
+            for cz in cz0:(cz1 + 1) {
+                counts[base + cz] += 1
+            }
+        }
+    }
+    $g_offsets := []int{}
+    $write_cur := []int{}
+    $g_total := 0
+    for ci in 0:cell_count {
+        g_offsets.push(g_total)
+        write_cur.push(g_total)
+        g_total += counts[ci]
+    }
+    g_offsets.push(g_total)
+    $g_polys := []int{}
+    for _ in 0:g_total { g_polys.push(0) }
+    for pi in 0:polys.len {
+        cx0 := nav_grid_cell(p_min_x[pi], bmin.x, inv_x, gw)
+        cx1 := nav_grid_cell(p_max_x[pi], bmin.x, inv_x, gw)
+        cz0 := nav_grid_cell(p_min_z[pi], bmin.z, inv_z, gh)
+        cz1 := nav_grid_cell(p_max_z[pi], bmin.z, inv_z, gh)
+        for cx in cx0:(cx1 + 1) {
+            base := cx * gh
+            for cz in cz0:(cz1 + 1) {
+                cidx := base + cz
+                dst := write_cur[cidx]
+                write_cur[cidx] = dst + 1
+                g_polys[dst] = pi
+            }
+        }
+    }
+
+    << NavMesh3D{
+        vertices: canon_verts,
+        polys: polys,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        flags_hash: fhash,
+        grid_w: gw,
+        grid_h: gh,
+        grid_inv_x: inv_x,
+        grid_inv_z: inv_z,
+        grid_offsets: g_offsets,
+        grid_polys: g_polys,
+        poly_min_x: p_min_x,
+        poly_max_x: p_max_x,
+        poly_min_z: p_min_z,
+        poly_max_z: p_max_z
+    }
+}
+
+pub fn (nav &NavMesh3D) poly_count() int { << nav.polys.len }
+
+pub fn (nav &NavMesh3D) cache_signature() int {
+    $h := ((nav.vertices.len * 1315423911) ^ (nav.polys.len * 2654435761) ^ nav.flags_hash) & 0x7FFFFFFF
+    $vals := [
+        int(math.round(nav.bounds_min.x * 1000.0)),
+        int(math.round(nav.bounds_min.y * 1000.0)),
+        int(math.round(nav.bounds_min.z * 1000.0)),
+        int(math.round(nav.bounds_max.x * 1000.0)),
+        int(math.round(nav.bounds_max.y * 1000.0)),
+        int(math.round(nav.bounds_max.z * 1000.0))
+    ]
+    for v in vals {
+        h = ((h * 16777619) ^ (v & 0x7FFFFFFF)) & 0x7FFFFFFF
+    }
+    << h
+}
+
+pub fn (nav &NavMesh3D) poly(id int) NavPoly3D {
+    if id < 0 || id >= nav.polys.len { >> errors.new("nexus nav: invalid polygon id") }
+    << nav.polys[id]
+}
+
+fn eval_nav_nearest_cell(
+    nav &NavMesh3D,
+    pos fm.Vec3,
+    include_mask int,
+    qx int,
+    qz int,
+    cx int,
+    cz int,
+    best_poly $&int,
+    best_pt $&fm.Vec3,
+    best_d2 $&f64
+) {
+    gw := nav.grid_w
+    gh := nav.grid_h
+    cidx := cx * gh + cz
+    start := nav.grid_offsets[cidx]
+    end := nav.grid_offsets[cidx + 1]
+    for gi in start:end {
+        pi := nav.grid_polys[gi]
+        p := &nav.polys[pi]
+        if (p.flags & include_mask) == 0 { -> }
+        cx0 := nav_grid_cell(nav.poly_min_x[pi], nav.bounds_min.x, nav.grid_inv_x, gw)
+        cx1 := nav_grid_cell(nav.poly_max_x[pi], nav.bounds_min.x, nav.grid_inv_x, gw)
+        if clamp_nav_i(qx, cx0, cx1) != cx { -> }
+        cz0 := nav_grid_cell(nav.poly_min_z[pi], nav.bounds_min.z, nav.grid_inv_z, gh)
+        cz1 := nav_grid_cell(nav.poly_max_z[pi], nav.bounds_min.z, nav.grid_inv_z, gh)
+        if clamp_nav_i(qz, cz0, cz1) != cz { -> }
+
+        if *best_poly >= 0 {
+            $bx := 0.0
+            if pos.x < nav.poly_min_x[pi] { bx = nav.poly_min_x[pi] - pos.x }
+            else if pos.x > nav.poly_max_x[pi] { bx = pos.x - nav.poly_max_x[pi] }
+            $bz := 0.0
+            if pos.z < nav.poly_min_z[pi] { bz = nav.poly_min_z[pi] - pos.z }
+            else if pos.z > nav.poly_max_z[pi] { bz = pos.z - nav.poly_max_z[pi] }
+            if (bx * bx + bz * bz) * 0.849999 > *best_d2 { -> }
+        }
+
+        a := nav.vertices[p.v0]
+        b := nav.vertices[p.v1]
+        c := nav.vertices[p.v2]
+        cp := closest_point_tri(pos, a, b, c)
+        diff := cp.sub(pos)
+        $d2 := diff.dot(diff)
+        if point_in_tri_xz(pos, a, b, c) {
+            d2 = d2 * 0.85
+        }
+        if d2 < *best_d2 || (d2 == *best_d2 && pi < *best_poly) {
+            *best_d2 = d2
+            *best_poly = pi
+            best_pt.x = cp.x
+            best_pt.y = cp.y
+            best_pt.z = cp.z
+        }
+    }
+}
+
+pub fn (nav &NavMesh3D) find_nearest_point(pos fm.Vec3, include_mask int) NavPoint3D {
+    if !pos.is_finite() { >> errors.new("nexus nav: non-finite query position") }
+    if nav.polys.len == 0 { >> errors.new("nexus nav: empty navmesh") }
+    $best_poly := -1
+    $best_pt := pos
+    $best_d2 := 1e30
+
+    gw := nav.grid_w
+    gh := nav.grid_h
+    if nav.polys.len > 16 && gw > 0 && gh > 0 && (gw > 1 || gh > 1) && nav.grid_offsets.len == gw * gh + 1 {
+        qx := nav_grid_cell(pos.x, nav.bounds_min.x, nav.grid_inv_x, gw)
+        qz := nav_grid_cell(pos.z, nav.bounds_min.z, nav.grid_inv_z, gh)
+        eval_nav_nearest_cell(nav, pos, include_mask, qx, qz, qx, qz, $&best_poly, $&best_pt, $&best_d2)
+        max_r := max_nav_i(max_nav_i(qx, gw - 1 - qx), max_nav_i(qz, gh - 1 - qz))
+        for r in 1:(max_r + 1) {
+            if best_poly >= 0 {
+                $min_ring_xz2 := 1e30
+                if qx - r >= 0 && nav.grid_inv_x > 0.0 {
+                    dx_lo := math.max(0.0, pos.x - (nav.bounds_min.x + f64(qx - r + 1) / nav.grid_inv_x))
+                    min_ring_xz2 = math.min(min_ring_xz2, dx_lo * dx_lo)
+                }
+                if qx + r < gw && nav.grid_inv_x > 0.0 {
+                    dx_hi := math.max(0.0, (nav.bounds_min.x + f64(qx + r) / nav.grid_inv_x) - pos.x)
+                    min_ring_xz2 = math.min(min_ring_xz2, dx_hi * dx_hi)
+                }
+                if qz - r >= 0 && nav.grid_inv_z > 0.0 {
+                    dz_lo := math.max(0.0, pos.z - (nav.bounds_min.z + f64(qz - r + 1) / nav.grid_inv_z))
+                    min_ring_xz2 = math.min(min_ring_xz2, dz_lo * dz_lo)
+                }
+                if qz + r < gh && nav.grid_inv_z > 0.0 {
+                    dz_hi := math.max(0.0, (nav.bounds_min.z + f64(qz + r) / nav.grid_inv_z) - pos.z)
+                    min_ring_xz2 = math.min(min_ring_xz2, dz_hi * dz_hi)
+                }
+                if min_ring_xz2 * 0.849999 > best_d2 {
+                    <-
+                }
+            }
+            z_lo := max_nav_i(0, qz - r)
+            z_hi := min_nav_i(gh - 1, qz + r)
+            if qx - r >= 0 {
+                cx := qx - r
+                for cz in z_lo:(z_hi + 1) {
+                    eval_nav_nearest_cell(nav, pos, include_mask, qx, qz, cx, cz, $&best_poly, $&best_pt, $&best_d2)
+                }
+            }
+            if qx + r < gw {
+                cx := qx + r
+                for cz in z_lo:(z_hi + 1) {
+                    eval_nav_nearest_cell(nav, pos, include_mask, qx, qz, cx, cz, $&best_poly, $&best_pt, $&best_d2)
+                }
+            }
+            x_lo := max_nav_i(0, qx - r + 1)
+            x_hi := min_nav_i(gw - 1, qx + r - 1)
+            if x_lo <= x_hi {
+                if qz - r >= 0 {
+                    cz := qz - r
+                    for cx in x_lo:(x_hi + 1) {
+                        eval_nav_nearest_cell(nav, pos, include_mask, qx, qz, cx, cz, $&best_poly, $&best_pt, $&best_d2)
+                    }
+                }
+                if qz + r < gh {
+                    cz := qz + r
+                    for cx in x_lo:(x_hi + 1) {
+                        eval_nav_nearest_cell(nav, pos, include_mask, qx, qz, cx, cz, $&best_poly, $&best_pt, $&best_d2)
+                    }
+                }
+            }
+        }
+    } else {
+        has_bbox := nav.poly_min_x.len == nav.polys.len
+        for i in 0:nav.polys.len {
+            p := &nav.polys[i]
+            if (p.flags & include_mask) == 0 { -> }
+            if best_poly >= 0 && has_bbox {
+                $bx := 0.0
+                if pos.x < nav.poly_min_x[i] { bx = nav.poly_min_x[i] - pos.x }
+                else if pos.x > nav.poly_max_x[i] { bx = pos.x - nav.poly_max_x[i] }
+                $bz := 0.0
+                if pos.z < nav.poly_min_z[i] { bz = nav.poly_min_z[i] - pos.z }
+                else if pos.z > nav.poly_max_z[i] { bz = pos.z - nav.poly_max_z[i] }
+                if (bx * bx + bz * bz) * 0.849999 > best_d2 { -> }
+            }
+            a := nav.vertices[p.v0]
+            b := nav.vertices[p.v1]
+            c := nav.vertices[p.v2]
+            cp := closest_point_tri(pos, a, b, c)
+            diff := cp.sub(pos)
+            $d2 := diff.dot(diff)
+            // Slightly prefer vertically aligned triangles containing pos in XZ.
+            if point_in_tri_xz(pos, a, b, c) {
+                d2 = d2 * 0.85
+            }
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_poly = i
+                best_pt = cp
+            }
+        }
+    }
+    if best_poly < 0 {
+        >> errors.new("nexus nav: no walkable polygon matching mask")
+    }
+    << NavPoint3D{poly_id: best_poly, point: best_pt, distance: best_pt.sub(pos).length()}
+}
+
+fn (nav &NavMesh3D) find_nearest_point_hint(pos fm.Vec3, include_mask int, hint_poly int) NavPoint3D {
+    if !pos.is_finite() { >> errors.new("nexus nav: non-finite query position") }
+    if nav.polys.len == 0 { >> errors.new("nexus nav: empty navmesh") }
+    if hint_poly >= 0 && hint_poly < nav.polys.len {
+        hp := &nav.polys[hint_poly]
+        for ci in 0:4 {
+            $pid := hint_poly
+            if ci == 1 { pid = hp.n0 }
+            else if ci == 2 { pid = hp.n1 }
+            else if ci == 3 { pid = hp.n2 }
+            if pid < 0 || pid >= nav.polys.len { -> }
+            if ci > 0 && pid == hint_poly { -> }
+            p := &nav.polys[pid]
+            if (p.flags & include_mask) == 0 { -> }
+            a := nav.vertices[p.v0]
+            b := nav.vertices[p.v1]
+            c := nav.vertices[p.v2]
+            if point_in_tri_xz(pos, a, b, c) {
+                cp := closest_point_tri(pos, a, b, c)
+                if math.abs(cp.y - pos.y) <= 1.0 {
+                    // Check all 4 hint candidates to preserve closest match when stacked.
+                    $best_c := pid
+                    $best_pt := cp
+                    diff0 := cp.sub(pos)
+                    $best_d2 := diff0.dot(diff0)
+                    for cj in (ci + 1):4 {
+                        $pid2 := hp.n0
+                        if cj == 2 { pid2 = hp.n1 }
+                        else if cj == 3 { pid2 = hp.n2 }
+                        if pid2 < 0 || pid2 >= nav.polys.len { -> }
+                        p2 := &nav.polys[pid2]
+                        if (p2.flags & include_mask) == 0 { -> }
+                        a2 := nav.vertices[p2.v0]
+                        b2 := nav.vertices[p2.v1]
+                        c2 := nav.vertices[p2.v2]
+                        if point_in_tri_xz(pos, a2, b2, c2) {
+                            cp2 := closest_point_tri(pos, a2, b2, c2)
+                            if math.abs(cp2.y - pos.y) <= 1.0 {
+                                diff2 := cp2.sub(pos)
+                                d2 := diff2.dot(diff2)
+                                if d2 < best_d2 {
+                                    best_d2 = d2
+                                    best_c = pid2
+                                    best_pt = cp2
+                                }
+                            }
+                        }
+                    }
+                    << NavPoint3D{poly_id: best_c, point: best_pt, distance: math.sqrt(best_d2)}
+                }
+            }
+        }
+    }
+    << nav.find_nearest_point(pos, include_mask) >>>
+}
+
+fn portal_left_right(nav &NavMesh3D, from_poly int, to_poly int) PortalPair {
+    p := &nav.polys[from_poly]
+    for e in 0:3 {
+        if poly_neighbor(p, e) == to_poly {
+            va := nav.vertices[poly_edge_v0(p, e)]
+            vb := nav.vertices[poly_edge_v1(p, e)]
+            c := p.center
+            if turn_xz(c, va, vb) < 0.0 {
+                << PortalPair{left: vb, right: va}
+            }
+            << PortalPair{left: va, right: vb}
+        }
+    }
+    << PortalPair{left: p.center, right: p.center}
+}
+
+fn point_on_seg_xz(p fm.Vec3, a fm.Vec3, b fm.Vec3) bool {
+    if math.abs(turn_xz(p, a, b)) > 1e-6 { << false }
+    dx_a := a.x - p.x
+    dz_a := a.z - p.z
+    dx_b := b.x - p.x
+    dz_b := b.z - p.z
+    << (dx_a * dx_b + dz_a * dz_b) <= 1e-8
+}
+
+fn simplify_y_deviation(
+    pts &[]fm.Vec3,
+    ts &[]f64,
+    lo int,
+    hi int,
+    max_dev f64,
+    out $&[]fm.Vec3
+) {
+    if hi <= lo + 1 { << }
+    a := pts[lo]
+    b := pts[hi]
+    ta := ts[lo]
+    tb := ts[hi]
+    dt := tb - ta
+    $best_idx := -1
+    $best_dev := max_dev
+    for k in (lo + 1):hi {
+        $frac := 0.0
+        if dt > 1e-12 {
+            frac = (ts[k] - ta) / dt
+        }
+        y_lin := a.y + frac * (b.y - a.y)
+        dev := math.abs(pts[k].y - y_lin)
+        if dev > best_dev {
+            best_dev = dev
+            best_idx = k
+        }
+    }
+    if best_idx >= 0 {
+        simplify_y_deviation(pts, ts, lo, best_idx, max_dev, out)
+        if dist_xz2(out[out.len - 1], pts[best_idx]) > 1e-8 || math.abs(out[out.len - 1].y - pts[best_idx].y) > 1e-4 {
+            out.push(pts[best_idx])
+        }
+        simplify_y_deviation(pts, ts, best_idx, hi, max_dev, out)
+    }
+}
+
+fn append_elevation_crossings(
+    portals &[]PortalPair,
+    portal_count int,
+    a fm.Vec3,
+    b fm.Vec3,
+    p_start int,
+    p_end int,
+    out $&[]fm.Vec3
+) {
+    $end_clamped := p_end
+    if end_clamped > portal_count - 1 { end_clamped = portal_count - 1 }
+    if p_start >= end_clamped || dist_xz2(a, b) <= 1e-8 { << }
+    $cross_pts := []fm.Vec3{}
+    $cross_ts := []f64{}
+    dx := b.x - a.x
+    dz := b.z - a.z
+    for pj in p_start:end_clamped {
+        lpt := portals[pj].left
+        rpt := portals[pj].right
+        ex := rpt.x - lpt.x
+        ez := rpt.z - lpt.z
+        denom := dx * ez - dz * ex
+        if math.abs(denom) <= 1e-9 { -> }
+        qx := lpt.x - a.x
+        qz := lpt.z - a.z
+        t := (qx * ez - qz * ex) / denom
+        u := (qx * dz - qz * dx) / denom
+        if t > 1e-4 && t < 1.0 - 1e-4 && u >= -1e-3 && u <= 1.0 + 1e-3 {
+            uc := clamp_f(u, 0.0, 1.0)
+            pt := fm.vec3(a.x + t * dx, lpt.y + uc * (rpt.y - lpt.y), a.z + t * dz)
+            cross_pts.push(pt)
+            cross_ts.push(t)
+        }
+    }
+    if cross_pts.len == 0 { << }
+
+    // Insertion sort crossing points by t along segment a -> b.
+    for si in 1:cross_ts.len {
+        kt := cross_ts[si]
+        kp := cross_pts[si]
+        $sj := si - 1
+        while sj >= 0 && cross_ts[sj] > kt {
+            cross_ts[sj + 1] = cross_ts[sj]
+            cross_pts[sj + 1] = cross_pts[sj]
+            sj -= 1
+        }
+        cross_ts[sj + 1] = kt
+        cross_pts[sj + 1] = kp
+    }
+
+    $chain_pts := [a]
+    $chain_ts := [0.0]
+    for ci in 0:cross_pts.len {
+        chain_pts.push(cross_pts[ci])
+        chain_ts.push(cross_ts[ci])
+    }
+    chain_pts.push(b)
+    chain_ts.push(1.0)
+    simplify_y_deviation(&chain_pts, &chain_ts, 0, chain_pts.len - 1, 0.02, out)
+}
+
+fn funnel_from_portal_count(
+    portals &[]PortalPair,
+    portal_count int,
+    start fm.Vec3,
+    goal fm.Vec3
+) []fm.Vec3 {
+    $out := [start]
+    $out_pidx := [0]
+    $apex := start
+    $p_left := start
+    $p_right := start
+    $apex_idx := 0
+    $left_idx := 0
+    $right_idx := 0
+    $i := 1
+    $guard := 0
+
+    while i < portal_count && guard < 16384 {
+        guard += 1
+        left := portals[i].left
+        right := portals[i].right
+
+        // Skip collinear interior portals when funnel wedge is still collapsed at apex.
+        if dist_xz2(apex, p_left) <= 1e-12 && dist_xz2(apex, p_right) <= 1e-12 &&
+           point_on_seg_xz(apex, left, right) &&
+           dist_xz2(apex, left) > 1e-12 && dist_xz2(apex, right) > 1e-12 {
+            i += 1
+            ->
+        }
+
+        $restarted := false
+
+        // Tighten right boundary inward (left of current right edge).
+        if dist_xz2(apex, right) > 1e-12 &&
+           (dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, right) <= 0.0) {
+            collinear_opp_r := dist_xz2(apex, p_left) > 1e-12 &&
+                math.abs(turn_xz(apex, p_left, right)) <= 1e-9 &&
+                ((right.x - apex.x) * (p_left.x - apex.x) + (right.z - apex.z) * (p_left.z - apex.z)) < 0.0
+            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, right) > 0.0 || collinear_opp_r {
+                p_right = right
+                right_idx = i
+            } else {
+                if dist_xz2(out[out.len - 1], p_left) > 1e-8 || math.abs(out[out.len - 1].y - p_left.y) > 1e-4 {
+                    out.push(p_left)
+                    out_pidx.push(left_idx)
+                }
+                apex = p_left
+                apex_idx = left_idx
+                p_left = apex
+                p_right = apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                restarted = true
+            }
+        }
+
+        if !restarted && dist_xz2(apex, left) > 1e-12 {
+            // Tighten left boundary inward (right of current left edge).
+            if dist_xz2(apex, p_left) <= 1e-12 || turn_xz(apex, p_left, left) >= 0.0 {
+                collinear_opp_l := dist_xz2(apex, p_right) > 1e-12 &&
+                    math.abs(turn_xz(apex, p_right, left)) <= 1e-9 &&
+                    ((left.x - apex.x) * (p_right.x - apex.x) + (left.z - apex.z) * (p_right.z - apex.z)) < 0.0
+                if dist_xz2(apex, p_right) <= 1e-12 || turn_xz(apex, p_right, left) < 0.0 || collinear_opp_l {
+                    p_left = left
+                    left_idx = i
+                } else {
+                    if dist_xz2(out[out.len - 1], p_right) > 1e-8 || math.abs(out[out.len - 1].y - p_right.y) > 1e-4 {
+                        out.push(p_right)
+                        out_pidx.push(right_idx)
+                    }
+                    apex = p_right
+                    apex_idx = right_idx
+                    p_left = apex
+                    p_right = apex
+                    left_idx = apex_idx
+                    right_idx = apex_idx
+                    i = apex_idx + 1
+                    restarted = true
+                }
+            }
+        }
+
+        if !restarted {
+            i += 1
+        }
+    }
+
+    last_idx := portal_count - 1
+    if dist_xz2(out[out.len - 1], goal) > 1e-8 || math.abs(out[out.len - 1].y - goal.y) > 1e-4 {
+        out.push(goal)
+        out_pidx.push(last_idx)
+    } else {
+        out[out.len - 1] = goal
+        out_pidx[out_pidx.len - 1] = last_idx
+    }
+
+    $elevated := [out[0]]
+    for seg_i in 0:(out.len - 1) {
+        a := out[seg_i]
+        b := out[seg_i + 1]
+        p_start := out_pidx[seg_i] + 1
+        $p_end := out_pidx[seg_i + 1]
+        if p_end > last_idx { p_end = last_idx }
+        append_elevation_crossings(portals, portal_count, a, b, p_start, p_end, $&elevated)
+        if dist_xz2(elevated[elevated.len - 1], b) > 1e-8 || math.abs(elevated[elevated.len - 1].y - b.y) > 1e-4 {
+            elevated.push(b)
+        } else {
+            elevated[elevated.len - 1] = b
+        }
+    }
+    << elevated
+}
+
+fn funnel_from_portals(
+    portals &[]PortalPair,
+    start fm.Vec3,
+    goal fm.Vec3
+) []fm.Vec3 {
+    << funnel_from_portal_count(portals, portals.len, start, goal)
+}
+
+fn string_pull_funnel_len(
+    nav &NavMesh3D,
+    poly_corridor &[]int,
+    corridor_len int,
+    start fm.Vec3,
+    goal fm.Vec3,
+    portals $&[]PortalPair
+) []fm.Vec3 {
+    if corridor_len <= 1 {
+        << [start, goal]
+    }
+    if portals.len == 0 {
+        portals.push(PortalPair{left: start, right: start})
+    } else {
+        portals[0] = PortalPair{left: start, right: start}
+    }
+    $plen := 1
+    for i in 0:(corridor_len - 1) {
+        pp := portal_left_right(nav, poly_corridor[i], poly_corridor[i + 1])
+        if plen < portals.len { portals[plen] = pp } else { portals.push(pp) }
+        plen += 1
+    }
+    end_pp := PortalPair{left: goal, right: goal}
+    if plen < portals.len { portals[plen] = end_pp } else { portals.push(end_pp) }
+    plen += 1
+    << funnel_from_portal_count(portals, plen, start, goal)
+}
+
+fn string_pull_funnel(
+    nav &NavMesh3D,
+    poly_corridor &[]int,
+    start fm.Vec3,
+    goal fm.Vec3
+) []fm.Vec3 {
+    $portals := []PortalPair{}
+    << string_pull_funnel_len(nav, poly_corridor, poly_corridor.len, start, goal, $&portals)
+}
+
+fn astar_sift_up(heap $&[]int, heap_pos $&[]int, f_score &[]f64, start_pos int) {
+    $pos := start_pos
+    node := heap[pos]
+    f_val := f_score[node]
+    while pos > 0 {
+        parent := (pos - 1) / 2
+        pnode := heap[parent]
+        if f_score[pnode] <= f_val { <- }
+        heap[pos] = pnode
+        heap_pos[pnode] = pos
+        pos = parent
+    }
+    heap[pos] = node
+    heap_pos[node] = pos
+}
+
+fn astar_sift_down(heap $&[]int, heap_pos $&[]int, f_score &[]f64, start_pos int, heap_len int) {
+    $pos := start_pos
+    node := heap[pos]
+    f_val := f_score[node]
+    while true {
+        left := pos * 2 + 1
+        if left >= heap_len { <- }
+        $best_child := left
+        right := left + 1
+        if right < heap_len && f_score[heap[right]] < f_score[heap[left]] {
+            best_child = right
+        }
+        cnode := heap[best_child]
+        if f_val <= f_score[cnode] { <- }
+        heap[pos] = cnode
+        heap_pos[cnode] = pos
+        pos = best_child
+    }
+    heap[pos] = node
+    heap_pos[node] = pos
+}
+
+fn area_cost_val(area_costs &[]f64, area_id int) f64 {
+    if area_id >= 0 && area_id < area_costs.len && area_costs[area_id] > 0.0 {
+        << area_costs[area_id]
+    }
+    << 1.0
+}
+
+fn min_area_cost_weight(area_costs &[]f64) f64 {
+    $min_c := 1.0
+    for c in area_costs {
+        if c > 0.0 && c < min_c {
+            min_c = c
+        }
+    }
+    << min_c
+}
+
+fn ensure_nav_path_scratch(scratch $&NavPathScratch, n int) int {
+    z := fm.vec3(0.0, 0.0, 0.0)
+    while scratch.stamp.len < n {
+        scratch.stamp.push(0)
+        scratch.state.push(0)
+        scratch.g_score.push(1e30)
+        scratch.f_score.push(1e30)
+        scratch.parent.push(-1)
+        scratch.heap_pos.push(-1)
+        scratch.entry_pt.push(z)
+    }
+    scratch.cur_stamp += 1
+    if scratch.cur_stamp > 1000000000 {
+        for i in 0:scratch.stamp.len { scratch.stamp[i] = 0 }
+        scratch.cur_stamp = 1
+    }
+    << scratch.cur_stamp
+}
+
+fn (nav &NavMesh3D) find_path_hint_scratch(
+    start fm.Vec3,
+    goal fm.Vec3,
+    include_mask int,
+    area_costs &[]f64,
+    start_hint int,
+    scratch $&NavPathScratch
+) []fm.Vec3 {
+    if !start.is_finite() || !goal.is_finite() {
+        >> errors.new("nexus nav: invalid start or goal coordinate")
+    }
+    s_hit := nav.find_nearest_point_hint(start, include_mask, start_hint) >>>
+    g_hit := nav.find_nearest_point(goal, include_mask) >>>
+    if s_hit.poly_id == g_hit.poly_id {
+        << [s_hit.point, g_hit.point]
+    }
+
+    min_w := math.min(1.0, min_area_cost_weight(area_costs))
+    n := nav.polys.len
+    st := ensure_nav_path_scratch(scratch, n)
+
+    s_id := s_hit.poly_id
+    g_id := g_hit.poly_id
+    scratch.stamp[s_id] = st
+    scratch.g_score[s_id] = 0.0
+    scratch.f_score[s_id] = s_hit.point.sub(g_hit.point).length() * min_w
+    scratch.parent[s_id] = -1
+    scratch.entry_pt[s_id] = s_hit.point
+    scratch.state[s_id] = 1
+    if scratch.open_heap.len == 0 {
+        scratch.open_heap.push(s_id)
+    } else {
+        scratch.open_heap[0] = s_id
+    }
+    scratch.heap_pos[s_id] = 0
+    $open_len := 1
+    $found := false
+
+    while open_len > 0 {
+        cur := scratch.open_heap[0]
+        open_len -= 1
+        scratch.heap_pos[cur] = -1
+        if open_len > 0 {
+            last := scratch.open_heap[open_len]
+            scratch.open_heap[0] = last
+            scratch.heap_pos[last] = 0
+            astar_sift_down($&scratch.open_heap, $&scratch.heap_pos, &scratch.f_score, 0, open_len)
+        }
+        if cur == g_id {
+            found = true
+            <-
+        }
+        scratch.state[cur] = 2
+
+        cur_poly := &nav.polys[cur]
+        cur_w := area_cost_val(area_costs, cur_poly.area_id)
+        cur_entry := scratch.entry_pt[cur]
+        cur_g := scratch.g_score[cur]
+        for e in 0:3 {
+            nbr := poly_neighbor(cur_poly, e)
+            if nbr < 0 { -> }
+            if scratch.stamp[nbr] != st {
+                scratch.stamp[nbr] = st
+                scratch.state[nbr] = 0
+                scratch.g_score[nbr] = 1e30
+                scratch.f_score[nbr] = 1e30
+                scratch.parent[nbr] = -1
+                scratch.heap_pos[nbr] = -1
+            } else if scratch.state[nbr] == 2 {
+                ->
+            }
+            nbr_poly := &nav.polys[nbr]
+            if (nbr_poly.flags & include_mask) == 0 { -> }
+
+            va := nav.vertices[poly_edge_v0(cur_poly, e)]
+            vb := nav.vertices[poly_edge_v1(cur_poly, e)]
+            mid := va.add(vb).scaled(0.5)
+            $step_cost := cur_entry.sub(mid).length() * cur_w
+            $h := 0.0
+            if nbr == g_id {
+                nbr_w := area_cost_val(area_costs, nbr_poly.area_id)
+                step_cost += mid.sub(g_hit.point).length() * nbr_w
+            } else {
+                h = mid.sub(g_hit.point).length() * min_w
+            }
+            tentative_g := cur_g + step_cost
+            if tentative_g < scratch.g_score[nbr] {
+                scratch.parent[nbr] = cur
+                scratch.g_score[nbr] = tentative_g
+                scratch.entry_pt[nbr] = mid
+                scratch.f_score[nbr] = tentative_g + h
+                if scratch.state[nbr] == 0 {
+                    scratch.state[nbr] = 1
+                    if open_len == scratch.open_heap.len {
+                        scratch.open_heap.push(nbr)
+                    } else {
+                        scratch.open_heap[open_len] = nbr
+                    }
+                    scratch.heap_pos[nbr] = open_len
+                    open_len += 1
+                    astar_sift_up($&scratch.open_heap, $&scratch.heap_pos, &scratch.f_score, open_len - 1)
+                } else {
+                    hpos := scratch.heap_pos[nbr]
+                    astar_sift_up($&scratch.open_heap, $&scratch.heap_pos, &scratch.f_score, hpos)
+                }
+            }
+        }
+    }
+
+    if !found { << []fm.Vec3{} }
+
+    $rev_len := 0
+    $walk := g_id
+    while walk >= 0 {
+        if rev_len < scratch.rev_corridor.len {
+            scratch.rev_corridor[rev_len] = walk
+        } else {
+            scratch.rev_corridor.push(walk)
+        }
+        rev_len += 1
+        if walk == s_id { <- }
+        walk = scratch.parent[walk]
+    }
+    for ri in 0:rev_len {
+        cid := scratch.rev_corridor[rev_len - 1 - ri]
+        if ri < scratch.corridor.len {
+            scratch.corridor[ri] = cid
+        } else {
+            scratch.corridor.push(cid)
+        }
+    }
+    << string_pull_funnel_len(nav, &scratch.corridor, rev_len, s_hit.point, g_hit.point, $&scratch.portals)
+}
+
+fn (nav &NavMesh3D) find_path_hint(
+    start fm.Vec3,
+    goal fm.Vec3,
+    include_mask int,
+    area_costs &[]f64,
+    start_hint int
+) []fm.Vec3 {
+    $scratch := new_nav_path_scratch()
+    << nav.find_path_hint_scratch(start, goal, include_mask, area_costs, start_hint, $&scratch) >>>
+}
+
+// Reusable-scratch variant of find_path that eliminates per-query A* array allocations.
+pub fn (nav &NavMesh3D) find_path_scratch(
+    start fm.Vec3,
+    goal fm.Vec3,
+    include_mask int,
+    area_costs &[]f64,
+    scratch $&NavPathScratch
+) []fm.Vec3 {
+    << nav.find_path_hint_scratch(start, goal, include_mask, area_costs, -1, scratch) >>>
+}
+
+// Finds an A* shortest cost path over NavMesh polygons and smooths it with 3D Funnel string pulling.
+// Returns an empty slice if start and goal are on disconnected islands.
+pub fn (nav &NavMesh3D) find_path(
+    start fm.Vec3,
+    goal fm.Vec3,
+    include_mask int,
+    area_costs &[]f64
+) []fm.Vec3 {
+    $scratch := new_nav_path_scratch()
+    << nav.find_path_hint_scratch(start, goal, include_mask, area_costs, -1, $&scratch) >>>
+}

@@ -1,0 +1,798 @@
+@"github.com/xulang-org/nexus/integration/project"
+
+rp #"github.com/xulang-org/nexus/resources/project"
+ri #"github.com/xulang-org/nexus/resources/i18n"
+rs #"github.com/xulang-org/nexus/resources/steam"
+rc #"github.com/xulang-org/nexus/resources/console"
+rt #"github.com/xulang-org/nexus/resources/taptap"
+inp #"github.com/xulang-org/nexus/input"
+resource #"github.com/xulang-org/nexus/resources/scene"
+scene_fmt #"github.com/xulang-org/nexus/formats/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
+#encoding/json
+#os
+#os/exec
+#path/filepath
+#strings
+
+const MAX_SINGLE_ASSET_WARN_BYTES = 67108864   // 64 MiB
+const MAX_TOTAL_ASSETS_WARN_BYTES = 536870912 // 512 MiB
+const MAX_HASH_DEDUP_BYTES = 16777216         // 16 MiB
+
+pub struct DoctorOptions {
+    pub fix bool
+    pub dry_run bool
+    pub check_toolchain bool
+    pub category_filter string
+}
+
+pub fn default_doctor_options() DoctorOptions {
+    << DoctorOptions{fix: false, dry_run: false, check_toolchain: false, category_filter: ""}
+}
+
+pub struct DoctorIssue {
+    pub code string
+    pub severity string
+    pub category string
+    pub path string
+    pub message string
+    pub hint string
+    pub fixable bool
+}
+
+pub struct DoctorReport {
+    pub project_path string
+    pub passed bool
+    pub checks_run int
+    pub error_count int
+    pub warning_count int
+    pub fixed_count int
+    pub dry_run bool
+    pub fixes_applied []string
+    pub issues []DoctorIssue
+}
+
+fn push_issue(issues $&[]DoctorIssue, errors $&int, warnings $&int,
+        code string, severity string, category string, path string, message string, hint string, fixable bool) {
+    if severity == "error" {
+        *errors = *errors + 1
+    } else if severity == "warning" {
+        *warnings = *warnings + 1
+    }
+    issues.push(DoctorIssue{
+        code: code + "",
+        severity: severity + "",
+        category: category + "",
+        path: path + "",
+        message: message + "",
+        hint: hint + "",
+        fixable: fixable
+    })
+}
+
+fn try_resolve_rel(dir &string, rel &string) string {
+    << resolve_project_path(dir, rel, true) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn try_dir_exists(dir &string, rel &string) bool {
+    trimmed := strings.trim_space(rel)
+    if trimmed.len == 0 { << false }
+    full := filepath.join([*dir, trimmed + ""])
+    info := os.stat(full + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << info.is_dir
+}
+
+fn try_check_scene(proj &Project, s &Entry,
+        referenced_uids $&map[string]bool,
+        uid_expected_kind $&map[string]string,
+        scene_ref_hashes $&[]string,
+        scene_ref_uids $&[]string,
+        scene_ref_scenes $&[]string,
+        warn_msgs $&[]string) string {
+    raw := snapshot.read(s.resolved + "", scene_fmt.MAX_BYTES) >>> (err) {
+        << "cannot read scene: " + err.msg()
+    }
+    doc := scene_fmt.decode(&raw) >>> (err) {
+        << "invalid scene format: " + err.msg()
+    }
+    for i in 0:doc.resource_count() {
+        r := doc.resource(i) >>> (err) { << err.msg() }
+        _ := proj.asset_source(&r.uid) >>> (err) {
+            << "scene '" + s.key + "' references missing/unregistered asset UID '" + r.uid + "': " + err.msg()
+        }
+        referenced_uids[r.uid + ""] = true
+        if !uid_expected_kind.has(r.uid + "") && r.kind.len > 0 {
+            uid_expected_kind[r.uid + ""] = r.kind + ""
+        }
+        if r.content_hash.len > 0 {
+            scene_ref_uids.push(r.uid + "")
+            scene_ref_hashes.push(r.content_hash + "")
+            scene_ref_scenes.push(s.path + "")
+        }
+    }
+    if doc.node_count() > 3072 {
+        warn_msgs.push("scene '" + s.key + "' has " + str(doc.node_count()) + " nodes (near limit " + str(resource.MAX_NODES) + ")")
+    }
+    if doc.audio_count() > 24 {
+        warn_msgs.push("scene '" + s.key + "' has " + str(doc.audio_count()) + " audio emitters (near limit 32)")
+    }
+    if doc.script_count() > 24 {
+        warn_msgs.push("scene '" + s.key + "' has " + str(doc.script_count()) + " scripts (near limit 32)")
+    }
+    << ""
+}
+
+struct I18nCheckResult {
+    err string
+    warn string
+    parity_warns []string
+}
+
+fn try_check_i18n(resolved &string, default_locale &string) I18nCheckResult {
+    $res := I18nCheckResult{err: "", warn: "", parity_warns: []string{}}
+    raw := snapshot.read(*resolved + "", 4194304) >>> (err) {
+        res.err = err.msg()
+        << res
+    }
+    lower := strings.to_lower(resolved)
+    $cat := ri.new_catalog("en-US") >>> (err) {
+        res.err = err.msg()
+        << res
+    }
+    if strings.ends_with(&lower, ".csv") {
+        $def_l := "en-US"
+        if default_locale.len > 0 { def_l = *default_locale + "" }
+        cat = ri.decode_catalog_csv(&raw, def_l) >>> (err) {
+            res.err = err.msg()
+            << res
+        }
+    } else {
+        cat = ri.decode_catalog_json(&raw) >>> (err) {
+            res.err = err.msg()
+            << res
+        }
+    }
+    $norm := ""
+    if default_locale.len > 0 {
+        norm = ri.normalize_locale(default_locale) >>> (err) {
+            res.err = err.msg()
+            << res
+        }
+        locs := cat.locales()
+        $found := false
+        for i in 0:locs.len {
+            if locs[i] == norm { found = true }
+        }
+        if !found {
+            res.warn = "i18n catalog has no entries for default_locale '" + norm + "'"
+        }
+    } else {
+        norm = cat.default_loc()
+    }
+
+    // Key parity across locales compared to base locale.
+    locs := cat.locales()
+    keys := cat.keys()
+    if locs.len > 1 && keys.len > 0 {
+        $base_loc := norm + ""
+        $has_base := false
+        for i in 0:locs.len {
+            if locs[i] == base_loc { has_base = true }
+        }
+        if !has_base {
+            base_loc = cat.default_loc()
+            for i in 0:locs.len {
+                if locs[i] == base_loc { has_base = true }
+            }
+        }
+        if !has_base {
+            base_loc = locs[0] + ""
+        }
+        $base_keys := []string{}
+        for ki in 0:keys.len {
+            k := keys[ki] + ""
+            if cat.has_entry(base_loc + "", k + "") {
+                base_keys.push(k)
+            }
+        }
+        if base_keys.len > 0 {
+            for li in 0:locs.len {
+                loc := locs[li] + ""
+                if loc == base_loc { -> }
+                $missing_cnt := 0
+                $sample_key := ""
+                for ki in 0:base_keys.len {
+                    k := base_keys[ki] + ""
+                    if !cat.has_entry(loc + "", k + "") {
+                        if missing_cnt == 0 { sample_key = k + "" }
+                        missing_cnt += 1
+                    }
+                }
+                if missing_cnt > 0 {
+                    res.parity_warns.push("locale '" + loc + "' is missing " + str(missing_cnt) + " key(s) present in '" + base_loc + "' (e.g. '" + sample_key + "')")
+                }
+            }
+        }
+    }
+    << res
+}
+
+fn try_check_input(resolved &string) string {
+    raw := snapshot.read(*resolved + "", 262144) >>> (err) { << err.msg() }
+    $im := inp.new_input_map()
+    _ := im.import_bindings_json(&raw) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn try_check_perf_budgets(resolved &string, has_switch bool, template &string, warns $&[]string) string {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) { << err.msg() }
+    if raw.len < 2 || raw.len > 1048576 { << "nexus perf_budgets: JSON size out of bounds" }
+    doc := json.parse_max(&raw, 1048576)
+    _ := rp.validate_perf_budgets_doc(&doc) >>> (err) { << err.msg() }
+    root := doc.root()
+    if doc.has(root, "profiles") {
+        profs := doc.get(root, "profiles")
+        keys := doc.dict_keys(profs)
+        $has_switch_prof := false
+        $has_desktop_prof := false
+        for i in 0:keys.len {
+            k := strings.to_lower(&keys[i])
+            if strings.contains(&k, "switch") { has_switch_prof = true }
+            if strings.contains(&k, "desktop") || strings.contains(&k, "60fps") { has_desktop_prof = true }
+        }
+        if has_switch && !has_switch_prof {
+            warns.push("Switch target is configured but perf_budgets.json has no Switch profile")
+        }
+        if (*template == rp.TEMPLATE_3D || *template == rp.TEMPLATE_25D) && !has_desktop_prof {
+            warns.push("3D/25D project perf_budgets.json has no desktop/60fps baseline profile")
+        }
+    }
+    << ""
+}
+
+fn try_check_platform_mapping_raw(resolved &string, out_raw $&string) string {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) { << err.msg() }
+    *out_raw = raw + ""
+    if raw.len < 2 || raw.len > 1048576 { << "nexus platform_mapping: JSON size out of bounds" }
+    doc := json.parse_max(&raw, 1048576)
+    _ := rp.validate_platform_mapping_doc(&doc) >>> (err) { << err.msg() }
+    << ""
+}
+
+struct SteamCheckResult {
+    err string
+    ok bool
+    cfg rs.SteamAppConfig
+}
+
+fn try_check_steam(resolved &string) SteamCheckResult {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) {
+        << SteamCheckResult{err: err.msg(), ok: false, cfg: rs.default_config(480, 481)}
+    }
+    cfg := rs.decode_config_json(&raw) >>> (err) {
+        << SteamCheckResult{err: err.msg(), ok: false, cfg: rs.default_config(480, 481)}
+    }
+    << SteamCheckResult{err: "", ok: true, cfg: cfg}
+}
+
+struct XboxCheckResult {
+    err string
+    ok bool
+    cfg rc.XboxAppConfig
+    report rc.CertificationReport
+}
+
+fn try_check_xbox(resolved &string) XboxCheckResult {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) {
+        << XboxCheckResult{err: err.msg(), ok: false, cfg: rc.default_xbox_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    cfg := rc.decode_xbox_config_json(&raw) >>> (err) {
+        << XboxCheckResult{err: err.msg(), ok: false, cfg: rc.default_xbox_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    rep := rc.audit_xbox_certification(&cfg, 90)
+    << XboxCheckResult{err: "", ok: true, cfg: cfg, report: rep}
+}
+
+struct PsCheckResult {
+    err string
+    ok bool
+    cfg rc.PlayStationAppConfig
+    report rc.CertificationReport
+}
+
+fn try_check_ps(resolved &string) PsCheckResult {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) {
+        << PsCheckResult{err: err.msg(), ok: false, cfg: rc.default_ps_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    cfg := rc.decode_ps_config_json(&raw) >>> (err) {
+        << PsCheckResult{err: err.msg(), ok: false, cfg: rc.default_ps_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    rep := rc.audit_ps_certification(&cfg, 90)
+    << PsCheckResult{err: "", ok: true, cfg: cfg, report: rep}
+}
+
+struct SwitchCheckResult {
+    err string
+    ok bool
+    cfg rc.SwitchAppConfig
+    report rc.CertificationReport
+}
+
+fn try_check_switch(resolved &string) SwitchCheckResult {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) {
+        << SwitchCheckResult{err: err.msg(), ok: false, cfg: rc.default_switch_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    cfg := rc.decode_switch_config_json(&raw) >>> (err) {
+        << SwitchCheckResult{err: err.msg(), ok: false, cfg: rc.default_switch_config(), report: rc.CertificationReport{platform: 0, passed: false, issues: []rc.CertificationIssue{}}}
+    }
+    rep := rc.audit_switch_certification(&cfg, 90, 100)
+    << SwitchCheckResult{err: "", ok: true, cfg: cfg, report: rep}
+}
+
+struct TapTapCheckResult {
+    err string
+    ok bool
+    cfg rt.TapTapAppConfig
+    report rt.TapTapAuditReport
+}
+
+fn try_check_taptap(resolved &string) TapTapCheckResult {
+    raw := snapshot.read(*resolved + "", 1048576) >>> (err) {
+        << TapTapCheckResult{err: err.msg(), ok: false, cfg: rt.default_config("demo", "tok", rt.REGION_CN), report: rt.TapTapAuditReport{passed: false, issues: []rt.TapTapAuditIssue{}}}
+    }
+    cfg := rt.decode_config_json(&raw) >>> (err) {
+        << TapTapCheckResult{err: err.msg(), ok: false, cfg: rt.default_config("demo", "tok", rt.REGION_CN), report: rt.TapTapAuditReport{passed: false, issues: []rt.TapTapAuditIssue{}}}
+    }
+    rep := rt.audit_taptap_submission(&cfg)
+    << TapTapCheckResult{err: "", ok: true, cfg: cfg, report: rep}
+}
+
+fn try_read_xun(path &string) string {
+    << snapshot.read(*path + "", 65536) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn extract_nexus_file_dep(xun_raw &string) string {
+    lines := strings.split(xun_raw, "\n")
+    for i in 0:lines.len {
+        line := strings.trim_space(&lines[i])
+        if !strings.contains(&line, "github.com/xulang-org/nexus") { -> }
+        idx := strings.index_of(&line, "file:")
+        if idx < 0 { -> }
+        $rest := line[idx + 5 : line.len] + ""
+        rest = strings.trim_space(&rest)
+        if rest.len >= 2 && (rest[0] & 255) == 34 {
+            sub := rest[1:rest.len] + ""
+            endq := strings.index_of(&sub, "\"")
+            if endq >= 0 { rest = rest[1 : 1 + endq] + "" }
+        } else {
+            // Strip trailing whitespace or comment.
+            $end := 0
+            while end < rest.len {
+                c := rest[end] & 255
+                if c == 32 || c == 9 || c == 34 || c == 35 { <- }
+                end += 1
+            }
+            rest = rest[0:end] + ""
+        }
+        << rest
+    }
+    << ""
+}
+
+fn walk_rel_files(base_abs &string, base_rel &string, max_depth int, out $&[]string) {
+    $abs_q := []string{}
+    abs_q.push(base_abs + "")
+    $rel_q := []string{}
+    rel_q.push(base_rel + "")
+    $dep_q := []int{}
+    dep_q.push(0)
+    $head := 0
+    while head < abs_q.len {
+        cur_abs := abs_q[head] + ""
+        cur_rel := rel_q[head] + ""
+        cur_dep := dep_q[head]
+        head += 1
+        if cur_dep > max_depth { -> }
+        ents := os.entries(cur_abs + "") >>> (err) {
+            _ := err.msg()
+            ->
+        }
+        for i in 0:ents.len {
+            name := ents[i].name + ""
+            if name.len == 0 || (name[0] & 255) == 46 { -> }
+            next_abs := filepath.join([cur_abs + "", name + ""])
+            $next_rel := name + ""
+            if cur_rel.len > 0 {
+                next_rel = cur_rel + "/" + name
+            }
+            if ents[i].is_dir {
+                abs_q.push(next_abs)
+                rel_q.push(next_rel)
+                dep_q.push(cur_dep + 1)
+            } else {
+                out.push(next_rel)
+            }
+        }
+    }
+}
+
+fn is_tracked_asset_ext(ext &string) bool {
+    << *ext == ".glb" || *ext == ".obj" || *ext == ".stl" || *ext == ".png" ||
+        *ext == ".jpg" || *ext == ".jpeg" || *ext == ".wav" || *ext == ".xubc" || *ext == ".xus"
+}
+
+fn read_header_16(path &string) string {
+    $f := os.open(*path + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    hdr := f.read(16) >>> (err) {
+        _ := err.msg()
+        _ := f.close()
+        << ""
+    }
+    _ := f.close()
+    << hdr
+}
+
+fn check_magic_bytes(ext &string, size_bytes int, hdr &string) string {
+    if *ext == ".png" {
+        if hdr.len < 8 ||
+           (hdr[0] & 255) != 137 || (hdr[1] & 255) != 80 || (hdr[2] & 255) != 78 || (hdr[3] & 255) != 71 ||
+           (hdr[4] & 255) != 13 || (hdr[5] & 255) != 10 || (hdr[6] & 255) != 26 || (hdr[7] & 255) != 10 {
+            << "invalid PNG magic header"
+        }
+    } else if *ext == ".glb" {
+        if size_bytes < 12 || hdr.len < 4 ||
+           (hdr[0] & 255) != 103 || (hdr[1] & 255) != 108 || (hdr[2] & 255) != 84 || (hdr[3] & 255) != 70 {
+            << "invalid GLB magic header (expected 'glTF')"
+        }
+    } else if *ext == ".wav" {
+        if size_bytes < 12 || hdr.len < 12 ||
+           (hdr[0] & 255) != 82 || (hdr[1] & 255) != 73 || (hdr[2] & 255) != 70 || (hdr[3] & 255) != 70 ||
+           (hdr[8] & 255) != 87 || (hdr[9] & 255) != 65 || (hdr[10] & 255) != 86 || (hdr[11] & 255) != 69 {
+            << "invalid WAV magic header (expected RIFF/WAVE)"
+        }
+    } else if *ext == ".jpg" || *ext == ".jpeg" {
+        if hdr.len < 3 ||
+           (hdr[0] & 255) != 255 || (hdr[1] & 255) != 216 || (hdr[2] & 255) != 255 {
+            << "invalid JPEG magic header"
+        }
+    }
+    << ""
+}
+
+fn kind_matches_ext(kind &string, ext &string) bool {
+    if *kind == "glb_model" { << *ext == ".glb" }
+    if *kind == "wav_clip" { << *ext == ".wav" }
+    if *kind == "image_rgba" { << *ext == ".png" || *ext == ".jpg" || *ext == ".jpeg" }
+    if *kind == "xu_bytecode" { << *ext == ".xubc" }
+    << true
+}
+
+fn str_in_list(list &[]string, val &string) bool {
+    for i in 0:list.len {
+        if list[i] == *val { << true }
+    }
+    << false
+}
+
+fn int_in_list(list &[]int, val int) bool {
+    for i in 0:list.len {
+        if list[i] == val { << true }
+    }
+    << false
+}
+
+fn json_str_or_empty(doc &json.Doc, node int) string {
+    << doc.as_string(node) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn json_int_or(doc &json.Doc, node int, fallback int) int {
+    << doc.as_int(node) >>> (err) {
+        _ := err.msg()
+        << fallback
+    }
+}
+
+fn try_stat_size(path &string) int {
+    info := os.stat(*path + "") >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+    << info.size
+}
+
+fn try_read_snap_or_empty(path &string, max_bytes int) string {
+    << snapshot.read(*path + "", max_bytes) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn try_resolve_unverified(dir &string, rel &string) string {
+    << resolve_project_path(dir, rel, false) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+struct AssetFileProbe {
+    size int
+    hdr string
+    sha string
+}
+
+fn inspect_asset_file(path &string) AssetFileProbe {
+    $f := os.open(*path + "") >>> (err) {
+        _ := err
+        << AssetFileProbe{size: -1, hdr: "", sha: ""}
+    }
+    first := f.read(65536) >>> (err) {
+        _ := err
+        _ := f.close()
+        << AssetFileProbe{size: -1, hdr: "", sha: ""}
+    }
+    if first.len == 0 {
+        _ := f.close()
+        << AssetFileProbe{size: 0, hdr: "", sha: ""}
+    }
+    $hlen := first.len
+    if hlen > 16 { hlen = 16 }
+    hdr := first[0:hlen] + ""
+    $digest := sha256.new()
+    digest.write(&first)
+    $total := first.len
+    if first.len < 65536 {
+        _ := f.close()
+        << AssetFileProbe{size: total, hdr: hdr, sha: digest.sum()}
+    }
+    while true {
+        chunk := f.read(65536) >>> (err) {
+            _ := err
+            _ := f.close()
+            << AssetFileProbe{size: try_stat_size(path), hdr: hdr, sha: ""}
+        }
+        if chunk.len == 0 {
+            _ := f.close()
+            << AssetFileProbe{size: total, hdr: hdr, sha: digest.sum()}
+        }
+        total += chunk.len
+        if total > MAX_HASH_DEDUP_BYTES {
+            _ := f.close()
+            << AssetFileProbe{size: try_stat_size(path), hdr: hdr, sha: ""}
+        }
+        digest.write(&chunk)
+    }
+    _ := f.close()
+    << AssetFileProbe{size: total, hdr: hdr, sha: ""}
+}
+
+fn look_path_ok(bin string) bool {
+    _ := exec.look_path(bin + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn check_platform_mapping_consistency_raw(
+        pm_raw &string,
+        pm_rel &string,
+        has_steam bool, steam_cfg &rs.SteamAppConfig,
+        has_xbox bool, xbox_cfg &rc.XboxAppConfig,
+        has_ps bool, ps_cfg &rc.PlayStationAppConfig,
+        has_switch bool, switch_cfg &rc.SwitchAppConfig,
+        has_taptap bool, taptap_cfg &rt.TapTapAppConfig,
+        issues $&[]DoctorIssue, errors $&int, warnings $&int) {
+    if pm_raw.len == 0 { << }
+    doc := json.parse_max(pm_raw, 1048576)
+    if !doc.ok() { << }
+    root := doc.root()
+
+    if doc.has(root, "achievements") {
+        al := doc.get(root, "achievements")
+        if doc.is_list(al) {
+            $seen_ach := map[string]bool{}
+            for i in 0:doc.count(al) {
+                row := doc.at(al, i)
+                lid := json_str_or_empty(&doc, doc.get(row, "logical_id"))
+                if lid.len > 0 {
+                    if seen_ach.has(lid + "") {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "duplicate achievement logical_id '" + lid + "' in platform_mapping.json",
+                            "Ensure every achievement logical_id in platform_mapping.json is unique", false)
+                    }
+                    seen_ach[lid + ""] = true
+                }
+                if has_steam && doc.has(row, "steam_id") {
+                    sid := json_str_or_empty(&doc, doc.get(row, "steam_id"))
+                    if sid.len > 0 && !str_in_list(&steam_cfg.achievement_ids, &sid) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "achievement '" + lid + "' maps steam_id '" + sid + "' which is missing from platforms/steam.json achievement_ids",
+                            "Add '" + sid + "' to steam.json achievement_ids or update platform_mapping.json", false)
+                    }
+                }
+                if has_xbox && doc.has(row, "xbox_id") {
+                    xid := json_str_or_empty(&doc, doc.get(row, "xbox_id"))
+                    if xid.len > 0 && !str_in_list(&xbox_cfg.achievement_ids, &xid) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "achievement '" + lid + "' maps xbox_id '" + xid + "' which is missing from platforms/xbox.json achievement_ids",
+                            "Add '" + xid + "' to xbox.json achievement_ids or update platform_mapping.json", false)
+                    }
+                }
+                if has_ps && doc.has(row, "ps_trophy_id") {
+                    tid := json_int_or(&doc, doc.get(row, "ps_trophy_id"), -1)
+                    if tid >= 0 {
+                        $found_t := false
+                        for ti in 0:ps_cfg.trophies.len {
+                            if ps_cfg.trophies[ti].trophy_id == tid { found_t = true }
+                        }
+                        if !found_t {
+                            push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                                "achievement '" + lid + "' maps ps_trophy_id " + str(tid) + " which is missing from platforms/playstation.json trophies",
+                                "Define trophy_id " + str(tid) + " in playstation.json or update platform_mapping.json", false)
+                        }
+                    }
+                }
+                if has_taptap && doc.has(row, "taptap_id") {
+                    tapid := json_str_or_empty(&doc, doc.get(row, "taptap_id"))
+                    if tapid.len > 0 && !str_in_list(&taptap_cfg.achievement_ids, &tapid) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "achievement '" + lid + "' maps taptap_id '" + tapid + "' which is missing from platforms/taptap.json achievement_ids",
+                            "Add '" + tapid + "' to taptap.json achievement_ids or update platform_mapping.json", false)
+                    }
+                }
+            }
+        }
+    }
+
+    if doc.has(root, "dlcs") {
+        dl := doc.get(root, "dlcs")
+        if doc.is_list(dl) {
+            $seen_dlc := map[string]bool{}
+            for i in 0:doc.count(dl) {
+                row := doc.at(dl, i)
+                lid := json_str_or_empty(&doc, doc.get(row, "logical_id"))
+                if lid.len > 0 {
+                    if seen_dlc.has(lid + "") {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "duplicate DLC logical_id '" + lid + "' in platform_mapping.json",
+                            "Ensure every DLC logical_id in platform_mapping.json is unique", false)
+                    }
+                    seen_dlc[lid + ""] = true
+                }
+                if has_steam && doc.has(row, "steam_app_id") {
+                    sa := json_int_or(&doc, doc.get(row, "steam_app_id"), 0)
+                    if sa > 0 && !int_in_list(&steam_cfg.dlc_ids, sa) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "DLC '" + lid + "' maps steam_app_id " + str(sa) + " which is missing from platforms/steam.json dlc_ids",
+                            "Add " + str(sa) + " to steam.json dlc_ids or update platform_mapping.json", false)
+                    }
+                }
+                if has_xbox && doc.has(row, "xbox_store_id") {
+                    xs := json_str_or_empty(&doc, doc.get(row, "xbox_store_id"))
+                    if xs.len > 0 && !str_in_list(&xbox_cfg.dlc_store_ids, &xs) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "DLC '" + lid + "' maps xbox_store_id '" + xs + "' which is missing from platforms/xbox.json dlc_store_ids",
+                            "Add '" + xs + "' to xbox.json dlc_store_ids or update platform_mapping.json", false)
+                    }
+                }
+                if has_ps && doc.has(row, "ps_entitlement") {
+                    pe := json_str_or_empty(&doc, doc.get(row, "ps_entitlement"))
+                    if pe.len > 0 && !str_in_list(&ps_cfg.entitlement_labels, &pe) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "DLC '" + lid + "' maps ps_entitlement '" + pe + "' which is missing from platforms/playstation.json entitlement_labels",
+                            "Add '" + pe + "' to playstation.json entitlement_labels or update platform_mapping.json", false)
+                    }
+                }
+                if has_switch && doc.has(row, "switch_aoc_index") {
+                    aoc := json_int_or(&doc, doc.get(row, "switch_aoc_index"), 0)
+                    if aoc > 0 && !int_in_list(&switch_cfg.aoc_indices, aoc) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "DLC '" + lid + "' maps switch_aoc_index " + str(aoc) + " which is missing from platforms/switch.json aoc_indices",
+                            "Add " + str(aoc) + " to switch.json aoc_indices or update platform_mapping.json", false)
+                    }
+                }
+                if has_taptap && doc.has(row, "taptap_dlc_id") {
+                    tdlc := json_str_or_empty(&doc, doc.get(row, "taptap_dlc_id"))
+                    if tdlc.len > 0 && !str_in_list(&taptap_cfg.dlc_ids, &tdlc) {
+                        push_issue(issues, errors, warnings, "PROJ-021", "error", "platform", *pm_rel + "",
+                            "DLC '" + lid + "' maps taptap_dlc_id '" + tdlc + "' which is missing from platforms/taptap.json dlc_ids",
+                            "Add '" + tdlc + "' to taptap.json dlc_ids or update platform_mapping.json", false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn try_write_atomic_ok(path &string, raw &string) bool {
+    _ := snapshot.write_atomic(*path + "", raw) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn try_mkdir_all_ok(dir string) {
+    _ := os.mkdir_all(dir + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn extract_xun_xu_version(xun_raw &string) string {
+    lines := strings.split(xun_raw, "\n")
+    for i in 0:lines.len {
+        line := strings.trim_space(&lines[i])
+        if !strings.has_prefix(&line, "xu:") { -> }
+        vidx := strings.index_of(&line, "!ver")
+        if vidx < 0 { -> }
+        rest := strings.trim_space(&line[vidx + 4 : line.len])
+        $end := 0
+        while end < rest.len {
+            c := rest[end] & 255
+            if c == 32 || c == 9 || c == 35 || c == 13 { <- }
+            end += 1
+        }
+        if end > 0 { << rest[0:end] + "" }
+    }
+    << ""
+}
+
+fn extract_xu_version_from_banner(out &string) string {
+    lines := strings.split(out, "\n")
+    for i in 0:lines.len {
+        t := strings.trim_space(&lines[i])
+        idx := strings.index_of(&t, "Toolchain v")
+        if idx >= 0 {
+            rest := t[idx + 11 : t.len] + ""
+            $end := 0
+            while end < rest.len {
+                c := rest[end] & 255
+                if c == 32 || c == 9 || c == 13 { <- }
+                end += 1
+            }
+            if end > 0 { << rest[0:end] + "" }
+        }
+    }
+    << ""
+}
+
+fn probe_xu_version_on_path() string {
+    out := exec.command("xu", "--version").combined_output() >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    << extract_xu_version_from_banner(&out)
+}
+
+fn ensure_dir_fix(dir &string, rel &string, dry_run bool, applied $&[]string) {
+    trimmed := strings.trim_space(rel)
+    if trimmed.len == 0 { << }
+    if try_dir_exists(dir, &trimmed) { << }
+    if dry_run {
+        applied.push("would create missing directory " + trimmed)
+        <<
+    }
+    full := filepath.join([*dir, trimmed + ""])
+    _ := os.mkdir_all(full + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+    applied.push("created missing directory " + trimmed)
+}

@@ -1,0 +1,164 @@
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2D curr_mask;
+layout(set = 0, binding = 1) uniform sampler2D prev_history;
+layout(set = 0, binding = 2) uniform sampler2D scene_depth;
+layout(set = 0, binding = 3) uniform sampler2D scene_normal;
+
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D dst_mask;
+
+layout(set = 2, binding = 0, std140) uniform ShadowDenoiseParams {
+    mat4 reproj;
+    mat4 inv_view_proj;
+    vec4 screen_mode;
+    vec4 filter_cfg;
+} params;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+vec3 sd_unit_safe(vec3 v) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 reconstruct_world(mat4 inv_vp, vec2 uv, float d) {
+    vec4 raw = inv_vp * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    return raw.xyz / max(raw.w, 1e-6);
+}
+
+vec3 resolve_normal(uvec2 px, uint w, uint h, vec2 uv, vec2 inv_res, vec3 world_c, float depth_only_flag) {
+    if (depth_only_flag < 0.5) {
+        vec3 nw = textureLod(scene_normal, uv, 0.0).xyz;
+        if (dot(nw, nw) > 1e-8) {
+            return sd_unit_safe(nw);
+        }
+    }
+    float sx = (px.x + 1u < w) ? 1.0 : -1.0;
+    float sy = (px.y + 1u < h) ? 1.0 : -1.0;
+    vec2 uv_x = uv + vec2(inv_res.x * sx, 0.0);
+    vec2 uv_y = uv + vec2(0.0, inv_res.y * sy);
+    float dx_d = textureLod(scene_depth, uv_x, 0.0).r;
+    float dy_d = textureLod(scene_depth, uv_y, 0.0).r;
+    if (dx_d > 1e-6 && dy_d > 1e-6) {
+        vec3 dvx = (reconstruct_world(params.inv_view_proj, uv_x, dx_d) - world_c) * sx;
+        vec3 dvy = (world_c - reconstruct_world(params.inv_view_proj, uv_y, dy_d)) * sy;
+        return sd_unit_safe(cross(dvx, dvy));
+    }
+    return vec3(0.0, 1.0, 0.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint w = uint(params.screen_mode.x);
+    uint h = uint(params.screen_mode.y);
+    if (gid.x >= w || gid.y >= h) return;
+
+    vec2 inv_res = 1.0 / max(params.screen_mode.xy, vec2(1.0));
+    vec2 uv = (vec2(gid) + 0.5) * inv_res;
+    float d_c = textureLod(scene_depth, uv, 0.0).r;
+    vec4 c_val = textureLod(curr_mask, uv, 0.0);
+    if (d_c <= 1e-6) {
+        imageStore(dst_mask, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    if (params.screen_mode.z < 0.5) {
+        float m1 = 0.0, m2 = 0.0, v_min = c_val.r, v_max = c_val.r, w_cnt = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_res, inv_res * 0.5, 1.0 - inv_res * 0.5);
+                float sd = textureLod(scene_depth, suv, 0.0).r;
+                if (sd <= 1e-6) continue;
+                float sv = textureLod(curr_mask, suv, 0.0).r;
+                m1 += sv;
+                m2 += sv * sv;
+                v_min = min(v_min, sv);
+                v_max = max(v_max, sv);
+                w_cnt += 1.0;
+            }
+        }
+        float inv_n = 1.0 / max(w_cnt, 1.0);
+        float mean = m1 * inv_n;
+        float variance = max(m2 * inv_n - mean * mean, 0.0);
+        float sigma = sqrt(variance);
+
+        if (params.filter_cfg.x < 0.5) {
+            imageStore(dst_mask, ivec2(gid), vec4(c_val.r, c_val.g, variance, 1.0));
+            return;
+        }
+
+        vec4 clip_prev = params.reproj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d_c, 1.0);
+        if (clip_prev.w <= 1e-5) {
+            imageStore(dst_mask, ivec2(gid), vec4(c_val.r, c_val.g, variance, 1.0));
+            return;
+        }
+        vec2 ndc_prev = clip_prev.xy / clip_prev.w;
+        vec2 prev_uv = vec2(ndc_prev.x * 0.5 + 0.5, 0.5 - ndc_prev.y * 0.5);
+        if (prev_uv.x <= 0.0 || prev_uv.x >= 1.0 || prev_uv.y <= 0.0 || prev_uv.y >= 1.0) {
+            imageStore(dst_mask, ivec2(gid), vec4(c_val.r, c_val.g, variance, 1.0));
+            return;
+        }
+
+        vec4 hist = textureLod(prev_history, prev_uv, 0.0);
+        if (hist.a < 0.1) {
+            imageStore(dst_mask, ivec2(gid), vec4(c_val.r, c_val.g, variance, 1.0));
+            return;
+        }
+
+        float box_lo = max(v_min, mean - 1.5 * sigma);
+        float box_hi = min(v_max, mean + 1.5 * sigma);
+        float clamped_hist = clamp(hist.r, box_lo, box_hi);
+        float motion_px = length((prev_uv - uv) * params.screen_mode.xy);
+        float vel_atten = 1.0 / (1.0 + motion_px * 0.15);
+        float alpha = clamp(params.screen_mode.w * vel_atten, 0.0, 0.95);
+        float out_vis = mix(c_val.r, clamped_hist, alpha);
+        float out_var = mix(variance, hist.b, alpha * 0.5);
+        imageStore(dst_mask, ivec2(gid), vec4(clamp(out_vis, 0.0, 1.0), c_val.g, out_var, 1.0));
+        return;
+    }
+
+    vec3 world_c = reconstruct_world(params.inv_view_proj, uv, d_c);
+    vec3 norm_c = resolve_normal(gid, w, h, uv, inv_res, world_c, params.filter_cfg.y);
+    float step_px = max(params.screen_mode.w, 1.0);
+    float plane_sigma = max(0.015 * step_px, 0.008);
+    float phi_v = max(params.filter_cfg.z, 0.25) * sqrt(max(c_val.b, 1e-5)) + 1e-3;
+    float norm_pow = max(params.filter_cfg.w, 4.0);
+
+    const float kw[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+    float sum_vis = 0.0, sum_var = 0.0, sum_w = 0.0;
+
+    for (int ky = -2; ky <= 2; ++ky) {
+        for (int kx = -2; kx <= 2; ++kx) {
+            int sx_i = clamp(int(gid.x) + kx * int(step_px), 0, int(w) - 1);
+            int sy_i = clamp(int(gid.y) + ky * int(step_px), 0, int(h) - 1);
+            uvec2 spx = uvec2(uint(sx_i), uint(sy_i));
+            vec2 suv = (vec2(spx) + 0.5) * inv_res;
+            float sd = textureLod(scene_depth, suv, 0.0).r;
+            if (sd <= 1e-6) continue;
+
+            vec4 sval = textureLod(curr_mask, suv, 0.0);
+            vec3 world_s = reconstruct_world(params.inv_view_proj, suv, sd);
+            float plane_dist = abs(dot(norm_c, world_s - world_c));
+            float w_z = exp(-plane_dist / plane_sigma);
+
+            float w_n = 1.0;
+            if (params.filter_cfg.y < 0.5) {
+                vec3 sn_raw = textureLod(scene_normal, suv, 0.0).xyz;
+                if (dot(sn_raw, sn_raw) > 1e-8) {
+                    w_n = pow(max(dot(norm_c, sd_unit_safe(sn_raw)), 0.0), norm_pow);
+                }
+            }
+            float w_v = (kx == 0 && ky == 0) ? 1.0 : exp(-abs(sval.r - c_val.r) / phi_v);
+            float k_spatial = kw[kx + 2] * kw[ky + 2];
+            float weight = k_spatial * w_z * w_n * w_v;
+            sum_vis += sval.r * weight;
+            sum_var += sval.b * weight * weight;
+            sum_w += weight;
+        }
+    }
+
+    float inv_sum = (sum_w > 1e-6) ? (1.0 / sum_w) : 0.0;
+    float final_vis = (sum_w > 1e-6) ? (sum_vis * inv_sum) : c_val.r;
+    float final_var = (sum_w > 1e-6) ? (sum_var * inv_sum * inv_sum) : c_val.b;
+    imageStore(dst_mask, ivec2(gid), vec4(clamp(final_vis, 0.0, 1.0), c_val.g, final_var, 1.0));
+}

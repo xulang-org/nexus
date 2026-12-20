@@ -1,0 +1,92 @@
+#version 450
+
+struct MeshletGpu {
+    vec4 bound_sphere;
+    vec4 cone;
+    uvec4 info;
+};
+
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D vis_tex;
+layout(set = 0, binding = 1, std430) readonly buffer MeshletsBuf { MeshletGpu meshlets[]; };
+
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D out_hdr;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D out_norm_rough;
+layout(set = 1, binding = 2, r32ui) uniform writeonly uimage2D out_active_tiles;
+layout(set = 1, binding = 3, std430) buffer TileArgsBuf { uint tile_args[]; };
+
+layout(set = 2, binding = 0, std140) uniform TileClassifyParams {
+    vec4 sky_mode;
+    uvec4 dims;
+} params;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared uint tg_geo_count;
+shared uint tg_min_inst;
+shared uint tg_max_inst;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 wgid = gl_WorkGroupID.xy;
+    uint tindex = gl_LocalInvocationIndex;
+
+    if (params.sky_mode.w < 0.5) {
+        if (gid.x == 0u && gid.y == 0u) {
+            tile_args[0] = 0u;
+            tile_args[1] = 1u;
+            tile_args[2] = 1u;
+            tile_args[3] = 0u;
+            tile_args[4] = 0u;
+            tile_args[5] = 0u;
+            tile_args[6] = 0u;
+            tile_args[7] = params.dims.z * params.dims.w;
+        }
+        return;
+    }
+
+    if (tindex == 0u) {
+        tg_geo_count = 0u;
+        tg_min_inst = 0xFFFFFFFFu;
+        tg_max_inst = 0u;
+    }
+    barrier();
+
+    bool in_bounds = (gid.x < params.dims.x && gid.y < params.dims.y);
+    if (in_bounds) {
+        uint vis_id = imageLoad(vis_tex, ivec2(gid)).r;
+        if (vis_id != 0u) {
+            uint mid = (vis_id - 1u) >> 8u;
+            uint inst_id = meshlets[mid].info.x;
+            atomicAdd(tg_geo_count, 1u);
+            atomicMin(tg_min_inst, inst_id);
+            atomicMax(tg_max_inst, inst_id);
+        }
+    }
+    barrier();
+
+    if (tg_geo_count == 0u) {
+        if (in_bounds) {
+            imageStore(out_hdr, ivec2(gid), vec4(params.sky_mode.rgb, 1.0));
+            imageStore(out_norm_rough, ivec2(gid), vec4(0.0, 0.0, 0.0, 1.0));
+        }
+        if (tindex == 0u && wgid.x < params.dims.z && wgid.y < params.dims.w) {
+            atomicAdd(tile_args[4], 1u);
+        }
+        return;
+    }
+
+    if (tindex == 0u && wgid.x < params.dims.z && wgid.y < params.dims.w) {
+        uint slot = atomicAdd(tile_args[3], 1u);
+        atomicAdd(tile_args[0], 1u);
+        uint single_flag = (tg_min_inst == tg_max_inst) ? 0x80000000u : 0u;
+        if (tg_min_inst == tg_max_inst) {
+            atomicAdd(tile_args[5], 1u);
+        } else {
+            atomicAdd(tile_args[6], 1u);
+        }
+        uint tx_out = slot % max(params.dims.z, 1u);
+        uint ty_out = slot / max(params.dims.z, 1u);
+        uint packed = (wgid.x & 0xFFFFu) | ((wgid.y & 0x7FFFu) << 16u) | single_flag;
+        imageStore(out_active_tiles, ivec2(uint(tx_out), uint(ty_out)), uvec4(packed, 0u, 0u, 0u));
+    }
+}

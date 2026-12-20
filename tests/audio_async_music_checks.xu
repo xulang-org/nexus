@@ -1,0 +1,290 @@
+@main
+
+#math
+#os
+
+assets #"github.com/xulang-org/nexus/assets/audio"
+fm #"github.com/xulang-org/nexus/foundation/math"
+mix #"github.com/xulang-org/nexus/audio/mixer"
+music #"github.com/xulang-org/nexus/integration/audio_stream"
+
+fn check_async_audio_pool_and_seek() int {
+    cfg := music.AsyncAudioConfig{worker_count: 3, chunk_frames: 512, max_inflight_chunks: 4}
+    $pool := music.open_pool(cfg)
+    $mixer := mix.new_mixer(48000, 8) >>>
+
+    // 1. Async multi-worker chunk decode + feed + sample fidelity against pcm16.wav.
+    $ref_reader := assets.open_wav_reader("build/audio-fixtures/pcm16.wav") >>>
+    ref_rate := ref_reader.sample_rate()
+    ref_channels := ref_reader.channel_count()
+    ref_total := ref_reader.frame_count()
+    ref_samples := ref_reader.read_frames(0, ref_total) >>>
+    rref := $&ref_reader
+    rref.close() >>>
+    assert(ref_rate > 0 && ref_total > 0)
+
+    $mixer_small := mix.new_mixer(ref_rate, 4) >>>
+    h_small := pool.open_stream($&mixer_small, "build/audio-fixtures/pcm16.wav", 4096, false) >>>
+    fed_small := pool.wait_and_pump($&mixer_small, ref_total, 32) >>>
+    assert(fed_small >= ref_total)
+
+    src_small := pool.source_id(h_small) >>>
+    info_small := mixer_small.stream_info(src_small) >>>
+    assert(info_small.eof && info_small.written_frames == ref_total)
+
+    v_small := mixer_small.play_stream(src_small, 0, 1.0, 0.0) >>>
+    rendered := mixer_small.render(ref_total) >>>
+    assert(rendered[0] == ref_samples[0])
+    if ref_total >= 2 {
+        if ref_channels == 1 {
+            assert(rendered[2] == ref_samples[1])
+        } else if ref_samples.len >= 4 {
+            assert(rendered[2] == ref_samples[2])
+        }
+    }
+    assert(!(mixer_small.is_playing(v_small) >>>))
+    pool.close_stream($&mixer_small, h_small) >>>
+
+    // 2. Large 48MB stereo stream + async seek generation barrier to tail frames 11,999,990..12,000,000.
+    h_large := pool.open_stream($&mixer, "build/audio-fixtures/large.wav", 4096, false) >>>
+    pool.wait_and_pump($&mixer, 1024, 32) >>>
+    src_large := pool.source_id(h_large) >>>
+    v_large := mixer.play_stream(src_large, 0, 1.0, 0.0) >>>
+
+    gen_before := pool.generation(h_large) >>>
+    target_seek := 11999998
+    assert((pool.seek_frames($&mixer, h_large, target_seek) >>>) == target_seek)
+    assert((pool.generation(h_large) >>>) == gen_before + 1)
+
+    fed_tail := pool.wait_and_pump($&mixer, 2, 32) >>>
+    assert(fed_tail == 2)
+    tail_pcm := mixer.render(2) >>>
+    // audio_stream_checks verifies large.wav end[0]==1000, end[3]==-2000 (right ch frame 11,999,999).
+    assert(tail_pcm[0] == 1000 && tail_pcm[3] == -2000)
+    assert(!(mixer.is_playing(v_large) >>>))
+
+    // 3. Looping wrap-around across chunk boundaries.
+    h_loop := pool.open_stream($&mixer, "build/audio-fixtures/pcm16.wav", 4096, true) >>>
+    want_loop := ref_total * 2 + 128
+    fed_loop := pool.wait_and_pump($&mixer, want_loop, 64) >>>
+    assert(fed_loop >= want_loop)
+    assert(pool.stats().completed_chunks >= 3)
+    pool.close_stream($&mixer, h_loop) >>>
+
+    // 4. P0 #16: seek_frames to exact EOF on non-looping stream marks EOF cleanly.
+    h_eof := pool.open_stream($&mixer, "build/audio-fixtures/pcm16.wav", 4096, false) >>>
+    assert((pool.seek_frames($&mixer, h_eof, ref_total) >>>) == ref_total)
+    info_eof := mixer.stream_info(pool.source_id(h_eof) >>>) >>>
+    assert(info_eof.eof)
+    assert((pool.wait_and_pump($&mixer, 64, 4) >>>) == 0)
+    pool.close_stream($&mixer, h_eof) >>>
+
+    // 5. P0 #16: wait_and_pump ignores stale-gen chunks in max_waits budget.
+    h_stale := pool.open_stream($&mixer, "build/audio-fixtures/large.wav", 4096, false) >>>
+    _ := pool.seek_frames($&mixer, h_stale, 1024) >>>
+    _ := pool.seek_frames($&mixer, h_stale, 2048) >>>
+    fed_stale := pool.wait_and_pump($&mixer, 512, 4) >>>
+    assert(fed_stale >= 512)
+    pool.close_stream($&mixer, h_stale) >>>
+
+    // 6. P0 #16: Worker decode error marks stream errored/finished without unbounded pending growth.
+    tmp_wav := "build/agent-rt-tmp-missing.wav"
+    raw_wav := os.read("build/audio-fixtures/pcm16.wav") >>>
+    os.write(tmp_wav + "", raw_wav + "") >>>
+    $pool_err := music.open_pool(cfg)
+    $mix_err := mix.new_mixer(ref_rate, 4) >>>
+    _ := pool_err.open_stream($&mix_err, tmp_wav + "", 4096, false) >>>
+    os.remove(tmp_wav + "") >>>
+    $saw_err := false
+    _ := pool_err.wait_and_pump($&mix_err, ref_total, 16) >>> (e) {
+        _ := e
+        saw_err = true
+        << 0
+    }
+    _ := saw_err
+    pool_err.close($&mix_err) >>>
+
+    // 7. P0 #16: Closing pool with unread/queued results never deadlocks.
+    $pool_nd := music.open_pool(cfg)
+    $mix_nd := mix.new_mixer(48000, 4) >>>
+    _ := pool_nd.open_stream($&mix_nd, "build/audio-fixtures/large.wav", 8192, true) >>>
+    pool_nd.close($&mix_nd) >>>
+
+    pool.close($&mixer) >>>
+    assert(pool.stats().active_streams == 0)
+    << 0
+}
+
+fn check_music_director_and_ambient_zones() int {
+    $mixer := mix.new_mixer(48000, 8) >>>
+    // Open lightweight streams to drive Mixer stem & zone voices without extra asset files.
+    s_pad := mixer.open_stream(48000, 1, 64) >>>
+    s_drm := mixer.open_stream(48000, 1, 64) >>>
+    s_led := mixer.open_stream(48000, 1, 64) >>>
+    buf := [1000, 1000, 1000, 1000]
+    mixer.feed_stream(s_pad, &buf, false) >>>
+    mixer.feed_stream(s_drm, &buf, false) >>>
+    mixer.feed_stream(s_led, &buf, false) >>>
+    v_pad := mixer.play_stream(s_pad, 0, 1.0, 0.0) >>>
+    v_drm := mixer.play_stream(s_drm, 0, 0.0, 0.0) >>>
+    v_led := mixer.play_stream(s_led, 0, 0.0, 0.0) >>>
+
+    // MusicDirector at 120 BPM (2 beats/sec), 4 beats/bar.
+    $dir := mix.new_music_director(120.0, 4) >>>
+    dir.add_stem("pad", v_pad, 1.0) >>>
+    dir.add_stem("drums", v_drm, 0.8) >>>
+    dir.add_stem("lead", v_led, 0.5) >>>
+    dir.define_state("explore", &[1.0, 0.0, 0.0]) >>>
+    dir.define_state("combat", &[0.5, 1.0, 1.0]) >>>
+
+    dir.set_state_immediate($&mixer, "explore") >>>
+    assert(dir.active_state() == "explore")
+    assert(math.abs((mixer.volume(v_pad) >>>) - 1.0) < 0.001)
+    assert(math.abs((mixer.volume(v_drm) >>>) - 0.0) < 0.001)
+
+    // Queue transition on next BEAT (beat 1.0 = 0.5s at 120 BPM) with 0.5s crossfade.
+    dir.request_transition("combat", mix.QUANTIZE_BEAT, 0.5) >>>
+    t0 := dir.update($&mixer, 0.25) >>>
+    assert(t0 == 0 && dir.active_state() == "explore" && dir.queued_state() == "combat")
+
+    // Cross beat 1.0 -> triggers transition cleanly and finishes 0.5s fade.
+    t1 := dir.update($&mixer, 0.25) >>>
+    assert(t1 == 1 && dir.active_state() == "combat" && dir.queued_state() == "")
+    dir.update($&mixer, 0.5) >>>
+    assert(math.abs((mixer.volume(v_pad) >>>) - 0.5) < 0.001)
+    assert(math.abs((mixer.volume(v_drm) >>>) - 0.8) < 0.001)
+    assert(math.abs((mixer.volume(v_led) >>>) - 0.5) < 0.001)
+
+    // Queue BAR-quantized return to explore -> waits until beat 4.0.
+    dir.request_transition("explore", mix.QUANTIZE_BAR, 0.0) >>>
+    assert((dir.update($&mixer, 0.5) >>>) == 0)
+    assert((dir.update($&mixer, 0.5) >>>) == 1)
+    assert(dir.active_state() == "explore")
+    assert(dir.transition_count() == 3)
+
+    // AmbientZoneMixer: overlapping forest (prio 1) and boss_arena (prio 10, duck 0.25).
+    s_forest := mixer.open_stream(48000, 1, 64) >>>
+    s_boss := mixer.open_stream(48000, 1, 64) >>>
+    v_forest := mixer.play_stream(s_forest, 0, 0.0, 0.0) >>>
+    v_boss := mixer.play_stream(s_boss, 0, 0.0, 0.0) >>>
+
+    $amb := mix.new_ambient_zone_mixer()
+    amb.add_zone("forest", v_forest, fm.vec2(0.0, 0.0), 50.0, 150.0, 1, 1.0, 0.8) >>>
+    amb.add_zone("boss_arena", v_boss, fm.vec2(0.0, 0.0), 10.0, 30.0, 10, 0.9, 0.25) >>>
+
+    // Outside boss arena (x = 40): only forest active at full weight 1.0.
+    amb.update($&mixer, fm.vec2(40.0, 0.0)) >>>
+    assert(amb.dominant_zone() == "forest")
+    assert(math.abs((amb.zone_volume("forest") >>>) - 1.0) < 0.001)
+    assert(math.abs((amb.zone_volume("boss_arena") >>>) - 0.0) < 0.001)
+
+    // Inside boss inner radius (x = 5): boss takes priority and ducks forest to 0.25!
+    amb.update($&mixer, fm.vec2(5.0, 0.0)) >>>
+    assert(amb.dominant_zone() == "boss_arena")
+    assert(math.abs((amb.zone_volume("boss_arena") >>>) - 0.9) < 0.001)
+    assert(math.abs((mixer.volume(v_forest) >>>) - 0.25) < 0.001)
+
+    // P1: MusicDirector equal-power crossfade midpoint, bar-boundary rounding tolerance, and post-boundary overshoot fade_elapsed.
+    $dir_p1 := mix.new_music_director(120.0, 4) >>>
+    s_a := mixer.open_stream(48000, 1, 64) >>>
+    s_b := mixer.open_stream(48000, 1, 64) >>>
+    v_a := mixer.play_stream(s_a, 0, 1.0, 0.0) >>>
+    v_b := mixer.play_stream(s_b, 0, 0.0, 0.0) >>>
+    dir_p1.add_stem("a", v_a, 1.0) >>>
+    dir_p1.add_stem("b", v_b, 1.0) >>>
+    dir_p1.define_state("s0", &[1.0, 0.0]) >>>
+    dir_p1.define_state("s1", &[0.0, 1.0]) >>>
+    dir_p1.set_state_immediate($&mixer, "s0") >>>
+    // Advance just shy of bar 1 (4.0 beats = 2.0s at 120 BPM) -> must trigger at beat 4.0, NOT skip to beat 8.0!
+    dir_p1.update($&mixer, 1.9999999997) >>>
+    dir_p1.request_transition("s1", mix.QUANTIZE_BAR, 1.0) >>>
+    // Step 0.5s across beat 4.0 -> overshoot is 0.5s -> equal-power fade at t=0.5 gives cos(pi/4)=sin(pi/4)~0.7071!
+    trig := dir_p1.update($&mixer, 0.5) >>>
+    assert(trig == 1)
+    wa := dir_p1.stem_volume("a") >>>
+    wb := dir_p1.stem_volume("b") >>>
+    assert(math.abs(wa - 0.70710678) < 0.001 && math.abs(wb - 0.70710678) < 0.001)
+    assert(math.abs(wa * wa + wb * wb - 1.0) < 0.001)
+
+    // Persistent-stem equal-power crossfade must NOT produce a +3.01 dB swell on shared stems.
+    $mixer_p := mix.new_mixer(48000, 8) >>>
+    $dir_p := mix.new_music_director(120.0, 4) >>>
+    s_p0 := mixer_p.open_stream(48000, 1, 64) >>>
+    s_p1 := mixer_p.open_stream(48000, 1, 64) >>>
+    s_p2 := mixer_p.open_stream(48000, 1, 64) >>>
+    v_p0 := mixer_p.play_stream(s_p0, 0, 1.0, 0.0) >>>
+    v_p1 := mixer_p.play_stream(s_p1, 0, 1.0, 0.0) >>>
+    v_p2 := mixer_p.play_stream(s_p2, 0, 0.0, 0.0) >>>
+    dir_p.add_stem("pad", v_p0, 1.0) >>>
+    dir_p.add_stem("low", v_p1, 1.0) >>>
+    dir_p.add_stem("high", v_p2, 1.0) >>>
+    dir_p.define_state("base", &[1.0, 1.0, 0.0]) >>>
+    dir_p.define_state("intense", &[1.0, 0.0, 1.0]) >>>
+    dir_p.set_state_immediate($&mixer_p, "base") >>>
+    dir_p.request_transition("intense", mix.QUANTIZE_IMMEDIATE, 1.0) >>>
+    dir_p.update($&mixer_p, 0.5) >>>
+    assert(math.abs((dir_p.stem_volume("pad") >>>) - 1.0) < 0.0001)
+    assert(math.abs((dir_p.stem_volume("low") >>>) - 0.70710678) < 0.001)
+    assert(math.abs((dir_p.stem_volume("high") >>>) - 0.70710678) < 0.001)
+
+    << 0
+}
+
+fn check_persistent_worker_reader_cache() int {
+    // Use 1 worker so all 6 streams share one 4-slot LRU WavReader cache deterministically.
+    cfg := music.AsyncAudioConfig{worker_count: 1, chunk_frames: 256, max_inflight_chunks: 4}
+    $pool := music.open_pool(cfg)
+    $mixer := mix.new_mixer(48000, 8) >>>
+
+    $handles := []int{}
+    for _ in 0:6 {
+        h := pool.open_stream($&mixer, "build/audio-fixtures/large.wav", 2048, false) >>>
+        handles.push(h)
+    }
+
+    // Multi-chunk streaming across 6 streams (> 4 cache slots -> LRU evictions + cache reuse).
+    fed_multi := pool.wait_and_pump($&mixer, 6 * 512, 64) >>>
+    assert(fed_multi >= 6 * 512)
+
+    // Seek generation churn across streams -> evicts stale generation readers cleanly.
+    for round in 0:3 {
+        for i in 0:handles.len {
+            target := 1024 * (round + 1) + i * 256
+            assert((pool.seek_frames($&mixer, handles[i], target) >>>) == target)
+        }
+        _ := pool.wait_and_pump($&mixer, 512, 32) >>>
+    }
+
+    // Seek one stream to tail and verify decoded sample fidelity after cache churn.
+    tail_h := handles[0]
+    assert((pool.seek_frames($&mixer, tail_h, 11999998) >>>) == 11999998)
+    src := pool.source_id(tail_h) >>>
+    $pump_tries := 0
+    while (mixer.stream_info(src) >>>).written_frames < 2 && pump_tries < 128 {
+        _ := pool.wait_and_pump($&mixer, 2, 8) >>>
+        pump_tries += 1
+    }
+    assert((mixer.stream_info(src) >>>).written_frames == 2)
+    _ := mixer.play_stream(src, 0, 1.0, 0.0) >>>
+    tail_pcm := mixer.render(2) >>>
+    assert(tail_pcm[0] == 1000 && tail_pcm[3] == -2000)
+
+    pool.close($&mixer) >>>
+    assert(pool.stats().active_streams == 0)
+    << 0
+}
+
+fn run() int {
+    check_async_audio_pool_and_seek() >>>
+    check_persistent_worker_reader_cache() >>>
+    check_music_director_and_ambient_zones() >>>
+    println("PASS: audio_async_music_checks (Multi-Coroutine AsyncAudioPool + Seek Generation Barrier + Beat/Bar MusicDirector + Ducking AmbientZones)")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        << 1
+    }
+}

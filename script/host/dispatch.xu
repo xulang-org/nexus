@@ -1,0 +1,159 @@
+@"github.com/xulang-org/nexus/script/host"
+
+nexus #"github.com/xulang-org/nexus/scene"
+#errors
+
+pub const DEFAULT_DISPATCH_LIMIT = 64
+pub const MAX_DISPATCH_LIMIT = 128
+pub const MAX_MANAGED_DELIVERIES = 4096
+struct ManagedSignal {
+    connection int
+    source int
+    target int
+    handler int
+    value f64
+    epoch int
+    call int
+}
+pub struct EmittedSignalInfo {
+    pub source_id int
+    pub signal_id int
+    pub value f64
+}
+pub struct ManagedDelivery {
+    pub connection int
+    pub source int
+    pub target int
+    pub handler int
+    pub value f64
+    pub epoch int
+    pub call int
+}
+pub struct DispatchReport {
+    pub collected int
+    pub attempted int
+    pub delivered int
+    pub rejected int
+    pub dropped int
+    pub remaining int
+    pub deferred_events int
+    pub first_error string
+}
+pub fn (scripts &SceneScripts) has_handler(id int, handler int) bool {
+    if !scripts.active_id(id) { << false }
+    target := scripts.index(id) >>> (err) {
+        _ := err
+        << false
+    }
+    << scripts.slots[target].script.machine.has_handler(handler)
+}
+// A manager has at most 32 global routes and each source outbox has at most
+// 128 events, so an empty-queue collection cannot exceed 4096 deliveries.
+fn (scripts $&SceneScripts) collect_managed_impl(record_emitted bool, emitted $&[]EmittedSignalInfo) int {
+    $total := 0
+    for route in scripts.routes {
+        index := scripts.index(route.source) >>>
+        total = total + scripts.slots[index].script.pending_signals()
+    }
+    if total > MAX_MANAGED_DELIVERIES { >> errors.new("XuScript: managed signal queue limit exceeded") }
+    for i in 0:scripts.slots.len {
+        if !scripts.slots[i].active { -> }
+        source := scripts.binding_id(i)
+        machine := $&scripts.slots[i].script.machine
+        events := machine.drain_signals() >>>
+        for event in events {
+            if record_emitted {
+                emitted.push(EmittedSignalInfo{source_id: source, signal_id: event.id, value: event.value})
+            }
+            for j in 0:scripts.routes.len {
+                route := scripts.routes[j]
+                if route.source != source || route.signal != event.id { -> }
+                scripts.queue.push(ManagedSignal{connection: route.id, source: source, target: route.target,
+                    handler: route.handler, value: event.value, epoch: event.epoch, call: event.call})
+            }
+        }
+    }
+    << scripts.queue.len
+}
+fn (scripts $&SceneScripts) collect_managed() int {
+    $unused := []EmittedSignalInfo{}
+    << scripts.collect_managed_impl(false, $&unused) >>>
+}
+pub fn (scripts $&SceneScripts) begin_managed_dispatch(tree &nexus.SceneTree, limit int, emitted $&[]EmittedSignalInfo) int {
+    if scripts.slots.len < 1 || limit < 1 || limit > MAX_DISPATCH_LIMIT { >> errors.new("XuScript: invalid dispatch manager/limit") }
+    scripts.prune(tree)
+    if scripts.cursor == scripts.queue.len {
+        scripts.queue = []ManagedSignal{}
+        scripts.cursor = 0
+        << scripts.collect_managed_impl(true, emitted) >>>
+    }
+    << 0
+}
+pub fn (scripts $&SceneScripts) pop_managed_delivery() ManagedDelivery {
+    if scripts.cursor >= scripts.queue.len {
+        << ManagedDelivery{connection: -1, source: 0, target: 0, handler: 0, value: 0.0, epoch: 0, call: 0}
+    }
+    event := scripts.queue[scripts.cursor]
+    scripts.cursor = scripts.cursor + 1
+    << ManagedDelivery{
+        connection: event.connection,
+        source: event.source,
+        target: event.target,
+        handler: event.handler,
+        value: event.value,
+        epoch: event.epoch,
+        call: event.call
+    }
+}
+pub fn (scripts $&SceneScripts) finish_managed_dispatch() int {
+    rem := scripts.queue.len - scripts.cursor
+    if rem == 0 {
+        scripts.queue = []ManagedSignal{}
+        scripts.cursor = 0
+    }
+    << rem
+}
+fn receive_managed(behavior $&NodeScript, tree &nexus.SceneTree, handler int, value f64) string {
+    behavior.receive_signal(tree, handler, value) >>> (err) { << err.msg() }
+    << ""
+}
+// One bounded dispatch phase. Existing queued snapshots are processed first;
+// only an empty queue collects new events. Emissions from handlers remain in
+// their outboxes until a later invocation, even if this phase finishes early.
+// Each attempt is consumed once, including failed/stale deliveries.
+pub fn (scripts $&SceneScripts) dispatch(tree &nexus.SceneTree, limit int) DispatchReport {
+    if scripts.slots.len < 1 || limit < 1 || limit > MAX_DISPATCH_LIMIT { >> errors.new("XuScript: invalid dispatch manager/limit") }
+    scripts.prune(tree)
+    $report := DispatchReport{collected: 0, attempted: 0, delivered: 0, rejected: 0, dropped: 0,
+        remaining: 0, deferred_events: 0, first_error: ""}
+    if scripts.cursor == scripts.queue.len {
+        scripts.queue = []ManagedSignal{}
+        scripts.cursor = 0
+        report.collected = scripts.collect_managed() >>>
+    }
+    while scripts.cursor < scripts.queue.len && report.attempted < limit {
+        event := scripts.queue[scripts.cursor]
+        scripts.cursor = scripts.cursor + 1
+        report.attempted = report.attempted + 1
+        if !scripts.active_id(event.source) || !scripts.active_id(event.target) { report.dropped = report.dropped + 1
+            -> }
+        target := scripts.index(event.target) >>>
+        if !scripts.slots[target].script.machine.has_handler(event.handler) { report.dropped = report.dropped + 1
+            -> }
+        behavior := $&scripts.slots[target].script
+        message := receive_managed(behavior, tree, event.handler, event.value)
+        if message.len > 0 {
+            report.rejected = report.rejected + 1
+            if report.first_error.len == 0 {
+                report.first_error = "XuScript route " + str(event.connection) + " from attachment " + str(event.source) +
+                    " epoch " + str(event.epoch) + " call " + str(event.call) + " to attachment " + str(event.target) +
+                    " handler " + str(event.handler) + ": " + message
+            }
+        } else { report.delivered = report.delivered + 1 }
+    }
+    report.remaining = scripts.queue.len - scripts.cursor
+    report.deferred_events = scripts.pending_signals()
+    if report.remaining == 0 { scripts.queue = []ManagedSignal{}
+        scripts.cursor = 0 }
+    << report
+}

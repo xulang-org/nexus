@@ -1,0 +1,680 @@
+@"github.com/xulang-org/nexus/steam"
+
+plat #"github.com/xulang-org/nexus/platform/steam"
+rs #"github.com/xulang-org/nexus/resources/steam"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#math
+#os
+#path/filepath
+#strconv
+#strings
+
+pub const BACKEND_NONE = 0
+pub const BACKEND_NATIVE = 1
+pub const BACKEND_LOCAL_MOCK = 2
+
+const MAX_P2P_CHANNEL = 32
+const MAX_OUTBOX = 256
+const MAX_EVENTS = 256
+
+struct MockBusPacket {
+    to_id int
+    msg rs.SteamP2PMessage
+}
+
+// Deterministic in-memory router linking mock SteamClient peers for lobby and P2P tests.
+pub struct SteamMockBus {
+    next_lobby_id int
+    lobbies map[int]rs.SteamLobbyInfo
+    packets []MockBusPacket
+}
+
+pub fn new_mock_bus() SteamMockBus {
+    << SteamMockBus{
+        next_lobby_id: 10001,
+        lobbies: map[int]rs.SteamLobbyInfo{},
+        packets: []MockBusPacket{}
+    }
+}
+
+pub struct SteamClient {
+    cfg rs.SteamAppConfig
+    backend int
+    initialized bool
+    restart_req bool
+    save_dir string
+    profile_state rs.SteamUserProfile
+    mock_overlay_active bool
+    mock_friends int
+    mock_rich_presence map[string]string
+    achievements map[string]rs.SteamAchievement
+    ach_keys []string
+    int_stats map[string]int
+    int_stat_keys []string
+    float_stats map[string]f64
+    float_stat_keys []string
+    leaderboards map[string][]rs.SteamLeaderboardEntry
+    board_keys []string
+    cloud_index []string
+    cloud_mem map[string][]u8
+    mock_dlcs map[int]rs.SteamDlcInfo
+    mock_ugc map[int]rs.SteamWorkshopItem
+    ugc_keys []int
+    in_lobby bool
+    lobby rs.SteamLobbyInfo
+    pending_lobby_kind int
+    pending_lobby_visibility int
+    pending_lobby_max_members int
+    next_mock_lobby_id int
+    p2p_outbox []MockBusPacket
+    p2p_inbox []rs.SteamP2PMessage
+    events []rs.SteamEvent
+}
+
+fn empty_lobby() rs.SteamLobbyInfo {
+    << rs.SteamLobbyInfo{
+        lobby_id: 0,
+        owner_id: 0,
+        visibility: rs.LOBBY_PRIVATE,
+        max_members: 0,
+        member_ids: []int{},
+        metadata: map[string]string{}
+    }
+}
+
+fn push_unique_str(list $&[]string, key string) {
+    for i in 0:list.len {
+        if list[i] == key { << }
+    }
+    list.push(key)
+}
+
+fn push_unique_int(list $&[]int, key int) {
+    for i in 0:list.len {
+        if list[i] == key { << }
+    }
+    list.push(key)
+}
+
+fn init_defaults_for_cfg(client $&SteamClient, cfg &rs.SteamAppConfig) {
+    for i in 0:cfg.achievement_ids.len {
+        aid := cfg.achievement_ids[i] + ""
+        client.achievements[aid + ""] = rs.SteamAchievement{
+            id: aid + "",
+            unlocked: false,
+            progress: 0,
+            max_progress: 0
+        }
+        push_unique_str($&client.ach_keys, aid + "")
+    }
+    for i in 0:cfg.stat_defs.len {
+        sd := &cfg.stat_defs[i]
+        sid := sd.id + ""
+        if sd.is_float {
+            client.float_stats[sid + ""] = sd.default_float
+            push_unique_str($&client.float_stat_keys, sid + "")
+        } else {
+            client.int_stats[sid + ""] = sd.default_int
+            push_unique_str($&client.int_stat_keys, sid + "")
+        }
+    }
+    for i in 0:cfg.dlc_ids.len {
+        did := cfg.dlc_ids[i]
+        client.mock_dlcs[did] = rs.SteamDlcInfo{
+            app_id: did,
+            installed: false,
+            name: "DLC-" + str(did)
+        }
+    }
+}
+
+fn new_client_shell(cfg rs.SteamAppConfig, backend int) SteamClient {
+    $c := SteamClient{
+        cfg: cfg,
+        backend: backend,
+        initialized: true,
+        restart_req: false,
+        save_dir: "",
+        profile_state: rs.SteamUserProfile{
+            steam_id: 0,
+            persona_name: "",
+            language: "english",
+            logged_on: false,
+            on_steam_deck: false,
+            in_big_picture: false,
+            overlay_enabled: false
+        },
+        mock_overlay_active: false,
+        mock_friends: 0,
+        mock_rich_presence: map[string]string{},
+        achievements: map[string]rs.SteamAchievement{},
+        ach_keys: []string{},
+        int_stats: map[string]int{},
+        int_stat_keys: []string{},
+        float_stats: map[string]f64{},
+        float_stat_keys: []string{},
+        leaderboards: map[string][]rs.SteamLeaderboardEntry{},
+        board_keys: []string{},
+        cloud_index: []string{},
+        cloud_mem: map[string][]u8{},
+        mock_dlcs: map[int]rs.SteamDlcInfo{},
+        mock_ugc: map[int]rs.SteamWorkshopItem{},
+        ugc_keys: []int{},
+        in_lobby: false,
+        lobby: empty_lobby(),
+        pending_lobby_kind: 0,
+        pending_lobby_visibility: rs.LOBBY_PUBLIC,
+        pending_lobby_max_members: 8,
+        next_mock_lobby_id: 20001,
+        p2p_outbox: []MockBusPacket{},
+        p2p_inbox: []rs.SteamP2PMessage{},
+        events: []rs.SteamEvent{}
+    }
+    cfg_copy := c.cfg.clone()
+    init_defaults_for_cfg($&c, &cfg_copy)
+    << c
+}
+
+fn push_event(c $&SteamClient, ev rs.SteamEvent) {
+    if c.events.len >= MAX_EVENTS { << }
+    c.events.push(ev)
+}
+
+fn path_exists(p &string) bool {
+    _ := os.stat(p + "") >>> (err) { << false }
+    << true
+}
+
+fn load_mock_state(c $&SteamClient) int {
+    if c.save_dir.len == 0 { << 0 }
+    state_path := filepath.join([c.save_dir + "", "steam_state.json"])
+    if !path_exists(&state_path) { << 0 }
+    raw := snapshot.read(state_path + "", 4194304) >>>
+    doc := json.parse_max(&raw, 4194304)
+    if !doc.ok() { >> errors.new("nexus steam state JSON: " + doc.error()) }
+    root := doc.root()
+    if !doc.is_dict(root) { >> errors.new("nexus steam: corrupted mock state") }
+    if doc.has(root, "achievements") {
+        al := doc.get(root, "achievements")
+        if doc.is_dict(al) {
+            keys := doc.dict_keys(al)
+            for k in keys {
+                aid := k + ""
+                node := doc.get(al, aid + "")
+                $un := false
+                $pr := 0
+                $mp := 0
+                if doc.has(node, "unlocked") { un = doc.as_bool(doc.get(node, "unlocked")) >>> }
+                if doc.has(node, "progress") { pr = doc.as_int(doc.get(node, "progress")) >>> }
+                if doc.has(node, "max_progress") { mp = doc.as_int(doc.get(node, "max_progress")) >>> }
+                c.achievements[aid + ""] = rs.SteamAchievement{id: aid + "", unlocked: un, progress: pr, max_progress: mp}
+                push_unique_str($&c.ach_keys, aid + "")
+            }
+        }
+    }
+    if doc.has(root, "int_stats") {
+        isl := doc.get(root, "int_stats")
+        if doc.is_dict(isl) {
+            keys := doc.dict_keys(isl)
+            for k in keys {
+                sid := k + ""
+                c.int_stats[sid + ""] = doc.as_int(doc.get(isl, sid + "")) >>>
+                push_unique_str($&c.int_stat_keys, sid + "")
+            }
+        }
+    }
+    if doc.has(root, "float_stats") {
+        fsl := doc.get(root, "float_stats")
+        if doc.is_dict(fsl) {
+            keys := doc.dict_keys(fsl)
+            for k in keys {
+                sid := k + ""
+                c.float_stats[sid + ""] = doc.as_f64(doc.get(fsl, sid + "")) >>>
+                push_unique_str($&c.float_stat_keys, sid + "")
+            }
+        }
+    }
+    if doc.has(root, "cloud_files") {
+        cf := doc.get(root, "cloud_files")
+        if doc.is_list(cf) {
+            c.cloud_index = []string{}
+            for i in 0:doc.count(cf) {
+                fname := doc.as_string(doc.at(cf, i)) >>>
+                c.cloud_index.push(fname)
+            }
+        }
+    }
+    if doc.has(root, "leaderboards") {
+        lbs := doc.get(root, "leaderboards")
+        if doc.is_dict(lbs) {
+            bnames := doc.dict_keys(lbs)
+            for bn in bnames {
+                board := bn + ""
+                arr := doc.get(lbs, board + "")
+                $entries := []rs.SteamLeaderboardEntry{}
+                if doc.is_list(arr) {
+                    for i in 0:doc.count(arr) {
+                        en := doc.at(arr, i)
+                        entries.push(rs.SteamLeaderboardEntry{
+                            steam_id: doc.as_int(doc.get(en, "steam_id")) >>>,
+                            persona_name: doc.as_string(doc.get(en, "persona_name")) >>>,
+                            rank: doc.as_int(doc.get(en, "rank")) >>>,
+                            score: doc.as_int(doc.get(en, "score")) >>>
+                        })
+                    }
+                }
+                c.leaderboards[board + ""] = entries
+                push_unique_str($&c.board_keys, board + "")
+            }
+        }
+    }
+    << 0
+}
+
+fn save_mock_state(c &SteamClient) int {
+    if c.save_dir.len == 0 { << 0 }
+    os.mkdir_all(c.save_dir + "") >>>
+    $b := strings.new_byte_builder(1024)
+    b.write_str("{\n  \"achievements\": {")
+    for i in 0:c.ach_keys.len {
+        if i > 0 { b.write_str(", ") }
+        aid := c.ach_keys[i] + ""
+        akey := c.ach_keys[i] + ""
+        ach := &c.achievements[akey]
+        $un := "false"
+        if ach.unlocked { un = "true" }
+        b.write_str(json.quote(&aid) + ": {\"unlocked\": " + un +
+            ", \"progress\": " + str(ach.progress) +
+            ", \"max_progress\": " + str(ach.max_progress) + "}")
+    }
+    b.write_str("},\n  \"int_stats\": {")
+    for i in 0:c.int_stat_keys.len {
+        if i > 0 { b.write_str(", ") }
+        sid := c.int_stat_keys[i] + ""
+        b.write_str(json.quote(&sid) + ": " + str(c.int_stats[sid + ""]))
+    }
+    b.write_str("},\n  \"float_stats\": {")
+    for i in 0:c.float_stat_keys.len {
+        if i > 0 { b.write_str(", ") }
+        sid := c.float_stat_keys[i] + ""
+        fv := strconv.format_float(c.float_stats[sid + ""], 103, -1) >>>
+        b.write_str(json.quote(&sid) + ": " + fv)
+    }
+    b.write_str("},\n  \"cloud_files\": [")
+    for i in 0:c.cloud_index.len {
+        if i > 0 { b.write_str(", ") }
+        cf := c.cloud_index[i] + ""
+        b.write_str(json.quote(&cf))
+    }
+    b.write_str("],\n  \"leaderboards\": {")
+    for bi in 0:c.board_keys.len {
+        if bi > 0 { b.write_str(", ") }
+        bn := c.board_keys[bi] + ""
+        bkey := c.board_keys[bi] + ""
+        entries := &c.leaderboards[bkey]
+        b.write_str(json.quote(&bn) + ": [")
+        for ei in 0:entries.len {
+            if ei > 0 { b.write_str(", ") }
+            e := &entries[ei]
+            pn := e.persona_name + ""
+            b.write_str("{\"steam_id\": " + str(e.steam_id) +
+                ", \"persona_name\": " + json.quote(&pn) +
+                ", \"rank\": " + str(e.rank) +
+                ", \"score\": " + str(e.score) + "}")
+        }
+        b.write_str("]")
+    }
+    b.write_str("}\n}\n")
+    raw := b.to_string()
+    snapshot.write_atomic(filepath.join([c.save_dir + "", "steam_state.json"]), &raw) >>>
+    << 0
+}
+
+pub fn empty_client() SteamClient {
+    $c := new_client_shell(rs.default_config(1, 1), BACKEND_NONE)
+    c.initialized = false
+    << c
+}
+
+pub fn init_native(cfg rs.SteamAppConfig) SteamClient {
+    rs.validate_config(&cfg) >>>
+    if cfg.require_steam_restart {
+        need := plat.raw_restart_if_necessary(cfg.app_id)
+        if need < 0 {
+            plat.checked(need) >>>
+        }
+        if need > 0 {
+            $c := new_client_shell(cfg, BACKEND_NONE)
+            c.initialized = false
+            c.restart_req = true
+            << c
+        }
+    }
+    plat.checked(plat.raw_init(cfg.app_id)) >>>
+    plat.checked(plat.raw_request_stats()) >>>
+    $pbuf := plat.alloc_u8(256)
+    plen := plat.raw_persona_name($&pbuf)
+    persona := plat.u8_to_str(&pbuf, plen)
+    $lbuf := plat.alloc_u8(64)
+    llen := plat.raw_game_language($&lbuf)
+    lang := plat.u8_to_str(&lbuf, llen)
+    $prof_lang := "english"
+    if lang.len > 0 { prof_lang = lang + "" }
+    $c := new_client_shell(cfg, BACKEND_NATIVE)
+    c.profile_state = rs.SteamUserProfile{
+        steam_id: plat.raw_steam_id(),
+        persona_name: persona,
+        language: prof_lang,
+        logged_on: plat.raw_logged_on() == 1,
+        on_steam_deck: plat.raw_is_steam_deck() == 1,
+        in_big_picture: plat.raw_is_big_picture() == 1,
+        overlay_enabled: plat.raw_is_overlay_enabled() == 1
+    }
+    app_id := c.cfg.app_id
+    push_event($&c, rs.SteamEvent{kind: rs.EVENT_STATS_RECEIVED, active: true, code: 0, id: app_id, text: ""})
+    << c
+}
+
+pub fn init_mock(cfg rs.SteamAppConfig, save_dir string, steam_id int, persona string) SteamClient {
+    rs.validate_config(&cfg) >>>
+    if steam_id <= 0 || persona.len == 0 {
+        >> errors.new("nexus steam mock: steam_id must be positive and persona non-empty")
+    }
+    $c := new_client_shell(cfg, BACKEND_LOCAL_MOCK)
+    c.save_dir = save_dir + ""
+    c.mock_friends = 3
+    c.profile_state = rs.SteamUserProfile{
+        steam_id: steam_id,
+        persona_name: persona + "",
+        language: "english",
+        logged_on: true,
+        on_steam_deck: false,
+        in_big_picture: false,
+        overlay_enabled: true
+    }
+    load_mock_state($&c) >>>
+    app_id := c.cfg.app_id
+    push_event($&c, rs.SteamEvent{kind: rs.EVENT_STATS_RECEIVED, active: true, code: 0, id: app_id, text: persona + ""})
+    << c
+}
+
+pub fn init_auto(cfg rs.SteamAppConfig, fallback_save_dir string) SteamClient {
+    rs.validate_config(&cfg) >>>
+    if plat.raw_is_available() == 1 {
+        native_cfg := cfg.clone()
+        native_res := init_native(native_cfg) >>> (err) {
+            _ := err.msg()
+            << init_mock(cfg.clone(), fallback_save_dir + "", 76561198000000001, "NexusPlayer") >>>
+        }
+        << native_res
+    }
+    << init_mock(cfg, fallback_save_dir + "", 76561198000000001, "NexusPlayer") >>>
+}
+
+pub fn (c &SteamClient) is_initialized() bool { << c.initialized }
+pub fn (c &SteamClient) is_native() bool { << c.backend == BACKEND_NATIVE }
+pub fn (c &SteamClient) restart_required() bool { << c.restart_req }
+pub fn (c &SteamClient) backend_name() string {
+    if c.backend == BACKEND_NATIVE { << "steam_native" }
+    if c.backend == BACKEND_LOCAL_MOCK { << "steam_mock" }
+    << "none"
+}
+
+pub fn (c &SteamClient) profile() rs.SteamUserProfile {
+    << rs.SteamUserProfile{
+        steam_id: c.profile_state.steam_id,
+        persona_name: c.profile_state.persona_name + "",
+        language: c.profile_state.language + "",
+        logged_on: c.profile_state.logged_on,
+        on_steam_deck: c.profile_state.on_steam_deck,
+        in_big_picture: c.profile_state.in_big_picture,
+        overlay_enabled: c.profile_state.overlay_enabled
+    }
+}
+pub fn (c &SteamClient) overlay_active() bool { << c.mock_overlay_active }
+
+pub fn (c $&SteamClient) set_mock_overlay_active(active bool) int {
+    if c.backend != BACKEND_LOCAL_MOCK { << 0 }
+    if c.mock_overlay_active != active {
+        c.mock_overlay_active = active
+        push_event(c, rs.SteamEvent{kind: rs.EVENT_OVERLAY_ACTIVATED, active: active, code: 0, id: 0, text: ""})
+    }
+    << 0
+}
+
+pub fn (c $&SteamClient) set_mock_steam_deck(on_deck bool, big_picture bool) int {
+    if c.backend != BACKEND_LOCAL_MOCK { << 0 }
+    c.profile_state = rs.SteamUserProfile{
+        steam_id: c.profile_state.steam_id,
+        persona_name: c.profile_state.persona_name + "",
+        language: c.profile_state.language + "",
+        logged_on: c.profile_state.logged_on,
+        on_steam_deck: on_deck,
+        in_big_picture: big_picture,
+        overlay_enabled: c.profile_state.overlay_enabled
+    }
+    << 0
+}
+
+pub fn (c $&SteamClient) tick() int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if c.backend == BACKEND_NATIVE {
+        plat.checked(plat.raw_run_callbacks()) >>>
+        if c.pending_lobby_kind != 0 {
+            lid := plat.raw_lobby_poll_resolved()
+            if lid < 0 {
+                c.pending_lobby_kind = 0
+                _ := plat.checked(lid) >>>
+            } else if lid > 0 {
+                kind := c.pending_lobby_kind
+                c.pending_lobby_kind = 0
+                c.in_lobby = true
+                c.lobby = rs.SteamLobbyInfo{
+                    lobby_id: lid,
+                    owner_id: c.profile_state.steam_id,
+                    visibility: c.pending_lobby_visibility,
+                    max_members: c.pending_lobby_max_members,
+                    member_ids: [c.profile_state.steam_id],
+                    metadata: map[string]string{}
+                }
+                $ev_kind := rs.EVENT_LOBBY_ENTERED
+                if kind == 1 { ev_kind = rs.EVENT_LOBBY_CREATED }
+                push_event(c, rs.SteamEvent{kind: ev_kind, active: true, code: 0, id: lid, text: ""})
+            }
+        }
+    }
+    << 0
+}
+
+pub fn (c $&SteamClient) shutdown() int {
+    if !c.initialized { << 0 }
+    if c.backend == BACKEND_NATIVE {
+        plat.raw_shutdown()
+    } else if c.backend == BACKEND_LOCAL_MOCK {
+        save_mock_state(c) >>>
+    }
+    c.pending_lobby_kind = 0
+    c.initialized = false
+    << 0
+}
+
+pub fn (c $&SteamClient) drain_events() []rs.SteamEvent {
+    $out := []rs.SteamEvent{}
+    for i in 0:c.events.len { out.push(c.events[i]) }
+    c.events = []rs.SteamEvent{}
+    << out
+}
+
+pub fn (c &SteamClient) friend_count() int {
+    if !c.initialized { << 0 }
+    if c.backend == BACKEND_NATIVE { << plat.raw_friend_count() }
+    << c.mock_friends
+}
+
+pub fn (c $&SteamClient) open_overlay(dialog string) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if dialog.len == 0 || dialog.len > 64 { >> errors.new("nexus steam: invalid overlay dialog") }
+    if c.backend == BACKEND_NATIVE {
+        d := plat.str_to_u8(&dialog)
+        plat.checked(plat.raw_activate_overlay(&d)) >>>
+        << 0
+    }
+    c.mock_overlay_active = true
+    push_event(c, rs.SteamEvent{kind: rs.EVENT_OVERLAY_ACTIVATED, active: true, code: 0, id: 0, text: dialog + ""})
+    << 0
+}
+
+pub fn (c $&SteamClient) set_rich_presence(key string, val string) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if key.len == 0 || key.len > 128 || val.len > 256 {
+        >> errors.new("nexus steam: invalid rich presence key/value")
+    }
+    if c.backend == BACKEND_NATIVE {
+        kb := plat.str_to_u8(&key)
+        vb := plat.str_to_u8(&val)
+        plat.checked(plat.raw_set_rich_presence(&kb, &vb)) >>>
+    }
+    c.mock_rich_presence[key + ""] = val + ""
+    << 0
+}
+
+pub fn (c &SteamClient) get_rich_presence(key string) string {
+    if c.mock_rich_presence.has(key) { << c.mock_rich_presence[key] + "" }
+    << ""
+}
+
+pub fn (c $&SteamClient) clear_rich_presence() int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if c.backend == BACKEND_NATIVE {
+        plat.checked(plat.raw_clear_rich_presence()) >>>
+    }
+    c.mock_rich_presence = map[string]string{}
+    << 0
+}
+
+pub fn (c $&SteamClient) unlock_achievement(id string) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if id.len == 0 || id.len > 128 { >> errors.new("nexus steam: invalid achievement id") }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        plat.checked(plat.raw_set_achievement(&ib)) >>>
+        << 0
+    }
+    c.achievements[id + ""] = rs.SteamAchievement{id: id + "", unlocked: true, progress: 1, max_progress: 1}
+    push_unique_str($&c.ach_keys, id + "")
+    << 0
+}
+
+pub fn (c $&SteamClient) clear_achievement(id string) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if id.len == 0 || id.len > 128 { >> errors.new("nexus steam: invalid achievement id") }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        plat.checked(plat.raw_clear_achievement(&ib)) >>>
+        << 0
+    }
+    c.achievements[id + ""] = rs.SteamAchievement{id: id + "", unlocked: false, progress: 0, max_progress: 0}
+    push_unique_str($&c.ach_keys, id + "")
+    << 0
+}
+
+pub fn (c &SteamClient) has_achievement(id string) bool {
+    if !c.initialized || id.len == 0 { << false }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        << plat.raw_get_achievement(&ib) == 1
+    }
+    if c.achievements.has(id) {
+        a := &c.achievements[id]
+        << a.unlocked
+    }
+    << false
+}
+
+pub fn (c $&SteamClient) indicate_achievement_progress(id string, current int, max_val int) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if id.len == 0 || current < 0 || max_val <= 0 {
+        >> errors.new("nexus steam: invalid achievement progress")
+    }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        plat.checked(plat.raw_indicate_achievement_progress(&ib, current, max_val)) >>>
+        << 0
+    }
+    unlocked := current >= max_val
+    c.achievements[id + ""] = rs.SteamAchievement{
+        id: id + "",
+        unlocked: unlocked,
+        progress: current,
+        max_progress: max_val
+    }
+    push_unique_str($&c.ach_keys, id + "")
+    << 0
+}
+
+pub fn (c $&SteamClient) set_stat_int(id string, value int) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if id.len == 0 { >> errors.new("nexus steam: empty stat id") }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        plat.checked(plat.raw_set_stat_int(&ib, value)) >>>
+        << 0
+    }
+    c.int_stats[id + ""] = value
+    push_unique_str($&c.int_stat_keys, id + "")
+    << 0
+}
+
+pub fn (c &SteamClient) get_stat_int(id string) int {
+    if !c.initialized || id.len == 0 { >> errors.new("nexus steam: stat query requires initialized client") }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        $out := [0]
+        plat.checked(plat.raw_get_stat_int(&ib, $&out)) >>>
+        << out[0]
+    }
+    if c.int_stats.has(id) { << c.int_stats[id] }
+    << 0
+}
+
+pub fn (c $&SteamClient) set_stat_float(id string, value f64) int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if id.len == 0 || math.is_nan(value) || math.is_inf(value) {
+        >> errors.new("nexus steam: invalid float stat")
+    }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        plat.checked(plat.raw_set_stat_float(&ib, value)) >>>
+        << 0
+    }
+    c.float_stats[id + ""] = value
+    push_unique_str($&c.float_stat_keys, id + "")
+    << 0
+}
+
+pub fn (c &SteamClient) get_stat_float(id string) f64 {
+    if !c.initialized || id.len == 0 { >> errors.new("nexus steam: stat query requires initialized client") }
+    if c.backend == BACKEND_NATIVE {
+        ib := plat.str_to_u8(&id)
+        v := plat.raw_get_stat_float(&ib)
+        if math.is_nan(v) {
+            >> errors.new("nexus steam: " + plat.last_error())
+        }
+        << v
+    }
+    if c.float_stats.has(id) { << c.float_stats[id] }
+    << 0.0
+}
+
+pub fn (c $&SteamClient) store_stats() int {
+    if !c.initialized { >> errors.new("nexus steam: client not initialized") }
+    if c.backend == BACKEND_NATIVE {
+        plat.checked(plat.raw_store_stats()) >>>
+    } else if c.backend == BACKEND_LOCAL_MOCK {
+        save_mock_state(c) >>>
+    }
+    push_event(c, rs.SteamEvent{kind: rs.EVENT_ACHIEVEMENT_STORED, active: true, code: 0, id: c.cfg.app_id, text: ""})
+    << 0
+}

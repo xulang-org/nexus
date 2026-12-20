@@ -1,0 +1,607 @@
+@"github.com/xulang-org/nexus/console"
+
+plat #"github.com/xulang-org/nexus/platform/console"
+rc #"github.com/xulang-org/nexus/resources/console"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#math
+#os
+#path/filepath
+#strconv
+#strings
+
+pub const BACKEND_NONE = 0
+pub const BACKEND_NATIVE = 1
+pub const BACKEND_LOCAL_MOCK = 2
+
+const MAX_EVENTS = 256
+const MAX_SAVE_FILE_BYTES = 16777216
+
+struct ConsoleAchRecord {
+    id string
+    numeric_id int
+    unlocked bool
+    progress_pct int
+}
+
+pub struct ConsoleService {
+    platform_id int
+    hw rc.ConsoleHardwareProfile
+    backend int
+    initialized bool
+    save_dir string
+    quota_bytes int
+    xbox_cfg rc.XboxAppConfig
+    ps_cfg rc.PlayStationAppConfig
+    switch_cfg rc.SwitchAppConfig
+    user rc.ConsoleUser
+    lifecycle int
+    confirm_layout int
+    safe_pct int
+    op_mode int
+    npad_style_val int
+    controller_disconnected bool
+    presence string
+    active_activity string
+    ach_map map[string]ConsoleAchRecord
+    ach_keys []string
+    save_mem map[string][]u8
+    save_keys []string
+    entitlements map[string]bool
+    entitlement_keys []string
+    haptics map[int]rc.GamepadHapticCommand
+    haptic_keys []int
+    session rc.ConsoleSessionInfo
+    next_session_id int
+    events []rc.ConsoleEvent
+}
+
+fn empty_session() rc.ConsoleSessionInfo {
+    << rc.ConsoleSessionInfo{session_id: 0, max_players: 0, crossplay: false, active: false}
+}
+
+fn resolve_hw_profile(platform int) rc.ConsoleHardwareProfile {
+    hw := rc.hardware_profile(platform) >>> (err) {
+        _ := err.msg()
+        << rc.ConsoleHardwareProfile{
+            platform: platform, name: "Console", gfx_api: rc.GFX_D3D12,
+            target_width: 1920, target_height: 1080, max_refresh_hz: 60,
+            memory_budget_mb: 8192, tv_safe_area_pct: 90,
+            supports_hdr: true, supports_vrr: false, supports_spatial_audio: true
+        }
+    }
+    << hw
+}
+
+fn new_shell(platform int, backend int, quota_mb int, xcfg rc.XboxAppConfig,
+        pcfg rc.PlayStationAppConfig, scfg rc.SwitchAppConfig) ConsoleService {
+    hw := resolve_hw_profile(platform)
+    $safe := hw.tv_safe_area_pct
+    $cf := rc.CONFIRM_CROSS_A
+    $om := rc.OPERATION_MODE_DOCKED
+    $np := rc.NPAD_PRO_CONTROLLER
+    if rc.is_switch_platform(platform) {
+        safe = 100
+        cf = rc.CONFIRM_SWITCH_A_EAST
+        om = rc.OPERATION_MODE_HANDHELD
+        np = rc.NPAD_HANDHELD
+    }
+    << ConsoleService{
+        platform_id: platform,
+        hw: hw,
+        backend: backend,
+        initialized: true,
+        save_dir: "",
+        quota_bytes: quota_mb * 1024 * 1024,
+        xbox_cfg: xcfg,
+        ps_cfg: pcfg,
+        switch_cfg: scfg,
+        user: rc.ConsoleUser{
+            user_id: "",
+            display_name: "",
+            signed_in: false,
+            is_guest: false,
+            has_multiplayer_privilege: false,
+            crossplay_allowed: false
+        },
+        lifecycle: rc.LIFECYCLE_ACTIVE,
+        confirm_layout: cf,
+        safe_pct: safe,
+        op_mode: om,
+        npad_style_val: np,
+        controller_disconnected: false,
+        presence: "",
+        active_activity: "",
+        ach_map: map[string]ConsoleAchRecord{},
+        ach_keys: []string{},
+        save_mem: map[string][]u8{},
+        save_keys: []string{},
+        entitlements: map[string]bool{},
+        entitlement_keys: []string{},
+        haptics: map[int]rc.GamepadHapticCommand{},
+        haptic_keys: []int{},
+        session: empty_session(),
+        next_session_id: 5001,
+        events: []rc.ConsoleEvent{}
+    }
+}
+
+pub fn empty_service() ConsoleService {
+    $s := new_shell(rc.PLATFORM_XBOX_SERIES_X, BACKEND_NONE, 64,
+        rc.default_xbox_config(), rc.default_ps_config(), rc.default_switch_config())
+    s.initialized = false
+    << s
+}
+
+fn push_unique_str(list $&[]string, key string) {
+    for i in 0:list.len {
+        if list[i] == key { << }
+    }
+    list.push(key)
+}
+
+fn push_event(c $&ConsoleService, ev rc.ConsoleEvent) {
+    if c.events.len >= MAX_EVENTS { << }
+    c.events.push(ev)
+}
+
+fn path_exists(p &string) bool {
+    _ := os.stat(p + "") >>> (err) { << false }
+    << true
+}
+
+fn load_mock_state(c $&ConsoleService) int {
+    if c.save_dir.len == 0 { << 0 }
+    state_path := filepath.join([c.save_dir + "", "console_state.json"])
+    if !path_exists(&state_path) { << 0 }
+    raw := snapshot.read(state_path + "", 4194304) >>>
+    doc := json.parse_max(&raw, 4194304)
+    if !doc.ok() { >> errors.new("nexus console state JSON: " + doc.error()) }
+    root := doc.root()
+    if !doc.is_dict(root) { >> errors.new("nexus console: invalid state root") }
+    if doc.has(root, "achievements") {
+        al := doc.get(root, "achievements")
+        if doc.is_dict(al) {
+            keys := doc.dict_keys(al)
+            for k in keys {
+                ak := k + ""
+                n := doc.get(al, ak + "")
+                c.ach_map[ak + ""] = ConsoleAchRecord{
+                    id: doc.as_string(doc.get(n, "id")) >>>,
+                    numeric_id: doc.as_int(doc.get(n, "numeric_id")) >>>,
+                    unlocked: doc.as_bool(doc.get(n, "unlocked")) >>>,
+                    progress_pct: doc.as_int(doc.get(n, "progress_pct")) >>>
+                }
+                push_unique_str($&c.ach_keys, ak + "")
+            }
+        }
+    }
+    if doc.has(root, "saves") {
+        sl := doc.get(root, "saves")
+        if doc.is_list(sl) {
+            c.save_keys = []string{}
+            for i in 0:doc.count(sl) {
+                sk := doc.as_string(doc.at(sl, i)) >>>
+                c.save_keys.push(sk)
+            }
+        }
+    }
+    if doc.has(root, "entitlements") {
+        el := doc.get(root, "entitlements")
+        if doc.is_list(el) {
+            for i in 0:doc.count(el) {
+                ek := doc.as_string(doc.at(el, i)) >>>
+                c.entitlements[ek + ""] = true
+                push_unique_str($&c.entitlement_keys, ek + "")
+            }
+        }
+    }
+    << 0
+}
+
+fn save_mock_state(c &ConsoleService) int {
+    if c.save_dir.len == 0 { << 0 }
+    os.mkdir_all(c.save_dir + "") >>>
+    $b := strings.new_byte_builder(1024)
+    b.write_str("{\n  \"achievements\": {")
+    for i in 0:c.ach_keys.len {
+        if i > 0 { b.write_str(", ") }
+        ak := c.ach_keys[i] + ""
+        key_var := c.ach_keys[i] + ""
+        rec := &c.ach_map[key_var]
+        rid := rec.id + ""
+        $un := "false"
+        if rec.unlocked { un = "true" }
+        b.write_str(json.quote(&ak) + ": {\"id\": " + json.quote(&rid) +
+            ", \"numeric_id\": " + str(rec.numeric_id) +
+            ", \"unlocked\": " + un +
+            ", \"progress_pct\": " + str(rec.progress_pct) + "}")
+    }
+    b.write_str("},\n  \"saves\": [")
+    for i in 0:c.save_keys.len {
+        if i > 0 { b.write_str(", ") }
+        sk := c.save_keys[i] + ""
+        b.write_str(json.quote(&sk))
+    }
+    b.write_str("],\n  \"entitlements\": [")
+    $first_e := true
+    for i in 0:c.entitlement_keys.len {
+        ek := c.entitlement_keys[i] + ""
+        if c.entitlements.has(ek + "") && c.entitlements[ek + ""] {
+            if !first_e { b.write_str(", ") }
+            first_e = false
+            b.write_str(json.quote(&ek))
+        }
+    }
+    b.write_str("]\n}\n")
+    raw := b.to_string()
+    snapshot.write_atomic(filepath.join([c.save_dir + "", "console_state.json"]), &raw) >>>
+    << 0
+}
+
+fn populate_native_user(c $&ConsoleService) {
+    $ibuf := plat.alloc_u8(128)
+    ilen := plat.raw_user_id($&ibuf)
+    uid := plat.u8_to_str(&ibuf, ilen)
+    $nbuf := plat.alloc_u8(128)
+    nlen := plat.raw_user_name($&nbuf)
+    uname := plat.u8_to_str(&nbuf, nlen)
+    flags := plat.raw_user_flags()
+    c.user = rc.ConsoleUser{
+        user_id: uid,
+        display_name: uname,
+        signed_in: (flags & 1) != 0,
+        is_guest: (flags & 2) != 0,
+        has_multiplayer_privilege: (flags & 4) != 0,
+        crossplay_allowed: (flags & 8) != 0
+    }
+    c.confirm_layout = plat.raw_confirm_button()
+    sp := plat.raw_safe_area_percent()
+    if sp > 0 { c.safe_pct = sp }
+    if rc.is_switch_platform(c.platform_id) {
+        c.op_mode = plat.raw_operation_mode()
+        c.npad_style_val = plat.raw_npad_style()
+    }
+}
+
+pub fn init_xbox_native(cfg rc.XboxAppConfig, platform int) ConsoleService {
+    if !rc.is_xbox_platform(platform) { >> errors.new("nexus console: invalid Xbox platform id") }
+    rc.validate_xbox_config(&cfg) >>>
+    plat.checked(plat.raw_init(platform)) >>>
+    $s := new_shell(platform, BACKEND_NATIVE, cfg.save_quota_mb, cfg, rc.default_ps_config(), rc.default_switch_config())
+    populate_native_user($&s)
+    display_name := s.user.display_name + ""
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: display_name})
+    << s
+}
+
+pub fn init_xbox_mock(cfg rc.XboxAppConfig, platform int, save_dir string, gamertag string) ConsoleService {
+    if !rc.is_xbox_platform(platform) { >> errors.new("nexus console: invalid Xbox platform id") }
+    rc.validate_xbox_config(&cfg) >>>
+    if gamertag.len == 0 { >> errors.new("nexus console: Xbox gamertag must not be empty") }
+    $s := new_shell(platform, BACKEND_LOCAL_MOCK, cfg.save_quota_mb, cfg, rc.default_ps_config(), rc.default_switch_config())
+    s.save_dir = save_dir + ""
+    s.user = rc.ConsoleUser{
+        user_id: "xuid:2533274790000001",
+        display_name: gamertag + "",
+        signed_in: true,
+        is_guest: false,
+        has_multiplayer_privilege: true,
+        crossplay_allowed: s.xbox_cfg.supports_crossplay
+    }
+    load_mock_state($&s) >>>
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: gamertag + ""})
+    << s
+}
+
+pub fn init_xbox_auto(cfg rc.XboxAppConfig, platform int, fallback_save_dir string) ConsoleService {
+    if !rc.is_xbox_platform(platform) { >> errors.new("nexus console: invalid Xbox platform id") }
+    rc.validate_xbox_config(&cfg) >>>
+    if plat.raw_is_available(platform) == 1 {
+        res := init_xbox_native(cfg.clone(), platform) >>> (err) {
+            _ := err.msg()
+            << init_xbox_mock(cfg.clone(), platform, fallback_save_dir + "", "XboxPlayer") >>>
+        }
+        << res
+    }
+    << init_xbox_mock(cfg, platform, fallback_save_dir + "", "XboxPlayer") >>>
+}
+
+pub fn init_ps_native(cfg rc.PlayStationAppConfig, platform int) ConsoleService {
+    if !rc.is_playstation_platform(platform) { >> errors.new("nexus console: invalid PlayStation platform id") }
+    rc.validate_ps_config(&cfg) >>>
+    plat.checked(plat.raw_init(platform)) >>>
+    $s := new_shell(platform, BACKEND_NATIVE, cfg.save_quota_mb, rc.default_xbox_config(), cfg, rc.default_switch_config())
+    populate_native_user($&s)
+    display_name := s.user.display_name + ""
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: display_name})
+    << s
+}
+
+pub fn init_ps_mock(cfg rc.PlayStationAppConfig, platform int, save_dir string, online_id string) ConsoleService {
+    if !rc.is_playstation_platform(platform) { >> errors.new("nexus console: invalid PlayStation platform id") }
+    rc.validate_ps_config(&cfg) >>>
+    if online_id.len == 0 { >> errors.new("nexus console: PSN online_id must not be empty") }
+    $s := new_shell(platform, BACKEND_LOCAL_MOCK, cfg.save_quota_mb, rc.default_xbox_config(), cfg, rc.default_switch_config())
+    s.save_dir = save_dir + ""
+    s.user = rc.ConsoleUser{
+        user_id: "psn:1000000000000001",
+        display_name: online_id + "",
+        signed_in: true,
+        is_guest: false,
+        has_multiplayer_privilege: true,
+        crossplay_allowed: s.ps_cfg.supports_crossplay
+    }
+    load_mock_state($&s) >>>
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: online_id + ""})
+    << s
+}
+
+pub fn init_ps_auto(cfg rc.PlayStationAppConfig, platform int, fallback_save_dir string) ConsoleService {
+    if !rc.is_playstation_platform(platform) { >> errors.new("nexus console: invalid PlayStation platform id") }
+    rc.validate_ps_config(&cfg) >>>
+    if plat.raw_is_available(platform) == 1 {
+        res := init_ps_native(cfg.clone(), platform) >>> (err) {
+            _ := err.msg()
+            << init_ps_mock(cfg.clone(), platform, fallback_save_dir + "", "PSNPlayer") >>>
+        }
+        << res
+    }
+    << init_ps_mock(cfg, platform, fallback_save_dir + "", "PSNPlayer") >>>
+}
+
+pub fn init_switch_native(cfg rc.SwitchAppConfig, platform int) ConsoleService {
+    if !rc.is_switch_platform(platform) { >> errors.new("nexus console: invalid Switch platform id") }
+    rc.validate_switch_config(&cfg) >>>
+    plat.checked(plat.raw_init(platform)) >>>
+    $s := new_shell(platform, BACKEND_NATIVE, cfg.save_quota_mb, rc.default_xbox_config(), rc.default_ps_config(), cfg)
+    populate_native_user($&s)
+    display_name := s.user.display_name + ""
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: display_name})
+    << s
+}
+
+pub fn init_switch_mock(cfg rc.SwitchAppConfig, platform int, save_dir string, nickname string) ConsoleService {
+    if !rc.is_switch_platform(platform) { >> errors.new("nexus console: invalid Switch platform id") }
+    rc.validate_switch_config(&cfg) >>>
+    if nickname.len == 0 { >> errors.new("nexus console: Nintendo Account nickname must not be empty") }
+    $s := new_shell(platform, BACKEND_LOCAL_MOCK, cfg.save_quota_mb, rc.default_xbox_config(), rc.default_ps_config(), cfg)
+    s.save_dir = save_dir + ""
+    s.user = rc.ConsoleUser{
+        user_id: "nsa:0100000000000001",
+        display_name: nickname + "",
+        signed_in: true,
+        is_guest: false,
+        has_multiplayer_privilege: true,
+        crossplay_allowed: s.switch_cfg.supports_crossplay
+    }
+    load_mock_state($&s) >>>
+    push_event($&s, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_IN, code: 0, text: nickname + ""})
+    << s
+}
+
+pub fn init_switch_auto(cfg rc.SwitchAppConfig, platform int, fallback_save_dir string) ConsoleService {
+    if !rc.is_switch_platform(platform) { >> errors.new("nexus console: invalid Switch platform id") }
+    rc.validate_switch_config(&cfg) >>>
+    if plat.raw_is_available(platform) == 1 {
+        res := init_switch_native(cfg.clone(), platform) >>> (err) {
+            _ := err.msg()
+            << init_switch_mock(cfg.clone(), platform, fallback_save_dir + "", "SwitchPlayer") >>>
+        }
+        << res
+    }
+    << init_switch_mock(cfg, platform, fallback_save_dir + "", "SwitchPlayer") >>>
+}
+
+pub fn (c &ConsoleService) platform() int { << c.platform_id }
+pub fn (c &ConsoleService) hardware() rc.ConsoleHardwareProfile {
+    << rc.ConsoleHardwareProfile{
+        platform: c.hw.platform,
+        name: c.hw.name + "",
+        gfx_api: c.hw.gfx_api,
+        target_width: c.hw.target_width,
+        target_height: c.hw.target_height,
+        max_refresh_hz: c.hw.max_refresh_hz,
+        memory_budget_mb: c.hw.memory_budget_mb,
+        tv_safe_area_pct: c.hw.tv_safe_area_pct,
+        supports_hdr: c.hw.supports_hdr,
+        supports_vrr: c.hw.supports_vrr,
+        supports_spatial_audio: c.hw.supports_spatial_audio
+    }
+}
+pub fn (c &ConsoleService) is_xbox() bool { << rc.is_xbox_platform(c.platform_id) }
+pub fn (c &ConsoleService) is_playstation() bool { << rc.is_playstation_platform(c.platform_id) }
+pub fn (c &ConsoleService) is_switch() bool { << rc.is_switch_platform(c.platform_id) }
+pub fn (c &ConsoleService) is_native() bool { << c.backend == BACKEND_NATIVE }
+
+pub fn (c &ConsoleService) operation_mode() int {
+    if c.backend == BACKEND_NATIVE && c.initialized && c.is_switch() {
+        << plat.raw_operation_mode()
+    }
+    << c.op_mode
+}
+
+pub fn (c &ConsoleService) npad_style() int {
+    if c.backend == BACKEND_NATIVE && c.initialized && c.is_switch() {
+        << plat.raw_npad_style()
+    }
+    << c.npad_style_val
+}
+
+pub fn (c &ConsoleService) is_docked() bool {
+    << c.operation_mode() == rc.OPERATION_MODE_DOCKED
+}
+
+pub fn (c &ConsoleService) touch_screen_active() bool {
+    << c.is_switch() && c.switch_cfg.supports_touch_screen && c.operation_mode() == rc.OPERATION_MODE_HANDHELD
+}
+
+pub fn (c $&ConsoleService) simulate_operation_mode(mode int) int {
+    if mode != rc.OPERATION_MODE_HANDHELD && mode != rc.OPERATION_MODE_DOCKED {
+        >> errors.new("nexus console: invalid Switch operation mode")
+    }
+    if c.backend != BACKEND_LOCAL_MOCK { << 0 }
+    if c.op_mode != mode {
+        c.op_mode = mode
+        if c.is_switch() {
+            if mode == rc.OPERATION_MODE_DOCKED {
+                c.safe_pct = 90
+                c.npad_style_val = rc.NPAD_PRO_CONTROLLER
+            } else {
+                c.safe_pct = 100
+                c.npad_style_val = rc.NPAD_HANDHELD
+            }
+        }
+        push_event(c, rc.ConsoleEvent{kind: rc.EVENT_OPERATION_MODE_CHANGED, code: mode, text: ""})
+    }
+    << 0
+}
+
+pub fn (c $&ConsoleService) simulate_npad_style(style int) int {
+    if style < rc.NPAD_HANDHELD || style > rc.NPAD_PRO_CONTROLLER {
+        >> errors.new("nexus console: invalid Npad style")
+    }
+    if c.backend != BACKEND_LOCAL_MOCK { << 0 }
+    c.npad_style_val = style
+    << 0
+}
+pub fn (c &ConsoleService) is_initialized() bool { << c.initialized }
+pub fn (c &ConsoleService) backend_name() string {
+    if c.backend == BACKEND_NATIVE { << "console_native" }
+    if c.backend == BACKEND_LOCAL_MOCK { << "console_mock" }
+    << "none"
+}
+
+pub fn (c &ConsoleService) lifecycle_state() int {
+    if c.backend == BACKEND_NATIVE && c.initialized { << plat.raw_lifecycle_state() }
+    << c.lifecycle
+}
+
+pub fn (c &ConsoleService) confirm_button_layout() int {
+    if c.backend == BACKEND_NATIVE && c.initialized { << plat.raw_confirm_button() }
+    << c.confirm_layout
+}
+
+pub fn (c $&ConsoleService) set_mock_confirm_button(layout int) int {
+    if c.backend != BACKEND_LOCAL_MOCK { << 0 }
+    if layout != rc.CONFIRM_CROSS_A && layout != rc.CONFIRM_CIRCLE_B {
+        >> errors.new("nexus console: invalid confirm button layout")
+    }
+    c.confirm_layout = layout
+    << 0
+}
+
+pub fn (c &ConsoleService) safe_area_percent() int {
+    if c.backend == BACKEND_NATIVE && c.initialized {
+        v := plat.raw_safe_area_percent()
+        if v > 0 { << v }
+    }
+    << c.safe_pct
+}
+
+pub fn (c &ConsoleService) primary_user() rc.ConsoleUser {
+    << rc.ConsoleUser{
+        user_id: c.user.user_id + "",
+        display_name: c.user.display_name + "",
+        signed_in: c.user.signed_in,
+        is_guest: c.user.is_guest,
+        has_multiplayer_privilege: c.user.has_multiplayer_privilege,
+        crossplay_allowed: c.user.crossplay_allowed
+    }
+}
+
+pub fn (c $&ConsoleService) set_mock_user_privileges(signed_in bool, multiplayer bool, crossplay bool) {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    c.user = rc.ConsoleUser{
+        user_id: c.user.user_id + "",
+        display_name: c.user.display_name + "",
+        signed_in: signed_in,
+        is_guest: c.user.is_guest,
+        has_multiplayer_privilege: multiplayer,
+        crossplay_allowed: crossplay
+    }
+}
+
+pub fn (c $&ConsoleService) simulate_user_sign_out() {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    c.user = rc.ConsoleUser{
+        user_id: "",
+        display_name: "",
+        signed_in: false,
+        is_guest: false,
+        has_multiplayer_privilege: false,
+        crossplay_allowed: false
+    }
+    push_event(c, rc.ConsoleEvent{kind: rc.EVENT_USER_SIGNED_OUT, code: 0, text: ""})
+}
+
+pub fn (c $&ConsoleService) simulate_controller_disconnect(disconnected bool) {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    if c.controller_disconnected != disconnected {
+        c.controller_disconnected = disconnected
+        if disconnected {
+            push_event(c, rc.ConsoleEvent{kind: rc.EVENT_CONTROLLER_DISCONNECTED, code: 0, text: ""})
+        } else {
+            push_event(c, rc.ConsoleEvent{kind: rc.EVENT_CONTROLLER_RECONNECTED, code: 0, text: ""})
+        }
+    }
+}
+
+pub fn (c $&ConsoleService) simulate_constrained(active bool) {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    if active {
+        c.lifecycle = rc.LIFECYCLE_CONSTRAINED
+        push_event(c, rc.ConsoleEvent{kind: rc.EVENT_CONSTRAINED, code: 1, text: ""})
+    } else {
+        c.lifecycle = rc.LIFECYCLE_ACTIVE
+        push_event(c, rc.ConsoleEvent{kind: rc.EVENT_RESUMED, code: 0, text: ""})
+    }
+}
+
+pub fn (c $&ConsoleService) simulate_suspend() {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    c.lifecycle = rc.LIFECYCLE_SUSPENDED
+    push_event(c, rc.ConsoleEvent{kind: rc.EVENT_SUSPENDED, code: 0, text: ""})
+}
+
+pub fn (c $&ConsoleService) simulate_resume() {
+    if c.backend != BACKEND_LOCAL_MOCK { << }
+    c.lifecycle = rc.LIFECYCLE_RESUMED
+    push_event(c, rc.ConsoleEvent{kind: rc.EVENT_RESUMED, code: 1, text: ""})
+}
+
+pub fn (c $&ConsoleService) poll() int {
+    if !c.initialized { >> errors.new("nexus console: service not initialized") }
+    if c.backend == BACKEND_NATIVE {
+        $evbuf := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        cnt := plat.raw_poll_events($&evbuf)
+        for i in 0:cnt {
+            push_event(c, rc.ConsoleEvent{kind: evbuf[i], code: 0, text: ""})
+        }
+        c.lifecycle = plat.raw_lifecycle_state()
+        populate_native_user(c)
+    }
+    << 0
+}
+
+pub fn (c $&ConsoleService) shutdown() int {
+    if !c.initialized { << 0 }
+    if c.backend == BACKEND_NATIVE {
+        plat.raw_shutdown()
+    } else if c.backend == BACKEND_LOCAL_MOCK {
+        save_mock_state(c) >>>
+    }
+    c.initialized = false
+    << 0
+}
+
+pub fn (c $&ConsoleService) drain_events() []rc.ConsoleEvent {
+    $out := []rc.ConsoleEvent{}
+    for i in 0:c.events.len {
+        e := &c.events[i]
+        out.push(rc.ConsoleEvent{kind: e.kind, code: e.code, text: e.text + ""})
+    }
+    c.events = []rc.ConsoleEvent{}
+    << out
+}

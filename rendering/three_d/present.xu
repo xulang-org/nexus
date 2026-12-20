@@ -1,0 +1,224 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+#gpu
+#errors
+#encoding/binary
+
+fn rgba_color(color int) gpu.Color {
+    if color<0 || color>4294967295 { >> errors.new("nexus 3D: invalid RGBA color") }
+    << gpu.Color{r: f64((color >> 24) & 255)/255.0,g: f64((color >> 16) & 255)/255.0,
+        b: f64((color >> 8) & 255)/255.0,a: f64(color & 255)/255.0}
+}
+fn presentation_pipeline(device &gpu.Device, program &ShaderProgram3D, format int) gpu.GraphicsPipeline {
+    vs_desc := gpu.ShaderDesc{stage: gpu.VERTEX,format: program.format,entrypoint: program.entrypoint+"",samplers: 0,uniform_sizes: [16]}
+    fs_desc := gpu.ShaderDesc{stage: gpu.FRAGMENT,format: program.format,entrypoint: program.entrypoint+"",samplers: 1,uniform_sizes: []int{}}
+    $vs := device.shader(&vs_desc,&program.present_vertex) >>>
+    $fs := device.shader(&fs_desc,&program.present_fragment) >>>
+    $desc := gpu.pipeline_defaults(format)
+    desc.vertex_buffers = [gpu.VertexBufferLayout{slot: 0,stride: 20,rate: gpu.PER_VERTEX}]
+    desc.attributes = [gpu.VertexAttribute{location: 0,slot: 0,format: gpu.FLOAT2,offset: 0},
+        gpu.VertexAttribute{location: 1,slot: 0,format: gpu.UNORM8X4,offset: 8},
+        gpu.VertexAttribute{location: 2,slot: 0,format: gpu.FLOAT2,offset: 12}]
+    pipeline := device.graphics_pipeline(&vs,&fs,&desc) >>>
+    vs.close() >>>
+    fs.close() >>>
+    << pipeline
+}
+fn presentation_vertices() []u8 {
+    $bytes := zero_bytes(120)
+    points := [0.0,0.0,1.0,0.0,1.0,1.0,0.0,0.0,1.0,1.0,0.0,1.0]
+    for i in 0:6 {
+        x := points[i*2]
+        y := points[i*2+1]
+        put_scalar($&bytes,i*20,x) >>>
+        put_scalar($&bytes,i*20+4,y) >>>
+        for j in 0:4 { bytes[i*20+8+j]=u8(255) }
+        put_scalar($&bytes,i*20+12,x) >>>
+        put_scalar($&bytes,i*20+16,y) >>>
+    }
+    << bytes
+}
+pub fn (device $&Device3D) begin_present_frame() gpu.Frame {
+    $frame := device.acquire_present_frame() >>>
+    if !frame.has_image() {
+        << frame
+    }
+    $pass := device.open_present_pass($&frame) >>>
+    pass.end() >>>
+    << frame
+}
+
+pub fn (device $&Device3D) acquire_present_frame() gpu.Frame {
+    device.alive() >>>
+    if !device.is_gpu() { >> errors.new("nexus 3D: acquire_present_frame requires GPU mode") }
+    device.seal() >>>
+    sess := $&device.session
+    $frame := sess.acquire_frame() >>>
+    if !frame.has_image() {
+        << frame
+    }
+    if frame.format()!=device.surface_format {
+        device.active=false
+        >> errors.new("nexus 3D: surface format changed; recreate device")
+    }
+    << frame
+}
+
+pub fn (device $&Device3D) open_present_pass(frame $&gpu.Frame) gpu.RenderPass {
+    device.alive() >>>
+    if !device.is_gpu() { >> errors.new("nexus 3D: open_present_pass requires GPU mode") }
+    if !frame.has_image() { >> errors.new("nexus 3D: present frame has no swapchain image") }
+    fw := frame.width()
+    fh := frame.height()
+    $pass := frame.begin_render(gpu.CLEAR,gpu.Color{r: 0.0,g: 0.0,b: 0.0,a: 1.0},gpu.no_depth()) >>>
+    pass.pipeline(&device.pipelines[3]) >>>
+    pass.viewport(0,0,fw,fh) >>>
+    pass.scissor(0,0,fw,fh) >>>
+    pass.vertex_buffer(0,&device.present_vb[0],0) >>>
+    scaled := fw != device.target_width || fh != device.target_height
+    if device.render_scale==2 {
+        if scaled { pass.sampler(gpu.FRAGMENT,0,&device.targets[2],&device.linear_samplers[0]) >>> }
+        else { pass.sampler(gpu.FRAGMENT,0,&device.targets[2],&device.white_samplers[0]) >>> }
+    } else {
+        if scaled { pass.sampler(gpu.FRAGMENT,0,&device.targets[0],&device.linear_samplers[0]) >>> }
+        else { pass.sampler(gpu.FRAGMENT,0,&device.targets[0],&device.white_samplers[0]) >>> }
+    }
+    $uniform := zero_bytes(16)
+    put_scalar($&uniform,0,1.0) >>>
+    put_scalar($&uniform,4,1.0) >>>
+    pass.uniform(gpu.VERTEX,0,&uniform) >>>
+    pass.draw(6,0,1,0) >>>
+    << pass
+}
+
+pub fn (device $&Device3D) finish_present_frame(frame $&gpu.Frame) int {
+    device.alive() >>>
+    if !device.is_gpu() { >> errors.new("nexus 3D: finish_present_frame requires GPU mode") }
+    if frame.has_image() {
+        $fence := frame.present() >>>(err){ device.active=false
+            >> err }
+        fence.wait() >>>(err){ _ := fence.close()
+            device.active=false
+            >> err }
+        fence.close() >>>(err){ device.active=false
+            >> err }
+    }
+    device.active=false
+    << 0
+}
+
+pub fn (device $&Device3D) begin_reuse_software_frame() bool {
+    if device.closed || device.active || device.is_gpu() { << false }
+    pbytes := device.target_width * device.target_height * 4
+    scaled_bytes := pbytes * device.render_scale * device.render_scale
+    can_reuse_raw := device.soft_frame_ready && device.soft_pixels.len == scaled_bytes
+    can_reuse_cached := device.cached && device.pixels.len == pbytes
+    if !can_reuse_raw && !can_reuse_cached {
+        << false
+    }
+    sess := $&device.session
+    sess.sync_software_window_size() >>> (err) {
+        _ := err
+        << false
+    }
+    if device.session.width != device.target_width || device.session.height != device.target_height {
+        << false
+    }
+    device.active = true
+    device.sealed = true
+    device.soft_hdr_active = false
+    << true
+}
+
+pub fn (device $&Device3D) software_prepare_present() int {
+    device.recording() >>>
+    if device.is_gpu() { >> errors.new("nexus 3D: software_prepare_present requires software or headless mode") }
+    device.seal() >>>
+    sess := $&device.session
+    sess.sync_software_window_size() >>>
+    sw := device.session.width
+    sh := device.session.height
+    count := sw * sh * 4
+    if !device.cached && device.render_scale == 1 && sw == device.target_width && sh == device.target_height {
+        if device.soft_pixels.len < count { >> errors.new("nexus 3D: software color buffer size mismatch") }
+        sess_mut := $&device.session
+        if device.soft_pixels.len == count {
+            sess_mut.pixels = ~device.soft_pixels
+        } else {
+            sess_mut.pixels = device.soft_pixels[0:count]
+        }
+        device.soft_frame_ready = true
+        << 0
+    }
+    if !device.cached {
+        device.pixels = soft_resolve_pixels(&device.soft_pixels, device.target_width, device.target_height, device.render_scale)
+        device.cached = true
+    }
+    next := soft_resampled(&device.pixels, device.target_width, device.target_height, sw, sh) >>>
+    sess_mut := $&device.session
+    sess_mut.pixels = next
+    device.soft_frame_ready = true
+    << 0
+}
+
+pub fn (device $&Device3D) software_pixels_mut() $&[]u8 {
+    device.recording() >>>
+    if device.is_gpu() { >> errors.new("nexus 3D: software_pixels_mut requires software or headless mode") }
+    sess := $&device.session
+    << $&sess.pixels
+}
+
+pub fn (device $&Device3D) present_software_frame() int {
+    device.recording() >>>
+    if device.is_gpu() { >> errors.new("nexus 3D: present_software_frame requires software or headless mode") }
+    sess := $&device.session
+    sess.present_software() >>>(err){ device.active=false
+        >> err }
+    device.soft_frame_ready=true
+    device.active=false
+    << 0
+}
+
+pub fn (device $&Device3D) present() int {
+    if !device.is_gpu() {
+        device.software_prepare_present() >>>
+        << device.present_software_frame() >>>
+    }
+    $frame := device.begin_present_frame() >>>
+    << device.finish_present_frame($&frame) >>>
+}
+
+pub fn (device $&Device3D) open_offscreen_overlay_pass() gpu.RenderPass {
+    device.validate_recording() >>>
+    if !device.is_gpu() { >> errors.new("nexus 3D: open_offscreen_overlay_pass requires GPU mode") }
+    device.pause_render_pass() >>>
+    $target_idx := 0
+    if device.render_scale == 2 {
+        device.resolve_target() >>>(err){ device.abandon_frame()
+            >> err }
+        target_idx = 2
+    }
+    encoder := $&device.encoders[0]
+    attachment := gpu.ColorAttachment{
+        view: device.targets[target_idx].view(0) >>>,
+        load: gpu.LOAD,
+        store: gpu.STORE,
+        clear: gpu.Color{r: 0.0, g: 0.0, b: 0.0, a: 1.0}
+    }
+    pass := encoder.begin_render(attachment, gpu.no_depth()) >>>(err){ device.abandon_frame()
+        >> err }
+    << pass
+}
+
+pub fn (device $&Device3D) finish_offscreen() int {
+    device.recording() >>>
+    device.seal() >>>
+    device.passes = []gpu.RenderPass{}
+    device.encoders = []gpu.CommandEncoder{}
+    device.active = false
+    device.sealed = false
+    device.cached = false
+    device.soft_frame_ready = false
+    device.pixels = []u8{}
+    << 0
+}

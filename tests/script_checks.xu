@@ -1,0 +1,191 @@
+@main
+
+dev #"github.com/xulang-org/nexus/script/development"
+bc #script/bytecode
+sc #"github.com/xulang-org/nexus/script/profile"
+vm #script/vm
+host #"github.com/xulang-org/nexus/script/host"
+files #"github.com/xulang-org/nexus/internal/file_snapshot"
+nexus #"github.com/xulang-org/nexus/scene"
+#os
+#strings
+#math
+
+fn load(name string) bc.Module {
+    raw := files.read("build/script-fixtures/" + name + ".xubc", bc.MAX_BYTES) >>>
+    << bc.decode(&raw) >>>
+}
+fn near(a f64, b f64) bool { << math.abs(a - b) < 0.000000001 }
+fn execute_error(machine $&vm.Instance, name string) bool {
+    machine.execute(1.0 / 60.0, 1.0, 200, 1024.0) >>> (err) {
+        message := err.msg()
+        if !strings.contains(&message, name) { eprintln("Wrong VM failure: " + message)
+            << false }
+        << true
+    }
+    << false
+}
+fn reload_rejected(machine $&vm.Instance, program bc.Module) bool {
+    machine.reload(program) >>> (err) { << true }
+    << false
+}
+fn decode_rejected(raw &string, expected string) bool {
+    bc.decode(raw) >>> (err) {
+        message := err.msg()
+        if !strings.contains(&message, expected) { eprintln("Wrong verification failure: " + message)
+            << false }
+        << true
+    }
+    << false
+}
+fn host_rejected(script $&host.NodeScript, tree &nexus.SceneTree) bool {
+    script.physics_process(tree, 1.0 / 60.0, 1.0) >>> (err) { << true }
+    << false
+}
+fn resume_must_fail(machine $&vm.Instance, fiber $&vm.Fiber, expected string) bool {
+    machine.resume_fiber(fiber) >>> (err) {
+        message := err.msg()
+        << strings.contains(&message, expected)
+    }
+    << false
+}
+fn test_commit_fiber_state_atomic_overflow() int {
+    src := "@fiber_atom\nstruct FiberAtom {\n    acc f64\n}\n" +
+        "pub fn (self \$&FiberAtom) physics_process(delta f64, axis f64) f64 {\n" +
+        "    emit_signal(\"ping\", delta + axis)\n" +
+        "    << axis\n}\n" +
+        "pub fn (self \$&FiberAtom) worker(v f64) f64 {\n" +
+        "    emit_signal(\"ping\", v)\n" +
+        "    self.acc = 999.0\n" +
+        "    h := host_call(1, 0.0)\n" +
+        "    << self.acc + h\n}\n"
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"fiber_atom\",\"class\":\"FiberAtom\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"acc\",\"type\":\"f64\",\"default\":10.0}]," +
+        "\"signals\":[{\"id\":10,\"name\":\"ping\"}]," +
+        "\"coroutines\":[{\"id\":100,\"name\":\"worker\"}]}"
+    mod := sc.compile(src, schema, "fiber_atom.xus") >>>
+    $m := vm.instantiate(mod) >>>
+    $fb := m.start_coroutine_fiber(100, 42.0, vm.DEFAULT_BUDGET, 1024.0) >>>
+    step1 := m.resume_fiber($&fb) >>>
+    assert(step1.status == vm.STEP_HOST_CALL)
+    // Fill instance outbox to MAX_PENDING_SIGNALS while fiber holds 1 uncommitted signal and acc=999.0.
+    for _ in 0:vm.MAX_PENDING_SIGNALS {
+        _ := m.execute(0.016, 1.0, vm.DEFAULT_BUDGET, 1024.0) >>>
+    }
+    assert(m.pending_signals() == vm.MAX_PENDING_SIGNALS && near(m.state(1) >>>, 10.0))
+    fb.provide_host_result(0.0) >>>
+    assert(resume_must_fail($&m, $&fb, "signal outbox limit exceeded"))
+    // Atomic rollback: instance.values and instance.signals must remain completely unmutated!
+    assert(near(m.state(1) >>>, 10.0))
+    assert(m.pending_signals() == vm.MAX_PENDING_SIGNALS)
+    << 0
+}
+fn zero_program_rejected() bool { vm.instantiate(bc.Module{}) >>> (err) { << true }
+    << false }
+fn zero_instance_rejected() bool {
+    $empty := vm.Instance{}
+    empty.execute(0.1, 1.0, 4096, 1024.0) >>> (err) { << true }
+    << false
+}
+fn run() int {
+    assert(zero_program_rejected() && zero_instance_rejected())
+    test_commit_fiber_state_atomic_overflow() >>>
+    program := load("v1") >>>
+    raw := program.encode() >>>
+    again := bc.decode(&raw) >>>
+    assert(program.fingerprint() == again.fingerprint())
+    $machine := vm.instantiate(program) >>>
+    first := machine.execute(1.0 / 60.0, 1.0, 4096, 1024.0) >>>
+    assert(near(first, 3.0) && machine.calls() == 1 && machine.epoch() == 1)
+    assert(near(machine.state(1) >>>, 1.0) && near(machine.state(2) >>>, 3.0))
+    machine.reload(load("v2") >>>) >>>
+    assert(machine.calls() == 1 && machine.epoch() == 2 && near(machine.state(1) >>>, 1.0))
+    second := machine.execute(1.0 / 60.0, 1.0, 4096, 1024.0) >>>
+    assert(near(second, 6.0) && near(machine.state(2) >>>, 9.0))
+    machine.reload(load("rename-add") >>>) >>>
+    assert(near(machine.state(1) >>>, 2.0) && near(machine.state(2) >>>, 9.0) && near(machine.state(3) >>>, 100.0))
+    machine.reload(load("delete") >>>) >>>
+    epoch := machine.epoch()
+    assert(reload_rejected($&machine, load("v1") >>>))
+    assert(reload_rejected($&machine, load("foreign") >>>))
+    assert(machine.epoch() == epoch && machine.field_count() == 2 && near(machine.state(1) >>>, 2.0))
+    $cycles := vm.instantiate(load("v1") >>>) >>>
+    for i in 0:100 {
+        $name := "v2"
+        if i % 2 == 1 { name = "v1" }
+        assert((cycles.reload(load(name) >>>) >>>) == 1)
+        cycles.execute(1.0 / 60.0, 1.0, 4096, 1024.0) >>>
+    }
+    assert(cycles.epoch() == 101 && cycles.calls() == 100 && cycles.field_count() == 2)
+    assert(near(cycles.state(1) >>>, 100.0) && near(cycles.state(2) >>>, 450.0))
+    cycles.reload(load("reorder") >>>) >>>
+    assert(near(cycles.state(1) >>>, 100.0) && near(cycles.state(2) >>>, 450.0))
+    assert((cycles.reload(load("reorder") >>>) >>>) == 0)
+    for name in ["alias", "loop", "branches", "short-circuit", "typed", "early-return", "boolean", "empty-state"] {
+        $case := vm.instantiate(load(name + "") >>>) >>>
+        result := case.execute(1.0 / 60.0, 1.0, 4096, 1024.0) >>>
+        if name == "alias" || name == "boolean" { assert(near(result, 1.0))
+        } else if name == "loop" { assert(near(result, 0.05) && near(case.state(1) >>>, 3.0))
+        } else if name == "branches" { assert(near(result, 3.0))
+            assert(near(case.execute(0.1, -1.0, 4096, 1024.0) >>>, -3.0))
+            assert(near(case.execute(0.1, 0.0, 4096, 1024.0) >>>, 2.0))
+        } else if name == "short-circuit" { assert(near(result, 2.0) && near(case.state(1) >>>, 1.0))
+        } else if name == "typed" { assert(near(result, 3.0))
+        } else if name == "early-return" { assert(near(result, 1.0 / 60.0))
+            assert(near(case.execute(0.1, 0.0, 4096, 1024.0) >>>, 0.0))
+        } else { assert(near(result, 1.0 / 30.0) && case.field_count() == 0) }
+    }
+    names := ["divide-zero", "overflow", "host-bound", "infinite", "uninitialized"]
+    messages := ["division by zero", "out-of-range", "host bound", "budget exhausted", "uninitialized register"]
+    for i in 0:names.len {
+        $case := vm.instantiate(load(names[i] + "") >>>) >>>
+        case.set_state(1, 17.0) >>>
+        assert(execute_error($&case, messages[i] + ""))
+        assert(case.calls() == 0 && near(case.state(1) >>>, 17.0))
+    }
+    rejection_list := os.read("build/script-fixtures/reject-list.txt") >>>
+    rows := strings.split(&rejection_list, "\n")
+    $rejections := 0
+    for row in rows {
+        if row.len == 0 { -> }
+        parts := strings.split(&row, "|")
+        invalid := files.read("build/script-fixtures/" + parts[0], bc.MAX_BYTES) >>>
+        assert(decode_rejected(&invalid, parts[1] + ""))
+        rejections = rejections + 1
+    }
+    $tree := nexus.new_scene_tree("World", 8) >>>
+    root := tree.root()
+    node := tree.add_child(root, "Player") >>>
+    $script := host.attach(&tree, node, load("v1") >>>) >>>
+    script.physics_process(&tree, 1.0 / 60.0, 1.0) >>>
+    tree.paused = true
+    assert((script.physics_process(&tree, 1.0 / 60.0, 1.0) >>>) == 0.0 && script.calls() == 1)
+    tree.paused = false
+    path := "build/script-fixtures/live.xubc"
+    files.write_atomic(path + "", &raw) >>>
+    $file := dev.development_file(path + "", &raw)
+    next := (load("v2") >>>).encode() >>>
+    files.write_atomic(path + "", &next) >>>
+    changed := file.poll(&tree, $&script)
+    assert(changed.status == host.ACTIVATED && script.epoch() == 2 && script.calls() == 1)
+    assert(near(script.state(1) >>>, 1.0))
+    invalid := "invalid artifact"
+    files.write_atomic(path + "", &invalid) >>>
+    rejected := file.poll(&tree, $&script)
+    assert(rejected.status == host.REJECTED && file.has_error() && script.epoch() == 2)
+    repeated := file.poll(&tree, $&script)
+    assert(repeated.status == host.UNCHANGED && file.has_error())
+    assert(near(script.physics_process(&tree, 1.0 / 60.0, 1.0) >>>, 6.0))
+    files.write_atomic(path + "", &next) >>>
+    recovered := file.poll(&tree, $&script)
+    assert(recovered.status == host.UNCHANGED && !file.has_error() && script.epoch() == 2)
+    tree.queue_free(node) >>>
+    assert((script.physics_process(&tree, 1.0 / 60.0, 1.0) >>>) == 0.0 && script.calls() == 2)
+    tree.flush_free() >>>
+    replacement := tree.add_child(root, "Replacement") >>>
+    assert(replacement != node && host_rejected($&script, &tree))
+    println("PASS: scalar VM/compiler semantics, 100 state-preserving reloads, stable field rename/reorder/add/delete, retired IDs, transactional callback failure, node lifecycle, artifact rejection/recovery; rejected " + str(rejections) + " malformed bytecodes")
+    << 0
+}
+fn main() int { << run() >>> (err) { eprintln(err.msg())
+    << 1 } }

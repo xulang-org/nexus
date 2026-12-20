@@ -1,0 +1,177 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint MAX_LIGHTS_PER_CLUSTER = 64u;
+
+struct LightGpu {
+    float4 position_kind;
+    float4 direction_range;
+    float4 radiance_inner;
+    float4 cone;
+};
+
+struct Material {
+    float4 base_metallic;
+    float4 emission_roughness;
+    float4 maps_normal;
+    float4 surface;
+    float4 uv_rect;
+};
+
+struct ClusteredLighting {
+    float4 ambient_count; // rgb, light_count
+    float4 eye_exposure;  // xyz, exposure
+    float4 screen_depth;  // w, h, z_near, z_far
+    float4 grid_mode;     // cx, cy, cz, slice_mode
+    float4 log_info;      // log(z_far/z_near), 0, 0, 0
+};
+
+struct Shadow {
+    float4x4 mvp[4];
+    float4 direction_bias;
+    float4 shadow_filter;
+    float4 depth;
+    float4 camera_depth;
+    float4 ranges[4];
+    float4 limits;
+    float4 gradient_scales;
+};
+
+struct FragIn {
+    float4 position [[position]];
+    float4 vertex_color;
+    float3 world;
+    float3 world_normal;
+    float2 texture_uv;
+    float3 world_tangent;
+    float3 world_bitangent;
+    float view_depth;
+};
+
+#define XU_INLINE static inline
+#define XU_VEC2 float2
+#define XU_VEC3 float3
+#define XU_VEC4 float4
+#define XU_MIX mix
+#define XU_FINITE isfinite
+#define XU_DDX(v) dfdx(v)
+#define XU_DDY(v) dfdy(v)
+#define XU_MAT4 float4x4
+#define XU_MUL(m,v) ((m)*(v))
+#define XU_SHADOW_RESOURCES texture2d<float> shadow_map, sampler shadow_sampling
+#define XU_SHADOW_READ(uv) shadow_map.sample(shadow_sampling,uv,level(0.0)).r
+#define XU_SHADOW_ARGS shadow_map,shadow_sampling
+#include "pbr_common.inc"
+#include "cluster_common.inc"
+#include "shadow.inc"
+
+fragment float4 main0(
+    FragIn in [[stage_in]],
+    bool is_front [[front_facing]],
+    texture2d<float> base_texture [[texture(0)]],
+    texture2d<float> orm_texture [[texture(1)]],
+    texture2d<float> emission_texture [[texture(2)]],
+    texture2d<float> normal_texture [[texture(3)]],
+    texture2d<float> occlusion_texture [[texture(4)]],
+    texture2d<float> shadow_texture [[texture(5)]],
+    sampler base_sampler [[sampler(0)]],
+    sampler orm_sampler [[sampler(1)]],
+    sampler emission_sampler [[sampler(2)]],
+    sampler normal_sampler [[sampler(3)]],
+    sampler occlusion_sampler [[sampler(4)]],
+    sampler shadow_sampler [[sampler(5)]],
+    constant Material& p [[buffer(0)]],
+    constant ClusteredLighting& l [[buffer(1)]],
+    constant Shadow& s [[buffer(2)]],
+    device const LightGpu* lights [[buffer(3)]],
+    device const uint* cluster_counts [[buffer(4)]],
+    device const uint* cluster_indices [[buffer(5)]]
+) {
+    if (p.surface.z < 0.5) return in.vertex_color;
+    int mask = int(p.maps_normal.x);
+    float2 sample_uv = p.uv_rect.xy + in.texture_uv * p.uv_rect.zw;
+    float3 base = p.base_metallic.xyz * in.vertex_color.xyz;
+    float alpha = in.vertex_color.a;
+    if ((mask & 1) != 0) {
+        float4 base_texel = base_texture.sample(base_sampler, sample_uv);
+        base *= base_texel.rgb;
+        alpha *= base_texel.a;
+    }
+    float out_alpha = 1.0;
+    bool cutout_discard = false;
+    if (p.surface.w < -0.5) {
+        out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
+    } else if (p.surface.w > 0.0 && alpha < p.surface.w) {
+        cutout_discard = true;
+    }
+    if (p.surface.z > 1.5) {
+        if (cutout_discard) discard_fragment();
+        float3 clamped = clamp(base, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+        return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
+    }
+    float3 orm = float3(1.0, 1.0, 1.0);
+    if ((mask & 2) != 0) orm = orm_texture.sample(orm_sampler, sample_uv).rgb;
+    float ao_strength = p.maps_normal.y;
+    if ((mask & 16) != 0) {
+        orm.x = occlusion_texture.sample(occlusion_sampler, sample_uv).r;
+        ao_strength = p.surface.y;
+    }
+    float3 emission = p.emission_roughness.xyz;
+    if ((mask & 4) != 0) emission *= emission_texture.sample(emission_sampler, sample_uv).rgb;
+    float3 shading_normal = in.world_normal;
+    if ((mask & 8) != 0) {
+        float3 adj_tangent = p.uv_rect.z < 0.0 ? -in.world_tangent : in.world_tangent;
+        float3 adj_bitangent = p.uv_rect.w < 0.0 ? -in.world_bitangent : in.world_bitangent;
+        shading_normal = normal_map_direction(in.world_normal, adj_tangent, adj_bitangent,
+            normal_texture.sample(normal_sampler, sample_uv).rgb, p.maps_normal.z);
+    }
+    bool surface_front = is_front;
+    if (p.surface.x < 0.0) surface_front = !surface_front;
+    if (p.maps_normal.w == 1.0 && !surface_front) shading_normal = -shading_normal;
+    float metallic = p.base_metallic.w * orm.z;
+    float roughness = max(0.045, p.emission_roughness.w * orm.y);
+    float occlusion = 1.0 + ao_strength * (orm.x - 1.0);
+    float3 linear_color = l.ambient_count.xyz * occlusion * base * (1.0 - metallic) + emission;
+
+    float shadow_vis = 1.0;
+    int shadow_light_idx = -1;
+    if (s.shadow_filter.w > 0.5) {
+        shadow_light_idx = int(s.shadow_filter.z);
+        if (s.shadow_filter.w > 3.5) {
+            shadow_vis = cascade_shadow_visibility(in.world, in.world_normal,
+                XU_MUL(s.mvp[0], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[1], XU_VEC4(in.world, 1.0)),
+                XU_MUL(s.mvp[2], XU_VEC4(in.world, 1.0)), XU_MUL(s.mvp[3], XU_VEC4(in.world, 1.0)),
+                s.camera_depth, s.ranges[0], s.ranges[1], s.ranges[2], s.ranges[3], s.limits,
+                s.direction_bias, s.shadow_filter, s.depth, s.gradient_scales, in.position.xy, shadow_texture, shadow_sampler);
+        } else {
+            shadow_vis = shadow_visibility(in.world, in.world_normal, s.mvp[0], s.direction_bias,
+                s.shadow_filter, s.depth, s.gradient_scales.x, in.position.xy, shadow_texture, shadow_sampler);
+        }
+    }
+
+    // 1. Directional lights (global slot).
+    uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
+    uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
+    for (uint di = 0u; di < dir_count; ++di) {
+        uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        float visibility = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+        linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * visibility;
+    }
+
+    // 2. Local clustered punctual lights (point / spot) in cluster (tx, ty, tz).
+    if (l.ambient_count.w > 0.5) {
+        uint cid = xu_cluster_index(in.position.xy, in.view_depth, l.screen_depth, l.grid_mode, l.log_info);
+        uint local_count = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER);
+        uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
+        for (uint ci = 0u; ci < local_count; ++ci) {
+            uint li = cluster_indices[base_idx + ci];
+            float visibility = (int(li) == shadow_light_idx) ? shadow_vis : 1.0;
+            linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone) * visibility;
+        }
+    }
+
+    if (cutout_discard) discard_fragment();
+    return float4(finish_lighting(linear_color, l.eye_exposure.w), out_alpha);
+}

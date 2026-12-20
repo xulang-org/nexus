@@ -1,0 +1,418 @@
+@"github.com/xulang-org/nexus/integration/assets"
+
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+rp #"github.com/xulang-org/nexus/resources/project"
+bundle #"github.com/xulang-org/nexus/integration/bundle"
+#crypto/sha256
+#errors
+#os
+#path/filepath
+#strings
+
+pub const ASSET_KIND_GENERIC = 0
+pub const ASSET_KIND_MESH = 1
+pub const ASSET_KIND_GLB = 2
+pub const ASSET_KIND_TEXTURE = 3
+pub const ASSET_KIND_AUDIO = 4
+pub const ASSET_KIND_SCENE = 5
+
+pub const ASSET_STATE_UNLOADED = 0
+pub const ASSET_STATE_LOADING = 1
+pub const ASSET_STATE_READY = 2
+pub const ASSET_STATE_FAILED = 3
+
+pub const MAX_VFS_READ_BYTES = 33554432
+
+pub struct AssetVfs {
+    root_dir string
+    bundles []bundle.BundleMount
+    uid_map map[string]string
+}
+
+pub struct AssetId {
+    pub index int
+    pub generation int
+}
+
+struct AssetRecord {
+    id AssetId
+    key string
+    kind int
+    state int
+    refcount int
+    pinned bool
+    version int
+    backend_handle int
+    resolved_path string
+    last_hash string
+    err string
+    active bool
+}
+
+pub struct AssetServer {
+    vfs AssetVfs
+    records []AssetRecord
+    free_indices []int
+    by_key map[string]int
+    pending_unloads []AssetId
+}
+
+fn normalize_vfs_key(raw &string) string {
+    text := strings.trim_space(raw)
+    if text.len == 0 || text.len > 1024 {
+        >> errors.new("nexus vfs: empty or overlong asset key")
+    }
+    for i in 0:text.len {
+        b := text[i] & 255
+        if b < 32 || b == 127 || b == 92 {
+            >> errors.new("nexus vfs: illegal character in asset key: " + text)
+        }
+    }
+    if (text[0] & 255) == 47 || (text.len >= 2 && (text[1] & 255) == 58) {
+        >> errors.new("nexus vfs: asset key must be relative: " + text)
+    }
+    parts := strings.split(&text, "/")
+    $clean := []string{}
+    for p in parts {
+        seg := p + ""
+        if seg.len == 0 || seg == "." || seg == ".." {
+            >> errors.new("nexus vfs: invalid path segment in asset key: " + text)
+        }
+        clean.push(seg)
+    }
+    << strings.join(clean, "/")
+}
+
+fn vfs_within_root(root_abs &string, cand_abs &string) bool {
+    root := filepath.clean(root_abs)
+    cand := filepath.clean(cand_abs)
+    if cand == root { << true }
+    if strings.ends_with(&root, "/") || strings.ends_with(&root, "\\") {
+        << strings.has_prefix(&cand, root + "")
+    }
+    << strings.has_prefix(&cand, root + "/") || strings.has_prefix(&cand, root + "\\")
+}
+
+fn file_exists(path string) bool {
+    info := os.stat(path + "") >>> (err) {
+        _ := err
+        << false
+    }
+    << !info.is_dir
+}
+
+pub fn new_loose_vfs(root_dir string) AssetVfs {
+    abs := filepath.abs(&root_dir) >>>
+    clean := filepath.clean(&abs)
+    << AssetVfs{
+        root_dir: clean,
+        bundles: []bundle.BundleMount{},
+        uid_map: map[string]string{}
+    }
+}
+
+pub fn from_project_manifest(project_json_path string) AssetVfs {
+    abs_proj := filepath.abs(&project_json_path) >>>
+    dir := filepath.dir(&abs_proj)
+    raw := snapshot.read(abs_proj + "", rp.MANIFEST_MAX_BYTES) >>>
+    manifest := rp.decode_manifest(&raw) >>>
+    $umap := map[string]string{}
+    for entry in manifest.assets {
+        umap[entry.key + ""] = entry.path + ""
+    }
+    << AssetVfs{
+        root_dir: filepath.clean(&dir),
+        bundles: []bundle.BundleMount{},
+        uid_map: umap
+    }
+}
+
+pub fn (vfs $&AssetVfs) register_uid(uid string, rel_path string) int {
+    norm := normalize_vfs_key(&rel_path) >>>
+    vfs.uid_map[uid + ""] = norm
+    << 0
+}
+
+pub fn (vfs &AssetVfs) bundle_count() int { << vfs.bundles.len }
+
+pub fn (vfs $&AssetVfs) mount_bundle(bundle_dir string, signing_key &string) int {
+    $mnt := bundle.new_mount()
+    mnt.verify_and_stage(bundle_dir + "", signing_key) >>>
+    slot := vfs.bundles.len
+    vfs.bundles.push(mnt)
+    << slot
+}
+
+pub fn (vfs $&AssetVfs) rollback_bundle(index int) int {
+    if index < 0 || index >= vfs.bundles.len {
+        >> errors.new("nexus vfs: bundle index out of range")
+    }
+    m := $&vfs.bundles[index]
+    m.rollback() >>>
+    << 0
+}
+
+pub fn (vfs &AssetVfs) resolve_uid(uid string) string {
+    u := uid + ""
+    if vfs.uid_map.has(u) {
+        << vfs.uid_map[u] + ""
+    }
+    >> errors.new("nexus vfs: unknown asset UID: " + u)
+}
+
+pub fn (vfs &AssetVfs) resolve_path(key string) string {
+    $lookup := key + ""
+    if vfs.uid_map.has(lookup) {
+        lookup = vfs.uid_map[lookup] + ""
+    }
+    norm := normalize_vfs_key(&lookup) >>>
+    // Check mounted signed bundles from highest priority (most recently mounted) downward.
+    $bi := vfs.bundles.len - 1
+    while bi >= 0 {
+        b := &vfs.bundles[bi]
+        if b.has_asset(norm + "") {
+            << b.resolve_asset(norm + "") >>>
+        }
+        if b.has_asset(key + "") {
+            << b.resolve_asset(key + "") >>>
+        }
+        bi -= 1
+    }
+    raw_joined := filepath.join([vfs.root_dir + "", norm + ""])
+    joined := filepath.clean(&raw_joined)
+    if !vfs_within_root(&vfs.root_dir, &joined) {
+        >> errors.new("nexus vfs: path escapes VFS root: " + norm)
+    }
+    if !file_exists(joined + "") {
+        >> errors.new("nexus vfs: asset not found in bundles or root: " + key)
+    }
+    << joined
+}
+
+pub fn (vfs &AssetVfs) exists(key string) bool {
+    _ := vfs.resolve_path(key + "") >>> (err) {
+        _ := err
+        << false
+    }
+    << true
+}
+
+pub fn (vfs &AssetVfs) read_bytes(key string, max_bytes int) string {
+    $limit := max_bytes
+    if limit <= 0 || limit > MAX_VFS_READ_BYTES {
+        limit = MAX_VFS_READ_BYTES
+    }
+    resolved := vfs.resolve_path(key + "") >>>
+    << snapshot.read(resolved, limit) >>>
+}
+
+pub fn new_asset_server(vfs AssetVfs) AssetServer {
+    << AssetServer{
+        vfs: vfs,
+        records: []AssetRecord{},
+        free_indices: []int{},
+        by_key: map[string]int{},
+        pending_unloads: []AssetId{}
+    }
+}
+
+pub fn (srv &AssetServer) vfs() &AssetVfs { << &srv.vfs }
+pub fn (srv $&AssetServer) vfs_mut() $&AssetVfs { << $&srv.vfs }
+
+fn read_or_empty(path string) string {
+    << snapshot.read(path + "", MAX_VFS_READ_BYTES) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn resolve_or_fallback(vfs &AssetVfs, key string, fallback string) string {
+    << vfs.resolve_path(key + "") >>> (err) {
+        _ := err
+        << fallback
+    }
+}
+
+fn (srv &AssetServer) check_id(id AssetId) int {
+    ii := id.index
+    if ii < 0 || ii >= srv.records.len {
+        >> errors.new("nexus assets: invalid AssetId index")
+    }
+    r := &srv.records[ii]
+    if !r.active || r.id.generation != id.generation {
+        >> errors.new("nexus assets: stale or unloaded AssetId")
+    }
+    << ii
+}
+
+pub fn (srv &AssetServer) is_valid(id AssetId) bool {
+    ii := id.index
+    if ii < 0 || ii >= srv.records.len { << false }
+    r := &srv.records[ii]
+    << r.active && r.id.generation == id.generation
+}
+
+pub fn (srv $&AssetServer) acquire(key string, kind int) AssetId {
+    canonical := key + ""
+    if srv.by_key.has(canonical) {
+        idx := srv.by_key[canonical]
+        if idx >= 0 && idx < srv.records.len && srv.records[idx].active && srv.records[idx].key == canonical {
+            srv.records[idx].refcount += 1
+            << srv.records[idx].id
+        }
+    }
+    resolved := srv.vfs.resolve_path(canonical + "") >>>
+    $hash := ""
+    raw := read_or_empty(resolved + "")
+    if raw.len > 0 {
+        hash = sha256.sum256(raw)
+    }
+    $slot := -1
+    $gen := 1
+    if srv.free_indices.len > 0 {
+        last := srv.free_indices.len - 1
+        slot = srv.free_indices[last]
+        $next_free := []int{}
+        for k in 0:last { next_free.push(srv.free_indices[k]) }
+        srv.free_indices = next_free
+        gen = srv.records[slot].id.generation + 1
+    } else {
+        slot = srv.records.len
+        srv.records.push(AssetRecord{
+            id: AssetId{index: slot, generation: 1},
+            key: "", kind: ASSET_KIND_GENERIC, state: ASSET_STATE_UNLOADED,
+            refcount: 0, pinned: false, version: 0, backend_handle: -1,
+            resolved_path: "", last_hash: "", err: "", active: false
+        })
+    }
+    id := AssetId{index: slot, generation: gen}
+    srv.records[slot] = AssetRecord{
+        id: id,
+        key: canonical + "",
+        kind: kind,
+        state: ASSET_STATE_LOADING,
+        refcount: 1,
+        pinned: false,
+        version: 1,
+        backend_handle: -1,
+        resolved_path: resolved,
+        last_hash: hash,
+        err: "",
+        active: true
+    }
+    srv.by_key[canonical + ""] = slot
+    << id
+}
+
+pub fn (srv $&AssetServer) add_ref(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    srv.records[idx].refcount += 1
+    << srv.records[idx].refcount
+}
+
+pub fn (srv $&AssetServer) release(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    if srv.records[idx].refcount <= 0 {
+        >> errors.new("nexus assets: release called with zero refcount")
+    }
+    srv.records[idx].refcount -= 1
+    rem := srv.records[idx].refcount
+    if rem == 0 && !srv.records[idx].pinned {
+        srv.pending_unloads.push(srv.records[idx].id)
+    }
+    << rem
+}
+
+pub fn (srv $&AssetServer) set_pinned(id AssetId, pinned bool) int {
+    idx := srv.check_id(id) >>>
+    srv.records[idx].pinned = pinned
+    if !pinned && srv.records[idx].refcount == 0 {
+        srv.pending_unloads.push(srv.records[idx].id)
+    }
+    << 0
+}
+
+pub fn (srv $&AssetServer) drain_unloads() []AssetId {
+    $out := []AssetId{}
+    for u in srv.pending_unloads {
+        if !srv.is_valid(u) { -> }
+        ui := u.index
+        r := $&srv.records[ui]
+        if r.refcount == 0 && !r.pinned {
+            out.push(r.id)
+            key := r.key + ""
+            r.active = false
+            r.state = ASSET_STATE_UNLOADED
+            r.backend_handle = -1
+            if srv.by_key.has(key) && srv.by_key[key] == ui {
+                m := $&srv.by_key
+                m.delete(key)
+            }
+            srv.free_indices.push(ui)
+        }
+    }
+    srv.pending_unloads = []AssetId{}
+    << out
+}
+
+pub fn (srv $&AssetServer) set_backend_handle(id AssetId, h int) int {
+    idx := srv.check_id(id) >>>
+    srv.records[idx].backend_handle = h
+    << 0
+}
+
+pub fn (srv &AssetServer) backend_handle(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].backend_handle
+}
+
+pub fn (srv $&AssetServer) set_state(id AssetId, state int, err string) int {
+    idx := srv.check_id(id) >>>
+    srv.records[idx].state = state
+    srv.records[idx].err = err + ""
+    << 0
+}
+
+pub fn (srv &AssetServer) state(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].state
+}
+
+pub fn (srv &AssetServer) error_message(id AssetId) string {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].err + ""
+}
+
+pub fn (srv &AssetServer) ref_count(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].refcount
+}
+
+pub fn (srv &AssetServer) version(id AssetId) int {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].version
+}
+
+pub fn (srv &AssetServer) resolved_path(id AssetId) string {
+    idx := srv.check_id(id) >>>
+    << srv.records[idx].resolved_path + ""
+}
+
+pub fn (srv $&AssetServer) poll_hot_reloads() []AssetId {
+    $changed := []AssetId{}
+    for i in 0:srv.records.len {
+        if !srv.records[i].active || srv.records[i].state != ASSET_STATE_READY { -> }
+        key := srv.records[i].key + ""
+        resolved := resolve_or_fallback(&srv.vfs, key + "", srv.records[i].resolved_path + "")
+        raw := read_or_empty(resolved + "")
+        if raw.len == 0 { -> }
+        digest := sha256.sum256(raw)
+        if resolved != srv.records[i].resolved_path || digest != srv.records[i].last_hash {
+            srv.records[i].resolved_path = resolved
+            srv.records[i].last_hash = digest
+            srv.records[i].version += 1
+            changed.push(srv.records[i].id)
+        }
+    }
+    << changed
+}

@@ -1,0 +1,158 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+scene #"github.com/xulang-org/nexus/scene"
+ren #"github.com/xulang-org/nexus/rendering/three_d"
+shaders #"github.com/xulang-org/nexus/assets/shaders/three_d"
+world3d #"github.com/xulang-org/nexus/integration/rendering/three_d"
+models3d #"github.com/xulang-org/nexus/integration/scene_render"
+node_files #"github.com/xulang-org/nexus/integration/scene"
+resource #"github.com/xulang-org/nexus/resources/scene"
+codec #"github.com/xulang-org/nexus/formats/scene"
+avfs #"github.com/xulang-org/nexus/integration/assets"
+bm #"github.com/xulang-org/nexus/integration/bundle"
+images #"github.com/xulang-org/nexus/assets/image"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
+#errors
+#gpu
+#math
+#os
+#path/filepath
+
+fn check(cond bool, msg string) int {
+    if !cond { >> errors.new("phase2_assets_gpu_checks: " + msg) }
+    << 0
+}
+
+fn clean_dir(path string) int {
+    os.remove_all(path) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << 0
+}
+
+fn file_exists(path string) bool {
+    _ := snapshot.read(path + "", 16) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn build_panel_doc(glb_hash string) resource.Document {
+    $tree := scene.new_scene_tree_3d("Gallery", 4) >>>
+    _ := tree.add_child_3d(tree.root(), "Panel") >>>
+    base := node_files.capture_nodes(&tree, tree.root()) >>>
+    uid := "11001100110011001100110011001100"
+    refs := [resource.ResourceReference{uid: uid + "", kind: "glb_model", path: "panels.glb", content_hash: glb_hash + ""}]
+    surfaces := [resource.surface(1, uid + "", 0)]
+    << resource.with_attachments(
+        &base, refs, surfaces, []resource.AudioBus{}, []resource.AudioEmitter{},
+        []resource.ScriptAttachment{}, []resource.ScriptConnection{}, []resource.LightAttachment{}
+    ) >>>
+}
+
+fn scope_drop_helper(device &ren.Device3D, scene_path string) int {
+    scoped := models3d.load(device, scene_path + "") >>>
+    check(scoped.model_count() == 1 && scoped.surface_count() == 1, "scoped models3d counts mismatch") >>>
+    // Return without explicit close(): Scope destructor drop() must close GPU resources cleanly.
+    << 0
+}
+
+fn run() int {
+    tmp_root := filepath.join(["build", "phase2-gpu-tmp"])
+    clean_dir(tmp_root + "") >>>
+    os.mkdir_all(tmp_root + "") >>>
+
+    program := shaders.load_mesh("build/mesh-shaders") >>>
+    $device := ren.open_3d("Nexus phase2 assets GPU", 320, 240, gpu.AUTO, &program) >>>
+
+    glb_raw := snapshot.read("examples/scene_assets/assets/panels.glb", snapshot.MAX_BYTES) >>>
+    glb_hash := sha256.sum256(glb_raw + "")
+    doc := build_panel_doc(glb_hash + "") >>>
+    encoded_doc := codec.encode(&doc) >>>
+
+    // 1. SceneModels3D cached picker(): delete panels.glb from disk AFTER load, picker() must still succeed.
+    cache_dir := filepath.join([tmp_root + "", "cached-picker"])
+    os.mkdir_all(cache_dir + "") >>>
+    cached_glb := filepath.join([cache_dir + "", "panels.glb"])
+    cached_scene := filepath.join([cache_dir + "", "scene.xuscene"])
+    snapshot.write_atomic(cached_glb + "", &glb_raw) >>>
+    snapshot.write_atomic(cached_scene + "", &encoded_doc) >>>
+
+    $cached_models := models3d.load(&device, cached_scene + "") >>>
+    os.remove(cached_glb + "") >>>
+    check(!file_exists(cached_glb + ""), "panels.glb should be removed from disk before picker()") >>>
+
+    $world := world3d.new_scene_3d(&device) >>>
+    $tree := scene.new_scene_tree_3d("PickTest", 8) >>>
+    parent := tree.root()
+    root := cached_models.instantiate($&world, $&tree, parent, "Cached") >>>
+    panel := tree.find_child(root, "Panel") >>>
+    picker := cached_models.picker(&tree, root) >>>
+    hit := picker.pick(&world, &tree, fm.vec3(0.0, 0.0, 5.0), fm.vec3(0.0, 0.0, -1.0), 0.1, 20.0) >>>
+    check(hit.node == panel && math.abs(hit.distance - 5.0) < 0.05, "cached picker hit mismatch after deleting GLB on disk") >>>
+    cached_models.close() >>>
+
+    // 2. prepare_surfaces_from_vfs from signed bundle when loose dir has NO GLB.
+    vfs_empty := filepath.join([tmp_root + "", "vfs-empty"])
+    bundle_dir := filepath.join([tmp_root + "", "vfs-bundle"])
+    os.mkdir_all(vfs_empty + "") >>>
+    bkey := "phase2-gpu-vfs-hmac"
+    sources := [bm.BundleSource{key: "panels.glb", rel_path: "panels.glb", bytes: glb_raw + ""}]
+    _ := bm.pack_bundle(bundle_dir + "", "gpu-bundle", 1, &sources, &bkey) >>>
+    $vfs := avfs.new_loose_vfs(vfs_empty + "") >>>
+    _ := vfs.mount_bundle(bundle_dir + "", &bkey) >>>
+
+    $vfs_models := models3d.prepare_surfaces_from_vfs(&device, doc, &vfs, vfs_empty + "") >>>
+    check(vfs_models.model_count() == 1 && vfs_models.surface_count() == 1, "prepare_surfaces_from_vfs model/surface counts mismatch") >>>
+    $world_v := world3d.new_scene_3d(&device) >>>
+    $tree_v := scene.new_scene_tree_3d("VfsPick", 8) >>>
+    parent_v := tree_v.root()
+    root_v := vfs_models.instantiate($&world_v, $&tree_v, parent_v, "FromVfs") >>>
+    panel_v := tree_v.find_child(root_v, "Panel") >>>
+    picker_v := vfs_models.picker(&tree_v, root_v) >>>
+    hit_v := picker_v.pick(&world_v, &tree_v, fm.vec3(0.0, 0.0, 5.0), fm.vec3(0.0, 0.0, -1.0), 0.1, 20.0) >>>
+    check(hit_v.node == panel_v, "VFS picker hit mismatch") >>>
+    // Idempotent double close.
+    vfs_models.close() >>>
+    vfs_models.close() >>>
+
+    // 3. Scope destructor drop() regression.
+    snapshot.write_atomic(cached_glb + "", &glb_raw) >>>
+    scope_drop_helper(&device, cached_scene + "") >>>
+
+    // 4. assets/image PNG + JPEG magic dispatch & GPU texture upload.
+    png_img := images.load_image("examples/textures3d/assets/uv-grid.png") >>>
+    jpg_img := images.load_image("build/jpeg-fixtures/rgb444.jpg") >>>
+    jpg_direct := images.load_jpeg("build/jpeg-fixtures/rgb444.jpg") >>>
+    check(png_img.width > 0 && png_img.height > 0 && png_img.pixels.len == png_img.width * png_img.height, "load_image PNG decode mismatch") >>>
+    check(jpg_img.width == 19 && jpg_img.height == 11 && jpg_img.pixels.len == jpg_direct.pixels.len, "load_image JPEG dispatch mismatch") >>>
+    $tex_png := device.texture_rgba(png_img.width, png_img.height, &png_img.pixels, true, true, true) >>>
+    $tex_jpg := device.texture_rgba(jpg_img.width, jpg_img.height, &jpg_img.pixels, true, true, false) >>>
+    check((tex_png.storage_bytes() >>>) > 0 && (tex_jpg.storage_bytes() >>>) > 0, "GPU texture upload storage_bytes expected positive") >>>
+    tex_png.close() >>>
+    tex_jpg.close() >>>
+
+    // 5. glTF merged_mesh_data GPU upload.
+    geom := gltf.decode_glb_geometry(&glb_raw) >>>
+    merged := geom.merged_mesh_data(true) >>>
+    $merged_gpu := device.upload(&merged) >>>
+    merged_gpu.close() >>>
+
+    device.close() >>>
+    clean_dir(tmp_root + "") >>>
+    println("PASS: phase2_assets_gpu_checks (cached picker zero-disk, prepare_surfaces_from_vfs, idempotent close/drop, PNG+JPEG load_image GPU upload, merged glTF GPU upload)")
+    << 0
+}
+
+fn main() int {
+    run() >>> (err) {
+        eprintln("FAIL: " + err.msg())
+        << 1
+    }
+    << 0
+}

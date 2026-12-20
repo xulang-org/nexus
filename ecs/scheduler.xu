@@ -1,0 +1,925 @@
+@"github.com/xulang-org/nexus/ecs"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#errors
+#math
+
+pub const SYS_INTEGRATE_VELOCITY = 1
+pub const SYS_UPDATE_MATRICES_BOUNDS = 2
+pub const SYS_STEP_PARTICLES = 3
+pub const SYS_AUDIO_ATTENUATION = 4
+pub const SYS_HEALTH_REGEN = 5
+pub const SYS_DAMP_VELOCITY = 6
+pub const SYS_APPLY_ACCELERATION = 7
+
+pub struct SystemSpec {
+    pub name string
+    pub kind int
+    pub required_mask int
+    pub read_mask int
+    pub write_mask int
+}
+
+pub struct ScheduleStage {
+    pub system_indices []int
+    pub kinds []int
+    pub req_masks []int
+    pub shared_read_mask int
+    pub sys_count int
+    pub packed_kinds int
+    pub packed_reqs int
+    pub bounds_pos int
+    pub audio_pos int
+}
+
+pub struct EcsSchedule {
+    pub systems []SystemSpec
+    pub stages []ScheduleStage
+}
+
+pub struct FrameContext {
+    pub dt f64
+    pub listener fm.Vec3
+    pub workers int
+}
+
+pub fn sys_integrate_velocity() SystemSpec {
+    << SystemSpec{
+        name: "IntegrateVelocity",
+        kind: SYS_INTEGRATE_VELOCITY,
+        required_mask: COMP_TRANSFORM | COMP_VELOCITY,
+        read_mask: COMP_VELOCITY,
+        write_mask: COMP_TRANSFORM
+    }
+}
+
+pub fn sys_update_bounds() SystemSpec {
+    << SystemSpec{
+        name: "UpdateBounds",
+        kind: SYS_UPDATE_MATRICES_BOUNDS,
+        required_mask: COMP_TRANSFORM | COMP_BOUNDS,
+        read_mask: COMP_TRANSFORM,
+        write_mask: COMP_BOUNDS
+    }
+}
+
+pub fn sys_step_particles() SystemSpec {
+    << SystemSpec{
+        name: "StepParticles",
+        kind: SYS_STEP_PARTICLES,
+        required_mask: COMP_PARTICLE,
+        read_mask: 0,
+        write_mask: COMP_PARTICLE
+    }
+}
+
+pub fn sys_audio_attenuation() SystemSpec {
+    << SystemSpec{
+        name: "AudioAttenuation",
+        kind: SYS_AUDIO_ATTENUATION,
+        required_mask: COMP_TRANSFORM | COMP_AUDIO,
+        read_mask: COMP_TRANSFORM,
+        write_mask: COMP_AUDIO
+    }
+}
+
+pub fn sys_health_regen() SystemSpec {
+    << SystemSpec{
+        name: "HealthRegen",
+        kind: SYS_HEALTH_REGEN,
+        required_mask: COMP_HEALTH,
+        read_mask: 0,
+        write_mask: COMP_HEALTH
+    }
+}
+
+pub fn sys_damp_velocity() SystemSpec {
+    << SystemSpec{
+        name: "DampVelocity",
+        kind: SYS_DAMP_VELOCITY,
+        required_mask: COMP_VELOCITY | COMP_PARTICLE,
+        read_mask: COMP_PARTICLE,
+        write_mask: COMP_VELOCITY
+    }
+}
+
+pub fn sys_apply_acceleration() SystemSpec {
+    << SystemSpec{
+        name: "ApplyAcceleration",
+        kind: SYS_APPLY_ACCELERATION,
+        required_mask: COMP_VELOCITY,
+        read_mask: 0,
+        write_mask: COMP_VELOCITY
+    }
+}
+
+pub fn systems_conflict(a &SystemSpec, b &SystemSpec) bool {
+    aw_conflict := (a.write_mask & (b.read_mask | b.write_mask)) != 0
+    bw_conflict := (b.write_mask & (a.read_mask | a.write_mask)) != 0
+    << aw_conflict || bw_conflict
+}
+
+// Compiles declared systems into conflict-free parallel stages via greedy wave grouping
+// preserving program order across any conflicting read/write dependencies.
+pub fn compile_schedule(systems &[]SystemSpec) EcsSchedule {
+    if systems.len == 0 {
+        << EcsSchedule{systems: []SystemSpec{}, stages: []ScheduleStage{}}
+    }
+    $copied := []SystemSpec{}
+    copied.reserve(systems.len)
+    for i in 0:systems.len {
+        s := &systems[i]
+        if s.kind < SYS_INTEGRATE_VELOCITY || s.kind > SYS_APPLY_ACCELERATION {
+            >> errors.new("nexus ecs: unknown system kind")
+        }
+        copied.push(SystemSpec{
+            name: s.name + "",
+            kind: s.kind,
+            required_mask: s.required_mask,
+            read_mask: s.read_mask,
+            write_mask: s.write_mask
+        })
+    }
+
+    $assigned := []bool{}
+    assigned.reserve(copied.len)
+    for _ in 0:copied.len { assigned.push(false) }
+    $stages := []ScheduleStage{}
+    $remaining := copied.len
+    while remaining > 0 {
+        $stage_sys := []int{}
+        $stage_kinds := []int{}
+        $stage_req_masks := []int{}
+        $blocked_read := 0
+        $blocked_write := 0
+        $shared_r := 0
+        $seen_r := 0
+        $pk := 0
+        $pr := 0
+        $b_pos := -1
+        $a_pos := -1
+        for i in 0:copied.len {
+            if assigned[i] { -> }
+            sys := &copied[i]
+            can_place := (sys.write_mask & (blocked_read | blocked_write)) == 0 &&
+                         (sys.read_mask & blocked_write) == 0
+            if can_place {
+                $ok_with_stage := true
+                for si in stage_sys {
+                    other := &copied[si]
+                    if systems_conflict(sys, other) { ok_with_stage = false }
+                }
+                if ok_with_stage {
+                    slot := stage_sys.len
+                    stage_sys.push(i)
+                    stage_kinds.push(sys.kind)
+                    stage_req_masks.push(sys.required_mask)
+                    if slot < 8 {
+                        pk = pk | ((sys.kind & 15) << (slot * 4))
+                        pr = pr | ((sys.required_mask & 127) << (slot * 7))
+                    }
+                    if sys.kind == SYS_UPDATE_MATRICES_BOUNDS && b_pos < 0 { b_pos = slot }
+                    if sys.kind == SYS_AUDIO_ATTENUATION && a_pos < 0 { a_pos = slot }
+                    assigned[i] = true
+                    remaining -= 1
+                    overlap := seen_r & sys.read_mask
+                    shared_r = shared_r | overlap
+                    seen_r = seen_r | sys.read_mask
+                }
+            }
+            if !assigned[i] {
+                blocked_read = blocked_read | sys.read_mask
+                blocked_write = blocked_write | sys.write_mask
+            }
+        }
+        sc_len := stage_kinds.len
+        stages.push(ScheduleStage{
+            system_indices: stage_sys,
+            kinds: stage_kinds,
+            req_masks: stage_req_masks,
+            shared_read_mask: shared_r,
+            sys_count: sc_len,
+            packed_kinds: pk,
+            packed_reqs: pr,
+            bounds_pos: b_pos,
+            audio_pos: a_pos
+        })
+    }
+    << EcsSchedule{systems: copied, stages: stages}
+}
+
+fn kernel_integrate_velocity(positions $&[]fm.Vec3, scales &[]fm.Vec3, world_mats $&[]fm.Mat4, lin &[]fm.Vec3, count int, dt f64) {
+    for r in 0:count {
+        p := &positions[r]
+        v := &lin[r]
+        nx := p.x + v.x * dt
+        ny := p.y + v.y * dt
+        nz := p.z + v.z * dt
+        positions[r] = fm.Vec3{x: nx, y: ny, z: nz}
+        sc := &scales[r]
+        wm := $&world_mats[r]
+        wm.c0.x = sc.x
+        wm.c1.y = sc.y
+        wm.c2.z = sc.z
+        wm.c3.x = nx
+        wm.c3.y = ny
+        wm.c3.z = nz
+    }
+}
+
+fn kernel_update_bounds(positions &[]fm.Vec3, scales &[]fm.Vec3, local &[]fm.Aabb3, world $&[]fm.Aabb3, count int) {
+    for r in 0:count {
+        p := &positions[r]
+        sc := &scales[r]
+        lb := &local[r]
+        min_x := lb.minimum.x
+        min_y := lb.minimum.y
+        min_z := lb.minimum.z
+        max_x := lb.maximum.x
+        max_y := lb.maximum.y
+        max_z := lb.maximum.z
+        sx := sc.x
+        sy := sc.y
+        sz := sc.z
+        hx := (max_x - min_x) * 0.5 * math.abs(sx)
+        hy := (max_y - min_y) * 0.5 * math.abs(sy)
+        hz := (max_z - min_z) * 0.5 * math.abs(sz)
+        cx := p.x + (max_x + min_x) * 0.5 * sx
+        cy := p.y + (max_y + min_y) * 0.5 * sy
+        cz := p.z + (max_z + min_z) * 0.5 * sz
+        world[r] = fm.Aabb3{
+            minimum: fm.Vec3{x: cx - hx, y: cy - hy, z: cz - hz},
+            maximum: fm.Vec3{x: cx + hx, y: cy + hy, z: cz + hz}
+        }
+    }
+}
+
+fn kernel_step_particles(pc $&ParticleCol, count int, dt f64) {
+    for r in 0:count {
+        if !pc.alive[r] { -> }
+        na := pc.age[r] + dt
+        pc.age[r] = na
+        if na >= pc.lifetime[r] {
+            pc.alive[r] = false
+        }
+    }
+}
+
+fn kernel_audio_attenuation_scalar(positions &[]fm.Vec3, ac $&AudioCol, count int, lx f64, ly f64, lz f64) {
+    for r in 0:count {
+        md := ac.max_dist[r]
+        p := &positions[r]
+        dx := p.x - lx
+        dy := p.y - ly
+        dz := p.z - lz
+        d2 := dx * dx + dy * dy + dz * dz
+        if d2 >= md * md {
+            ac.attenuated[r] = 0.0
+        } else {
+            dist := math.sqrt(d2)
+            f := 1.0 - dist / md
+            ac.attenuated[r] = ac.gain[r] * f * f
+        }
+    }
+}
+
+fn kernel_update_bounds_and_audio_scalar(
+    positions &[]fm.Vec3,
+    scales &[]fm.Vec3,
+    local &[]fm.Aabb3,
+    world $&[]fm.Aabb3,
+    ac $&AudioCol,
+    count int,
+    lx f64,
+    ly f64,
+    lz f64
+) {
+    for r in 0:count {
+        p := &positions[r]
+        px := p.x
+        py := p.y
+        pz := p.z
+        sc := &scales[r]
+        lb := &local[r]
+        min_x := lb.minimum.x
+        min_y := lb.minimum.y
+        min_z := lb.minimum.z
+        max_x := lb.maximum.x
+        max_y := lb.maximum.y
+        max_z := lb.maximum.z
+        sx := sc.x
+        sy := sc.y
+        sz := sc.z
+        hx := (max_x - min_x) * 0.5 * math.abs(sx)
+        hy := (max_y - min_y) * 0.5 * math.abs(sy)
+        hz := (max_z - min_z) * 0.5 * math.abs(sz)
+        cx := px + (max_x + min_x) * 0.5 * sx
+        cy := py + (max_y + min_y) * 0.5 * sy
+        cz := pz + (max_z + min_z) * 0.5 * sz
+        world[r] = fm.Aabb3{
+            minimum: fm.Vec3{x: cx - hx, y: cy - hy, z: cz - hz},
+            maximum: fm.Vec3{x: cx + hx, y: cy + hy, z: cz + hz}
+        }
+        md := ac.max_dist[r]
+        dx := px - lx
+        dy := py - ly
+        dz := pz - lz
+        d2 := dx * dx + dy * dy + dz * dz
+        if d2 >= md * md {
+            ac.attenuated[r] = 0.0
+        } else {
+            dist := math.sqrt(d2)
+            f := 1.0 - dist / md
+            ac.attenuated[r] = ac.gain[r] * f * f
+        }
+    }
+}
+
+fn kernel_health_regen(hc $&HealthCol, count int, dt f64) {
+    for r in 0:count {
+        if !hc.alive[r] { -> }
+        nh := math.min(hc.max_hp[r], hc.hp[r] + hc.regen[r] * dt)
+        hc.hp[r] = nh
+    }
+}
+
+fn kernel_damp_velocity(lin $&[]fm.Vec3, damping &[]f64, count int, dt f64) {
+    for r in 0:count {
+        factor := math.max(0.0, 1.0 - damping[r] * dt)
+        vx := lin[r].x
+        vy := lin[r].y
+        vz := lin[r].z
+        lin[r] = fm.Vec3{x: vx * factor, y: vy * factor, z: vz * factor}
+    }
+}
+
+fn kernel_apply_acceleration(lin $&[]fm.Vec3, ang &[]fm.Vec3, count int, dt f64) {
+    for r in 0:count {
+        vx := lin[r].x
+        vy := lin[r].y
+        vz := lin[r].z
+        ax := ang[r].x
+        ay := ang[r].y
+        az := ang[r].z
+        lin[r] = fm.Vec3{x: vx + ax * dt, y: vy + ay * dt, z: vz + az * dt}
+    }
+}
+
+fn run_chunk_stage_packed(
+    chunk_mask int,
+    count int,
+    sys_count int,
+    packed_kinds int,
+    packed_reqs int,
+    bounds_pos int,
+    audio_pos int,
+    chk &EcsChunk,
+    dt f64,
+    lx f64,
+    ly f64,
+    lz f64
+) int {
+    if count <= 0 || sys_count <= 0 { << 0 }
+    fuse_req := COMP_TRANSFORM | COMP_BOUNDS | COMP_AUDIO
+    fuse_tr := bounds_pos >= 0 && audio_pos >= 0 && (chunk_mask & fuse_req) == fuse_req
+
+    $did_any := false
+    for i in 0:sys_count {
+        req := (packed_reqs >> (i * 7)) & 127
+        if (chunk_mask & req) != req { -> }
+        if fuse_tr && (i == bounds_pos || i == audio_pos) {
+            if i == bounds_pos {
+                tc := <-chk.transforms
+                $bc := <-chk.bounds
+                $ac := <-chk.audios
+                kernel_update_bounds_and_audio_scalar(&tc.positions, &tc.scales, &bc.local, $&bc.world, $&ac, count, lx, ly, lz)
+                chk.audios <- ac
+                chk.bounds <- bc
+                chk.transforms <- tc
+                did_any = true
+            }
+            ->
+        }
+        k := (packed_kinds >> (i * 4)) & 15
+        if k == SYS_INTEGRATE_VELOCITY {
+            $tc := <-chk.transforms
+            vc := <-chk.velocities
+            kernel_integrate_velocity($&tc.positions, &tc.scales, $&tc.world_mats, &vc.lin, count, dt)
+            chk.velocities <- vc
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_UPDATE_MATRICES_BOUNDS {
+            tc := <-chk.transforms
+            $bc := <-chk.bounds
+            kernel_update_bounds(&tc.positions, &tc.scales, &bc.local, $&bc.world, count)
+            chk.bounds <- bc
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_STEP_PARTICLES {
+            $pc := <-chk.particles
+            kernel_step_particles($&pc, count, dt)
+            chk.particles <- pc
+            did_any = true
+        } else if k == SYS_AUDIO_ATTENUATION {
+            tc := <-chk.transforms
+            $ac := <-chk.audios
+            kernel_audio_attenuation_scalar(&tc.positions, $&ac, count, lx, ly, lz)
+            chk.audios <- ac
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_HEALTH_REGEN {
+            $hc := <-chk.healths
+            kernel_health_regen($&hc, count, dt)
+            chk.healths <- hc
+            did_any = true
+        } else if k == SYS_DAMP_VELOCITY {
+            $vc := <-chk.velocities
+            pc := <-chk.particles
+            kernel_damp_velocity($&vc.lin, &pc.damping, count, dt)
+            chk.particles <- pc
+            chk.velocities <- vc
+            did_any = true
+        } else if k == SYS_APPLY_ACCELERATION {
+            $vc := <-chk.velocities
+            kernel_apply_acceleration($&vc.lin, &vc.ang, count, dt)
+            chk.velocities <- vc
+            did_any = true
+        }
+    }
+    if did_any { << count }
+    << 0
+}
+
+fn run_chunk_stage_systems_counted(
+    chunk_mask int,
+    count int,
+    st &ScheduleStage,
+    chk &EcsChunk,
+    dt f64,
+    lx f64,
+    ly f64,
+    lz f64
+) int {
+    if st.sys_count <= 8 {
+        << run_chunk_stage_packed(
+            chunk_mask, count, st.sys_count, st.packed_kinds, st.packed_reqs,
+            st.bounds_pos, st.audio_pos, chk, dt, lx, ly, lz
+        )
+    }
+    if count <= 0 { << 0 }
+    $did_any := false
+    for i in 0:st.kinds.len {
+        if (chunk_mask & st.req_masks[i]) != st.req_masks[i] { -> }
+        k := st.kinds[i]
+        if k == SYS_INTEGRATE_VELOCITY {
+            $tc := <-chk.transforms
+            vc := <-chk.velocities
+            kernel_integrate_velocity($&tc.positions, &tc.scales, $&tc.world_mats, &vc.lin, count, dt)
+            chk.velocities <- vc
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_UPDATE_MATRICES_BOUNDS {
+            tc := <-chk.transforms
+            $bc := <-chk.bounds
+            kernel_update_bounds(&tc.positions, &tc.scales, &bc.local, $&bc.world, count)
+            chk.bounds <- bc
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_STEP_PARTICLES {
+            $pc := <-chk.particles
+            kernel_step_particles($&pc, count, dt)
+            chk.particles <- pc
+            did_any = true
+        } else if k == SYS_AUDIO_ATTENUATION {
+            tc := <-chk.transforms
+            $ac := <-chk.audios
+            kernel_audio_attenuation_scalar(&tc.positions, $&ac, count, lx, ly, lz)
+            chk.audios <- ac
+            chk.transforms <- tc
+            did_any = true
+        } else if k == SYS_HEALTH_REGEN {
+            $hc := <-chk.healths
+            kernel_health_regen($&hc, count, dt)
+            chk.healths <- hc
+            did_any = true
+        } else if k == SYS_DAMP_VELOCITY {
+            $vc := <-chk.velocities
+            pc := <-chk.particles
+            kernel_damp_velocity($&vc.lin, &pc.damping, count, dt)
+            chk.particles <- pc
+            chk.velocities <- vc
+            did_any = true
+        } else if k == SYS_APPLY_ACCELERATION {
+            $vc := <-chk.velocities
+            kernel_apply_acceleration($&vc.lin, &vc.ang, count, dt)
+            chk.velocities <- vc
+            did_any = true
+        }
+    }
+    if did_any { << count }
+    << 0
+}
+
+struct WorkerJob {
+    quit bool
+    sys_count int
+    packed_kinds int
+    packed_reqs int
+    bounds_pos int
+    audio_pos int
+    num_chunks int
+    chunk_masks []int
+    chunk_counts []int
+    chunks []EcsChunk
+    dt f64
+    lx f64
+    ly f64
+    lz f64
+}
+
+struct PoolScratch {
+    arch_ids []int
+    chunk_ids []int
+}
+
+struct WorkerSlot {
+    jobs chan WorkerJob
+    done chan int
+    recycle chan WorkerJob
+}
+
+// Persistent Xu coroutine worker pool for zero-spawn, zero-allocation chunk-level ECS execution.
+pub struct EcsWorkerPool {
+    slots []WorkerSlot
+    scratch chan PoolScratch
+    workers int
+    closed bool
+}
+
+fn empty_worker_job(cap_hint int) WorkerJob {
+    $cm := []int{}
+    $cc := []int{}
+    $cks := []EcsChunk{}
+    if cap_hint > 0 {
+        cm.reserve(cap_hint)
+        cc.reserve(cap_hint)
+        cks.reserve(cap_hint)
+    }
+    << WorkerJob{
+        quit: false,
+        sys_count: 0,
+        packed_kinds: 0,
+        packed_reqs: 0,
+        bounds_pos: -1,
+        audio_pos: -1,
+        num_chunks: 0,
+        chunk_masks: cm,
+        chunk_counts: cc,
+        chunks: cks,
+        dt: 0.0,
+        lx: 0.0,
+        ly: 0.0,
+        lz: 0.0
+    }
+}
+
+fn persistent_worker_loop(jobs chan WorkerJob, done chan int, recycle chan WorkerJob) {
+    while true {
+        job := <-jobs
+        if job.quit {
+            done <- 0
+            <<
+        }
+        $n := 0
+        for i in 0:job.num_chunks {
+            chk := &job.chunks[i]
+            n += run_chunk_stage_packed(
+                job.chunk_masks[i], job.chunk_counts[i],
+                job.sys_count, job.packed_kinds, job.packed_reqs,
+                job.bounds_pos, job.audio_pos,
+                chk, job.dt, job.lx, job.ly, job.lz
+            )
+        }
+        recycle <- job
+        done <- n
+    }
+}
+
+pub fn new_worker_pool(workers int) EcsWorkerPool {
+    if workers < 1 || workers > 16 {
+        >> errors.new("nexus ecs: invalid worker pool size (1..16)")
+    }
+    $slots := []WorkerSlot{}
+    slots.reserve(workers)
+    for _ in 0:workers {
+        jch := chan WorkerJob{cap: 2}
+        dch := chan int{cap: 2}
+        rch := chan WorkerJob{cap: 1}
+        rch <- empty_worker_job(32)
+        xu persistent_worker_loop(jch, dch, rch)
+        slots.push(WorkerSlot{jobs: jch, done: dch, recycle: rch})
+    }
+    sch := chan PoolScratch{cap: 1}
+    $aids := []int{}
+    $cids := []int{}
+    aids.reserve(128)
+    cids.reserve(128)
+    sch <- PoolScratch{arch_ids: aids, chunk_ids: cids}
+    << EcsWorkerPool{slots: slots, scratch: sch, workers: workers, closed: false}
+}
+
+pub fn (pool $&EcsWorkerPool) close() int {
+    if pool.closed { << 0 }
+    for i in 0:pool.slots.len {
+        sl := &pool.slots[i]
+        $qjob := empty_worker_job(0)
+        qjob.quit = true
+        sl.jobs <- qjob
+    }
+    for i in 0:pool.slots.len {
+        sl := &pool.slots[i]
+        _ := <-sl.done
+    }
+    pool.slots = []WorkerSlot{}
+    pool.closed = true
+    << 0
+}
+
+fn (pool $&EcsWorkerPool) drop() {
+    pool.close() >>> (err) { << }
+}
+
+fn stage_matches_mask(st &ScheduleStage, mask int) bool {
+    if st.sys_count <= 8 {
+        for i in 0:st.sys_count {
+            rm := (st.packed_reqs >> (i * 7)) & 127
+            if (mask & rm) == rm { << true }
+        }
+        << false
+    }
+    for rm in st.req_masks {
+        if (mask & rm) == rm { << true }
+    }
+    << false
+}
+
+fn archetype_matches_any_stage(mask int, schedule &EcsSchedule) bool {
+    for st_i in 0:schedule.stages.len {
+        if stage_matches_mask(&schedule.stages[st_i], mask) { << true }
+    }
+    << false
+}
+
+fn count_scheduled_entities(world &EcsWorld, schedule &EcsSchedule) int {
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if arch.entity_count > 0 && archetype_matches_any_stage(arch.mask, schedule) {
+            processed += arch.entity_count
+        }
+    }
+    << processed
+}
+
+// Zero-heap-allocation sequential execution using arch.chunk_counts directly.
+pub fn execute_sequential(world &EcsWorld, schedule &EcsSchedule, ctx FrameContext) int {
+    if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() {
+        >> errors.new("nexus ecs: invalid FrameContext")
+    }
+    lx := ctx.listener.x
+    ly := ctx.listener.y
+    lz := ctx.listener.z
+    for st_i in 0:schedule.stages.len {
+        st := &schedule.stages[st_i]
+        for ai in 0:world.archetypes.len {
+            arch := &world.archetypes[ai]
+            if arch.entity_count <= 0 || !stage_matches_mask(st, arch.mask) { -> }
+            for ci in 0:arch.chunks.len {
+                cnt := arch.chunk_counts[ci]
+                if cnt <= 0 { -> }
+                chk := &arch.chunks[ci]
+                _ := run_chunk_stage_systems_counted(arch.mask, cnt, st, chk, ctx.dt, lx, ly, lz)
+            }
+        }
+    }
+    << count_scheduled_entities(world, schedule)
+}
+
+// User-defined custom chunk callbacks over SoA columns without enum hardcoding.
+pub fn for_each_transform_chunk(world &EcsWorld, required_mask int, f fn($&TransformCol, int)) int {
+    need := required_mask | COMP_TRANSFORM
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if (arch.mask & need) != need { -> }
+        for ci in 0:arch.chunks.len {
+            cnt := arch.chunk_counts[ci]
+            if cnt <= 0 { -> }
+            chk := &arch.chunks[ci]
+            $tc := <-chk.transforms
+            f($&tc, cnt)
+            chk.transforms <- tc
+            processed += cnt
+        }
+    }
+    << processed
+}
+
+pub fn for_each_transform_velocity_chunk(world &EcsWorld, required_mask int, f fn($&TransformCol, &VelocityCol, int)) int {
+    need := required_mask | COMP_TRANSFORM | COMP_VELOCITY
+    $processed := 0
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if (arch.mask & need) != need { -> }
+        for ci in 0:arch.chunks.len {
+            cnt := arch.chunk_counts[ci]
+            if cnt <= 0 { -> }
+            chk := &arch.chunks[ci]
+            $tc := <-chk.transforms
+            vc := <-chk.velocities
+            f($&tc, &vc, cnt)
+            chk.velocities <- vc
+            chk.transforms <- tc
+            processed += cnt
+        }
+    }
+    << processed
+}
+
+fn gather_stage_chunk_refs(world &EcsWorld, st &ScheduleStage, arch_ids $&[]int, chunk_ids $&[]int) int {
+    arch_ids.resize_zero(0)
+    chunk_ids.resize_zero(0)
+    for ai in 0:world.archetypes.len {
+        arch := &world.archetypes[ai]
+        if arch.entity_count <= 0 || !stage_matches_mask(st, arch.mask) { -> }
+        for ci in 0:arch.chunks.len {
+            if arch.chunk_counts[ci] > 0 {
+                arch_ids.push(ai)
+                chunk_ids.push(ci)
+            }
+        }
+    }
+    << arch_ids.len
+}
+
+fn fill_worker_job_shard(
+    job $&WorkerJob,
+    world &EcsWorld,
+    st &ScheduleStage,
+    arch_ids &[]int,
+    chunk_ids &[]int,
+    start int,
+    end int,
+    dt f64,
+    lx f64,
+    ly f64,
+    lz f64
+) {
+    span := end - start
+    job.quit = false
+    job.sys_count = st.sys_count
+    job.packed_kinds = st.packed_kinds
+    job.packed_reqs = st.packed_reqs
+    job.bounds_pos = st.bounds_pos
+    job.audio_pos = st.audio_pos
+    job.num_chunks = span
+    job.dt = dt
+    job.lx = lx
+    job.ly = ly
+    job.lz = lz
+    if job.chunk_masks.len < span {
+        job.chunk_masks.resize_zero(span)
+    }
+    if job.chunk_counts.len < span {
+        job.chunk_counts.resize_zero(span)
+    }
+    for k in 0:span {
+        idx := start + k
+        ai := arch_ids[idx]
+        ci := chunk_ids[idx]
+        arch := &world.archetypes[ai]
+        job.chunk_masks[k] = arch.mask
+        job.chunk_counts[k] = arch.chunk_counts[ci]
+        if k < job.chunks.len {
+            job.chunks[k] = arch.chunks[ci]
+        } else {
+            job.chunks.push(arch.chunks[ci])
+        }
+    }
+}
+
+// Persistent-pool stage-barrier parallel execution across disjoint-ownership Xu coroutines.
+// Recycles per-slot WorkerJob buffers and pool scratch indices for zero per-frame heap allocations.
+pub fn execute_with_pool(
+    pool &EcsWorkerPool,
+    world &EcsWorld,
+    schedule &EcsSchedule,
+    ctx FrameContext
+) int {
+    if pool.closed { >> errors.new("nexus ecs: worker pool is closed") }
+    if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() {
+        >> errors.new("nexus ecs: invalid FrameContext")
+    }
+    if pool.workers <= 1 {
+        << execute_sequential(world, schedule, ctx) >>>
+    }
+    lx := ctx.listener.x
+    ly := ctx.listener.y
+    lz := ctx.listener.z
+    $sc := <-pool.scratch
+    for st_i in 0:schedule.stages.len {
+        st := &schedule.stages[st_i]
+        if st.sys_count == 0 { -> }
+
+        total_c := gather_stage_chunk_refs(world, st, $&sc.arch_ids, $&sc.chunk_ids)
+        if total_c == 0 { -> }
+
+        $n_shards := pool.workers
+        if total_c < n_shards { n_shards = total_c }
+        if n_shards <= 0 { -> }
+        for sh in 1:n_shards {
+            start := (total_c * sh) / n_shards
+            end := (total_c * (sh + 1)) / n_shards
+            slot_i := sh - 1
+            sl := &pool.slots[slot_i]
+            $job := <-sl.recycle
+            fill_worker_job_shard($&job, world, st, &sc.arch_ids, &sc.chunk_ids, start, end, ctx.dt, lx, ly, lz)
+            sl.jobs <- job
+        }
+        end0 := total_c / n_shards
+        for idx in 0:end0 {
+            ai := sc.arch_ids[idx]
+            ci := sc.chunk_ids[idx]
+            arch := &world.archetypes[ai]
+            chk := &arch.chunks[ci]
+            _ := run_chunk_stage_systems_counted(arch.mask, arch.chunk_counts[ci], st, chk, ctx.dt, lx, ly, lz)
+        }
+        for sh in 1:n_shards {
+            slot_i := sh - 1
+            sl := &pool.slots[slot_i]
+            _ := <-sl.done
+        }
+    }
+    pool.scratch <- sc
+    << count_scheduled_entities(world, schedule)
+}
+
+fn ad_hoc_worker(job WorkerJob, done chan int) {
+    $n := 0
+    for i in 0:job.num_chunks {
+        chk := &job.chunks[i]
+        n += run_chunk_stage_packed(
+            job.chunk_masks[i], job.chunk_counts[i],
+            job.sys_count, job.packed_kinds, job.packed_reqs,
+            job.bounds_pos, job.audio_pos,
+            chk, job.dt, job.lx, job.ly, job.lz
+        )
+    }
+    done <- n
+}
+
+// One-shot stage-barrier parallel execution across up to ctx.workers concurrent Xu coroutines.
+pub fn execute_parallel(world &EcsWorld, schedule &EcsSchedule, ctx FrameContext) int {
+    if !fm.finite(ctx.dt) || ctx.dt < 0.0 || !ctx.listener.is_finite() || ctx.workers < 1 || ctx.workers > 16 {
+        >> errors.new("nexus ecs: invalid FrameContext or workers count (1..16)")
+    }
+    if ctx.workers == 1 {
+        << execute_sequential(world, schedule, ctx) >>>
+    }
+    lx := ctx.listener.x
+    ly := ctx.listener.y
+    lz := ctx.listener.z
+    $arch_ids := []int{}
+    $chunk_ids := []int{}
+    $done := chan int{cap: 16}
+    for st_i in 0:schedule.stages.len {
+        st := &schedule.stages[st_i]
+        if st.sys_count == 0 { -> }
+
+        total_c := gather_stage_chunk_refs(world, st, $&arch_ids, $&chunk_ids)
+        if total_c == 0 { -> }
+
+        $n_shards := ctx.workers
+        if total_c < n_shards { n_shards = total_c }
+        if n_shards <= 0 { -> }
+        for sh in 1:n_shards {
+            start := (total_c * sh) / n_shards
+            end := (total_c * (sh + 1)) / n_shards
+            $job := empty_worker_job(end - start)
+            fill_worker_job_shard($&job, world, st, &arch_ids, &chunk_ids, start, end, ctx.dt, lx, ly, lz)
+            xu ad_hoc_worker(job, done)
+        }
+        end0 := total_c / n_shards
+        for idx in 0:end0 {
+            ai := arch_ids[idx]
+            ci := chunk_ids[idx]
+            arch := &world.archetypes[ai]
+            chk := &arch.chunks[ci]
+            _ := run_chunk_stage_systems_counted(arch.mask, arch.chunk_counts[ci], st, chk, ctx.dt, lx, ly, lz)
+        }
+        for _ in 1:n_shards {
+            _ := <-done
+        }
+    }
+    << count_scheduled_entities(world, schedule)
+}

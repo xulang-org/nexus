@@ -1,0 +1,187 @@
+@"github.com/xulang-org/nexus/ai"
+// Nexus World-Model & AI Agent Zero-Copy Perception Bridge (`nexus/ai/perception_bridge.xu`).
+//
+// Connects Nexus 2D/3D game scenes, Behavior-Tree agents, and AMI world models
+// directly to the unified `#xacp` `PerceptionArena` (`XUPERCP1` shared-memory ring):
+//   - Scene Producer: writes viewport RGBA8/BGRA8 raster, spatial entity hierarchy
+//     boxes, spatial audio mix, and gamepad/pointer telemetry without JSON/Base64.
+//   - World-Model Consumer: reads the latest lock-free Seqlock `PerceptionFrameView`
+//     (whether produced by `xuos`, `horizon`, or `nexus`) directly into a preallocated
+//     `$&[]f64` feature tensor with zero intermediate heap allocations.
+
+#errors
+#math
+#xacp
+
+pub struct NexusSceneEntity {
+    pub entity_id int
+    pub parent_idx int
+    pub category int
+    pub interactive bool
+    pub focused bool
+    pub tag string
+    pub screen_x int
+    pub screen_y int
+    pub screen_w int
+    pub screen_h int
+}
+
+pub struct PerceptionSummary {
+    pub write_epoch int
+    pub source_tag int
+    pub width int
+    pub height int
+    pub interactive_nodes int
+    pub focused_node_id int
+    pub mean_luma f64
+    pub audio_rms f64
+    pub primary_pointer_x f64
+    pub primary_pointer_y f64
+}
+
+pub fn publish_nexus_scene_frame(
+    arena $&xacp.PerceptionArena,
+    timestamp_ns int,
+    width int,
+    height int,
+    rgba_pixels &[]u8,
+    entities &[]NexusSceneEntity,
+    audio_pcm &[]f64,
+    sensors &[]xacp.PerceptionSensorSample
+) int {
+    slot := arena.begin_write_slot(xacp.PERCEPTION_SRC_NEXUS, timestamp_ns)
+    _ := arena.write_visual_plane(slot, width, height, xacp.PIXEL_FMT_RGBA8, width * 4, rgba_pixels) >>>
+
+    $nodes := []xacp.PerceptionDomNode{}
+    nodes.reserve(entities.len)
+    for i in 0:entities.len {
+        e := &entities[i]
+        $fl := xacp.DOM_FLAG_VISIBLE
+        if e.interactive { fl = fl | xacp.DOM_FLAG_INTERACTIVE }
+        if e.focused { fl = fl | xacp.DOM_FLAG_FOCUSED }
+        nodes.push(xacp.PerceptionDomNode{
+            node_id: e.entity_id,
+            parent_idx: e.parent_idx,
+            role_kind: e.category,
+            flags: fl,
+            text_hash: xacp.perception_hash_text(&e.tag),
+            bbox_x: e.screen_x,
+            bbox_y: e.screen_y,
+            bbox_w: e.screen_w,
+            bbox_h: e.screen_h
+        })
+    }
+    _ := arena.write_dom_nodes(slot, &nodes) >>>
+    if audio_pcm.len > 0 {
+        _ := arena.write_audio_pcm(slot, 48000, 2, audio_pcm) >>>
+    }
+    if sensors.len > 0 {
+        _ := arena.write_sensor_stream(slot, sensors) >>>
+    }
+    << arena.commit_write_slot(slot) >>>
+}
+
+// Consumes any `XUPERCP1` frame (`xuos`, `horizon`, or `nexus`) directly from
+// memory views into a preallocated 8-slot `out_obs` world-model vector (`$&[]f64`),
+// verifying Seqlock consistency before returning `PerceptionSummary`.
+pub fn consume_world_model_observation(
+    arena &xacp.PerceptionArena,
+    out_obs $&[]f64
+) PerceptionSummary {
+    view := arena.acquire_latest_view() >>>
+
+    // 1. Sample visual luminance on a strided grid directly from Plane 0 bytes.
+    $step_x := view.width / 8
+    $step_y := view.height / 8
+    if step_x < 1 { step_x = 1 }
+    if step_y < 1 { step_y = 1 }
+    $luma_sum := 0.0
+    $luma_cnt := 0
+    $y := 0
+    while y < view.height {
+        $x := 0
+        while x < view.width {
+            rgba := arena.view_pixel_rgba(&view, x, y)
+            r := f64((rgba >> 24) & 255) / 255.0
+            g := f64((rgba >> 16) & 255) / 255.0
+            b := f64((rgba >> 8) & 255) / 255.0
+            luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            luma_cnt += 1
+            x += step_x
+        }
+        y += step_y
+    }
+    $mean_luma := 0.0
+    if luma_cnt > 0 { mean_luma = luma_sum / f64(luma_cnt) }
+
+    // 2. Scan flattened DOM/Scene nodes in Plane 1 without allocating strings or maps.
+    $inter_cnt := 0
+    $focus_id := -1
+    $focus_cx := 0.0
+    $focus_cy := 0.0
+    for i in 0:view.dom_node_count {
+        n := arena.view_dom_node(&view, i) >>>
+        if (n.flags & xacp.DOM_FLAG_INTERACTIVE) != 0 {
+            inter_cnt += 1
+        }
+        if (n.flags & xacp.DOM_FLAG_FOCUSED) != 0 {
+            focus_id = n.node_id
+            if view.width > 0 {
+                focus_cx = (f64(n.bbox_x) + 0.5 * f64(n.bbox_w)) / f64(view.width)
+            }
+            if view.height > 0 {
+                focus_cy = (f64(n.bbox_y) + 0.5 * f64(n.bbox_h)) / f64(view.height)
+            }
+        }
+    }
+
+    // 3. Compute audio RMS energy directly from Plane 2 float32 PCM ring.
+    $aud_sq := 0.0
+    for i in 0:view.audio_sample_count {
+        s := arena.view_audio_sample(&view, i)
+        aud_sq += s * s
+    }
+    $aud_rms := 0.0
+    if view.audio_sample_count > 0 {
+        aud_rms = math.sqrt(aud_sq / f64(view.audio_sample_count))
+    }
+
+    // 4. Extract latest pointer/touch coordinates from Plane 3 sensor stream.
+    $px := 0.0
+    $py := 0.0
+    for i in 0:view.sensor_sample_count {
+        ss := arena.view_sensor_sample(&view, i) >>>
+        if ss.kind == xacp.SENSOR_KIND_POINTER || ss.kind == xacp.SENSOR_KIND_TOUCH {
+            px = ss.v0
+            py = ss.v1
+        }
+    }
+
+    if !arena.verify_view_quiescent(&view) {
+        >> errors.new("nexus/perception: concurrent writer invalidated seqlock during zero-copy read")
+    }
+
+    if out_obs.len >= 8 {
+        out_obs[0] = mean_luma
+        out_obs[1] = aud_rms
+        out_obs[2] = f64(inter_cnt)
+        out_obs[3] = focus_cx
+        out_obs[4] = focus_cy
+        out_obs[5] = px
+        out_obs[6] = py
+        out_obs[7] = f64(view.source_tag)
+    }
+
+    << PerceptionSummary{
+        write_epoch: view.write_epoch,
+        source_tag: view.source_tag,
+        width: view.width,
+        height: view.height,
+        interactive_nodes: inter_cnt,
+        focused_node_id: focus_id,
+        mean_luma: mean_luma,
+        audio_rms: aud_rms,
+        primary_pointer_x: px,
+        primary_pointer_y: py
+    }
+}

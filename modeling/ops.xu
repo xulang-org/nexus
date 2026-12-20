@@ -1,0 +1,1056 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#errors
+#math
+
+fn unique_selected_verts(m &rm.EditableMesh, face_ids &[]int) []int {
+    $seen := map[int]bool{}
+    $verts := []int{}
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: face index out of range")
+        }
+        for cid in m.faces[fi].corners {
+            vid := m.corners[cid].vertex
+            if !seen.has(vid) {
+                seen[vid] = true
+                verts.push(vid)
+            }
+        }
+    }
+    << verts
+}
+
+pub fn translate_vertices(m $&rm.EditableMesh, vert_ids &[]int, delta fm.Vec3) int {
+    if !delta.is_finite() {
+        >> errors.new("nexus modeling: non-finite vertex translation")
+    }
+    $seen := map[int]bool{}
+    for idx in 0:vert_ids.len {
+        vid := vert_ids[idx]
+        if vid < 0 || vid >= m.vertices.len {
+            >> errors.new("nexus modeling: vertex index out of range")
+        }
+        if seen.has(vid) { -> }
+        seen[vid] = true
+        m.vertices[vid].position = m.vertices[vid].position.add(delta)
+    }
+    compute_normals(m) >>>
+    << 0
+}
+
+pub fn translate_faces(m $&rm.EditableMesh, face_ids &[]int, delta fm.Vec3) int {
+    verts := unique_selected_verts(m, face_ids) >>>
+    << translate_vertices(m, &verts, delta) >>>
+}
+
+pub fn scale_vertices(m $&rm.EditableMesh, vert_ids &[]int, pivot fm.Vec3, scale fm.Vec3) int {
+    if !pivot.is_finite() || !scale.is_finite() {
+        >> errors.new("nexus modeling: non-finite scale parameters")
+    }
+    $seen := map[int]bool{}
+    for idx in 0:vert_ids.len {
+        vid := vert_ids[idx]
+        if vid < 0 || vid >= m.vertices.len {
+            >> errors.new("nexus modeling: vertex index out of range")
+        }
+        if seen.has(vid) { -> }
+        seen[vid] = true
+        rel := m.vertices[vid].position.sub(pivot)
+        m.vertices[vid].position = pivot.add(rel.mul_components(scale))
+    }
+    compute_normals(m) >>>
+    << 0
+}
+
+struct BoundaryEdge {
+    a int
+    b int
+    mat_slot int
+}
+
+// Region face extrude: creates duplicate vertices translated along average
+// selection normal, updates selected faces, and stitches boundary side quads.
+pub fn extrude_faces(m $&rm.EditableMesh, face_ids &[]int, distance f64) []int {
+    if !fm.finite(distance) {
+        >> errors.new("nexus modeling: non-finite extrude distance")
+    }
+    if face_ids.len == 0 {
+        >> errors.new("nexus modeling: extrude requires at least one face")
+    }
+    $sel := map[int]bool{}
+    $unique_faces := []int{}
+    $avg_n := fm.vec3(0.0, 0.0, 0.0)
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: extrude face index out of range")
+        }
+        if sel.has(fi) { -> }
+        sel[fi] = true
+        unique_faces.push(fi)
+        n := safe_face_normal(m, fi)
+        avg_n = avg_n.add(n)
+    }
+    if avg_n.length_sq() <= 1e-18 {
+        avg_n = fm.vec3(0.0, 1.0, 0.0)
+    } else {
+        avg_n = avg_n.normalized() >>>
+    }
+
+    // Count undirected edges within selected region to find outer boundary edges.
+    e_stride := m.vertices.len + 1
+    $edge_count := map[int]int{}
+    $dir_edges := []BoundaryEdge{}
+    for idx in 0:unique_faces.len {
+        fi := unique_faces[idx]
+        f := &m.faces[fi]
+        n := f.corners.len
+        if n < 3 { -> }
+        for i in 0:n {
+            $ni := i + 1
+            if ni >= n { ni = 0 }
+            va := m.corners[f.corners[i]].vertex
+            vb := m.corners[f.corners[ni]].vertex
+            $lo := va
+            $hi := vb
+            if hi < lo {
+                lo = vb
+                hi = va
+            }
+            key := lo * e_stride + hi
+            if edge_count.has(key) {
+                edge_count[key] = edge_count[key] + 1
+            } else {
+                edge_count[key] = 1
+            }
+            dir_edges.push(BoundaryEdge{a: va, b: vb, mat_slot: f.material_slot})
+        }
+    }
+
+    // Allocate extruded vertices.
+    $ext_map := map[int]int{}
+    delta := avg_n.scaled(distance)
+    for idx in 0:unique_faces.len {
+        fi := unique_faces[idx]
+        cids := ~m.faces[fi].corners
+        for cid in cids {
+            vid := m.corners[cid].vertex
+            if !ext_map.has(vid) {
+                orig_pos := m.vertices[vid].position
+                orig_col := m.vertices[vid].color
+                ext_map[vid] = m.add_vertex(orig_pos.add(delta), orig_col) >>>
+            }
+        }
+    }
+
+    // Rebind selected faces to fresh corners referencing extruded vertices.
+    for idx in 0:unique_faces.len {
+        fi := unique_faces[idx]
+        cids := ~m.faces[fi].corners
+        $next_corners := []int{}
+        next_corners.reserve(cids.len)
+        for cid in cids {
+            c_vert := m.corners[cid].vertex
+            c_uv := m.corners[cid].uv
+            c_has_uv := m.corners[cid].has_uv
+            c_norm := m.corners[cid].normal
+            new_v := ext_map[c_vert]
+            new_cid := m.add_corner(new_v, c_uv, c_has_uv, c_norm, false) >>>
+            next_corners.push(new_cid)
+        }
+        m.faces[fi].corners = next_corners
+    }
+
+    // Stitch side quads on boundary edges.
+    $new_faces := []int{}
+    for be in dir_edges {
+        $lo := be.a
+        $hi := be.b
+        if hi < lo {
+            lo = be.b
+            hi = be.a
+        }
+        key := lo * e_stride + hi
+        if edge_count[key] == 1 {
+            ea := ext_map[be.a]
+            eb := ext_map[be.b]
+            pa := m.vertices[be.a].position
+            pb := m.vertices[be.b].position
+            pea := m.vertices[ea].position
+            side_n := pb.sub(pa).cross(pea.sub(pa)).normalized_or_zero()
+            uvs := [fm.vec2(0.0, 1.0), fm.vec2(1.0, 1.0), fm.vec2(1.0, 0.0), fm.vec2(0.0, 0.0)]
+            sf := m.add_polygon([be.a, be.b, eb, ea], uvs, true, side_n, side_n.length_sq() > 0.5, be.mat_slot, 0) >>>
+            new_faces.push(sf)
+        }
+    }
+    if new_faces.len > 0 {
+        project_uv_box(m, &new_faces, 1.0) >>>
+    }
+    compute_normals(m) >>>
+    << unique_faces
+}
+
+// Per-face inset: contracts each selected face toward its centroid and bridges
+// outer corners to inner ring with quad faces.
+pub fn inset_faces(m $&rm.EditableMesh, face_ids &[]int, amount f64, depth f64) []int {
+    if !fm.finite(amount) || amount <= 0.0 || amount >= 0.99 || !fm.finite(depth) {
+        >> errors.new("nexus modeling: inset amount must be in (0, 0.99) and depth finite")
+    }
+    if face_ids.len == 0 {
+        >> errors.new("nexus modeling: inset requires at least one face")
+    }
+    $seen := map[int]bool{}
+    $unique_faces := []int{}
+    $ring_faces := []int{}
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: inset face index out of range")
+        }
+        if seen.has(fi) { -> }
+        seen[fi] = true
+        unique_faces.push(fi)
+        center := m.face_centroid(fi) >>>
+        fnorm := m.face_normal(fi) >>>
+        face_corners := ~m.faces[fi].corners
+        mat_slot := m.faces[fi].material_slot
+        sm_group := m.faces[fi].smoothing_group
+        n := face_corners.len
+        if n < 3 {
+            >> errors.new("nexus modeling: degenerate face in inset")
+        }
+        $outer_v := []int{}
+        $outer_uv := []fm.Vec2{}
+        $has_uv := true
+        $inner_v := []int{}
+        $inner_uv := []fm.Vec2{}
+        $uv_sum := fm.vec2(0.0, 0.0)
+        for cid in face_corners {
+            c := &m.corners[cid]
+            outer_v.push(c.vertex)
+            outer_uv.push(c.uv)
+            if !c.has_uv { has_uv = false }
+            uv_sum = uv_sum.add(c.uv)
+        }
+        uv_c := uv_sum.scaled(1.0 / f64(n))
+        for i in 0:n {
+            ov := outer_v[i]
+            vpos := m.vertices[ov].position
+            vcol := m.vertices[ov].color
+            pos := vpos.lerp(center, amount).add(fnorm.scaled(depth))
+            inner_v.push(m.add_vertex(pos, vcol) >>>)
+            inner_uv.push(outer_uv[i].lerp(uv_c, amount))
+        }
+        // Rebind original face to inner ring
+        $inner_cids := []int{}
+        for i in 0:n {
+            inner_cids.push(m.add_corner(inner_v[i], inner_uv[i], has_uv, fnorm, true) >>>)
+        }
+        m.faces[fi].corners = inner_cids
+        // Create bridge quads around perimeter
+        for i in 0:n {
+            $ni := i + 1
+            if ni >= n { ni = 0 }
+            quvs := [outer_uv[i], outer_uv[ni], inner_uv[ni], inner_uv[i]]
+            rf := m.add_polygon([outer_v[i], outer_v[ni], inner_v[ni], inner_v[i]], quvs, has_uv, fnorm, false, mat_slot, sm_group) >>>
+            ring_faces.push(rf)
+        }
+    }
+    compute_normals(m) >>>
+    << unique_faces
+}
+
+fn edge_key(a int, b int) string {
+    if a < b { << str(a) + ":" + str(b) }
+    << str(b) + ":" + str(a)
+}
+
+fn add_welded_split_vertex(m $&rm.EditableMesh, created $&[]int, pos fm.Vec3, col int) int {
+    for idx in 0:created.len {
+        cv := created[idx]
+        if m.vertices[cv].position.distance_sq(pos) <= 1e-14 {
+            << cv
+        }
+    }
+    vid := m.add_vertex(pos, col) >>>
+    created.push(vid)
+    << vid
+}
+
+// Single-segment edge bevel/chamfer along selected manifold edges.
+pub fn bevel_edges(m $&rm.EditableMesh, edge_v0 &[]int, edge_v1 &[]int, width f64) []int {
+    if edge_v0.len != edge_v1.len || edge_v0.len == 0 {
+        >> errors.new("nexus modeling: bevel_edges requires matching non-empty edge endpoint lists")
+    }
+    if !fm.finite(width) || width <= 0.0001 {
+        >> errors.new("nexus modeling: bevel width must be positive")
+    }
+    $bevel_set := map[string]bool{}
+    for i in 0:edge_v0.len {
+        a := edge_v0[i]
+        b := edge_v1[i]
+        if a < 0 || b < 0 || a >= m.vertices.len || b >= m.vertices.len || a == b {
+            >> errors.new("nexus modeling: invalid bevel edge vertex")
+        }
+        bevel_set[edge_key(a, b)] = true
+    }
+
+    // Check which vertices touch at least one beveled edge, and verify edge lengths.
+    edges := m.build_edges()
+    $edge_faces := map[string][]int{}
+    $beveled_verts := map[int]bool{}
+    $bevel_degree := map[int]int{}
+    $vert_faces := map[int][]int{}
+    $bevel_vids := []int{}
+    for e in edges {
+        k := edge_key(e.v0, e.v1)
+        edge_faces[k] = ~e.faces
+        if bevel_set.has(k) {
+            if e.faces.len != 2 {
+                >> errors.new("nexus modeling: bevel requires manifold edges with 2 incident faces")
+            }
+            len := m.vertices[e.v0].position.distance(m.vertices[e.v1].position)
+            if width * 2.1 >= len {
+                >> errors.new("nexus modeling: bevel width exceeds edge length")
+            }
+            beveled_verts[e.v0] = true
+            beveled_verts[e.v1] = true
+            if bevel_degree.has(e.v0) { bevel_degree[e.v0] = bevel_degree[e.v0] + 1 } else { bevel_degree[e.v0] = 1 }
+            if bevel_degree.has(e.v1) { bevel_degree[e.v1] = bevel_degree[e.v1] + 1 } else { bevel_degree[e.v1] = 1 }
+        }
+    }
+    for k, _ in bevel_set {
+        if !edge_faces.has(k) {
+            >> errors.new("nexus modeling: bevel edge does not exist in mesh")
+        }
+    }
+    for fi in 0:m.faces.len {
+        for cid in m.faces[fi].corners {
+            vid := m.corners[cid].vertex
+            if !beveled_verts.has(vid) { -> }
+            if vert_faces.has(vid) {
+                vert_faces[vid].push(fi)
+            } else {
+                vert_faces[vid] = [fi]
+                bevel_vids.push(vid)
+            }
+        }
+    }
+
+    // For degree >= 2 beveled vertices, partition the cyclic face fan into
+    // sectors delimited by beveled edges so non-beveled sector faces slide cleanly.
+    $sector_sv := map[string]int{} // "face:orig_vid" -> new_vid
+    $created_verts := []int{}
+    for vid in bevel_vids {
+        if bevel_degree[vid] < 2 { -> }
+        flist := ~vert_faces[vid]
+        $f_prev_v := map[int]int{}
+        $f_next_v := map[int]int{}
+        for fi in flist {
+            fc := &m.faces[fi].corners
+            nc := fc.len
+            for k in 0:nc {
+                if m.corners[fc[k]].vertex == vid {
+                    $pi := k - 1
+                    if pi < 0 { pi = nc - 1 }
+                    $ni := k + 1
+                    if ni >= nc { ni = 0 }
+                    f_prev_v[fi] = m.corners[fc[pi]].vertex
+                    f_next_v[fi] = m.corners[fc[ni]].vertex
+                    <-
+                }
+            }
+        }
+        $visited_f := map[int]bool{}
+        p := m.vertices[vid].position
+        vcol := m.vertices[vid].color
+        for _start_try in 0:flist.len {
+            $start_f := -1
+            for fi in flist {
+                if visited_f.has(fi) { -> }
+                if bevel_set.has(edge_key(vid, f_prev_v[fi])) {
+                    start_f = fi
+                    <-
+                }
+            }
+            if start_f < 0 {
+                for fi in flist {
+                    if !visited_f.has(fi) {
+                        start_f = fi
+                        <-
+                    }
+                }
+            }
+            if start_f < 0 { <- }
+            $fan := []int{}
+            $cur := start_f
+            while cur >= 0 && !visited_f.has(cur) {
+                visited_f[cur] = true
+                fan.push(cur)
+                ek_next := edge_key(vid, f_next_v[cur])
+                $next_f := -1
+                if edge_faces.has(ek_next) {
+                    for cand in edge_faces[ek_next] {
+                        if cand != cur && f_prev_v.has(cand) && !visited_f.has(cand) {
+                            next_f = cand
+                            <-
+                        }
+                    }
+                }
+                cur = next_f
+            }
+            $sectors := [][]int{}
+            $cur_sec := []int{}
+            for fi in fan {
+                if bevel_set.has(edge_key(vid, f_prev_v[fi])) && cur_sec.len > 0 {
+                    sectors.push(~cur_sec)
+                    cur_sec = []int{}
+                }
+                cur_sec.push(fi)
+            }
+            if cur_sec.len > 0 {
+                if sectors.len > 0 && !bevel_set.has(edge_key(vid, f_prev_v[fan[0]])) {
+                    for fi in sectors[0] { cur_sec.push(fi) }
+                    sectors[0] = ~cur_sec
+                } else {
+                    sectors.push(~cur_sec)
+                }
+            }
+            for sec_i in 0:sectors.len {
+                sec := &sectors[sec_i]
+                f_first := sec[0]
+                f_last := sec[sec.len - 1]
+                d_start := m.vertices[f_prev_v[f_first]].position.sub(p).normalized_or_zero()
+                d_end := m.vertices[f_next_v[f_last]].position.sub(p).normalized_or_zero()
+                $offset := fm.vec3(0.0, 0.0, 0.0)
+                if sec.len == 1 {
+                    sum_d := d_start.add(d_end)
+                    if sum_d.length_sq() <= 1e-10 {
+                        fn_a := safe_face_normal(m, f_first)
+                        offset = d_start.cross(fn_a).normalized_or_zero().scaled(width)
+                    } else {
+                        sin_theta := d_start.cross(d_end).length()
+                        miter_scale := 1.0 / math.max(0.25, sin_theta)
+                        offset = sum_d.scaled(width * miter_scale)
+                    }
+                } else {
+                    $dir_sum := fm.vec3(0.0, 0.0, 0.0)
+                    for si in 0:(sec.len - 1) {
+                        v_int := f_next_v[sec[si]]
+                        dir_sum = dir_sum.add(m.vertices[v_int].position.sub(p).normalized_or_zero())
+                    }
+                    $dir_avg := dir_sum.normalized_or_zero()
+                    if dir_avg.length_sq() <= 1e-10 {
+                        v_int0 := f_next_v[sec[0]]
+                        dir_avg = m.vertices[v_int0].position.sub(p).normalized_or_zero()
+                    }
+                    s0 := d_start.cross(dir_avg).length()
+                    s1 := d_end.cross(dir_avg).length()
+                    sin_theta := 0.5 * (s0 + s1)
+                    miter_scale := 1.0 / math.max(0.25, sin_theta)
+                    offset = dir_avg.scaled(width * miter_scale)
+                }
+                sv := add_welded_split_vertex(m, $&created_verts, p.add(offset), vcol) >>>
+                for fi in sec {
+                    sector_sv[str(fi) + ":" + str(vid)] = sv
+                }
+            }
+        }
+    }
+
+    // For every (face, corner) touching a beveled vertex, create welded split vertex
+    // slid inward along adjacent edges inside that face.
+    $split_vert := map[string]int{} // "face:orig_vid" -> new_vid
+    $deg1_vids := []int{}
+    $deg1_pairs := map[int][]int{}
+    $deg1_normals := map[int]fm.Vec3{}
+    $deg1_slot := map[int]int{}
+    $face_count := m.faces.len
+    for fi in 0:face_count {
+        face_corners := ~m.faces[fi].corners
+        n := face_corners.len
+        if n < 3 { -> }
+        $new_cids := []int{}
+        for i in 0:n {
+            fcid := face_corners[i]
+            vid := m.corners[fcid].vertex
+            cuv := m.corners[fcid].uv
+            chu := m.corners[fcid].has_uv
+            cn := m.corners[fcid].normal
+            if !beveled_verts.has(vid) {
+                new_cids.push(fcid)
+                ->
+            }
+            if bevel_degree[vid] >= 2 && sector_sv.has(str(fi) + ":" + str(vid)) {
+                sv := sector_sv[str(fi) + ":" + str(vid)]
+                split_vert[str(fi) + ":" + str(vid)] = sv
+                new_cids.push(m.add_corner(sv, cuv, chu, cn, false) >>>)
+                ->
+            }
+            $pi := i - 1
+            if pi < 0 { pi = n - 1 }
+            $ni := i + 1
+            if ni >= n { ni = 0 }
+            v_prev := m.corners[face_corners[pi]].vertex
+            v_next := m.corners[face_corners[ni]].vertex
+            b_prev := bevel_set.has(edge_key(v_prev, vid))
+            b_next := bevel_set.has(edge_key(vid, v_next))
+            p := m.vertices[vid].position
+            vcol := m.vertices[vid].color
+            if !b_prev && !b_next && bevel_degree[vid] == 1 {
+                d_prev := m.vertices[v_prev].position.sub(p).normalized_or_zero()
+                d_next := m.vertices[v_next].position.sub(p).normalized_or_zero()
+                sv_prev := add_welded_split_vertex(m, $&created_verts, p.add(d_prev.scaled(width)), vcol) >>>
+                sv_next := add_welded_split_vertex(m, $&created_verts, p.add(d_next.scaled(width)), vcol) >>>
+                new_cids.push(m.add_corner(sv_prev, cuv, chu, cn, false) >>>)
+                new_cids.push(m.add_corner(sv_next, cuv, chu, cn, false) >>>)
+                if deg1_pairs.has(vid) {
+                    deg1_pairs[vid].push(sv_prev)
+                    deg1_pairs[vid].push(sv_next)
+                    deg1_normals[vid] = deg1_normals[vid].add(safe_face_normal(m, fi))
+                } else {
+                    deg1_vids.push(vid)
+                    deg1_pairs[vid] = [sv_prev, sv_next]
+                    deg1_normals[vid] = safe_face_normal(m, fi)
+                    deg1_slot[vid] = m.faces[fi].material_slot
+                }
+                ->
+            }
+            $offset := fm.vec3(0.0, 0.0, 0.0)
+            if b_prev && b_next {
+                d0 := m.vertices[v_prev].position.sub(p).normalized_or_zero()
+                d1 := m.vertices[v_next].position.sub(p).normalized_or_zero()
+                sum_d := d0.add(d1)
+                if sum_d.length_sq() <= 1e-10 {
+                    fn_a := safe_face_normal(m, fi)
+                    offset = d0.cross(fn_a).normalized_or_zero().scaled(width)
+                } else {
+                    sin_theta := d0.cross(d1).length()
+                    offset = sum_d.scaled(width / math.max(0.25, sin_theta))
+                }
+            } else if b_prev {
+                d1 := m.vertices[v_next].position.sub(p).normalized_or_zero()
+                offset = d1.scaled(width)
+            } else if b_next {
+                d0 := m.vertices[v_prev].position.sub(p).normalized_or_zero()
+                offset = d0.scaled(width)
+            }
+            sv := add_welded_split_vertex(m, $&created_verts, p.add(offset), vcol) >>>
+            split_vert[str(fi) + ":" + str(vid)] = sv
+            new_cid := m.add_corner(sv, cuv, chu, cn, false) >>>
+            new_cids.push(new_cid)
+        }
+        m.faces[fi].corners = new_cids
+    }
+
+    // Close open triangulated bevel_degree == 1 fans (where 2+ non-beveled faces split vid).
+    for vid in deg1_vids {
+        segs := &deg1_pairs[vid]
+        seg_count := segs.len / 2
+        if seg_count < 2 { -> }
+        // Chain directed segments (a_k -> b_k): find start vertex with in-degree 0.
+        $start_s := 0
+        for s0 in 0:seg_count {
+            a0 := segs[s0 * 2]
+            $has_in := false
+            for s1 in 0:seg_count {
+                if segs[s1 * 2 + 1] == a0 {
+                    has_in = true
+                    <-
+                }
+            }
+            if !has_in {
+                start_s = s0
+                <-
+            }
+        }
+        $chain := [segs[start_s * 2], segs[start_s * 2 + 1]]
+        $used_s := []bool{}
+        for _ in 0:seg_count { used_s.push(false) }
+        used_s[start_s] = true
+        for _step in 1:seg_count {
+            tail := chain[chain.len - 1]
+            $found_next := false
+            for s1 in 0:seg_count {
+                if !used_s[s1] && segs[s1 * 2] == tail {
+                    used_s[s1] = true
+                    nxt := segs[s1 * 2 + 1]
+                    if nxt != chain[0] { chain.push(nxt) }
+                    found_next = true
+                    <-
+                }
+            }
+            if !found_next { <- }
+        }
+        if chain.len >= 3 {
+            // Cap polygon opposes directed boundary chain: [chain[len-1], ..., chain[0]].
+            $cap_verts := []int{}
+            $cap_uvs := []fm.Vec2{}
+            $ri := chain.len - 1
+            while ri >= 0 {
+                cap_verts.push(chain[ri])
+                cap_uvs.push(fm.vec2(0.0, 0.0))
+                ri -= 1
+            }
+            out_n := deg1_normals[vid].normalized_or_zero()
+            p0 := m.vertices[cap_verts[0]].position
+            p1 := m.vertices[cap_verts[1]].position
+            p2 := m.vertices[cap_verts[2]].position
+            if out_n.length_sq() > 0.25 && p1.sub(p0).cross(p2.sub(p0)).dot(out_n) < 0.0 {
+                $rev_v := []int{}
+                for ci in 0:cap_verts.len { rev_v.push(cap_verts[cap_verts.len - 1 - ci]) }
+                cap_verts = ~rev_v
+            }
+            _ := m.add_polygon(cap_verts, cap_uvs, true, out_n, false, deg1_slot[vid], 0) >>>
+        }
+    }
+
+    // Build chamfer quads for every beveled edge.
+    $chamfer_faces := []int{}
+    for k, _ in bevel_set {
+        if !edge_faces.has(k) { -> }
+        flist := ~edge_faces[k]
+        if flist.len != 2 { -> }
+        f0 := flist[0]
+        f1 := flist[1]
+        // Find endpoints matching edge key in f0's original winding
+        $ea := -1
+        $eb := -1
+        for i in 0:edge_v0.len {
+            if edge_key(edge_v0[i], edge_v1[i]) == k {
+                ea = edge_v0[i]
+                eb = edge_v1[i]
+                <-
+            }
+        }
+        v_f0_a := split_vert[str(f0) + ":" + str(ea)]
+        v_f0_b := split_vert[str(f0) + ":" + str(eb)]
+        v_f1_a := split_vert[str(f1) + ":" + str(ea)]
+        v_f1_b := split_vert[str(f1) + ":" + str(eb)]
+        n0 := safe_face_normal(m, f0)
+        n1 := safe_face_normal(m, f1)
+        avg_n := n0.add(n1).normalized_or_zero()
+        // Check quad winding against avg_n
+        p0 := m.vertices[v_f0_a].position
+        p1 := m.vertices[v_f0_b].position
+        p2 := m.vertices[v_f1_b].position
+        cand_n := p1.sub(p0).cross(p2.sub(p0)).normalized_or_zero()
+        $qverts := [v_f0_a, v_f0_b, v_f1_b, v_f1_a]
+        if cand_n.dot(avg_n) < 0.0 {
+            qverts = [v_f0_b, v_f0_a, v_f1_a, v_f1_b]
+        }
+        uvs := [fm.vec2(0.0, 1.0), fm.vec2(1.0, 1.0), fm.vec2(1.0, 0.0), fm.vec2(0.0, 0.0)]
+        f0_slot := m.faces[f0].material_slot
+        cf := m.add_polygon(qverts, uvs, true, avg_n, false, f0_slot, 0) >>>
+        chamfer_faces.push(cf)
+    }
+
+    // Build corner cap polygons for vertices where multiple beveled edges meet.
+    for vid in bevel_vids {
+        if bevel_degree[vid] < 2 { -> }
+        flist := ~vert_faces[vid]
+        $unique_sv := []int{}
+        $seen_sv := map[int]bool{}
+        for fi in flist {
+            key_fv := str(fi) + ":" + str(vid)
+            if !split_vert.has(key_fv) { -> }
+            sv := split_vert[key_fv]
+            // Deduplicate coincident split vertices
+            $dup := false
+            for existing in unique_sv {
+                if m.vertices[existing].position.distance_sq(m.vertices[sv].position) <= 1e-10 {
+                    dup = true
+                    <-
+                }
+            }
+            if !dup && !seen_sv.has(sv) {
+                seen_sv[sv] = true
+                unique_sv.push(sv)
+            }
+        }
+        if unique_sv.len >= 3 {
+            // Order corner cap vertices CCW around outward vertex normal.
+            $vn := fm.vec3(0.0, 0.0, 0.0)
+            for fi in flist {
+                fnorm := safe_face_normal(m, fi)
+                vn = vn.add(fnorm)
+            }
+            vn = vn.normalized_or_zero()
+            if vn.length_sq() > 0.5 {
+                $centroid := fm.vec3(0.0, 0.0, 0.0)
+                for sv in unique_sv { centroid = centroid.add(m.vertices[sv].position) }
+                centroid = centroid.scaled(1.0 / f64(unique_sv.len))
+                $ref := fm.vec3(1.0, 0.0, 0.0)
+                if math.abs(vn.dot(ref)) > 0.9 { ref = fm.vec3(0.0, 1.0, 0.0) }
+                u_ax := vn.cross(ref).normalized_or_zero()
+                v_ax := vn.cross(u_ax).normalized_or_zero()
+                // Simple insertion sort by polar angle
+                $angles := []f64{}
+                for sv in unique_sv {
+                    d := m.vertices[sv].position.sub(centroid)
+                    angles.push(math.atan2(d.dot(v_ax), d.dot(u_ax)))
+                }
+                for a_i in 1:unique_sv.len {
+                    $j := a_i
+                    while j > 0 && angles[j - 1] > angles[j] {
+                        ta := angles[j]
+                        angles[j] = angles[j - 1]
+                        angles[j - 1] = ta
+                        ts := unique_sv[j]
+                        unique_sv[j] = unique_sv[j - 1]
+                        unique_sv[j - 1] = ts
+                        j -= 1
+                    }
+                }
+                $cuvs := []fm.Vec2{}
+                for _ in 0:unique_sv.len { cuvs.push(fm.vec2(0.5, 0.5)) }
+                cap_f0 := flist[0]
+                cap_slot := m.faces[cap_f0].material_slot
+                cf := m.add_polygon(~unique_sv, cuvs, true, vn, false, cap_slot, 0) >>>
+                chamfer_faces.push(cf)
+            }
+        }
+    }
+    if chamfer_faces.len > 0 {
+        project_uv_box(m, &chamfer_faces, 1.0) >>>
+    }
+    compute_normals(m) >>>
+    << chamfer_faces
+}
+
+pub fn flip_face_normals(m $&rm.EditableMesh, face_ids &[]int) int {
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: flip face index out of range")
+        }
+        cids := &m.faces[fi].corners
+        $rev := []int{}
+        for i in 0:cids.len {
+            cid := cids[cids.len - 1 - i]
+            if m.corners[cid].has_normal {
+                m.corners[cid].normal = m.corners[cid].normal.neg()
+            }
+            rev.push(cid)
+        }
+        m.faces[fi].corners = rev
+    }
+    compute_normals(m) >>>
+    << 0
+}
+
+pub fn set_face_material_slot(m $&rm.EditableMesh, face_ids &[]int, slot int) int {
+    if slot < 0 || slot >= rm.MAX_MATERIAL_SLOTS {
+        >> errors.new("nexus modeling: material slot out of range")
+    }
+    while m.material_slots.len <= slot {
+        m.material_slots.push("Material " + str(m.material_slots.len))
+    }
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: face index out of range")
+        }
+        m.faces[fi].material_slot = slot
+    }
+    << 0
+}
+
+pub fn set_face_smoothing_group(m $&rm.EditableMesh, face_ids &[]int, group int) int {
+    if group < 0 {
+        >> errors.new("nexus modeling: smoothing group must be non-negative")
+    }
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: face index out of range")
+        }
+        m.faces[fi].smoothing_group = group
+    }
+    compute_normals(m) >>>
+    << 0
+}
+
+// Welds vertices within threshold distance by collapsing into target cluster
+// centroid and pruning degenerate faces (< 3 unique vertices).
+pub fn merge_vertices(m $&rm.EditableMesh, vert_ids &[]int, threshold f64) int {
+    if !fm.finite(threshold) || threshold < 0.0 {
+        >> errors.new("nexus modeling: merge threshold must be non-negative")
+    }
+    if vert_ids.len < 2 { << 0 }
+    // Compute merged centroid for explicitly selected vertices if threshold == 0,
+    // or cluster selected vertices within threshold.
+    $remap := map[int]int{}
+    $merged := 0
+    if threshold == 0.0 {
+        $acc := fm.vec3(0.0, 0.0, 0.0)
+        $target := -1
+        for idx in 0:vert_ids.len {
+            vid := vert_ids[idx]
+            if vid < 0 || vid >= m.vertices.len {
+                >> errors.new("nexus modeling: vertex index out of range")
+            }
+            if target < 0 { target = vid }
+            acc = acc.add(m.vertices[vid].position)
+        }
+        m.vertices[target].position = acc.scaled(1.0 / f64(vert_ids.len))
+        for idx in 0:vert_ids.len {
+            vid := vert_ids[idx]
+            if vid != target {
+                remap[vid] = target
+                merged += 1
+            }
+        }
+    } else {
+        t2 := threshold * threshold
+        $kept := []int{}
+        for idx in 0:vert_ids.len {
+            vid := vert_ids[idx]
+            if vid < 0 || vid >= m.vertices.len {
+                >> errors.new("nexus modeling: vertex index out of range")
+            }
+            p := m.vertices[vid].position
+            $found := -1
+            for kv in kept {
+                if m.vertices[kv].position.distance_sq(p) <= t2 {
+                    found = kv
+                    <-
+                }
+            }
+            if found >= 0 {
+                remap[vid] = found
+                merged += 1
+            } else {
+                kept.push(vid)
+            }
+        }
+    }
+    if merged == 0 { << 0 }
+    for ci in 0:m.corners.len {
+        v := m.corners[ci].vertex
+        if remap.has(v) { m.corners[ci].vertex = remap[v] }
+    }
+    // Filter out faces that became degenerate (< 3 distinct vertices).
+    $kept_faces := []rm.PolyFace{}
+    for f in m.faces {
+        $seen := map[int]bool{}
+        $clean := []int{}
+        for cid in f.corners {
+            vid := m.corners[cid].vertex
+            if !seen.has(vid) {
+                seen[vid] = true
+                clean.push(cid)
+            }
+        }
+        if clean.len >= 3 {
+            kept_faces.push(rm.PolyFace{
+                corners: ~clean,
+                material_slot: f.material_slot,
+                smoothing_group: f.smoothing_group
+            })
+        }
+    }
+    m.faces = kept_faces
+    compute_normals(m) >>>
+    << merged
+}
+
+fn clone_poly_face(f &rm.PolyFace) rm.PolyFace {
+    $cs := []int{}
+    for i in 0:f.corners.len { cs.push(f.corners[i]) }
+    << rm.PolyFace{
+        corners: ~cs,
+        material_slot: f.material_slot,
+        smoothing_group: f.smoothing_group
+    }
+}
+
+pub fn delete_faces(m $&rm.EditableMesh, face_ids &[]int) int {
+    if face_ids.len == 0 { << 0 }
+    $del := map[int]bool{}
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: delete face index out of range")
+        }
+        del[fi] = true
+    }
+    $kept := []rm.PolyFace{}
+    for i in 0:m.faces.len {
+        if !del.has(i) {
+            kept.push(clone_poly_face(&m.faces[i]))
+        }
+    }
+    if kept.len == 0 {
+        >> errors.new("nexus modeling: cannot delete all faces")
+    }
+    m.faces = kept
+    compute_normals(m) >>>
+    << del.len()
+}
+
+fn safe_corner_uv(m &rm.EditableMesh, cid int) fm.Vec2 {
+    if cid >= 0 && cid < m.corners.len && m.corners[cid].has_uv {
+        << m.corners[cid].uv
+    }
+    << fm.vec2(0.0, 0.0)
+}
+
+fn int_edge_key(a int, b int, stride int) int {
+    if a < b { << a * stride + b }
+    << b * stride + a
+}
+
+fn subdivide_edge_midpoint(
+    m $&rm.EditableMesh,
+    edge_mids $&map[int]int,
+    stride int,
+    v0 int,
+    v1 int
+) int {
+    ek := int_edge_key(v0, v1, stride)
+    if edge_mids.has(ek) {
+        << edge_mids[ek]
+    }
+    pos := m.vertices[v0].position.add(m.vertices[v1].position).scaled(0.5)
+    col := m.vertices[v0].color
+    mv := m.add_vertex(pos, col) >>>
+    edge_mids[ek] = mv
+    << mv
+}
+
+pub fn subdivide_faces(m $&rm.EditableMesh, face_ids &[]int) []int {
+    $sel := map[int]bool{}
+    $targets := []int{}
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        if fi < 0 || fi >= m.faces.len {
+            >> errors.new("nexus modeling: subdivide face index out of range")
+        }
+        if !sel.has(fi) {
+            sel[fi] = true
+            targets.push(fi)
+        }
+    }
+    if targets.len == 0 { << []int{} }
+
+    orig_v_stride := m.vertices.len + 1
+    $edge_mids := map[int]int{}
+    $new_quads := []rm.PolyFace{}
+    for ti in 0:targets.len {
+        fi := targets[ti]
+        $orig_c := []int{}
+        fc_ref := &m.faces[fi]
+        mat_slot := fc_ref.material_slot
+        sm_grp := fc_ref.smoothing_group
+        orig_c.reserve(fc_ref.corners.len)
+        for ci in 0:fc_ref.corners.len {
+            orig_c.push(fc_ref.corners[ci])
+        }
+        nc := orig_c.len
+        if nc < 3 { -> }
+
+        $cpos := fm.vec3(0.0, 0.0, 0.0)
+        $cuv := fm.vec2(0.0, 0.0)
+        $has_uv := false
+        $verts := []int{}
+        $uvs := []fm.Vec2{}
+        verts.reserve(nc)
+        uvs.reserve(nc)
+        for k in 0:nc {
+            cid := orig_c[k]
+            vid := m.corners[cid].vertex
+            verts.push(vid)
+            cpos = cpos.add(m.vertices[vid].position)
+            if m.corners[cid].has_uv { has_uv = true }
+            uv := safe_corner_uv(m, cid)
+            uvs.push(uv)
+            cuv = cuv.add(uv)
+        }
+        inv_n := 1.0 / f64(nc)
+        cpos = cpos.scaled(inv_n)
+        cuv = cuv.scaled(inv_n)
+        ccol := m.vertices[verts[0]].color
+        center_v := m.add_vertex(cpos, ccol) >>>
+
+        $mids := []int{}
+        $muvs := []fm.Vec2{}
+        mids.reserve(nc)
+        muvs.reserve(nc)
+        for k in 0:nc {
+            $nxt := k + 1
+            if nxt >= nc { nxt = 0 }
+            mv := subdivide_edge_midpoint(m, $&edge_mids, orig_v_stride, verts[k], verts[nxt]) >>>
+            mids.push(mv)
+            muvs.push(uvs[k].add(uvs[nxt]).scaled(0.5))
+        }
+
+        zero_n := fm.vec3(0.0, 0.0, 0.0)
+        for k in 0:nc {
+            $prev := k - 1
+            if prev < 0 { prev = nc - 1 }
+            ca := m.add_corner(verts[k], uvs[k], has_uv, zero_n, false) >>>
+            cb := m.add_corner(mids[k], muvs[k], has_uv, zero_n, false) >>>
+            cc := m.add_corner(center_v, cuv, has_uv, zero_n, false) >>>
+            cd := m.add_corner(mids[prev], muvs[prev], has_uv, zero_n, false) >>>
+            new_quads.push(rm.PolyFace{
+                corners: [ca, cb, cc, cd],
+                material_slot: mat_slot,
+                smoothing_group: sm_grp
+            })
+        }
+    }
+
+    $kept := []rm.PolyFace{}
+    kept.reserve(m.faces.len - targets.len + new_quads.len)
+    for i in 0:m.faces.len {
+        if !sel.has(i) {
+            mat_s := m.faces[i].material_slot
+            sm_g := m.faces[i].smoothing_group
+            fc_len := m.faces[i].corners.len
+            $orig_fc := []int{}
+            orig_fc.reserve(fc_len)
+            for k in 0:fc_len { orig_fc.push(m.faces[i].corners[k]) }
+            $spliced_cids := []int{}
+            spliced_cids.reserve(fc_len * 2)
+            for k in 0:fc_len {
+                $nxt := k + 1
+                if nxt >= fc_len { nxt = 0 }
+                cid_a := orig_fc[k]
+                cid_b := orig_fc[nxt]
+                spliced_cids.push(cid_a)
+                va := m.corners[cid_a].vertex
+                vb := m.corners[cid_b].vertex
+                ek := int_edge_key(va, vb, orig_v_stride)
+                if edge_mids.has(ek) {
+                    mv := edge_mids[ek]
+                    has_uv := m.corners[cid_a].has_uv && m.corners[cid_b].has_uv
+                    muv := safe_corner_uv(m, cid_a).add(safe_corner_uv(m, cid_b)).scaled(0.5)
+                    has_n := m.corners[cid_a].has_normal && m.corners[cid_b].has_normal
+                    $mn := fm.vec3(0.0, 0.0, 0.0)
+                    if has_n { mn = m.corners[cid_a].normal.add(m.corners[cid_b].normal).normalized_or_zero() }
+                    mid_cid := m.add_corner(mv, muv, has_uv, mn, has_n) >>>
+                    spliced_cids.push(mid_cid)
+                }
+            }
+            kept.push(rm.PolyFace{
+                corners: ~spliced_cids,
+                material_slot: mat_s,
+                smoothing_group: sm_g
+            })
+        }
+    }
+    $created := []int{}
+    created.reserve(new_quads.len)
+    for qi in 0:new_quads.len {
+        created.push(kept.len)
+        kept.push(clone_poly_face(&new_quads[qi]))
+    }
+    m.faces = kept
+    compute_normals(m) >>>
+    << created
+}

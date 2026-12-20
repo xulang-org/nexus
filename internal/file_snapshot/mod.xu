@@ -1,0 +1,161 @@
+@"github.com/xulang-org/nexus/internal/file_snapshot"
+
+#os
+#os/mmap
+#strings
+#errors
+
+pub const MAX_BYTES = 33554432
+
+// Fast descriptor-backed size preflight without reading file payload bytes.
+// Returns known regular file byte size (>= 0) after verifying limit, or 0 for non-sized descriptors.
+pub fn check_size(path string, limit int) int {
+    if limit < 1 || limit > MAX_BYTES { >> errors.new("nexus file: invalid snapshot limit") }
+    $file := os.open(path) >>>
+    st := file.stat_ex() >>> (err) {
+        cleanup_file($&file)
+        >> err
+    }
+    if st.is_dir {
+        _ := file.read(1) >>> (err) {
+            cleanup_file($&file)
+            >> err
+        }
+    }
+    if st.size > limit {
+        cleanup_file($&file)
+        >> errors.new("nexus file: snapshot exceeds byte limit")
+    }
+    file.close() >>>
+    if st.size > 0 { << st.size }
+    << 0
+}
+
+// Bounded snapshot from one open descriptor, including a limit+1 EOF probe.
+pub fn read(path string, limit int) string {
+    if limit < 1 || limit > MAX_BYTES { >> errors.new("nexus file: invalid snapshot limit") }
+    $file := os.open(path) >>>
+    st := file.stat_ex() >>> (err) {
+        cleanup_file($&file)
+        >> err
+    }
+    if !st.is_dir && st.size > limit {
+        cleanup_file($&file)
+        >> errors.new("nexus file: snapshot exceeds byte limit")
+    }
+    if !st.is_dir && st.size > 0 && st.size <= limit {
+        first := file.read(st.size + 1) >>> (err) {
+            cleanup_file($&file)
+            >> err
+        }
+        if first.len > limit {
+            cleanup_file($&file)
+            >> errors.new("nexus file: snapshot exceeds byte limit")
+        }
+        if first.len == st.size {
+            eof_probe := file.read(1) >>> (err) {
+                cleanup_file($&file)
+                >> err
+            }
+            if eof_probe.len == 0 {
+                file.close() >>>
+                << first
+            }
+            $builder := strings.new_byte_builder(st.size + eof_probe.len + 4096)
+            $count := first.len + eof_probe.len
+            if count > limit {
+                cleanup_file($&file)
+                >> errors.new("nexus file: snapshot exceeds byte limit")
+            }
+            builder.write_str(first)
+            builder.write_str(eof_probe)
+            while count <= limit {
+                $request := limit + 1 - count
+                if request > 65536 { request = 65536 }
+                chunk := file.read(request) >>> (err) {
+                    cleanup_file($&file)
+                    >> err
+                }
+                if chunk.len == 0 { <- }
+                count = count + chunk.len
+                if count > limit {
+                    cleanup_file($&file)
+                    >> errors.new("nexus file: snapshot exceeds byte limit")
+                }
+                builder.write_str(chunk)
+            }
+            file.close() >>>
+            << builder.to_string()
+        }
+    }
+    $init_cap := 4096
+    if !st.is_dir && st.size > init_cap && st.size <= limit {
+        init_cap = st.size
+    }
+    $builder := strings.new_byte_builder(init_cap)
+    $count := 0
+    while count <= limit {
+        $request := limit + 1 - count
+        if request > 65536 { request = 65536 }
+        chunk := file.read(request) >>> (err) {
+            cleanup_file($&file)
+            >> err
+        }
+        if chunk.len == 0 { <- }
+        count = count + chunk.len
+        if count > limit {
+            cleanup_file($&file)
+            >> errors.new("nexus file: snapshot exceeds byte limit")
+        }
+        builder.write_str(chunk)
+    }
+    file.close() >>>
+    << builder.to_string()
+}
+fn cleanup_file(file $&os.File) { file.close() >>> (err) { << } }
+fn cleanup_mmap(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn cleanup_path(path string) { os.remove(path) >>> (err) { << } }
+pub fn read_bytes_mmap(path string, limit int) []u8 {
+    if limit < 1 || limit > MAX_BYTES { >> errors.new("nexus file: invalid snapshot limit") }
+    $m := mmap.open(path) >>>
+    n := m.len()
+    if n > limit {
+        cleanup_mmap($&m)
+        >> errors.new("nexus file: snapshot exceeds byte limit")
+    }
+    out := m.read_bytes(0, n) >>> (err) {
+        cleanup_mmap($&m)
+        >> err
+    }
+    m.close() >>>
+    << out
+}
+
+pub fn write_atomic(path string, raw &string) int {
+    if raw.len > MAX_BYTES { >> errors.new("nexus file: output exceeds byte limit") }
+    temporary := path + ".tmp-" + str(os.getpid()) + "-" + str(now_ns())
+    $file := os.create_excl(temporary + "") >>>
+    $offset := 0
+    while offset < raw.len {
+        $written := 0
+        if offset == 0 {
+            written = file.write(*raw) >>> (err) { cleanup_file($&file)
+                cleanup_path(temporary + "")
+                >> err }
+        } else {
+            part := raw[offset:raw.len] + ""
+            written = file.write(part) >>> (err) { cleanup_file($&file)
+                cleanup_path(temporary + "")
+                >> err }
+        }
+        if written < 1 || written > raw.len - offset { cleanup_file($&file)
+            cleanup_path(temporary + "")
+            >> errors.new("nexus file: no/invalid write progress") }
+        offset = offset + written
+    }
+    file.close() >>> (err) { cleanup_path(temporary + "")
+        >> err }
+    os.rename(temporary + "", path) >>> (err) { cleanup_path(temporary + "")
+        >> err }
+    << 0
+}

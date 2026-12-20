@@ -1,0 +1,106 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint MAX_LIGHTS_PER_CLUSTER = 64u;
+
+struct LightGpu {
+    float4 position_kind;
+    float4 direction_range;
+    float4 radiance_inner;
+    float4 cone;
+};
+
+struct MaterialGpu {
+    float4 base_metallic;
+    float4 emission_roughness;
+    float4 maps_normal;
+    float4 surface;
+    float4 uv_rect;
+};
+
+struct ClusteredLighting {
+    float4 ambient_count;
+    float4 eye_exposure;
+    float4 screen_depth;
+    float4 grid_mode;
+    float4 log_info;
+};
+
+struct FragIn {
+    float4 position [[position]];
+    float4 vertex_color;
+    float3 world;
+    float3 world_normal;
+    float2 texture_uv;
+    float3 world_tangent;
+    float3 world_bitangent;
+    float view_depth;
+    uint material_id [[flat]];
+    float orientation [[flat]];
+};
+
+#define XU_INLINE static inline
+#define XU_VEC2 float2
+#define XU_VEC3 float3
+#define XU_VEC4 float4
+#define XU_MIX mix
+#define XU_FINITE isfinite
+#include "pbr_common.inc"
+#include "cluster_common.inc"
+
+fragment float4 main0(
+    FragIn in [[stage_in]],
+    bool is_front [[front_facing]],
+    constant ClusteredLighting& l [[buffer(0)]],
+    device const MaterialGpu* materials [[buffer(1)]],
+    device const LightGpu* lights [[buffer(2)]],
+    device const uint* cluster_counts [[buffer(3)]],
+    device const uint* cluster_indices [[buffer(4)]]
+) {
+    bool surface_front = is_front;
+    if (in.orientation < 0.0) surface_front = !surface_front;
+    if (l.log_info.y > 0.5 && !surface_front) discard_fragment();
+
+    MaterialGpu p = materials[in.material_id];
+    if (p.surface.z < 0.5) return in.vertex_color;
+    float3 base = p.base_metallic.xyz * in.vertex_color.xyz;
+    float alpha = in.vertex_color.a;
+    float out_alpha = 1.0;
+    if (p.surface.w < -0.5) {
+        out_alpha = clamp(alpha * (-p.surface.w - 1.0), 0.0, 1.0);
+    } else if (p.surface.w > 0.0 && alpha < p.surface.w) {
+        discard_fragment();
+    }
+    if (p.surface.z > 1.5) {
+        float3 clamped = clamp(base, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+        return float4(srgb_channel(clamped.x), srgb_channel(clamped.y), srgb_channel(clamped.z), out_alpha);
+    }
+
+    float3 shading_normal = in.world_normal;
+    if (p.maps_normal.w == 1.0 && !surface_front) shading_normal = -shading_normal;
+
+    float metallic = p.base_metallic.w;
+    float roughness = max(0.045, p.emission_roughness.w);
+    float3 linear_color = l.ambient_count.xyz * base * (1.0 - metallic) + p.emission_roughness.xyz;
+
+    uint total_clusters = uint(l.grid_mode.x) * uint(l.grid_mode.y) * uint(l.grid_mode.z);
+    uint dir_count = min(cluster_counts[total_clusters], MAX_LIGHTS_PER_CLUSTER);
+    for (uint di = 0u; di < dir_count; ++di) {
+        uint li = cluster_indices[total_clusters * MAX_LIGHTS_PER_CLUSTER + di];
+        linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
+            lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+    }
+
+    if (l.ambient_count.w > 0.5) {
+        uint cid = xu_cluster_index(in.position.xy, in.view_depth, l.screen_depth, l.grid_mode, l.log_info);
+        uint local_count = min(cluster_counts[cid], MAX_LIGHTS_PER_CLUSTER);
+        uint base_idx = cid * MAX_LIGHTS_PER_CLUSTER;
+        for (uint ci = 0u; ci < local_count; ++ci) {
+            uint li = cluster_indices[base_idx + ci];
+            linear_color += pbr_source_direct(base, metallic, roughness, shading_normal, in.world, l.eye_exposure.xyz,
+                lights[li].position_kind, lights[li].direction_range, lights[li].radiance_inner, lights[li].cone);
+        }
+    }
+
+    return float4(finish_lighting(linear_color, l.eye_exposure.w), out_alpha);
+}

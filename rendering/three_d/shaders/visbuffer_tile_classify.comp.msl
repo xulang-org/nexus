@@ -1,0 +1,93 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct TileClassifyParams {
+    float4 sky_mode; // rgb=sky_linear, w=pass_mode (0=reset args, 1=classify 8x8 tiles)
+    uint4 dims;      // x=screen_w, y=screen_h, z=tiles_x, w=tiles_y
+};
+
+struct MeshletGpu {
+    float4 bound_sphere;
+    float4 cone;
+    uint4 info; // x=instance_id
+};
+
+kernel void main0(
+    texture2d<uint, access::read> vis_tex [[texture(0)]],
+    texture2d<float, access::write> out_hdr [[texture(1)]],
+    texture2d<float, access::write> out_norm_rough [[texture(2)]],
+    texture2d<uint, access::write> out_active_tiles [[texture(3)]],
+    constant TileClassifyParams& params [[buffer(0)]],
+    device const MeshletGpu* meshlets [[buffer(1)]],
+    device atomic_uint* tile_args [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 wgid [[threadgroup_position_in_grid]],
+    uint tindex [[thread_index_in_threadgroup]]
+) {
+    if (params.sky_mode.w < 0.5) {
+        if (gid.x == 0u && gid.y == 0u) {
+            atomic_store_explicit(&tile_args[0], 0u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[1], 1u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[2], 1u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[3], 0u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[4], 0u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[5], 0u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[6], 0u, memory_order_relaxed);
+            atomic_store_explicit(&tile_args[7], params.dims.z * params.dims.w, memory_order_relaxed);
+        }
+        return;
+    }
+
+    threadgroup atomic_uint tg_geo_count;
+    threadgroup atomic_uint tg_min_inst;
+    threadgroup atomic_uint tg_max_inst;
+    if (tindex == 0u) {
+        atomic_store_explicit(&tg_geo_count, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_min_inst, 0xFFFFFFFFu, memory_order_relaxed);
+        atomic_store_explicit(&tg_max_inst, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool in_bounds = (gid.x < params.dims.x && gid.y < params.dims.y);
+    uint vis_id = 0u;
+    if (in_bounds) {
+        vis_id = vis_tex.read(gid).r;
+        if (vis_id != 0u) {
+            uint mid = (vis_id - 1u) >> 8u;
+            uint inst_id = meshlets[mid].info.x;
+            atomic_fetch_add_explicit(&tg_geo_count, 1u, memory_order_relaxed);
+            atomic_fetch_min_explicit(&tg_min_inst, inst_id, memory_order_relaxed);
+            atomic_fetch_max_explicit(&tg_max_inst, inst_id, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint geo_cnt = atomic_load_explicit(&tg_geo_count, memory_order_relaxed);
+    if (geo_cnt == 0u) {
+        if (in_bounds) {
+            out_hdr.write(float4(params.sky_mode.rgb, 1.0), gid);
+            out_norm_rough.write(float4(0.0, 0.0, 0.0, 1.0), gid);
+        }
+        if (tindex == 0u && wgid.x < params.dims.z && wgid.y < params.dims.w) {
+            atomic_fetch_add_explicit(&tile_args[4], 1u, memory_order_relaxed);
+        }
+        return;
+    }
+
+    if (tindex == 0u && wgid.x < params.dims.z && wgid.y < params.dims.w) {
+        uint slot = atomic_fetch_add_explicit(&tile_args[3], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tile_args[0], 1u, memory_order_relaxed);
+        uint min_i = atomic_load_explicit(&tg_min_inst, memory_order_relaxed);
+        uint max_i = atomic_load_explicit(&tg_max_inst, memory_order_relaxed);
+        uint single_flag = (min_i == max_i) ? 0x80000000u : 0u;
+        if (min_i == max_i) {
+            atomic_fetch_add_explicit(&tile_args[5], 1u, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&tile_args[6], 1u, memory_order_relaxed);
+        }
+        uint tx_out = slot % max(params.dims.z, 1u);
+        uint ty_out = slot / max(params.dims.z, 1u);
+        uint packed = (wgid.x & 0xFFFFu) | ((wgid.y & 0x7FFFu) << 16u) | single_flag;
+        out_active_tiles.write(uint4(packed, 0u, 0u, 0u), uint2(tx_out, ty_out));
+    }
+}

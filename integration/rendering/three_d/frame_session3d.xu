@@ -1,0 +1,1236 @@
+@"github.com/xulang-org/nexus/integration/rendering/three_d"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+ren #"github.com/xulang-org/nexus/rendering/three_d"
+light_data #"github.com/xulang-org/nexus/resources/lighting"
+#errors
+
+// Composable single-submit frame graph session for ModernPipeline3D.
+pub struct ModernFrameSession3D {
+    pub view fm.Mat4
+    pub proj fm.Mat4
+    pub eff_proj fm.Mat4
+    pub vp fm.Mat4
+    pub z_near f64
+    pub z_far f64
+    pub active bool
+    graph ren.FrameGraphBuilder3D
+    v_hdr_color int
+    v_hdr_normal int
+    v_hdr_depth int
+    v_hiz int
+    v_shadow_mask int
+    v_ao_bent int
+    v_visbuffer int
+    v_final_ldr int
+    shadow_mask_written bool
+    ao_bent_written bool
+    visbuffer_written bool
+}
+
+pub fn begin_modern_frame_session(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    clear_rgba int,
+    view fm.Mat4,
+    proj fm.Mat4,
+    eff_proj fm.Mat4,
+    z_near f64,
+    z_far f64
+) ModernFrameSession3D {
+    if mp.closed || !mp.owner.matches(device) {
+        >> errors.new("nexus modern: closed or foreign ModernPipeline3D")
+    }
+    w := mp.target_width()
+    h := mp.target_height()
+    $fg := ren.new_frame_graph_builder_3d()
+    v_col := fg.import_external("hdr_color", ren.virtual_rgba16f_desc(w, h)) >>>
+    v_nrm := fg.import_external("hdr_normal", ren.virtual_rgba16f_desc(w, h)) >>>
+    v_dep := fg.import_external("hdr_depth", ren.virtual_depth32f_desc(w, h)) >>>
+    v_hz := fg.import_external("hiz_pyramid", ren.virtual_depth32f_desc(w, h)) >>>
+    v_shd := fg.create_transient("shadow_mask", ren.virtual_r8_mask_desc(w, h)) >>>
+    v_ao := fg.create_transient("ao_bent", ren.virtual_rgba16f_desc(w, h)) >>>
+    v_vis := fg.create_transient("visbuffer", ren.virtual_r32u_desc(w, h)) >>>
+    v_out := fg.import_external("final_ldr", ren.virtual_rgba8_desc(w, h)) >>>
+
+    hdr_mut := $&mp.hdr
+    hdr_mut.set_frame_index(mp.pp.taa_frame_index())
+    pp_mut := $&mp.pp
+    pp_mut.clear_prepass_ao_state()
+    device.begin_frame_graph(clear_rgba) >>>
+    << ModernFrameSession3D{
+        view: view,
+        proj: proj,
+        eff_proj: eff_proj,
+        vp: eff_proj.multiply(view),
+        z_near: z_near,
+        z_far: z_far,
+        active: true,
+        graph: fg,
+        v_hdr_color: v_col,
+        v_hdr_normal: v_nrm,
+        v_hdr_depth: v_dep,
+        v_hiz: v_hz,
+        v_shadow_mask: v_shd,
+        v_ao_bent: v_ao,
+        v_visbuffer: v_vis,
+        v_final_ldr: v_out,
+        shadow_mask_written: false,
+        ao_bent_written: false,
+        visbuffer_written: false
+    }
+}
+
+fn (s $&ModernFrameSession3D) record_pass(
+    device $&ren.Device3D,
+    name string,
+    reads &[]int,
+    writes &[]int,
+    side_effect bool
+) int {
+    fg := $&s.graph
+    _ := fg.add_pass(name, reads, writes, side_effect) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    << 0
+}
+
+fn (s $&ModernFrameSession3D) abort(device $&ren.Device3D) {
+    device.abort_frame_graph()
+    s.active = false
+}
+
+fn (s $&ModernFrameSession3D) begin_hdr_phase(
+    hdr $&ren.HdrTarget3D,
+    device $&ren.Device3D,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    if clear_hdr {
+        hdr.begin_graph(device, clear_rgba) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    } else {
+        hdr.begin_overlay_graph(device) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    }
+    << 0
+}
+
+fn finish_hdr_error(hdr $&ren.HdrTarget3D) {
+    hdr.end() >>>(ce){
+        _ := ce
+        <<
+    }
+}
+
+fn (s $&ModernFrameSession3D) abort_hdr_phase(hdr $&ren.HdrTarget3D, device $&ren.Device3D) {
+    finish_hdr_error(hdr)
+    s.abort(device)
+}
+
+pub fn (s $&ModernFrameSession3D) bin_lights(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    ambient fm.Vec3,
+    eye fm.Vec3,
+    exposure f64,
+    lights &[]light_data.Light3D,
+    slice_mode int
+) int {
+    cl := $&mp.clustered
+    res := cl.bin_lights_graph(
+        device, ambient, eye, exposure, lights, s.view, s.eff_proj, s.z_near, s.z_far, slice_mode
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "clustered_lights", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) bin_environment(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    env &light_data.Environment3D,
+    slice_mode int
+) int {
+    cl := $&mp.clustered
+    res := cl.bin_environment_graph(
+        device, env, s.view, s.eff_proj, s.z_near, s.z_far, slice_mode
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "clustered_environment", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) update_ddgi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    ddgi $&ren.DdgiVolume3D
+) int {
+    res := ddgi.update_graph(device, &mp.clustered) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "ddgi_update", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) cull_meshlets(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets $&ren.MeshletVisRenderer3D,
+    eye fm.Vec3,
+    use_hiz_cull bool,
+    enable_cone_cull bool
+) int {
+    if use_hiz_cull {
+        res := meshlets.cull_with_hiz_graph(device, &mp.hiz, eye, s.vp, enable_cone_cull, 0.0001) >>>(err){
+            s.abort(device)
+            >> err
+        }
+        empty := []int{}
+        s.record_pass(device, "meshlet_cull_hiz", &[s.v_hiz], &empty, true) >>>
+        << res
+    }
+    res := meshlets.cull_graph(device, eye, s.vp, enable_cone_cull) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "meshlet_cull", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) shade_meshlets(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets &ren.MeshletVisRenderer3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ren.ShadowBinding3D,
+    use_ibl bool,
+    has_ibl_obj bool,
+    ibl &ren.EnvironmentIbl3D,
+    sky_linear fm.Vec3
+) int {
+    hdr_ref := $&mp.hdr
+    $res := 0
+    if has_shadow || (use_ibl && has_ibl_obj) {
+        res = meshlets.render_and_shade_pbr_graph(
+            device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+            has_shadow, shadow, use_ibl, ibl, s.view, s.vp, sky_linear, false
+        ) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    } else {
+        res = meshlets.render_and_shade_into_graph(
+            device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, s.view, s.vp, sky_linear, false
+        ) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    }
+    empty := []int{}
+    s.record_pass(device, "vis_gbuffer", &empty, &[s.v_visbuffer, s.v_hdr_depth], false) >>>
+    s.visbuffer_written = true
+    $reads := [s.v_visbuffer, s.v_hdr_depth]
+    if has_shadow && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "shade_vis_pbr", &reads, &[s.v_hdr_color, s.v_hdr_normal], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) render_and_shade_meshlets_two_phase(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets $&ren.MeshletVisRenderer3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ren.ShadowBinding3D,
+    use_ibl bool,
+    has_ibl_obj bool,
+    ibl &ren.EnvironmentIbl3D,
+    eye fm.Vec3,
+    sky_linear fm.Vec3,
+    enable_cone_cull bool,
+    depth_epsilon f64
+) int {
+    hiz_ref := $&mp.hiz
+    hdr_ref := $&mp.hdr
+    $res := 0
+    if has_shadow || (use_ibl && has_ibl_obj) {
+        res = meshlets.render_and_shade_two_phase_pbr_graph(
+            device, hiz_ref, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+            has_shadow, shadow, use_ibl, ibl,
+            eye, s.view, s.vp, sky_linear, enable_cone_cull, depth_epsilon, false
+        ) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    } else {
+        res = meshlets.render_and_shade_two_phase_into_graph(
+            device, hiz_ref, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+            eye, s.view, s.vp, sky_linear, enable_cone_cull, depth_epsilon, false
+        ) >>>(err){
+            s.abort(device)
+            >> err
+        }
+    }
+    s.record_pass(device, "two_phase_vis_gbuffer", &[s.v_hiz], &[s.v_visbuffer, s.v_hdr_depth], false) >>>
+    s.visbuffer_written = true
+    $reads := [s.v_visbuffer, s.v_hdr_depth]
+    if has_shadow && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "shade_two_phase_vis_pbr", &reads, &[s.v_hdr_color, s.v_hdr_normal], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_terrain_prepass(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    terrain_ren &ren.TerrainRenderer3D,
+    chunk_refs &[]ren.MeshRef3D,
+    chunk_worlds &[]fm.Mat4,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    res := terrain_ren.draw_depth_normal_prepass_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, chunk_refs, chunk_worlds, s.view, s.vp, clear_hdr, clear_rgba
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "terrain_depth_normal_prepass", &empty, &[s.v_hdr_depth, s.v_hdr_normal], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_terrain(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    terrain_ren &ren.TerrainRenderer3D,
+    chunk_refs &[]ren.MeshRef3D,
+    chunk_worlds &[]fm.Mat4,
+    terrain_mat &ren.TerrainMaterial3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    res := terrain_ren.draw_chunks_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+        chunk_refs, chunk_worlds, s.view, s.vp, terrain_mat, clear_hdr, clear_rgba
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_depth]
+    if terrain_ren.has_shadow() && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if terrain_ren.has_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "terrain_chunks", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_terrain_array(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    terrain_ren &ren.TerrainRenderer3D,
+    chunk_refs &[]ren.MeshRef3D,
+    chunk_worlds &[]fm.Mat4,
+    chunk_layer_overrides &[][]int,
+    terrain_mat &ren.TerrainArrayMaterial3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    res := terrain_ren.draw_chunks_array_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+        chunk_refs, chunk_worlds, chunk_layer_overrides, s.view, s.vp, terrain_mat, clear_hdr, clear_rgba
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_depth]
+    if terrain_ren.has_shadow() && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if terrain_ren.has_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "terrain_chunks_array", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_opaque_clustered_no_gi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    opaque_refs &[]ren.MeshRef3D,
+    opaque_worlds &[]fm.Mat4,
+    opaque_mats &[]ren.Material3D,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, clear_hdr, clear_rgba) >>>
+    for i in 0:opaque_refs.len {
+        hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], s.view, s.vp, &opaque_mats[i]) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := []int{}
+    if !clear_hdr {
+        reads.push(s.v_hdr_color)
+        reads.push(s.v_hdr_depth)
+    }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "opaque_clustered", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << opaque_refs.len
+}
+
+pub fn (s $&ModernFrameSession3D) draw_opaque_clustered(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    opaque_refs &[]ren.MeshRef3D,
+    opaque_worlds &[]fm.Mat4,
+    opaque_mats &[]ren.Material3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, clear_hdr, clear_rgba) >>>
+    for i in 0:opaque_refs.len {
+        if use_gi {
+            hdr_ref.draw_clustered_gi(device, &mp.clustered, irr, gi_strength, opaque_refs[i], opaque_worlds[i], s.view, s.vp, &opaque_mats[i]) >>>(err){
+                s.abort_hdr_phase(hdr_ref, device)
+                >> err
+            }
+        } else {
+            hdr_ref.draw_clustered(device, &mp.clustered, opaque_refs[i], opaque_worlds[i], s.view, s.vp, &opaque_mats[i]) >>>(err){
+                s.abort_hdr_phase(hdr_ref, device)
+                >> err
+            }
+        }
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := []int{}
+    if !clear_hdr {
+        reads.push(s.v_hdr_color)
+        reads.push(s.v_hdr_depth)
+    }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "opaque_clustered", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << opaque_refs.len
+}
+
+pub fn (s $&ModernFrameSession3D) draw_opaque_ddgi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    opaque_refs &[]ren.MeshRef3D,
+    opaque_worlds &[]fm.Mat4,
+    opaque_mats &[]ren.Material3D,
+    ddgi &ren.DdgiVolume3D,
+    gi_strength f64,
+    clear_hdr bool,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, clear_hdr, clear_rgba) >>>
+    for i in 0:opaque_refs.len {
+        hdr_ref.draw_clustered_ddgi(device, &mp.clustered, ddgi, gi_strength, opaque_refs[i], opaque_worlds[i], s.view, s.vp, &opaque_mats[i]) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := []int{}
+    if !clear_hdr {
+        reads.push(s.v_hdr_color)
+        reads.push(s.v_hdr_depth)
+    }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "opaque_ddgi", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << opaque_refs.len
+}
+
+pub fn (s $&ModernFrameSession3D) draw_opaque_shadowed_grid(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    has_grid bool,
+    grid_mesh &ren.Mesh3D,
+    opaque_refs &[]ren.MeshRef3D,
+    opaque_worlds &[]fm.Mat4,
+    opaque_mats &[]ren.Material3D,
+    shadow &ren.ShadowBinding3D,
+    clear_rgba int
+) int {
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, true, clear_rgba) >>>
+    if has_grid {
+        grid_mat := (ren.material_3d(fm.vec3(1.0, 1.0, 1.0), 0.0, 1.0, fm.vec3(0.0, 0.0, 0.0)) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }).with_shaded(false)
+        hdr_ref.draw_clustered(device, &mp.clustered, grid_mesh.reference(), fm.identity_3d(), s.view, s.vp, &grid_mat) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+    }
+    for i in 0:opaque_refs.len {
+        hdr_ref.draw_clustered_shadowed(device, &mp.clustered, shadow, opaque_refs[i], opaque_worlds[i], s.view, s.vp, &opaque_mats[i]) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := []int{}
+    if s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    s.record_pass(device, "opaque_shadowed_grid", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << opaque_refs.len
+}
+
+pub fn (s $&ModernFrameSession3D) draw_skinned_overlay(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    skinned_refs &[]ren.MeshRef3D,
+    skinned_worlds &[]fm.Mat4,
+    skinned_mats &[]ren.Material3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) int {
+    if skinned_refs.len == 0 { << 0 }
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, false, 0) >>>
+    $visible_skinned := 0
+    for i in 0:skinned_refs.len {
+        mref := skinned_refs[i]
+        w := skinned_worlds[i]
+        mvp := s.vp.multiply(w)
+        // Conservative skinning bounds culling before HDR overlay submission.
+        visible := mp.owner.mesh_in_view(mref, mvp) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+        if !visible { -> }
+        if use_gi {
+            hdr_ref.draw_clustered_gi(device, &mp.clustered, irr, gi_strength, mref, w, s.view, s.vp, &skinned_mats[i]) >>>(err){
+                s.abort_hdr_phase(hdr_ref, device)
+                >> err
+            }
+        } else {
+            hdr_ref.draw_clustered(device, &mp.clustered, mref, w, s.view, s.vp, &skinned_mats[i]) >>>(err){
+                s.abort_hdr_phase(hdr_ref, device)
+                >> err
+            }
+        }
+        visible_skinned += 1
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "skinned_overlay", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << visible_skinned
+}
+
+pub fn (s $&ModernFrameSession3D) draw_foliage(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    foliage &ren.GpuFoliageBatch3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    eye fm.Vec3,
+    wind &ren.FoliageWindConfig3D,
+    mat &ren.FoliageMaterial3D
+) int {
+    hdr_ref := $&mp.hdr
+    res := foliage.draw_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+        eye, s.view, s.vp, wind, mat
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if foliage.has_shadow() && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if foliage.has_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "foliage_draw", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) apply_ddgi_chebyshev(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    ddgi &ren.DdgiVolume3D,
+    eye fm.Vec3,
+    gi_strength f64,
+    albedo_tint fm.Vec3,
+    use_chebyshev bool
+) int {
+    hdr_ref := $&mp.hdr
+    res := ddgi.apply_into_hdr_graph(
+        device, hdr_ref, eye, s.view, s.eff_proj, gi_strength, albedo_tint, use_chebyshev
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth]
+    if s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "ddgi_chebyshev_apply", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_decals(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    decals_ren &ren.DecalRenderer3D,
+    decals_queue &ren.DecalQueue3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) int {
+    hdr_ref := $&mp.hdr
+    res := decals_ren.draw_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, decals_queue, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth]
+    if decals_ren.has_screen_shadow_mask() && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if decals_ren.has_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "decals_draw", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_decals_array(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    decals_ren &ren.DecalRenderer3D,
+    albedo_array ren.TextureRef3D,
+    albedo_layer_count int,
+    decals_queue &ren.DecalArrayQueue3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) int {
+    hdr_ref := $&mp.hdr
+    res := decals_ren.draw_array_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+        albedo_array, albedo_layer_count, decals_queue, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth]
+    if decals_ren.has_screen_shadow_mask() && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if decals_ren.has_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "decals_array_draw", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) render_vis_geometry(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets $&ren.MeshletVisRenderer3D,
+    two_sided bool
+) int {
+    res := meshlets.render_vis_geometry_graph(device, &mp.hdr, s.view, s.vp, two_sided) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "vis_geometry", &empty, &[s.v_visbuffer, s.v_hdr_depth], false) >>>
+    s.visbuffer_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) render_two_phase_vis_geometry(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets $&ren.MeshletVisRenderer3D,
+    eye fm.Vec3,
+    enable_cone_cull bool,
+    depth_epsilon f64,
+    two_sided bool
+) int {
+    hiz_ref := $&mp.hiz
+    res := meshlets.render_two_phase_vis_geometry_graph(
+        device, hiz_ref, &mp.hdr, eye, s.view, s.vp, enable_cone_cull, depth_epsilon, two_sided
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "two_phase_vis_geometry", &[s.v_hiz], &[s.v_visbuffer, s.v_hdr_depth], false) >>>
+    s.visbuffer_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) shade_visibility_pbr(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    meshlets &ren.MeshletVisRenderer3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64,
+    has_shadow bool,
+    shadow &ren.ShadowBinding3D,
+    use_ibl bool,
+    ibl &ren.EnvironmentIbl3D,
+    sky_linear fm.Vec3
+) int {
+    hdr_ref := $&mp.hdr
+    res := meshlets.shade_visibility_pbr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength,
+        has_shadow, shadow, use_ibl, ibl, s.view, s.vp, sky_linear
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_depth]
+    if s.visbuffer_written { reads.push(s.v_visbuffer) }
+    if has_shadow && s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "shade_visibility_pbr", &reads, &[s.v_hdr_color, s.v_hdr_normal], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_skinned_overlay_shadowed(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    skinned_refs &[]ren.MeshRef3D,
+    skinned_worlds &[]fm.Mat4,
+    skinned_mats &[]ren.Material3D,
+    shadow &ren.ShadowBinding3D
+) int {
+    if skinned_refs.len == 0 { << 0 }
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, false, 0) >>>
+    $visible_skinned := 0
+    for i in 0:skinned_refs.len {
+        mref := skinned_refs[i]
+        w := skinned_worlds[i]
+        mvp := s.vp.multiply(w)
+        visible := mp.owner.mesh_in_view(mref, mvp) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+        if !visible { -> }
+        hdr_ref.draw_clustered_shadowed(
+            device, &mp.clustered, shadow, mref, w, s.view, s.vp, &skinned_mats[i]
+        ) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+        visible_skinned += 1
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "skinned_overlay_shadowed", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << visible_skinned
+}
+
+pub fn (s $&ModernFrameSession3D) draw_skinned_overlay_shadowed_gi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    skinned_refs &[]ren.MeshRef3D,
+    skinned_worlds &[]fm.Mat4,
+    skinned_mats &[]ren.Material3D,
+    shadow &ren.ShadowBinding3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) int {
+    if !use_gi {
+        << s.draw_skinned_overlay_shadowed(mp, device, skinned_refs, skinned_worlds, skinned_mats, shadow) >>>
+    }
+    if skinned_refs.len == 0 { << 0 }
+    hdr_ref := $&mp.hdr
+    s.begin_hdr_phase(hdr_ref, device, false, 0) >>>
+    $visible_skinned := 0
+    for i in 0:skinned_refs.len {
+        mref := skinned_refs[i]
+        w := skinned_worlds[i]
+        mvp := s.vp.multiply(w)
+        visible := mp.owner.mesh_in_view(mref, mvp) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+        if !visible { -> }
+        hdr_ref.draw_clustered_shadowed_gi(
+            device, &mp.clustered, shadow, irr, gi_strength, mref, w, s.view, s.vp, &skinned_mats[i]
+        ) >>>(err){
+            s.abort_hdr_phase(hdr_ref, device)
+            >> err
+        }
+        visible_skinned += 1
+    }
+    hdr_ref.end() >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "skinned_overlay_shadowed_gi", &reads, &[s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth], false) >>>
+    << visible_skinned
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_layered_csm_mask(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    csm $&ren.LayeredCsm3D
+) int {
+    res := csm.evaluate_shadow_mask_graph(device, &mp.hdr, s.vp) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "layered_csm_mask", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_layered_csm_mask_depth_only(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    csm $&ren.LayeredCsm3D
+) int {
+    res := csm.evaluate_shadow_mask_depth_only_graph(device, &mp.hdr, s.vp) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "layered_csm_mask_depth_only", &[s.v_hdr_depth], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_hw_depth_shadow_mask(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    hws $&ren.HardwareDepthShadow3D
+) int {
+    res := hws.evaluate_shadow_mask_graph(device, &mp.hdr, s.vp) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "hw_depth_shadow_mask", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_hw_depth_shadow_mask_depth_only(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    hws $&ren.HardwareDepthShadow3D
+) int {
+    res := hws.evaluate_shadow_mask_depth_only_graph(device, &mp.hdr, s.vp) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "hw_depth_shadow_mask_depth_only", &[s.v_hdr_depth], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_denoised_layered_csm_mask(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    csm $&ren.LayeredCsm3D,
+    denoise_cfg &ren.ShadowDenoiseConfig3D
+) int {
+    res := csm.evaluate_denoised_shadow_mask_graph(device, &mp.hdr, s.vp, denoise_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "denoised_layered_csm_mask", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_denoised_layered_csm_mask_depth_only(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    csm $&ren.LayeredCsm3D,
+    denoise_cfg &ren.ShadowDenoiseConfig3D
+) int {
+    res := csm.evaluate_denoised_shadow_mask_depth_only_graph(device, &mp.hdr, s.vp, denoise_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "denoised_layered_csm_mask_depth_only", &[s.v_hdr_depth], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_denoised_hw_depth_shadow_mask(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    hws $&ren.HardwareDepthShadow3D,
+    denoise_cfg &ren.ShadowDenoiseConfig3D
+) int {
+    res := hws.evaluate_denoised_shadow_mask_graph(device, &mp.hdr, s.vp, denoise_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "denoised_hw_depth_shadow_mask", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_denoised_hw_depth_shadow_mask_depth_only(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    hws $&ren.HardwareDepthShadow3D,
+    denoise_cfg &ren.ShadowDenoiseConfig3D
+) int {
+    res := hws.evaluate_denoised_shadow_mask_depth_only_graph(device, &mp.hdr, s.vp, denoise_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "denoised_hw_depth_shadow_mask_depth_only", &[s.v_hdr_depth], &[s.v_shadow_mask], true) >>>
+    s.shadow_mask_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) apply_atmosphere(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    atm_ren &ren.AtmosphereRenderer3D,
+    eye fm.Vec3,
+    atm_cfg &ren.AtmosphereConfig3D
+) int {
+    hdr_ref := $&mp.hdr
+    res := atm_ren.apply_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, eye, s.view, s.eff_proj, atm_cfg
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "atmosphere_froxel", &[s.v_hdr_color, s.v_hdr_depth], &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) apply_atmosphere_csm(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    atm_ren &ren.AtmosphereRenderer3D,
+    csm &ren.LayeredCsm3D,
+    eye fm.Vec3,
+    atm_cfg &ren.AtmosphereConfig3D
+) int {
+    hdr_ref := $&mp.hdr
+    res := atm_ren.apply_into_hdr_csm_graph(
+        device, hdr_ref, &mp.clustered, csm, eye, s.view, s.eff_proj, atm_cfg
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "atmosphere_csm_froxel", &[s.v_hdr_color, s.v_hdr_depth], &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) apply_atmosphere_csm_temporal(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    atm_ren $&ren.AtmosphereRenderer3D,
+    csm &ren.LayeredCsm3D,
+    eye fm.Vec3,
+    atm_cfg &ren.AtmosphereConfig3D
+) int {
+    hdr_ref := $&mp.hdr
+    res := atm_ren.apply_into_hdr_csm_temporal_graph(
+        device, hdr_ref, &mp.clustered, csm, eye, s.view, s.eff_proj, atm_cfg
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "atmosphere_csm_temporal_froxel", &[s.v_hdr_color, s.v_hdr_depth], &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) flush_transparent_no_gi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    transparent &ren.TransparentQueue3D,
+    gi_strength f64
+) ren.TransparentSortStats3D {
+    hdr_ref := $&mp.hdr
+    res := transparent.flush_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, false, &mp.dummy_irr[0], gi_strength, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "transparent_flush", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) flush_transparent(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    transparent &ren.TransparentQueue3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) ren.TransparentSortStats3D {
+    hdr_ref := $&mp.hdr
+    res := transparent.flush_into_hdr_graph(
+        device, hdr_ref, &mp.clustered, use_gi, irr, gi_strength, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "transparent_flush", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) flush_transparent_shadowed(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    transparent &ren.TransparentQueue3D,
+    shadow &ren.ShadowBinding3D
+) ren.TransparentSortStats3D {
+    hdr_ref := $&mp.hdr
+    res := transparent.flush_into_hdr_shadowed_graph(
+        device, hdr_ref, &mp.clustered, shadow, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "transparent_flush_shadowed", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) flush_transparent_shadowed_gi(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    transparent &ren.TransparentQueue3D,
+    shadow &ren.ShadowBinding3D,
+    use_gi bool,
+    irr &ren.IrradianceGpu3D,
+    gi_strength f64
+) ren.TransparentSortStats3D {
+    hdr_ref := $&mp.hdr
+    res := transparent.flush_into_hdr_shadowed_gi_graph(
+        device, hdr_ref, &mp.clustered, shadow, use_gi, irr, gi_strength, s.view, s.vp
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    $reads := [s.v_hdr_color, s.v_hdr_depth]
+    if s.shadow_mask_written { reads.push(s.v_shadow_mask) }
+    if mp.has_hdr_bent_normal_occlusion() && s.ao_bent_written { reads.push(s.v_ao_bent) }
+    s.record_pass(device, "transparent_flush_shadowed_gi", &reads, &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) pose_skinned(
+    device $&ren.Device3D,
+    mesh $&ren.SkinnedMesh3D,
+    pipeline &ren.SkinPipeline3D,
+    palette &[]fm.Mat4
+) ren.MeshRef3D {
+    res := mesh.pose_graph(device, pipeline, palette) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "pose_skinned", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) step_particles(
+    device $&ren.Device3D,
+    particles $&ren.GpuParticleSystem3D,
+    dt f64
+) int {
+    res := particles.step_graph(device, dt) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "particles_step", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) draw_particles(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    particles &ren.GpuParticleSystem3D
+) int {
+    hdr_ref := $&mp.hdr
+    res := particles.draw_into_hdr_graph(device, hdr_ref, s.view, s.eff_proj) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "particles_draw", &[s.v_hdr_color, s.v_hdr_depth], &[s.v_hdr_color], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_ao_bent_prepass_depth_only(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    pp_cfg &ren.PostProcessConfig3D
+) int {
+    pp_ref := $&mp.pp
+    res := pp_ref.evaluate_ao_bent_depth_only_graph(device, &mp.hdr, s.view, s.eff_proj, pp_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "gtao_bent_prepass_depth_only", &[s.v_hdr_depth], &[s.v_ao_bent], true) >>>
+    s.ao_bent_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) evaluate_ao_bent_prepass(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    pp_cfg &ren.PostProcessConfig3D
+) int {
+    pp_ref := $&mp.pp
+    res := pp_ref.evaluate_ao_bent_graph(device, &mp.hdr, s.view, s.eff_proj, pp_cfg) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "gtao_bent_prepass", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_ao_bent], true) >>>
+    s.ao_bent_written = true
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) build_hiz_from_hdr(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D
+) int {
+    hiz_ref := $&mp.hiz
+    res := hiz_ref.build_from_hdr_graph(device, &mp.hdr) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    s.record_pass(device, "hiz_build", &[s.v_hdr_depth], &[s.v_hiz], false) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) cull_foliage(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    foliage $&ren.GpuFoliageBatch3D,
+    eye fm.Vec3,
+    fade_start f64,
+    max_draw_distance f64,
+    use_hiz_cull bool,
+    depth_epsilon f64
+) int {
+    if use_hiz_cull {
+        res := foliage.cull_with_hiz_graph(
+            device, &mp.hiz, eye, s.vp, fade_start, max_draw_distance, depth_epsilon
+        ) >>>(err){
+            s.abort(device)
+            >> err
+        }
+        empty := []int{}
+        s.record_pass(device, "foliage_cull_hiz", &[s.v_hiz], &empty, true) >>>
+        << res
+    }
+    res := foliage.cull_graph(device, eye, s.vp, fade_start, max_draw_distance) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    empty := []int{}
+    s.record_pass(device, "foliage_cull", &empty, &empty, true) >>>
+    << res
+}
+
+pub fn (s $&ModernFrameSession3D) finish_postprocess(
+    mp $&ModernPipeline3D,
+    device $&ren.Device3D,
+    pp_cfg &ren.PostProcessConfig3D,
+    build_hiz bool
+) int {
+    if build_hiz {
+        s.record_pass(device, "post_hiz_build", &[s.v_hdr_depth], &[s.v_hiz], false) >>>
+    }
+    if pp_cfg.ao_enabled && pp_cfg.ao_strength > 0.0 && !s.ao_bent_written {
+        s.record_pass(device, "post_gtao_bent", &[s.v_hdr_depth, s.v_hdr_normal], &[s.v_ao_bent], false) >>>
+        s.ao_bent_written = true
+    }
+    $comp_reads := [s.v_hdr_color, s.v_hdr_normal, s.v_hdr_depth]
+    if pp_cfg.ao_enabled && pp_cfg.ao_strength > 0.0 && s.ao_bent_written {
+        comp_reads.push(s.v_ao_bent)
+    }
+    if build_hiz || (pp_cfg.ssr_enabled && pp_cfg.ssr_strength > 0.0) {
+        comp_reads.push(s.v_hiz)
+    }
+    s.record_pass(device, "postprocess_composite", &comp_reads, &[s.v_final_ldr], true) >>>
+    fg_mut := $&s.graph
+    fg_mut.mark_output(s.v_final_ldr) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    compiled := s.graph.compile() >>>(err){
+        s.abort(device)
+        >> err
+    }
+
+    pp_ref := $&mp.pp
+    hiz_ref := $&mp.hiz
+    pp_ref.apply_with_hiz(
+        device, &mp.hdr, hiz_ref, s.view, s.proj, s.z_near, s.z_far, pp_cfg, build_hiz
+    ) >>>(err){
+        s.abort(device)
+        >> err
+    }
+    mp.last_graph = compiled
+    mp.has_compiled_graph = true
+    s.active = false
+    << 0
+}
