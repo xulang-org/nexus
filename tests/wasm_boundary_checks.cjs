@@ -1,5 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 const wasmHost = require("../platform/webgl/wasm.js");
 
 function makeEnvelope(stateBytes, frameBytes, hostBytes) {
@@ -232,7 +233,40 @@ async function runTests() {
         assert.equal(smallRes.bytes.buffer.byteLength, 65536, "auxPacket shrunk back to 64 KiB");
     }
 
-    console.log("PASS: wasm_boundary_checks (5/5)");
+    // 6. Cross-realm ArrayBuffer is accepted; invalid memories still reject
+    {
+        const crossBuf = vm.runInNewContext("new ArrayBuffer(65536)");
+        assert.equal(crossBuf instanceof ArrayBuffer, false, "test buffer must be from another realm");
+
+        const gameInst = await wasmHost.loadGame(() => ({
+            exports: {
+                memory: { buffer: crossBuf },
+                _start() {},
+            },
+        }), null);
+        assert.equal(gameInst.memoryBytes(), 65536);
+
+        const sessInst = await wasmHost.loadSession(() => ({
+            exports: {
+                memory: { buffer: crossBuf },
+                _start() {},
+            },
+        }), null);
+        assert.equal(sessInst.memoryBytes(), 65536);
+
+        for (const badMem of [null, { buffer: null }, { buffer: { byteLength: 64 } }]) {
+            await assert.rejects(
+                () => wasmHost.loadGame(() => ({ exports: { memory: badMem, _start() {} } }), null),
+                /Nexus Wasm 线性内存无效/
+            );
+            await assert.rejects(
+                () => wasmHost.loadSession(() => ({ exports: { memory: badMem, _start() {} } }), null),
+                /Nexus Wasm 线性内存无效/
+            );
+        }
+    }
+
+    console.log("PASS: wasm_boundary_checks (6/6)");
 }
 
 runTests().catch((err) => {

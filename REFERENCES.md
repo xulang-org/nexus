@@ -64,3 +64,13 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 - **Artificial Reverberation (Schroeder & Moorer)**: Manfred R. Schroeder (JAES 1962, 10(3): 219–223), [*Natural Sounding Artificial Reverberation*](https://www.aes.org/e-lib/browse.cfm?elib=659); James A. Moorer (Computer Music Journal, 1979), [*About This Reverberation Business*](https://doi.org/10.2307/3680280) — implemented in `audio/mixer/dsp.xu`.
 - **Audio EQ Biquad Filter Cookbook**: Robert Bristow-Johnson (W3C Audio Working Group Note), [*Cookbook Formulae for Audio EQ Biquad Filter Coefficients*](https://www.w3.org/TR/audio-eq-cookbook/) — implemented in `audio/mixer/dsp.xu`.
 - **Spherical-Head Interaural Time Difference (Woodworth ITD)**: Robert S. Woodworth (1938), *Experimental Psychology* (Henry Holt & Co.); and azimuthal spherical-head ITD analysis George F. Kuhn (JASA 1977), [*Model for the interaural time differences in the azimuthal plane*](https://doi.org/10.1121/1.381498) — implemented in `audio/mixer/spatial.xu`.
+
+### Path Tracing, Denoising, Display Transform & Hair Scattering
+
+- **Path Tracing & Edge-Avoiding À-Trous Wavelet Denoising**: James T. Kajiya (SIGGRAPH 1986), [*The Rendering Equation*](https://doi.org/10.1145/15922.15902); Holger Dammertz, Daniel Sewtz, Johannes Hanika, Hendrik P. A. Lensch (HPG 2010), [*Edge-Avoiding À-Trous Wavelet Transform for Fast Global Illumination Filtering*](https://doi.org/10.2312/EGGH/HPG10/067-075) — implemented in `rendering/three_d/soft_pathtrace3d.xu`, `rendering/three_d/soft_pathtrace_bvh3d.xu`, and `rendering/three_d/soft_pathtrace_denoise3d.xu`.
+- **AgX Filmic Display Transform**: Troy Sobotka, [*AgX Display Transform*](https://github.com/sobotka/AgX) — implemented in `rendering/three_d/soft_pathtrace_denoise3d.xu`.
+- **Marschner Hair Scattering**: Stephen R. Marschner, Henrik Wann Jensen, Mike Cammarano, Steve Worley, Pat Hanrahan (ACM TOG / SIGGRAPH 2003), [*Light Scattering from Human Hair Fibers*](https://doi.org/10.1145/882262.882345) — implemented in `modeling/hair_groom.xu` and `rendering/three_d/soft_hdr_hair3d.xu`.
+
+### WebAssembly Host Boundary & Text Encoding
+
+- **WASI Preview 1 & Strict UTF-8**: WASI [*wasi_snapshot_preview1*](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md) and IETF [*RFC 3629 (UTF-8)*](https://www.rfc-editor.org/rfc/rfc3629) — implemented in `platform/webgl/wasm.js`.

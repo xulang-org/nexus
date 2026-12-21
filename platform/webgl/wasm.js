@@ -200,14 +200,22 @@ function loadGame(instantiate, source, modelBytes) {
     let cachedBytes = null;
 
     function syncMemory() {
-        if (!memory || !(memory.buffer instanceof ArrayBuffer)) {
+        const buffer = memory && memory.buffer;
+        if (!buffer || typeof buffer.byteLength !== "number") {
             throw new Error("Nexus Wasm 线性内存无效");
         }
-        const buffer = memory.buffer;
         if (buffer !== cachedBuffer) {
+            let view;
+            let bytes;
+            try {
+                view = new DataView(buffer);
+                bytes = new Uint8Array(buffer);
+            } catch (_e) {
+                throw new Error("Nexus Wasm 线性内存无效");
+            }
             cachedBuffer = buffer;
-            cachedView = new DataView(buffer);
-            cachedBytes = new Uint8Array(buffer);
+            cachedView = view;
+            cachedBytes = bytes;
         }
         return cachedBuffer;
     }
@@ -357,14 +365,22 @@ function _createSessionHarness(options) {
     let cachedBytes = null;
 
     function syncMemory() {
-        if (!memory || !(memory.buffer instanceof ArrayBuffer)) {
+        const buffer = memory && memory.buffer;
+        if (!buffer || typeof buffer.byteLength !== "number") {
             throw new Error("Nexus Wasm 线性内存无效");
         }
-        const buffer = memory.buffer;
         if (buffer !== cachedBuffer) {
+            let view;
+            let bytes;
+            try {
+                view = new DataView(buffer);
+                bytes = new Uint8Array(buffer);
+            } catch (_e) {
+                throw new Error("Nexus Wasm 线性内存无效");
+            }
             cachedBuffer = buffer;
-            cachedView = new DataView(buffer);
-            cachedBytes = new Uint8Array(buffer);
+            cachedView = view;
+            cachedBytes = bytes;
         }
         return cachedBuffer;
     }
