@@ -1,0 +1,264 @@
+@main
+
+agent #"github.com/xulang-org/nexus/integration/agent"
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+mdl #"github.com/xulang-org/nexus/modeling"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+xuhead #"github.com/xulang-org/nexus/formats/xuhead"
+#encoding/binary
+#errors
+#math
+#os
+#path/filepath
+
+fn assert(ok bool, msg string) int {
+    if !ok { >> errors.new("xuhead_checks: " + msg) }
+    << 0
+}
+
+fn approx(a f64, b f64, eps f64) bool {
+    << math.abs(a - b) <= eps
+}
+
+fn try_decode_ok(raw &[]u8) int {
+    _ := xuhead.decode_xuhead_bytes(raw) >>> (err) {
+        _ := err
+        << 0
+    }
+    << 1
+}
+
+fn expect_decode_err(raw &[]u8, label string) int {
+    if try_decode_ok(raw) != 0 {
+        >> errors.new("xuhead_checks: expected decode error for " + label)
+    }
+    << 0
+}
+
+fn clone_bytes(src &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn run() int {
+    println("=== Nexus Native XuHead Checks ===")
+
+    // T1: Native template validation, bit-exact .xuhead round-trip & mmap disk save/load
+    model := xuhead.build_native_xuhead_template()
+    model.validate() >>>
+    encoded := xuhead.encode_xuhead_bytes(&model) >>>
+    decoded := xuhead.decode_xuhead_bytes(&encoded) >>>
+    reencoded := xuhead.encode_xuhead_bytes(&decoded) >>>
+    assert(encoded.len == reencoded.len, "T1: re-encoded byte length mismatch") >>>
+    for bi in 0:encoded.len {
+        if encoded[bi] != reencoded[bi] {
+            >> errors.new("xuhead_checks: T1: byte mismatch at offset " + str(bi))
+        }
+    }
+    disk_path := "build/xuhead_native_template.xuhead"
+    _ := agent.save_xuhead_model_file(disk_path + "", &model) >>>
+    disk_model := agent.load_xuhead_model_file(disk_path + "") >>>
+    assert(disk_model.header.vertex_count == model.header.vertex_count, "T1: mmap disk vertex_count mismatch") >>>
+    rc := disk_model.region_vertex_counts()
+    assert(rc[xuhead.XUHEAD_REGION_SKIN] > 0 && rc[xuhead.XUHEAD_REGION_EYE_L] > 0 &&
+        rc[xuhead.XUHEAD_REGION_EYE_R] > 0 && rc[xuhead.XUHEAD_REGION_TEETH_UPPER] > 0 &&
+        rc[xuhead.XUHEAD_REGION_TEETH_LOWER] > 0 && rc[xuhead.XUHEAD_REGION_TONGUE] > 0,
+        "T1: all anatomical regions must be populated") >>>
+    println("  [OK] T1: native XuHead validation, bit-exact .xuhead & mmap round-trip (" + str(encoded.len) + " bytes, V=" + str(model.header.vertex_count) + ", T=" + str(model.header.triangle_count) + ")")
+
+    // T2: Strict corruption rejection (7 malformed inputs)
+    le := binary.little_endian()
+    $bad_magic := clone_bytes(&encoded)
+    bad_magic[0] = u8(65)
+    expect_decode_err(&bad_magic, "bad magic") >>>
+
+    $trunc := []u8{}
+    for ti in 0:(encoded.len - 1) { trunc.push(encoded[ti]) }
+    expect_decode_err(&trunc, "truncated payload") >>>
+
+    $extra := clone_bytes(&encoded)
+    extra.push(u8(0))
+    expect_decode_err(&extra, "trailing byte") >>>
+
+    $nan_buf := clone_bytes(&encoded)
+    nan_buf[64] = u8(0)
+    nan_buf[65] = u8(0)
+    nan_buf[66] = u8(192)
+    nan_buf[67] = u8(127)
+    expect_decode_err(&nan_buf, "NaN float") >>>
+
+    tri_off := xuhead.XUHEAD_HEADER_BYTES + model.header.vertex_count * 12
+    $bad_tri := clone_bytes(&encoded)
+    _ := le.put_u32_bytes($&bad_tri, tri_off, model.header.vertex_count + 5) >>>
+    expect_decode_err(&bad_tri, "out-of-range triangle index") >>>
+
+    v := model.header.vertex_count
+    t := model.header.triangle_count
+    j_parents_off := xuhead.XUHEAD_HEADER_BYTES + v * 12 + t * 12 + v * 8 + v * 2 + v
+    $bad_parent := clone_bytes(&encoded)
+    _ := le.put_i32_bytes($&bad_parent, j_parents_off + 4, 1) >>>
+    expect_decode_err(&bad_parent, "cyclic joint parent") >>>
+
+    j_cnt := model.header.joint_count
+    d_id := model.header.identity_dim
+    sw_off := j_parents_off + j_cnt * 4 + j_cnt * 12 + d_id * j_cnt * 12 + v * 8
+    $bad_w := clone_bytes(&encoded)
+    for k in 0:16 { bad_w[sw_off + k] = u8(0) }
+    expect_decode_err(&bad_w, "zero skin weight sum") >>>
+    println("  [OK] T2: adversarial corruption guards rejected all 7 malformed inputs")
+
+    // T3: Forward evaluation math correctness
+    p_zero := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    ev0 := mdl.evaluate_xuhead(&model, &p_zero) >>>
+    for vi in 0:v {
+        tp := fm.vec3(f64(model.template_pos[vi * 3]), f64(model.template_pos[vi * 3 + 1]), f64(model.template_pos[vi * 3 + 2]))
+        assert(ev0.posed_mesh.vertices[vi].position.distance(tp) < 1e-6, "T3: zero params must match template_pos") >>>
+    }
+
+    $p_b := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_b.identity[0] = 0.8
+    p_b.identity[4] = -0.4
+    $p_p := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_p.expression[xuhead.XUHEAD_EXPR_JAW_DROP] = 0.7
+    p_p.expression[xuhead.XUHEAD_EXPR_TONGUE_OUT] = 0.5
+    $p_bp := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_bp.identity[0] = 0.8
+    p_bp.identity[4] = -0.4
+    p_bp.expression[xuhead.XUHEAD_EXPR_JAW_DROP] = 0.7
+    p_bp.expression[xuhead.XUHEAD_EXPR_TONGUE_OUT] = 0.5
+    ev_b := mdl.evaluate_xuhead(&model, &p_b) >>>
+    ev_p := mdl.evaluate_xuhead(&model, &p_p) >>>
+    ev_bp := mdl.evaluate_xuhead(&model, &p_bp) >>>
+    for vi in 0:v {
+        t_pos := ev0.bind_mesh.vertices[vi].position
+        lhs := ev_bp.bind_mesh.vertices[vi].position.sub(t_pos)
+        rhs := ev_b.bind_mesh.vertices[vi].position.sub(t_pos).add(ev_p.bind_mesh.vertices[vi].position.sub(t_pos))
+        assert(lhs.distance(rhs) < 1e-5, "T3: linear superposition violated") >>>
+    }
+
+    assert(approx(ev_b.joint_rest_positions[xuhead.XUHEAD_JOINT_EYE_L].x, -0.0352, 1e-5), "T3: EYE_L joint shift mismatch") >>>
+    assert(approx(ev_b.joint_rest_positions[xuhead.XUHEAD_JOINT_EYE_R].x, 0.0352, 1e-5), "T3: EYE_R joint shift mismatch") >>>
+
+    // Tongue regional isolation
+    $p_tng := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_tng.expression[xuhead.XUHEAD_EXPR_TONGUE_OUT] = 1.0
+    ev_tng := mdl.evaluate_xuhead(&model, &p_tng) >>>
+    $max_non_tongue := 0.0
+    $max_tongue := 0.0
+    for vi in 0:v {
+        d := ev_tng.posed_mesh.vertices[vi].position.distance(ev0.posed_mesh.vertices[vi].position)
+        if int(model.vertex_region[vi]) == xuhead.XUHEAD_REGION_TONGUE {
+            if d > max_tongue { max_tongue = d }
+        } else {
+            if d > max_non_tongue { max_non_tongue = d }
+        }
+    }
+    assert(max_tongue > 0.01 && max_non_tongue == 0.0, "T3: tongue expression leaked") >>>
+
+    // Rodrigues 90-degree eye_l yaw rotation preserves radius & isolates skin
+    $p_rot := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    half_pi := math.pi() * 0.5
+    p_rot.joint_rotations[xuhead.XUHEAD_JOINT_EYE_L] = fm.vec3(0.0, half_pi, 0.0)
+    ev_rot := mdl.evaluate_xuhead(&model, &p_rot) >>>
+    eye_l_c := ev0.joint_rest_positions[xuhead.XUHEAD_JOINT_EYE_L]
+    for vi in 0:v {
+        reg := int(model.vertex_region[vi])
+        p_orig := ev0.posed_mesh.vertices[vi].position
+        p_new := ev_rot.posed_mesh.vertices[vi].position
+        if reg == xuhead.XUHEAD_REGION_EYE_L {
+            assert(approx(p_orig.distance(eye_l_c), p_new.distance(eye_l_c), 1e-5), "T3: eyeball radius drift") >>>
+            d0 := p_orig.sub(eye_l_c)
+            exp := eye_l_c.add(fm.vec3(d0.z, d0.y, -d0.x))
+            assert(p_new.distance(exp) < 1e-5, "T3: eye_l 90-deg yaw direction mismatch") >>>
+        } else if reg == xuhead.XUHEAD_REGION_SKIN {
+            assert(p_new.distance(p_orig) < 1e-6, "T3: eye_l rotation moved skin") >>>
+        }
+    }
+
+    // Hierarchical head rotation + global translation tau
+    $p_ht := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_ht.joint_rotations[xuhead.XUHEAD_JOINT_HEAD] = fm.vec3(0.0, half_pi, 0.0)
+    tau := fm.vec3(0.25, -0.15, 0.40)
+    p_ht.translation = tau
+    ev_ht := mdl.evaluate_xuhead(&model, &p_ht) >>>
+    exp_eye_l := fm.vec3(eye_l_c.z, eye_l_c.y, -eye_l_c.x).add(tau)
+    assert(ev_ht.eye_l_pos.distance(exp_eye_l) < 1e-5, "T3: head rotation + tau mismatch") >>>
+    println("  [OK] T3: forward eval math (template, superposition, J_B shift, isolation, Rodrigues, tau)")
+
+    // T4: OpenXR 68 <-> ARKit 52, XuHead expression projection & XuHuman adapter
+    oxr_names := rm.openxr_expression_names()
+    assert(oxr_names.len == 68 && oxr_names[0] == "BROW_LOWERER_L" && oxr_names[24] == "JAW_DROP" && oxr_names[67] == "TONGUE_RIGHT",
+        "T4: OpenXR 68 catalog mismatch") >>>
+    $oxr_in := []f64{}
+    for _ in 0:rm.OPENXR_FACE_PARAM_COUNT { oxr_in.push(0.0) }
+    oxr_in[rm.OXR_EYES_CLOSED_L] = 0.9
+    oxr_in[rm.OXR_JAW_DROP] = 0.65
+    oxr_in[rm.OXR_LIP_CORNER_PULLER_L] = 0.8
+    oxr_in[rm.OXR_LIP_CORNER_PULLER_R] = 0.75
+    oxr_in[rm.OXR_TONGUE_OUT] = 0.55
+    oxr_in[rm.OXR_EYES_LOOK_RIGHT_L] = 0.3
+
+    arkit := rm.openxr68_to_arkit52(&oxr_in) >>>
+    assert(approx(arkit[8], 0.9, 1e-6) && approx(arkit[24], 0.65, 1e-6) && approx(arkit[12], 0.3, 1e-6),
+        "T4: OpenXR68 -> ARKit52 mismatch") >>>
+    oxr_rt := rm.arkit52_to_openxr68(&arkit) >>>
+    assert(approx(oxr_rt[rm.OXR_JAW_DROP], 0.65, 1e-6) && approx(oxr_rt[rm.OXR_TONGUE_OUT], 0.55, 1e-6),
+        "T4: ARKit52 -> OpenXR68 mismatch") >>>
+
+    proj_ex := mdl.openxr68_to_xuhead_expression(&model, &oxr_in) >>>
+    assert(proj_ex.len == 10 && approx(proj_ex[xuhead.XUHEAD_EXPR_BLINK_L], 0.9, 1e-6) &&
+        approx(proj_ex[xuhead.XUHEAD_EXPR_JAW_DROP], 0.65, 1e-6) && approx(proj_ex[xuhead.XUHEAD_EXPR_TONGUE_OUT], 0.55, 1e-6),
+        "T4: openxr68_to_xuhead_expression projection mismatch") >>>
+
+    // T5: JSON round-trip & XuHuman adapter
+    $p_json := rm.new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    p_json.identity[0] = 0.25
+    p_json.openxr_weights = oxr_in
+    p_json.joint_rotations[xuhead.XUHEAD_JOINT_HEAD] = fm.vec3(0.1, 0.35, 0.0)
+    raw_pj := rm.encode_xuhead_params_json(&p_json) >>>
+    dec_pj := rm.decode_xuhead_params_json(&raw_pj) >>>
+    assert(approx(dec_pj.identity[0], 0.25, 1e-5) && approx(dec_pj.openxr_weights[rm.OXR_JAW_DROP], 0.65, 1e-5),
+        "T5: XuHeadParams JSON round-trip mismatch") >>>
+
+    $xdoc := rm.new_character_studio_doc("XuHeadDriveTarget")
+    mdl.xuhead_pose_to_xuhuman($&xdoc, &dec_pj) >>>
+    assert(approx(xdoc.expressions[24], 0.65, 1e-5) && xdoc.extremity[rm.EXT_HEAD_YAW_DEG] > 19.0 && xdoc.extremity[rm.EXT_HEAD_YAW_DEG] < 21.0,
+        "T5: xuhead_pose_to_xuhuman adapter failed") >>>
+    println("  [OK] T4/T5: OpenXR 68 <-> ARKit 52, expression projection, JSON codec & XuHuman adapter")
+
+    // T6: Rigged 4-joint GLB 2.0 round-trip
+    $mat := gltf.default_material()
+    mat.base = fm.vec3(0.68, 0.48, 0.36)
+    spec := mdl.build_xuhead_skinned_glb_spec("xuhead_test", &model, &ev_rot, &p_rot, mat, false)
+    glb_raw := gltf.encode_skinned_glb(&spec) >>>
+    glb_asset := gltf.decode_glb_geometry(&glb_raw) >>>
+    sj_cnt := glb_asset.skin_joint_count(0) >>>
+    vc0 := glb_asset.vertex_count(0) >>>
+    ic0 := glb_asset.index_count(0) >>>
+    assert(glb_asset.skin_count() == 1 && sj_cnt == 4 && vc0 == v && ic0 == t * 3,
+        "T6: GLB 2.0 rigged export mismatch") >>>
+    println("  [OK] T6: rigged 4-joint GLB 2.0 export & decode round-trip (" + str(glb_raw.len) + " bytes)")
+
+    // T7: Agent bundle export (auto-projecting OpenXR68 when expression vector is empty/zero)
+    out_dir := "build/xuhead_check_bundle"
+    bundle := agent.export_xuhead_bundle(&model, &dec_pj, out_dir + "", 256) >>>
+    assert(bundle.foreground_pixels > 100, "T7: portrait PNG foreground pixels too low") >>>
+    png_raw := snapshot.read(filepath.join([out_dir + "", "portrait.png"]), snapshot.MAX_BYTES) >>>
+    assert(png_raw.len > 256 && (png_raw[0] & 255) == 137 && (png_raw[1] & 255) == 80 &&
+        (png_raw[2] & 255) == 78 && (png_raw[3] & 255) == 71, "T7: invalid PNG signature") >>>
+    println("  [OK] T7: agent export bundle verified (fg_px=" + str(bundle.foreground_pixels) + ", png=" + str(png_raw.len) + " bytes)")
+
+    println("PASS: xuhead_checks (all checks passed)")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

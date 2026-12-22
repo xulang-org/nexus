@@ -71,6 +71,11 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 - **AgX Filmic Display Transform**: Troy Sobotka, [*AgX Display Transform*](https://github.com/sobotka/AgX) — implemented in `rendering/three_d/soft_pathtrace_denoise3d.xu`.
 - **Marschner Hair Scattering**: Stephen R. Marschner, Henrik Wann Jensen, Mike Cammarano, Steve Worley, Pat Hanrahan (ACM TOG / SIGGRAPH 2003), [*Light Scattering from Human Hair Fibers*](https://doi.org/10.1145/882262.882345) — implemented in `modeling/hair_groom.xu` and `rendering/three_d/soft_hdr_hair3d.xu`.
 
+### Parametric Digital Humans & Facial Expression Standards
+
+- **Generative aNthropometric Model (Architectural Inspiration)**: Google Research (July 2026), [*GNM Head: A Generative aNthropometric Model of the human head*](https://arxiv.org/abs/2607.23687) — architectural design inspiration (spatially isolated anatomical regions, internal oral/ocular geometry, and identity-conditioned joint centers); independently implemented from scratch in pure Xu with zero external weights or runtime dependencies in `formats/xuhead/`, `resources/modeling/xuhead_params.xu`, `modeling/xuhead_eval.xu`, and `integration/agent/xuhead_agent.xu`.
+- **OpenXR Facial Tracking (`XR_ANDROID_face_tracking`)**: Khronos Group OpenXR Specification ([`XrFaceParameterIndicesANDROID`, 68 facial & tongue parameters](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrFaceParameterIndicesANDROID.html)) — implemented in `resources/modeling/xuhead_params.xu`.
+
 ### WebAssembly Host Boundary & Text Encoding
 
 - **WASI Preview 1 & Strict UTF-8**: WASI [*wasi_snapshot_preview1*](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md) and IETF [*RFC 3629 (UTF-8)*](https://www.rfc-editor.org/rfc/rfc3629) — implemented in `platform/webgl/wasm.js`.

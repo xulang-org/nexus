@@ -107,10 +107,10 @@ def main() -> int:
                 "controls.list", "controls.set", "viewport.capture_triptych",
                 "character.measurements", "fitting.critic", "character.studio",
                 "solid.spec", "solid.eval", "solid.audit", "character.attach_prop",
-                "scene.render",
+                "scene.render", "xuhead.studio",
             ):
                 assert required in tool_names, f"missing MCP tool: {required}"
-            assert len(tool_names) == 19, tool_names
+            assert len(tool_names) == 20, tool_names
 
             res_list = send_rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
             uris = {r["uri"] for r in res_list["result"]["resources"]}
@@ -340,6 +340,24 @@ def main() -> int:
             })
             assert not err and sren["instance_count"] == 2 and sren["bvh_nodes"] > 0 and scene_render_png.is_file(), sren
 
+            err, xh_insp = call_tool(proc, 30, "xuhead.studio", {"action": "inspect", "xuhead_path": "native"})
+            assert not err and xh_insp["version"] == 1 and xh_insp["vertex_count"] > 0 and xh_insp["joint_count"] == 4, xh_insp
+
+            oxr_w = [0.0] * 68
+            oxr_w[12] = 0.9
+            oxr_w[24] = 0.65
+            err, xh_map = call_tool(proc, 31, "xuhead.studio", {"action": "map_openxr_arkit", "openxr_weights": oxr_w})
+            assert not err and xh_map["count"] == 52 and abs(xh_map["arkit_weights"][8] - 0.9) < 1e-5 and abs(xh_map["arkit_weights"][24] - 0.65) < 1e-5, xh_map
+
+            xh_out = Path(td) / "xuhead_export"
+            err, xh_exp = call_tool(proc, 32, "xuhead.studio", {
+                "action": "export",
+                "xuhead_path": "native",
+                "out_dir": str(xh_out),
+                "panel_size": 256,
+            })
+            assert not err and xh_exp["foreground_pixels"] > 100 and (xh_out / "xuhead.glb").is_file() and (xh_out / "portrait.png").is_file(), xh_exp
+
             assert proc.stdin is not None
             proc.stdin.close()
             proc.wait(timeout=10)
@@ -348,7 +366,7 @@ def main() -> int:
             if proc.poll() is None:
                 proc.terminate()
 
-    print("PASS: nexus-mcp JSON-RPC 2.0 end-to-end checks (initialize, 19 tools, 6 recipes, CAS, triptych, measurements, fitting.critic, solid.eval/audit, character.attach_prop, scene.render)")
+    print("PASS: nexus-mcp JSON-RPC 2.0 end-to-end checks (initialize, 20 tools, 6 recipes, CAS, triptych, measurements, fitting.critic, solid.eval/audit, character.attach_prop, scene.render, xuhead.studio)")
     return 0
 
 

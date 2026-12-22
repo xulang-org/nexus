@@ -1,0 +1,413 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+xuhead #"github.com/xulang-org/nexus/formats/xuhead"
+#errors
+#math
+
+pub struct XuHeadEvalResult {
+    pub bind_mesh meshes.MeshData3D
+    pub posed_mesh meshes.MeshData3D
+    pub skin_weights []gltf.GlbSkinWeights4
+    pub joint_names []string
+    pub joint_rest_positions []fm.Vec3
+    pub joint_world_matrices []fm.Mat4
+    pub inverse_bind_matrices []fm.Mat4
+    pub skin_matrices []fm.Mat4
+    pub eye_l_pos fm.Vec3
+    pub eye_r_pos fm.Vec3
+    pub head_bounds fm.Aabb3
+    pub region_vertex_counts []int
+}
+
+pub fn rodrigues_axis_angle_quat(axis_angle fm.Vec3) fm.Quaternion {
+    if !axis_angle.is_finite() {
+        >> errors.new("nexus xuhead: non-finite axis-angle rotation")
+    }
+    angle := axis_angle.length()
+    if angle < 1e-12 {
+        << fm.quat_identity()
+    }
+    << fm.quat_from_axis_angle(axis_angle.scaled(1.0 / angle), angle) >>>
+}
+
+fn xuhead_region_color_rgba8(region int) int {
+    if region == xuhead.XUHEAD_REGION_EYE_L || region == xuhead.XUHEAD_REGION_EYE_R {
+        << (238 << 24) | (242 << 16) | (246 << 8) | 255
+    }
+    if region == xuhead.XUHEAD_REGION_TEETH_UPPER || region == xuhead.XUHEAD_REGION_TEETH_LOWER {
+        << (242 << 24) | (234 << 16) | (216 << 8) | 255
+    }
+    if region == xuhead.XUHEAD_REGION_TONGUE {
+        << (208 << 24) | (106 << 16) | (112 << 8) | 255
+    }
+    << (218 << 24) | (172 << 16) | (142 << 8) | 255
+}
+
+fn clamp_xuhead_f64(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+pub fn openxr68_to_xuhead_expression(model &xuhead.XuHeadModel, oxr &[]f64) []f64 {
+    if oxr.len != rm.OPENXR_FACE_PARAM_COUNT {
+        >> errors.new("nexus xuhead: expected 68 OpenXR blendshape weights")
+    }
+    d_ex := model.header.expression_dim
+    $out := []f64{}
+    for _ in 0:d_ex { out.push(0.0) }
+    if d_ex > xuhead.XUHEAD_EXPR_BLINK_L {
+        out[xuhead.XUHEAD_EXPR_BLINK_L] = clamp_xuhead_f64(oxr[rm.OXR_EYES_CLOSED_L], 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_BROW_RAISE_L {
+        out[xuhead.XUHEAD_EXPR_BROW_RAISE_L] = clamp_xuhead_f64(0.5 * (oxr[rm.OXR_INNER_BROW_RAISER_L] + oxr[rm.OXR_OUTER_BROW_RAISER_L]), 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_BLINK_R {
+        out[xuhead.XUHEAD_EXPR_BLINK_R] = clamp_xuhead_f64(oxr[rm.OXR_EYES_CLOSED_R], 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_BROW_RAISE_R {
+        out[xuhead.XUHEAD_EXPR_BROW_RAISE_R] = clamp_xuhead_f64(0.5 * (oxr[rm.OXR_INNER_BROW_RAISER_R] + oxr[rm.OXR_OUTER_BROW_RAISER_R]), 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_JAW_DROP {
+        out[xuhead.XUHEAD_EXPR_JAW_DROP] = clamp_xuhead_f64(oxr[rm.OXR_JAW_DROP], 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_SMILE_PULL {
+        out[xuhead.XUHEAD_EXPR_SMILE_PULL] = clamp_xuhead_f64(0.5 * (oxr[rm.OXR_LIP_CORNER_PULLER_L] + oxr[rm.OXR_LIP_CORNER_PULLER_R]), 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_LIP_PUCKER {
+        out[xuhead.XUHEAD_EXPR_LIP_PUCKER] = clamp_xuhead_f64(0.5 * (oxr[rm.OXR_LIP_PUCKER_L] + oxr[rm.OXR_LIP_PUCKER_R]), 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_TONGUE_OUT {
+        out[xuhead.XUHEAD_EXPR_TONGUE_OUT] = clamp_xuhead_f64(oxr[rm.OXR_TONGUE_OUT], 0.0, 1.0)
+    }
+    if d_ex > xuhead.XUHEAD_EXPR_TONGUE_UP {
+        out[xuhead.XUHEAD_EXPR_TONGUE_UP] = clamp_xuhead_f64(oxr[rm.OXR_TONGUE_UP], 0.0, 1.0)
+    }
+    << out
+}
+
+fn build_xuhead_mesh_with_smooth_normals(
+    positions &[]fm.Vec3,
+    model &xuhead.XuHeadModel
+) meshes.MeshData3D {
+    nv := model.header.vertex_count
+    nt := model.header.triangle_count
+    $normals := []fm.Vec3{}
+    normals.reserve(nv)
+    for _ in 0:nv { normals.push(fm.vec3(0.0, 0.0, 0.0)) }
+
+    for ti in 0:nt {
+        base := ti * 3
+        ia := model.triangles[base]
+        ib := model.triangles[base + 1]
+        ic := model.triangles[base + 2]
+        fnorm := positions[ib].sub(positions[ia]).cross(positions[ic].sub(positions[ia]))
+        if fnorm.is_finite() {
+            normals[ia] = normals[ia].add(fnorm)
+            normals[ib] = normals[ib].add(fnorm)
+            normals[ic] = normals[ic].add(fnorm)
+        }
+    }
+
+    has_uv := (model.header.flags & xuhead.XUHEAD_FLAG_HAS_UVS) != 0 && model.vertex_uvs.len == nv * 2
+    has_reg := model.vertex_region.len == nv
+    $mesh := meshes.new_mesh_data_3d()
+    mesh.vertices.reserve(nv)
+    for vi in 0:nv {
+        $n := normals[vi]
+        lsq := n.length_sq()
+        if !n.is_finite() || lsq <= 1e-24 {
+            n = fm.vec3(0.0, 0.0, 1.0)
+        } else {
+            inv := 1.0 / math.sqrt(lsq)
+            n = n.scaled(inv)
+        }
+        $reg := xuhead.XUHEAD_REGION_SKIN
+        if has_reg { reg = int(model.vertex_region[vi]) }
+        col := xuhead_region_color_rgba8(reg)
+        $uv := fm.vec2(0.0, 0.0)
+        if has_uv {
+            uv = fm.vec2(f64(model.vertex_uvs[vi * 2]), f64(model.vertex_uvs[vi * 2 + 1]))
+        }
+        mesh.vertices.push(meshes.Vertex3D{
+            position: positions[vi],
+            color: col,
+            normal: n,
+            uv: uv,
+            tangent: fm.vec4(0.0, 0.0, 0.0, 0.0),
+            has_uv: has_uv,
+            has_tangent: false
+        })
+    }
+    mesh.indices.reserve(nt * 3)
+    for i in 0:(nt * 3) { mesh.indices.push(model.triangles[i]) }
+    mesh.validate() >>>
+    << mesh
+}
+
+fn clone_xuhead_mesh(src &meshes.MeshData3D) meshes.MeshData3D {
+    $verts := []meshes.Vertex3D{}
+    verts.reserve(src.vertices.len)
+    for i in 0:src.vertices.len { verts.push(src.vertices[i]) }
+    $idxs := []int{}
+    idxs.reserve(src.indices.len)
+    for i in 0:src.indices.len { idxs.push(src.indices[i]) }
+    << meshes.MeshData3D{vertices: verts, indices: idxs}
+}
+
+fn clone_xuhead_weights4(src &[]gltf.GlbSkinWeights4) []gltf.GlbSkinWeights4 {
+    $out := []gltf.GlbSkinWeights4{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn clone_xuhead_mat4(src &[]fm.Mat4) []fm.Mat4 {
+    $out := []fm.Mat4{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHeadEvalResult {
+    model.validate() >>>
+    params.validate() >>>
+    h := &model.header
+    nv := h.vertex_count
+    j_cnt := h.joint_count
+    d_id := h.identity_dim
+    d_ex := h.expression_dim
+
+    if params.identity.len > d_id {
+        >> errors.new("nexus xuhead: identity param vector exceeds model identity_dim")
+    }
+    if params.expression.len > d_ex {
+        >> errors.new("nexus xuhead: expression param vector exceeds model expression_dim")
+    }
+    if params.joint_rotations.len > j_cnt {
+        >> errors.new("nexus xuhead: joint_rotations exceeds model joint_count")
+    }
+
+    n3 := nv * 3
+    $bind_f32 := []f32{}
+    bind_f32.reserve(n3)
+    for k in 0:n3 { bind_f32.push(model.template_pos[k]) }
+
+    for i in 0:params.identity.len {
+        w := params.identity[i]
+        if math.abs(w) > 1e-9 {
+            alpha := f32(w)
+            base := i * n3
+            for k in 0:n3 {
+                bind_f32[k] = bind_f32[k] + alpha * model.identity_basis[base + k]
+            }
+        }
+    }
+    for i in 0:params.expression.len {
+        w := params.expression[i]
+        if math.abs(w) > 1e-9 {
+            alpha := f32(w)
+            base := i * n3
+            for k in 0:n3 {
+                bind_f32[k] = bind_f32[k] + alpha * model.expression_basis[base + k]
+            }
+        }
+    }
+
+    // Identity-conditioned joint centers: J_B = J + sum_i beta_i * Q_i
+    $joint_rest := []fm.Vec3{}
+    joint_rest.reserve(j_cnt)
+    for j in 0:j_cnt {
+        jb := j * 3
+        joint_rest.push(fm.vec3(
+            f64(model.joint_rest_pos[jb]),
+            f64(model.joint_rest_pos[jb + 1]),
+            f64(model.joint_rest_pos[jb + 2])
+        ))
+    }
+    if model.joint_id_deltas.len > 0 {
+        j3 := j_cnt * 3
+        for i in 0:params.identity.len {
+            w := params.identity[i]
+            if math.abs(w) > 1e-9 {
+                base := i * j3
+                for j in 0:j_cnt {
+                    jb := base + j * 3
+                    joint_rest[j] = joint_rest[j].add(fm.vec3(
+                        w * f64(model.joint_id_deltas[jb]),
+                        w * f64(model.joint_id_deltas[jb + 1]),
+                        w * f64(model.joint_id_deltas[jb + 2])
+                    ))
+                }
+            }
+        }
+    }
+
+    $world_mats := []fm.Mat4{}
+    $inv_binds := []fm.Mat4{}
+    $skin_mats := []fm.Mat4{}
+    world_mats.reserve(j_cnt)
+    inv_binds.reserve(j_cnt)
+    skin_mats.reserve(j_cnt)
+    one_s := fm.vec3(1.0, 1.0, 1.0)
+    for j in 0:j_cnt {
+        $rot_aa := fm.vec3(0.0, 0.0, 0.0)
+        if j < params.joint_rotations.len { rot_aa = params.joint_rotations[j] }
+        q := rodrigues_axis_angle_quat(rot_aa) >>>
+        parent := model.joint_parents[j]
+        $wm := fm.identity_3d()
+        if parent < 0 {
+            wm = fm.from_trs(joint_rest[j], q, one_s)
+        } else {
+            local_t := joint_rest[j].sub(joint_rest[parent])
+            wm = world_mats[parent].multiply(fm.from_trs(local_t, q, one_s))
+        }
+        ib := fm.translation_3d(joint_rest[j].neg())
+        sm := wm.multiply(ib)
+        world_mats.push(wm)
+        inv_binds.push(ib)
+        skin_mats.push(sm)
+    }
+
+    $bind_pos := []fm.Vec3{}
+    $posed_pos := []fm.Vec3{}
+    $skin_w := []gltf.GlbSkinWeights4{}
+    bind_pos.reserve(nv)
+    posed_pos.reserve(nv)
+    skin_w.reserve(nv)
+
+    $bmin := fm.vec3(1e30, 1e30, 1e30)
+    $bmax := fm.vec3(-1e30, -1e30, -1e30)
+    tau := params.translation
+
+    for vi in 0:nv {
+        p_bind := fm.vec3(f64(bind_f32[vi * 3]), f64(bind_f32[vi * 3 + 1]), f64(bind_f32[vi * 3 + 2]))
+        bind_pos.push(p_bind)
+
+        sb := vi * 4
+        j0 := model.skin_joints4[sb]
+        j1 := model.skin_joints4[sb + 1]
+        j2 := model.skin_joints4[sb + 2]
+        j3 := model.skin_joints4[sb + 3]
+        w0 := f64(model.skin_weights4[sb])
+        w1 := f64(model.skin_weights4[sb + 1])
+        w2 := f64(model.skin_weights4[sb + 2])
+        w3 := f64(model.skin_weights4[sb + 3])
+
+        $acc := fm.vec3(0.0, 0.0, 0.0)
+        if w0 > 0.0 { acc = acc.add(skin_mats[j0].transform_point(p_bind).scaled(w0)) }
+        if w1 > 0.0 { acc = acc.add(skin_mats[j1].transform_point(p_bind).scaled(w1)) }
+        if w2 > 0.0 { acc = acc.add(skin_mats[j2].transform_point(p_bind).scaled(w2)) }
+        if w3 > 0.0 { acc = acc.add(skin_mats[j3].transform_point(p_bind).scaled(w3)) }
+        p_posed := acc.add(tau)
+        posed_pos.push(p_posed)
+        skin_w.push(gltf.make_skin_weights4(j0, j1, j2, j3, w0, w1, w2, w3))
+
+        bmin = fm.min_vec3(bmin, p_posed)
+        bmax = fm.max_vec3(bmax, p_posed)
+    }
+
+    bind_mesh := build_xuhead_mesh_with_smooth_normals(&bind_pos, model) >>>
+    posed_mesh := build_xuhead_mesh_with_smooth_normals(&posed_pos, model) >>>
+
+    $eye_l := fm.vec3(0.0, 0.0, 0.0)
+    $eye_r := fm.vec3(0.0, 0.0, 0.0)
+    if j_cnt > xuhead.XUHEAD_JOINT_EYE_L {
+        eye_l = world_mats[xuhead.XUHEAD_JOINT_EYE_L].transform_point(fm.vec3(0.0, 0.0, 0.0)).add(tau)
+    }
+    if j_cnt > xuhead.XUHEAD_JOINT_EYE_R {
+        eye_r = world_mats[xuhead.XUHEAD_JOINT_EYE_R].transform_point(fm.vec3(0.0, 0.0, 0.0)).add(tau)
+    }
+
+    << XuHeadEvalResult{
+        bind_mesh: bind_mesh,
+        posed_mesh: posed_mesh,
+        skin_weights: skin_w,
+        joint_names: xuhead.default_xuhead_joint_names(j_cnt),
+        joint_rest_positions: joint_rest,
+        joint_world_matrices: world_mats,
+        inverse_bind_matrices: inv_binds,
+        skin_matrices: skin_mats,
+        eye_l_pos: eye_l,
+        eye_r_pos: eye_r,
+        head_bounds: fm.Aabb3{minimum: bmin, maximum: bmax},
+        region_vertex_counts: model.region_vertex_counts()
+    }
+}
+
+pub fn build_xuhead_skinned_glb_spec(
+    name string,
+    model &xuhead.XuHeadModel,
+    eval &XuHeadEvalResult,
+    params &rm.XuHeadParams,
+    mat gltf.MaterialDescription,
+    neutral_pose bool
+) gltf.GlbSkinnedExportSpec {
+    j_cnt := model.header.joint_count
+    $nodes := []gltf.GlbSkinnedNode{}
+    nodes.push(gltf.default_skinned_node(name + "_mesh", -1, 0, 0))
+
+    $joint_node_indices := []int{}
+    for j in 0:j_cnt {
+        parent := model.joint_parents[j]
+        $node_parent := 0
+        $local_t := eval.joint_rest_positions[j]
+        if parent >= 0 {
+            node_parent = 1 + parent
+            local_t = eval.joint_rest_positions[j].sub(eval.joint_rest_positions[parent])
+        }
+        $rot_v4 := fm.vec4(0.0, 0.0, 0.0, 1.0)
+        if !neutral_pose && j < params.joint_rotations.len {
+            q := rodrigues_axis_angle_quat(params.joint_rotations[j]) >>>
+            rot_v4 = q.to_vec4()
+        }
+        nodes.push(gltf.GlbSkinnedNode{
+            name: eval.joint_names[j] + "",
+            parent: node_parent,
+            mesh: -1,
+            skin: -1,
+            translation: local_t,
+            rotation: rot_v4,
+            scale: fm.vec3(1.0, 1.0, 1.0)
+        })
+        joint_node_indices.push(1 + j)
+    }
+
+    prim := gltf.GlbSkinnedPrimitive{
+        mesh: clone_xuhead_mesh(&eval.bind_mesh),
+        material: 0,
+        weights: clone_xuhead_weights4(&eval.skin_weights)
+    }
+    mesh := gltf.GlbSkinnedMesh{name: name + "", primitives: [prim]}
+    skin := gltf.GlbExportSkin{
+        name: name + "_skin",
+        skeleton: 1,
+        joints: joint_node_indices,
+        inverse_bind: clone_xuhead_mat4(&eval.inverse_bind_matrices)
+    }
+    << gltf.GlbSkinnedExportSpec{
+        generator: "nexus-xuhead",
+        meshes: [mesh],
+        nodes: nodes,
+        skins: [skin],
+        materials: [mat]
+    }
+}
+
+pub fn xuhead_pose_to_xuhuman(doc $&rm.CharacterStudioDoc, params &rm.XuHeadParams) int {
+    params.validate() >>>
+    if params.openxr_weights.len == rm.OPENXR_FACE_PARAM_COUNT {
+        rm.apply_openxr68_to_xuhuman(doc, &params.openxr_weights) >>>
+    }
+    if params.joint_rotations.len > xuhead.XUHEAD_JOINT_HEAD {
+        rad2deg := 180.0 / math.pi()
+        hr := params.joint_rotations[xuhead.XUHEAD_JOINT_HEAD]
+        doc.extremity[rm.EXT_HEAD_PITCH_DEG] = clamp_xuhead_f64(hr.x * rad2deg, -45.0, 45.0)
+        doc.extremity[rm.EXT_HEAD_YAW_DEG] = clamp_xuhead_f64(hr.y * rad2deg, -70.0, 70.0)
+    }
+    << 0
+}

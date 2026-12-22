@@ -131,8 +131,10 @@ check: layers native canvas-shaders mesh-shaders
 	$(XU) check examples/tetris_3d
 	$(XU) check examples/face_sculpt_3d
 	$(XU) check examples/character_studio_3d
+	$(XU) check examples/xuhead_3d
 	$(XU) check examples/solid_pipe_3d
 	$(XU) check tests/character_anatomy_checks.xu
+	$(XU) check tests/xuhead_checks.xu
 	$(XU) check tests/garment_drape_checks.xu
 	$(XU) check tests/hair_studio_checks.xu
 	$(XU) check tests/solid_pipe_checks.xu
@@ -1300,7 +1302,16 @@ face-sculpt-3d-test: mesh-shaders canvas-shaders
 	$(PYTHON) tools/package_face_studio_app.py
 	./build/face-sculpt-3d-checks build/nexus-face-sculpt-3d
 
-.PHONY: site site-serve
+.PHONY: site site-serve xuhead-test
+xuhead-test: sdk
+	mkdir -p build
+	$(XU) build $(XU_BUILD_FLAGS) tests/xuhead_checks.xu -o build/xuhead-checks
+	./build/xuhead-checks
+	$(XU) build $(XU_BUILD_FLAGS) examples/xuhead_3d -o build/nexus-xuhead-3d
+	./build/nexus-xuhead-3d --output build/xuhead_demo --panel-size 256
+	$(XU) build $(XU_BUILD_FLAGS) cmd/nexus_mcp -o build/nexus-mcp
+	$(PYTHON) tests/nexus_mcp_checks.py --bin build/nexus-mcp
+
 site:
 	python3 ../xulang-org/site-kit/build.py --repo . --output site/dist
 site-serve: site
