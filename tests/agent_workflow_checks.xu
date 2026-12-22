@@ -1,0 +1,198 @@
+@main
+
+agent #"github.com/xulang-org/nexus/integration/agent"
+fm #"github.com/xulang-org/nexus/foundation/math"
+resource #"github.com/xulang-org/nexus/resources/scene"
+scene_fmt #"github.com/xulang-org/nexus/formats/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#os
+#strings
+
+fn assert(ok bool, msg string) int {
+    if !ok { >> errors.new("agent_workflow_checks: " + msg) }
+    << 0
+}
+
+fn make_temp_scene(path string) int {
+    root := resource.node(-1, "World", resource.NODE_3D)
+    $child := resource.node(0, "Hero", resource.NODE_3D)
+    child.local_3d = fm.translation_3d(fm.vec3(1.0, 0.0, 2.0))
+    doc := resource.make_document([root, child]) >>>
+    encoded := scene_fmt.encode(&doc) >>>
+    snapshot.write_atomic(path + "", &encoded) >>>
+    << 0
+}
+
+fn run() int {
+    println("=== Nexus AI-Native Agent Workflow Core Test Suite ===")
+    scene_path := "/tmp/nexus_agent_workflow_test.xuscene"
+    make_temp_scene(scene_path + "") >>>
+
+    // 1. scene.inspect
+    summary := agent.inspect_scene_summary_json(scene_path + "") >>>
+    sdoc := json.parse_max(&summary, 65536)
+    assert(sdoc.ok(), "scene summary parses as JSON") >>>
+    assert(strings.contains(&summary, "\"node_count\":2") && strings.contains(&summary, "Hero"), "summary reports World+Hero") >>>
+    println("  [OK] scene.inspect returned compact JSON summary")
+
+    // 2. scene.patch dry-run does not mutate disk
+    ops_dry := "[{\"op\":\"add_node\",\"parent\":\"World\",\"name\":\"Crate\",\"kind\":\"Node3D\",\"position\":[3,0,-1]}]"
+    r_dry := agent.apply_scene_patch_json(scene_path + "", &ops_dry, true) >>>
+    assert(r_dry.dry_run && r_dry.applied_ops == 1 && r_dry.node_count == 3, "dry-run computes 3 nodes") >>>
+    after_dry := agent.inspect_scene_summary_json(scene_path + "") >>>
+    assert(strings.contains(&after_dry, "\"node_count\":2"), "dry-run left disk untouched") >>>
+
+    // 3. scene.patch real write: add node, rename, move, set material override
+    ops_real := "[" +
+        "{\"op\":\"add_node\",\"parent\":\"World\",\"name\":\"Crate\",\"kind\":\"Node3D\",\"position\":[3,0,-1]}," +
+        "{\"op\":\"set_trs_3d\",\"node\":\"Hero\",\"position\":[2,1,0],\"rotation_deg\":[0,45,0],\"scale\":[1,1,1]}," +
+        "{\"op\":\"set_material_override\",\"node\":\"Crate\",\"slot\":0,\"name\":\"CrateMat\",\"base_color\":[0.99,0.99,0.99],\"metallic\":0.0,\"roughness\":0.05}," +
+        "{\"op\":\"rename_node\",\"node\":\"Crate\",\"name\":\"BrightCrate\"}" +
+        "]"
+    r_real := agent.apply_scene_patch_json(scene_path + "", &ops_real, false) >>>
+    assert(r_real.applied_ops == 4 && r_real.node_count == 3 && r_real.before_hash != r_real.after_hash, "4 patch ops applied") >>>
+    p_json := r_real.to_json()
+    assert(strings.contains(&p_json, "BrightCrate"), "patch diff reports BrightCrate") >>>
+
+    // 4. critic.check catches PBR energy conservation + mirror roughness warnings
+    crep := agent.run_scene_critic(scene_path + "")
+    assert(crep.passed, "warnings alone still pass non-strict critic") >>>
+    assert(crep.warning_count >= 2, "critic catches bright albedo and mirror roughness warnings") >>>
+    cjson := crep.to_json()
+    assert(strings.contains(&cjson, "PBR_ALBEDO_TOO_BRIGHT") && strings.contains(&cjson, "PBR_MIRROR_ROUGHNESS"), "expected PBR issue codes present") >>>
+    println("  [OK] scene.patch + critic.check detected PBR albedo/roughness issues")
+
+    // 5. Fix material via material.write and confirm warnings clear
+    mat_fix := "{\"name\":\"FixedCrate\",\"base_color\":[0.6,0.5,0.4],\"metallic\":0.0,\"roughness\":0.55}"
+    _ := agent.write_material_override_json(scene_path + "", "BrightCrate", 0, &mat_fix, false) >>>
+    crep2 := agent.run_scene_critic(scene_path + "")
+    assert(crep2.passed && crep2.error_count == 0 && crep2.warning_count == 0, "critic clean after material fix") >>>
+
+    // 6. remove_node drops BrightCrate and its material override cleanly
+    ops_rm := "[{\"op\":\"remove_node\",\"node\":\"BrightCrate\"}]"
+    r_rm := agent.apply_scene_patch_json(scene_path + "", &ops_rm, false) >>>
+    assert(r_rm.node_count == 2, "remove_node restored 2 nodes") >>>
+    _ := os.remove(scene_path + "")
+
+    // 7. critic.play: reachable goal with determinism verification
+    sc_ok_json := "{" +
+        "\"name\":\"ReachGoal\",\"seed\":42,\"ticks_per_second\":60,\"max_frames\":400," +
+        "\"agent_speed\":6.0,\"start\":[0,0,0],\"bounds_min\":[-8,-1,-8],\"bounds_max\":[8,4,8]," +
+        "\"obstacles\":[{\"min\":[-1,-1,-3],\"max\":[1,2,-2]}]," +
+        "\"goals\":[{\"name\":\"GoalA\",\"position\":[0,0,-5],\"radius\":1.0}]," +
+        "\"verify_determinism\":true}"
+    sc_ok := agent.parse_scenario_json(&sc_ok_json) >>>
+    pr_ok := agent.run_playtest(&sc_ok)
+    assert(pr_ok.passed && pr_ok.goals_reached == 1 && pr_ok.determinism_verified, "playtest reached goal deterministically: " + pr_ok.to_json()) >>>
+    println("  [OK] critic.play navigated obstacle in " + str(pr_ok.frames_executed) + " frames (determinism verified)")
+
+    // 8. critic.play: detects silent audio defect
+    sc_aud_json := "{" +
+        "\"name\":\"SilentAudio\",\"seed\":7,\"max_frames\":100," +
+        "\"start\":[0,0,0],\"bounds_min\":[-5,-1,-5],\"bounds_max\":[5,4,5]," +
+        "\"goals\":[],\"check_audio_rms\":true,\"audio_rms_peak\":0.0}"
+    sc_aud := agent.parse_scenario_json(&sc_aud_json) >>>
+    pr_aud := agent.run_playtest(&sc_aud)
+    assert(!pr_aud.passed && strings.contains(&pr_aud.to_json(), "SILENT_AUDIO"), "playtest flags silent audio") >>>
+
+    // 9. critic.play: detects unreachable goal surrounded by walls
+    sc_blk_json := "{" +
+        "\"name\":\"BlockedGoal\",\"seed\":7,\"max_frames\":180," +
+        "\"start\":[0,0,0],\"bounds_min\":[-8,-1,-8],\"bounds_max\":[8,4,8]," +
+        "\"obstacles\":[{\"min\":[-8,-1,-3],\"max\":[8,2,-1]}]," +
+        "\"goals\":[{\"name\":\"Sealed\",\"position\":[0,0,-5],\"radius\":0.75}]}"
+    sc_blk := agent.parse_scenario_json(&sc_blk_json) >>>
+    pr_blk := agent.run_playtest(&sc_blk)
+    assert(!pr_blk.passed && pr_blk.goals_reached == 0, "playtest flags unreachable goal") >>>
+    println("  [OK] critic.play defect detection (silent audio & unreachable goal)")
+
+    // 10. material.compare (pure-CPU multi-lighting HDR software probe)
+    dark_probe := agent.MaterialProbeInput{
+        base_color: fm.vec3(0.18, 0.16, 0.14),
+        metallic: 0.0,
+        roughness: 0.55,
+        emission: fm.vec3(0.0, 0.0, 0.0),
+        has_ref_luma: true,
+        ref_luma: 0.65,
+        has_ref_rgb: false,
+        ref_rgb: fm.vec3(0.0, 0.0, 0.0),
+        has_ref_contrast: false,
+        ref_contrast: 0.0,
+        has_ref_highlight: true,
+        ref_highlight: 0.5
+    }
+    mc := agent.compare_material(&dark_probe)
+    assert(mc.rigs.len == 3, "evaluated 3 lighting rigs (afternoon_sun/backlight/dusk)") >>>
+    assert(!mc.passed && mc.advices.len >= 1, "dark material triggers actionable delta advice") >>>
+    assert(mc.suggested_base_color.x > dark_probe.base_color.x, "suggested base_color brightens dark material") >>>
+    mc_json := mc.to_json()
+    assert(strings.contains(&mc_json, "afternoon_sun") && strings.contains(&mc_json, "backlight") && strings.contains(&mc_json, "dusk"), "all 3 rigs serialized") >>>
+    assert(strings.contains(&mc_json, "multiply base_color by"), "numeric multiplier advice present") >>>
+    println("  [OK] material.compare produced multi-rig HDR metrics & numeric PBR advice")
+
+    // 11. Phase 1 Visual-Closed-Loop Character Studio: CAS controls, busy_reason, triptych, camera_key, measurements & <0.2pp fitting.critic
+    xh_base := "/tmp/nexus_agent_studio_base.xuhuman"
+    xh_cand := "/tmp/nexus_agent_studio_cand.xuhuman"
+    base_doc := agent.create_default_studio_doc("AgentClosedLoop", true, false) >>>
+    agent.save_xuhuman_file(xh_base + "", &base_doc) >>>
+    agent.save_xuhuman_file(xh_cand + "", &base_doc) >>>
+
+    clist := agent.studio_controls_list_file(xh_cand + "", "body", false) >>>
+    assert(strings.contains(&clist, "\"returned\":4") && strings.contains(&clist, "body.height_cm"), "controls.list returns body group controls") >>>
+
+    // Atomic CAS batch failure: 2nd mutation has stale expected=180.0 (actual=173.0) -> entire batch must reject!
+    stale_batch := "[" +
+        "{\"id\":\"torso.waist_girth\",\"value\":0.35,\"expected\":0.0}," +
+        "{\"id\":\"body.height_cm\",\"value\":176.0,\"expected\":180.0}" +
+        "]"
+    cas_fail := agent.studio_controls_set_file(xh_cand + "", &stale_batch, 0.0001, false) >>>
+    assert(!cas_fail.applied && cas_fail.updated_count == 0 && cas_fail.failures.len == 1, "stale CAS batch atomically rejected") >>>
+    after_fail := agent.load_xuhuman_file(xh_cand + "") >>>
+    assert(after_fail.body[0] == 173.0 && after_fail.body[8] == 0.0, "rejected CAS batch left all controls untouched") >>>
+
+    // Busy-state guard rejection
+    $busy_doc := agent.load_xuhuman_file(xh_cand + "") >>>
+    busy_doc.busy_reason = "xpbd_garment_draping"
+    agent.save_xuhuman_file(xh_cand + "", &busy_doc) >>>
+    valid_batch := "[{\"id\":\"style.is_anime\",\"value\":1.0,\"expected\":0.0}]"
+    busy_res := agent.studio_controls_set_file(xh_cand + "", &valid_batch, 0.0001, false) >>>
+    assert(!busy_res.applied && busy_res.busy_rejected, "busy_reason blocks concurrent agent mutations") >>>
+
+    // Clear busy_reason and apply valid CAS style mutation (does not alter geometry -> silhouette IoU drop == 0.0 < 0.2 pp!)
+    busy_doc.busy_reason = ""
+    agent.save_xuhuman_file(xh_cand + "", &busy_doc) >>>
+    ok_res := agent.studio_controls_set_file(xh_cand + "", &valid_batch, 0.0001, false) >>>
+    assert(ok_res.applied && ok_res.updated_count == 1, "valid CAS batch applied cleanly") >>>
+
+    cand_doc := agent.load_xuhuman_file(xh_cand + "") >>>
+    t_base := agent.capture_character_triptych(&base_doc, "full", 128, false, "") >>>
+    t_cand := agent.capture_character_triptych(&cand_doc, "full", 128, false, "") >>>
+    assert(t_base.width == 384 && t_base.height == 128 && t_base.panels.len == 3, "triptych stitches 3x1 panels") >>>
+    assert(t_base.triptych_camera_key == t_cand.triptych_camera_key, "camera_key matches across controlled style pass") >>>
+
+    fit_ok := agent.evaluate_fitting_critic_triptych(&t_base, &t_cand, 0.002, 0.5)
+    assert(fit_ok.passed && fit_ok.camera_keys_matched && fit_ok.sole_grounded && fit_ok.worst_iou_drop < 0.002,
+        "fitting.critic passes <0.2pp IoU non-regression & <=0.5mm sole gate: " + fit_ok.to_json()) >>>
+
+    // Major silhouette change triggers fitting.critic regression failure (> 0.2 pp IoU drop)
+    big_change := "[{\"id\":\"torso.shoulder_width\",\"value\":0.95,\"expected\":0.0},{\"id\":\"torso.hip_width\",\"value\":0.95,\"expected\":0.0}]"
+    _ := agent.studio_controls_set_file(xh_cand + "", &big_change, 0.0001, false) >>>
+    changed_doc := agent.load_xuhuman_file(xh_cand + "") >>>
+    t_changed := agent.capture_character_triptych(&changed_doc, "full", 128, false, "") >>>
+    fit_reg := agent.evaluate_fitting_critic_triptych(&t_base, &t_changed, 0.002, 0.5)
+    assert(!fit_reg.passed && fit_reg.worst_iou_drop > 0.002, "fitting.critic catches >0.2pp silhouette regression") >>>
+
+    _ := os.remove(xh_base + "")
+    _ := os.remove(xh_cand + "")
+    println("  [OK] CAS controls, busy_reason, triptych camera_key & <0.2pp fitting.critic verified")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

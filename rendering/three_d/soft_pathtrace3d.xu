@@ -1,0 +1,685 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#errors
+#math
+
+fn pt_eval_sky(sky &PathTraceSky3D, rd fm.Vec3) fm.Vec3 {
+    if rd.y >= 0.0 {
+        t := math.pow_f64(pt_clamp01(rd.y), 0.65)
+        << sky.horizon.lerp(sky.zenith, t).scaled(sky.intensity)
+    }
+    t_g := pt_clamp01(-rd.y * 2.5)
+    << sky.horizon.lerp(sky.ground, t_g).scaled(sky.intensity)
+}
+
+fn pt_build_onb_u(n fm.Vec3) fm.Vec3 {
+    $ref := fm.vec3(0.0, 1.0, 0.0)
+    if math.abs(n.y) > 0.9 { ref = fm.vec3(1.0, 0.0, 0.0) }
+    << ref.cross(n).normalized_or_zero()
+}
+
+fn pt_sample_cosine_hemisphere(n fm.Vec3, r1 f64, r2 f64) fm.Vec3 {
+    phi := 2.0 * math.pi() * r1
+    sr := math.sqrt(r2)
+    lx := math.cos(phi) * sr
+    ly := math.sin(phi) * sr
+    lz := math.sqrt(math.max(0.0, 1.0 - r2))
+    u := pt_build_onb_u(n)
+    v := n.cross(u)
+    << u.scaled(lx).add(v.scaled(ly)).add(n.scaled(lz)).normalized_or_zero()
+}
+
+fn pt_sample_ggx_half(n fm.Vec3, alpha f64, r1 f64, r2 f64) fm.Vec3 {
+    a2 := alpha * alpha
+    phi := 2.0 * math.pi() * r1
+    cos_th := math.sqrt((1.0 - r2) / math.max(1e-8, 1.0 + (a2 - 1.0) * r2))
+    sin_th := math.sqrt(math.max(0.0, 1.0 - cos_th * cos_th))
+    u := pt_build_onb_u(n)
+    v := n.cross(u)
+    << u.scaled(math.cos(phi) * sin_th).add(v.scaled(math.sin(phi) * sin_th)).add(n.scaled(cos_th)).normalized_or_zero()
+}
+
+fn pt_schlick_fresnel(cos_th f64, f0 fm.Vec3) fm.Vec3 {
+    m := pt_clamp01(1.0 - cos_th)
+    m2 := m * m
+    m5 := m2 * m2 * m
+    << f0.add(fm.vec3(1.0 - f0.x, 1.0 - f0.y, 1.0 - f0.z).scaled(m5))
+}
+
+fn pt_dielectric_fresnel(cos_i_in f64, eta f64) f64 {
+    cos_i := pt_clamp01(math.abs(cos_i_in))
+    sin2_t := eta * eta * math.max(0.0, 1.0 - cos_i * cos_i)
+    if sin2_t >= 1.0 { << 1.0 }
+    cos_t := math.sqrt(math.max(0.0, 1.0 - sin2_t))
+    rs := (eta * cos_i - cos_t) / math.max(1e-8, eta * cos_i + cos_t)
+    rp := (cos_i - eta * cos_t) / math.max(1e-8, cos_i + eta * cos_t)
+    << 0.5 * (rs * rs + rp * rp)
+}
+
+fn pt_eval_direct_bsdf(
+    n fm.Vec3,
+    v fm.Vec3,
+    l fm.Vec3,
+    albedo fm.Vec3,
+    metallic f64,
+    roughness f64,
+    f0_scalar f64,
+    clearcoat f64,
+    cc_rough f64,
+    sheen f64
+) fm.Vec3 {
+    ndotl := n.dot(l)
+    ndotv := n.dot(v)
+    if ndotl <= 1e-5 || ndotv <= 1e-5 { << fm.vec3(0.0, 0.0, 0.0) }
+    h := v.add(l).normalized_or_zero()
+    ndoth := math.max(1e-5, n.dot(h))
+    vdoth := math.max(1e-5, v.dot(h))
+
+    f0 := fm.vec3(f0_scalar, f0_scalar, f0_scalar).lerp(albedo, metallic)
+    f_term := pt_schlick_fresnel(vdoth, f0)
+
+    alpha := math.max(0.02, roughness * roughness)
+    a2 := alpha * alpha
+    denom_d := ndoth * ndoth * (a2 - 1.0) + 1.0
+    d_ggx := a2 / math.max(1e-8, math.pi() * denom_d * denom_d)
+
+    k := (roughness + 1.0) * (roughness + 1.0) * 0.125
+    g1_v := ndotv / (ndotv * (1.0 - k) + k)
+    g1_l := ndotl / (ndotl * (1.0 - k) + k)
+    spec := f_term.scaled((d_ggx * g1_v * g1_l) / math.max(1e-5, 4.0 * ndotv * ndotl))
+
+    kd := fm.vec3(1.0 - f_term.x, 1.0 - f_term.y, 1.0 - f_term.z).scaled(1.0 - metallic)
+    diff := kd.mul_components(albedo).scaled(1.0 / math.pi())
+
+    $out := diff.add(spec)
+    if sheen > 0.001 && metallic < 0.99 {
+        sh_rim := math.pow_f64(pt_clamp01(1.0 - vdoth), 4.0) * sheen * (1.0 - metallic) * 0.25
+        out = out.add(fm.vec3(sh_rim, sh_rim, sh_rim))
+    }
+    if clearcoat > 0.001 {
+        cc_a := math.max(0.02, cc_rough * cc_rough)
+        cc_a2 := cc_a * cc_a
+        cc_den := ndoth * ndoth * (cc_a2 - 1.0) + 1.0
+        cc_d := cc_a2 / math.max(1e-8, math.pi() * cc_den * cc_den)
+        cc_f := 0.04 + 0.96 * math.pow_f64(pt_clamp01(1.0 - vdoth), 5.0)
+        cc_spec := clearcoat * cc_f * cc_d * 0.25 / math.max(0.05, ndotv)
+        out = out.scaled(1.0 - clearcoat * cc_f * 0.5).add(fm.vec3(cc_spec, cc_spec, cc_spec))
+    }
+    << out.scaled(ndotl)
+}
+
+fn pt_trace_ray(
+    sc &PtSceneData,
+    ro_in fm.Vec3,
+    rd_in fm.Vec3,
+    max_bounces int,
+    rng $&PtRng,
+    stack $&[]int,
+    out_albedo $&fm.Vec3,
+    out_normal $&fm.Vec3,
+    out_depth $&f64,
+    out_hit $&bool
+) fm.Vec3 {
+    $ro := ro_in
+    $rd := rd_in
+    $throughput := fm.vec3(1.0, 1.0, 1.0)
+    $radiance := fm.vec3(0.0, 0.0, 0.0)
+    *out_hit = false
+
+    for bounce in 0:(max_bounces + 1) {
+        hit := pt_intersect_bvh(&sc.nodes, &sc.tris, ro, rd, 0.0005, 1e20, stack)
+        if !hit.hit {
+            sky_c := pt_eval_sky(&sc.sky, rd)
+            radiance = radiance.add(throughput.mul_components(sky_c))
+            if bounce == 0 {
+                out_albedo.x = sky_c.x
+                out_albedo.y = sky_c.y
+                out_albedo.z = sky_c.z
+                out_normal.x = 0.0
+                out_normal.y = 0.0
+                out_normal.z = 1.0
+                *out_depth = 0.0
+            }
+            <-
+        }
+
+        midx := hit.mat_idx
+        mat := &sc.materials[midx]
+        $albedo := mat.base_color
+        $rough := mat.roughness
+        if mat.proc_kind != PT_PROC_NONE {
+            pf := pt_eval_proc_pattern(mat.proc_kind, hit.local_pos, hit.shade_n, mat.proc_scale, mat.triplanar, mat.seed)
+            t := pt_clamp01(pf * mat.proc_contrast)
+            albedo = mat.base_color.lerp(mat.secondary_color, t)
+            rough = math.max(0.02, math.min(1.0, mat.roughness + (t - 0.5) * 0.12 * mat.proc_contrast))
+        }
+
+        entering := rd.dot(hit.geom_n) < 0.0
+        $n := hit.shade_n
+        if !entering { n = n.neg() }
+        if n.dot(rd.neg()) < 0.0 {
+            if entering { n = hit.geom_n } else { n = hit.geom_n.neg() }
+        }
+
+        if bounce == 0 {
+            *out_hit = true
+            if mat.transmission > 0.35 || (mat.metallic > 0.8 && rough < 0.12) {
+                out_albedo.x = 1.0
+                out_albedo.y = 1.0
+                out_albedo.z = 1.0
+            } else {
+                out_albedo.x = math.max(0.05, albedo.x)
+                out_albedo.y = math.max(0.05, albedo.y)
+                out_albedo.z = math.max(0.05, albedo.z)
+            }
+            out_normal.x = n.x
+            out_normal.y = n.y
+            out_normal.z = n.z
+            *out_depth = hit.t
+        }
+
+        if mat.emission.x > 0.0 || mat.emission.y > 0.0 || mat.emission.z > 0.0 {
+            radiance = radiance.add(throughput.mul_components(mat.emission))
+        }
+        if bounce >= max_bounces { <- }
+
+        v := rd.neg()
+        f0_s := ((mat.ior - 1.0) / (mat.ior + 1.0)) * ((mat.ior - 1.0) / (mat.ior + 1.0))
+
+        // Dielectric refractive glass branch
+        if mat.transmission > 0.01 && rng.next_f64() < mat.transmission {
+            $eta := 1.0 / math.max(1.001, mat.ior)
+            if !entering { eta = math.max(1.001, mat.ior) }
+            $micro_n := n
+            if rough > 0.03 {
+                micro_n = pt_sample_ggx_half(n, rough * rough, rng.next_f64(), rng.next_f64())
+                if micro_n.dot(v) <= 0.0 { micro_n = n }
+            }
+            cos_i := pt_clamp01(v.dot(micro_n))
+            fres := pt_dielectric_fresnel(cos_i, eta)
+            sin2_t := eta * eta * math.max(0.0, 1.0 - cos_i * cos_i)
+            if sin2_t >= 1.0 || rng.next_f64() < fres {
+                rd = rd.sub(micro_n.scaled(2.0 * rd.dot(micro_n))).normalized_or_zero()
+                ro = hit.pos.add(n.scaled(0.0008))
+            } else {
+                cos_t := math.sqrt(math.max(0.0, 1.0 - sin2_t))
+                rd = rd.scaled(eta).add(micro_n.scaled(eta * cos_i - cos_t)).normalized_or_zero()
+                ro = hit.pos.sub(n.scaled(0.0008))
+                throughput = throughput.mul_components(albedo)
+            }
+            ->
+        }
+
+        // Next-Event Estimation (NEE) direct lighting across all scene lights
+        shadow_orig := hit.pos.add(n.scaled(0.0008))
+        for li in 0:sc.lights.len {
+            lt := &sc.lights[li]
+            if lt.intensity <= 0.0 { -> }
+            $l_dir := fm.vec3(0.0, 1.0, 0.0)
+            $l_dist := 1e12
+            $li_rad := fm.vec3(0.0, 0.0, 0.0)
+
+            if lt.kind == PT_LIGHT_SUN {
+                $sd := lt.direction
+                if lt.radius > 0.0005 {
+                    ang := 2.0 * math.pi() * rng.next_f64()
+                    rr := lt.radius * math.sqrt(rng.next_f64())
+                    sd = sd.add(lt.u_axis.scaled(math.cos(ang) * rr)).add(lt.v_axis.scaled(math.sin(ang) * rr)).normalized_or_zero()
+                }
+                l_dir = sd
+                li_rad = lt.color.scaled(lt.intensity)
+            } else if lt.kind == PT_LIGHT_AREA {
+                su := (rng.next_f64() * 2.0 - 1.0) * lt.half_size.x
+                sv := (rng.next_f64() * 2.0 - 1.0) * lt.half_size.y
+                lp := lt.position.add(lt.u_axis.scaled(su)).add(lt.v_axis.scaled(sv))
+                to_l := lp.sub(hit.pos)
+                d2 := math.max(1e-4, to_l.length_sq())
+                l_dist = math.sqrt(d2)
+                l_dir = to_l.scaled(1.0 / l_dist)
+                cos_l := math.abs(lt.direction.dot(l_dir.neg()))
+                if cos_l > 0.001 {
+                    area_m2 := 4.0 * lt.half_size.x * lt.half_size.y
+                    li_rad = lt.color.scaled(lt.intensity * area_m2 * cos_l / d2)
+                }
+            } else {
+                $lp := lt.position
+                if lt.radius > 0.001 {
+                    ang := 2.0 * math.pi() * rng.next_f64()
+                    rr := lt.radius * math.sqrt(rng.next_f64())
+                    lp = lp.add(lt.u_axis.scaled(math.cos(ang) * rr)).add(lt.v_axis.scaled(math.sin(ang) * rr))
+                }
+                to_l := lp.sub(hit.pos)
+                d2 := math.max(1e-4, to_l.length_sq())
+                l_dist = math.sqrt(d2)
+                l_dir = to_l.scaled(1.0 / l_dist)
+                $falloff := 1.0 / d2
+                if lt.kind == PT_LIGHT_SPOT {
+                    spot_cos := lt.direction.dot(l_dir.neg())
+                    if spot_cos <= lt.cos_outer {
+                        falloff = 0.0
+                    } else if spot_cos < lt.cos_inner {
+                        st := (spot_cos - lt.cos_outer) / math.max(1e-5, lt.cos_inner - lt.cos_outer)
+                        falloff = falloff * st * st
+                    }
+                }
+                li_rad = lt.color.scaled(lt.intensity * falloff)
+            }
+
+            if (li_rad.x + li_rad.y + li_rad.z) > 1e-6 && n.dot(l_dir) > 1e-5 {
+                vis := pt_occluded_bvh(&sc.nodes, &sc.tris, shadow_orig, l_dir, 0.0005, l_dist - 0.001, &sc.materials, stack)
+                if (vis.x + vis.y + vis.z) > 1e-5 {
+                    bsdf_c := pt_eval_direct_bsdf(
+                        n, v, l_dir, albedo, mat.metallic, rough, f0_s,
+                        mat.clearcoat, mat.clearcoat_roughness, mat.sheen
+                    )
+                    contrib := throughput.mul_components(bsdf_c).mul_components(li_rad).mul_components(vis)
+                    radiance = radiance.add(contrib)
+                }
+            }
+        }
+
+        // Indirect bounce sampling (specular GGX/clearcoat vs cosine diffuse)
+        f_approx := f0_s + (1.0 - f0_s) * math.pow_f64(pt_clamp01(1.0 - math.max(0.0, n.dot(v))), 5.0)
+        p_spec := pt_clamp01(math.max(0.08, mat.metallic + (1.0 - mat.metallic) * math.max(f_approx, mat.clearcoat * 0.35)))
+        if rng.next_f64() < p_spec {
+            $eff_rough := rough
+            if mat.clearcoat > 0.25 && mat.metallic < 0.25 && rng.next_f64() < 0.5 {
+                eff_rough = mat.clearcoat_roughness
+            }
+            alpha := math.max(0.02, eff_rough * eff_rough)
+            h := pt_sample_ggx_half(n, alpha, rng.next_f64(), rng.next_f64())
+            l_out := rd.sub(h.scaled(2.0 * rd.dot(h))).normalized_or_zero()
+            if l_out.dot(n) <= 1e-5 { <- }
+            vdoth := math.max(1e-4, v.dot(h))
+            f0_v := fm.vec3(f0_s, f0_s, f0_s).lerp(albedo, mat.metallic)
+            f_col := pt_schlick_fresnel(vdoth, f0_v)
+            throughput = throughput.mul_components(f_col).scaled(1.0 / p_spec)
+            ro = shadow_orig
+            rd = l_out
+        } else {
+            if mat.metallic >= 0.999 { <- }
+            l_out := pt_sample_cosine_hemisphere(n, rng.next_f64(), rng.next_f64())
+            if l_out.dot(n) <= 1e-5 { <- }
+            diff_w := albedo.scaled((1.0 - mat.metallic) / math.max(0.05, 1.0 - p_spec))
+            throughput = throughput.mul_components(diff_w)
+            ro = shadow_orig
+            rd = l_out
+        }
+
+        if bounce >= 2 {
+            p_survive := math.max(0.10, math.min(0.95, math.max(throughput.x, math.max(throughput.y, throughput.z))))
+            if rng.next_f64() > p_survive { <- }
+            throughput = throughput.scaled(1.0 / p_survive)
+        }
+    }
+
+    peak := math.max(radiance.x, math.max(radiance.y, radiance.z))
+    if peak > 24.0 {
+        radiance = radiance.scaled(24.0 / peak)
+    }
+    << radiance
+}
+
+fn pt_render_band(
+    sc &PtSceneData,
+    width int,
+    height int,
+    spp int,
+    max_bounces int,
+    base_seed int,
+    band_id int,
+    y0 int,
+    y1 int
+) PtBandResult {
+    rows := y1 - y0
+    px_cnt := rows * width
+    $hdr := []f64{}
+    $alb := []f64{}
+    $nrms := []fm.Vec3{}
+    $deps := []f64{}
+    $hits := []u8{}
+    hdr.resize_zero(px_cnt * 3)
+    alb.resize_zero(px_cnt * 3)
+    deps.resize_zero(px_cnt)
+    hits.resize_zero(px_cnt)
+    for _ in 0:px_cnt { nrms.push(fm.vec3(0.0, 0.0, 1.0)) }
+
+    $bvh_stack := []int{}
+    bvh_stack.reserve(64)
+    inv_w := 1.0 / f64(width)
+    inv_h := 1.0 / f64(height)
+    inv_spp := 1.0 / f64(spp)
+
+    for y in y0:y1 {
+        local_row := (y - y0) * width
+        for x in 0:width {
+            p_idx := local_row + x
+            $rng := PtRng{state: fm.hash_3d(x + 11, y + 37, base_seed, 99194853)}
+            $col_acc := fm.vec3(0.0, 0.0, 0.0)
+            $alb_acc := fm.vec3(0.0, 0.0, 0.0)
+            $nrm_acc := fm.vec3(0.0, 0.0, 0.0)
+            $dep_acc := 0.0
+            $hit_cnt := 0
+
+            for s in 0:spp {
+                $jx := 0.5
+                $jy := 0.5
+                if spp > 1 || s > 0 {
+                    jx = rng.next_f64()
+                    jy = rng.next_f64()
+                }
+                ndc_x := ((f64(x) + jx) * inv_w) * 2.0 - 1.0
+                ndc_y := 1.0 - ((f64(y) + jy) * inv_h) * 2.0
+
+                $ro := sc.cam_eye
+                pinhole_raw := sc.cam_fwd.add(sc.cam_right.scaled(ndc_x * sc.half_w)).add(sc.cam_up.scaled(ndc_y * sc.half_h))
+                pinhole_dir := pinhole_raw.normalized_or_zero()
+                $rd := pinhole_dir
+
+                if sc.aperture > 0.0001 && sc.focus_dist > 0.05 {
+                    focus_pt := sc.cam_eye.add(pinhole_dir.scaled(sc.focus_dist))
+                    ang := 2.0 * math.pi() * rng.next_f64()
+                    lr := sc.aperture * 0.5 * math.sqrt(rng.next_f64())
+                    ro = sc.cam_eye.add(sc.cam_right.scaled(math.cos(ang) * lr)).add(sc.cam_up.scaled(math.sin(ang) * lr))
+                    rd = focus_pt.sub(ro).normalized_or_zero()
+                }
+
+                $sa := fm.vec3(1.0, 1.0, 1.0)
+                $sn := fm.vec3(0.0, 0.0, 1.0)
+                $sd := 0.0
+                $sh := false
+                sample_c := pt_trace_ray(sc, ro, rd, max_bounces, $&rng, $&bvh_stack, $&sa, $&sn, $&sd, $&sh)
+                col_acc = col_acc.add(sample_c)
+                if sh {
+                    hit_cnt += 1
+                    alb_acc = alb_acc.add(sa)
+                    nrm_acc = nrm_acc.add(sn)
+                    dep_acc += sd
+                }
+            }
+
+            co := p_idx * 3
+            hdr[co] = col_acc.x * inv_spp
+            hdr[co + 1] = col_acc.y * inv_spp
+            hdr[co + 2] = col_acc.z * inv_spp
+
+            if hit_cnt > 0 {
+                inv_hc := 1.0 / f64(hit_cnt)
+                hits[p_idx] = u8(1)
+                alb[co] = alb_acc.x * inv_hc
+                alb[co + 1] = alb_acc.y * inv_hc
+                alb[co + 2] = alb_acc.z * inv_hc
+                nrms[p_idx] = nrm_acc.normalized_or_zero()
+                deps[p_idx] = dep_acc * inv_hc
+            }
+        }
+    }
+
+    << PtBandResult{
+        band_id: band_id,
+        y0: y0,
+        y1: y1,
+        hdr: hdr,
+        albedo: alb,
+        normals: nrms,
+        depths: deps,
+        hits: hits
+    }
+}
+
+fn pt_worker_entry(
+    sc PtSceneData,
+    width int,
+    height int,
+    spp int,
+    max_bounces int,
+    base_seed int,
+    band_id int,
+    y0 int,
+    y1 int,
+    done chan PtBandResult
+) {
+    res := pt_render_band(&sc, width, height, spp, max_bounces, base_seed, band_id, y0, y1)
+    done <- res
+}
+
+fn clone_pt_scene_for_worker(sc &PtSceneData) PtSceneData {
+    $ts := []PtTriangle{}
+    ts.reserve(sc.tris.len)
+    for i in 0:sc.tris.len { ts.push(sc.tris[i]) }
+    $ns := []PtBvhNode{}
+    ns.reserve(sc.nodes.len)
+    for i in 0:sc.nodes.len { ns.push(sc.nodes[i]) }
+    $ms := []PathTraceMaterial3D{}
+    ms.reserve(sc.materials.len)
+    for i in 0:sc.materials.len { ms.push(sc.materials[i]) }
+    $ls := []PathTraceLight3D{}
+    ls.reserve(sc.lights.len)
+    for i in 0:sc.lights.len { ls.push(sc.lights[i]) }
+    << PtSceneData{
+        tris: ts,
+        nodes: ns,
+        materials: ms,
+        lights: ls,
+        sky: sc.sky,
+        cam_eye: sc.cam_eye,
+        cam_fwd: sc.cam_fwd,
+        cam_right: sc.cam_right,
+        cam_up: sc.cam_up,
+        half_w: sc.half_w,
+        half_h: sc.half_h,
+        aperture: sc.aperture,
+        focus_dist: sc.focus_dist
+    }
+}
+
+// Multi-core deterministic CPU SAH-BVH Path Tracer with Next-Event Estimation, Dielectric Glass,
+// Clearcoat, 3D Solid Procedural Textures, G-Buffer À-Trous Wavelet Denoiser, and AgX Tone Mapping.
+pub fn render_pathtrace_scene_3d(
+    instances &[]PathTraceInstance3D,
+    materials &[]PathTraceMaterial3D,
+    lights &[]PathTraceLight3D,
+    sky &PathTraceSky3D,
+    camera &PathTraceCamera3D,
+    cfg &PathTraceConfig3D
+) PathTraceResult3D {
+    if cfg.width < 8 || cfg.width > 4096 || cfg.height < 8 || cfg.height > 4096 {
+        >> errors.new("nexus pathtrace: resolution must be in 8..4096")
+    }
+    if cfg.spp < 1 || cfg.spp > 4096 || cfg.max_bounces < 0 || cfg.max_bounces > 16 {
+        >> errors.new("nexus pathtrace: spp must be in 1..4096 and max_bounces in 0..16")
+    }
+
+    $mats := []PathTraceMaterial3D{}
+    if materials.len == 0 {
+        mats.push(default_pathtrace_material())
+    } else {
+        for i in 0:materials.len { mats.push(materials[i]) }
+    }
+
+    $raw_tris := []PtTriangle{}
+    for ii in 0:instances.len {
+        inst := &instances[ii]
+        tc := inst.mesh.triangle_count()
+        if tc <= 0 { -> }
+        $midx := inst.material_index
+        if midx < 0 || midx >= mats.len { midx = 0 }
+        xf := inst.transform
+        verts := &inst.mesh.vertices
+        idxs := &inst.mesh.indices
+        for ti in 0:tc {
+            ia := idxs[ti * 3]
+            ib := idxs[ti * 3 + 1]
+            ic := idxs[ti * 3 + 2]
+            lp0 := verts[ia].position
+            lp1 := verts[ib].position
+            lp2 := verts[ic].position
+            wp0 := xf.transform_point(lp0)
+            wp1 := xf.transform_point(lp1)
+            wp2 := xf.transform_point(lp2)
+            e1 := wp1.sub(wp0)
+            e2 := wp2.sub(wp0)
+            gn_raw := e1.cross(e2)
+            if gn_raw.length_sq() <= 1e-20 { -> }
+            gn := gn_raw.normalized_or_zero()
+            wn0 := xf.transform_direction(verts[ia].normal).normalized_or_zero()
+            wn1 := xf.transform_direction(verts[ib].normal).normalized_or_zero()
+            wn2 := xf.transform_direction(verts[ic].normal).normalized_or_zero()
+            bmin := fm.min_vec3(wp0, fm.min_vec3(wp1, wp2))
+            bmax := fm.max_vec3(wp0, fm.max_vec3(wp1, wp2))
+            ctr := wp0.add(wp1).add(wp2).scaled(1.0 / 3.0)
+            raw_tris.push(PtTriangle{
+                p0: wp0, e1: e1, e2: e2,
+                n0: wn0, n1: wn1, n2: wn2, geom_n: gn,
+                lp0: lp0, lp1: lp1, lp2: lp2,
+                centroid: ctr, bmin: bmin, bmax: bmax,
+                mat_idx: midx
+            })
+        }
+    }
+
+    $tri_order := []int{}
+    tri_order.reserve(raw_tris.len)
+    for i in 0:raw_tris.len { tri_order.push(i) }
+    bvh_nodes := build_sah_bvh(&raw_tris, $&tri_order)
+
+    $ordered_tris := []PtTriangle{}
+    ordered_tris.reserve(raw_tris.len)
+    for i in 0:tri_order.len {
+        ti := tri_order[i]
+        ordered_tris.push(raw_tris[ti])
+    }
+
+    $fwd := camera.target.sub(camera.eye).normalized_or_zero()
+    if fwd.length_sq() < 0.25 { fwd = fm.vec3(0.0, 0.0, -1.0) }
+    $up_in := camera.up.normalized_or_zero()
+    if up_in.length_sq() < 0.25 || math.abs(fwd.dot(up_in)) > 0.98 {
+        up_in = fm.vec3(0.0, 1.0, 0.0)
+        if math.abs(fwd.dot(up_in)) > 0.98 { up_in = fm.vec3(0.0, 0.0, 1.0) }
+    }
+    right := fwd.cross(up_in).normalized_or_zero()
+    cam_up := right.cross(fwd).normalized_or_zero()
+
+    fov_rad := math.max(8.0, math.min(130.0, camera.fov_deg)) * (math.pi() / 180.0)
+    half_h := math.tan(fov_rad * 0.5)
+    aspect := f64(cfg.width) / f64(cfg.height)
+    half_w := half_h * aspect
+    $f_dist := camera.focus_dist
+    if f_dist <= 0.0 {
+        f_dist = math.max(0.5, camera.target.distance(camera.eye))
+    }
+
+    $copied_lights := []PathTraceLight3D{}
+    for i in 0:lights.len { copied_lights.push(lights[i]) }
+
+    sc := PtSceneData{
+        tris: ordered_tris,
+        nodes: bvh_nodes,
+        materials: mats,
+        lights: copied_lights,
+        sky: PathTraceSky3D{zenith: sky.zenith, horizon: sky.horizon, ground: sky.ground, intensity: sky.intensity},
+        cam_eye: camera.eye,
+        cam_fwd: fwd,
+        cam_right: right,
+        cam_up: cam_up,
+        half_w: half_w,
+        half_h: half_h,
+        aperture: math.max(0.0, camera.aperture),
+        focus_dist: f_dist
+    }
+
+    $n_workers := cfg.workers
+    if n_workers <= 0 { n_workers = 8 }
+    if n_workers > PT_MAX_WORKERS { n_workers = PT_MAX_WORKERS }
+    if n_workers > cfg.height { n_workers = cfg.height }
+
+    total_px := cfg.width * cfg.height
+    $full_hdr := []f64{}
+    $full_alb := []f64{}
+    $full_nrm := []fm.Vec3{}
+    $full_dep := []f64{}
+    $full_hit := []u8{}
+    full_hdr.resize_zero(total_px * 3)
+    full_alb.resize_zero(total_px * 3)
+    full_dep.resize_zero(total_px)
+    full_hit.resize_zero(total_px)
+    for _ in 0:total_px { full_nrm.push(fm.vec3(0.0, 0.0, 1.0)) }
+
+    if n_workers <= 1 {
+        b0 := pt_render_band(&sc, cfg.width, cfg.height, cfg.spp, cfg.max_bounces, cfg.seed, 0, 0, cfg.height)
+        for p in 0:total_px {
+            full_hdr[p * 3] = b0.hdr[p * 3]
+            full_hdr[p * 3 + 1] = b0.hdr[p * 3 + 1]
+            full_hdr[p * 3 + 2] = b0.hdr[p * 3 + 2]
+            full_alb[p * 3] = b0.albedo[p * 3]
+            full_alb[p * 3 + 1] = b0.albedo[p * 3 + 1]
+            full_alb[p * 3 + 2] = b0.albedo[p * 3 + 2]
+            full_nrm[p] = b0.normals[p]
+            full_dep[p] = b0.depths[p]
+            full_hit[p] = b0.hits[p]
+        }
+    } else {
+        $nw := n_workers
+        if nw < 2 { nw = 2 }
+        done_ch := chan PtBandResult{cap: 16}
+        for wi in 1:nw {
+            wy0 := (cfg.height * wi) / nw
+            wy1 := (cfg.height * (wi + 1)) / nw
+            w_sc := clone_pt_scene_for_worker(&sc)
+            xu pt_worker_entry(w_sc, cfg.width, cfg.height, cfg.spp, cfg.max_bounces, cfg.seed, wi, wy0, wy1, done_ch)
+        }
+        y0_end := cfg.height / nw
+        b_main := pt_render_band(&sc, cfg.width, cfg.height, cfg.spp, cfg.max_bounces, cfg.seed, 0, 0, y0_end)
+        for p in 0:(y0_end * cfg.width) {
+            full_hdr[p * 3] = b_main.hdr[p * 3]
+            full_hdr[p * 3 + 1] = b_main.hdr[p * 3 + 1]
+            full_hdr[p * 3 + 2] = b_main.hdr[p * 3 + 2]
+            full_alb[p * 3] = b_main.albedo[p * 3]
+            full_alb[p * 3 + 1] = b_main.albedo[p * 3 + 1]
+            full_alb[p * 3 + 2] = b_main.albedo[p * 3 + 2]
+            full_nrm[p] = b_main.normals[p]
+            full_dep[p] = b_main.depths[p]
+            full_hit[p] = b_main.hits[p]
+        }
+        for _ in 1:n_workers {
+            bw := <-done_ch
+            base_px := bw.y0 * cfg.width
+            cnt_px := (bw.y1 - bw.y0) * cfg.width
+            for p in 0:cnt_px {
+                dst := base_px + p
+                full_hdr[dst * 3] = bw.hdr[p * 3]
+                full_hdr[dst * 3 + 1] = bw.hdr[p * 3 + 1]
+                full_hdr[dst * 3 + 2] = bw.hdr[p * 3 + 2]
+                full_alb[dst * 3] = bw.albedo[p * 3]
+                full_alb[dst * 3 + 1] = bw.albedo[p * 3 + 1]
+                full_alb[dst * 3 + 2] = bw.albedo[p * 3 + 2]
+                full_nrm[dst] = bw.normals[p]
+                full_dep[dst] = bw.depths[p]
+                full_hit[dst] = bw.hits[p]
+            }
+        }
+    }
+
+    $denoised := []f64{}
+    if cfg.denoise {
+        denoised = denoise_atrous_gbuffer(&full_hdr, &full_alb, &full_nrm, &full_dep, &full_hit, cfg.width, cfg.height, 3)
+    } else {
+        denoised.reserve(full_hdr.len)
+        for i in 0:full_hdr.len { denoised.push(full_hdr[i]) }
+    }
+
+    exp_v := math.max(0.01, cfg.exposure)
+    rgba := tonemap_hdr_to_rgba8(&denoised, cfg.width, cfg.height, cfg.tonemap_mode, exp_v)
+
+    << PathTraceResult3D{
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        bvh_nodes: sc.nodes.len,
+        triangles: sc.tris.len,
+        raw_hdr_rgb: full_hdr,
+        denoised_hdr_rgb: denoised,
+        rgba_pixels: rgba
+    }
+}

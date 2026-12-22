@@ -1,0 +1,730 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+resource #"github.com/xulang-org/nexus/resources/scene"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+scene_fmt #"github.com/xulang-org/nexus/formats/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
+#encoding/json
+#errors
+#math
+#strconv
+#strings
+
+const PI_VAL = 3.14159265358979323846
+
+pub struct ScenePatchResult {
+    pub applied_ops int
+    pub dry_run bool
+    pub before_hash string
+    pub after_hash string
+    pub diff_lines []string
+    pub node_count int
+    pub encoded_scene string
+}
+
+fn fmt_num(v f64) string {
+    $clean := v
+    if clean == 0.0 { clean = 0.0 }
+    << strconv.format_float(clean, 103, -1) >>> (err) {
+        _ := err
+        << "0"
+    }
+}
+
+fn bool_json(v bool) string {
+    if v { << "true" }
+    << "false"
+}
+
+fn compose_trs_mat4(pos fm.Vec3, rot_deg fm.Vec3, scale fm.Vec3) fm.Mat4 {
+    rad := PI_VAL / 180.0
+    rx := rot_deg.x * rad
+    ry := rot_deg.y * rad
+    rz := rot_deg.z * rad
+    cs := math.cos(rz)
+    sn := math.sin(rz)
+    rotz := fm.Mat4{
+        c0: fm.vec4(cs, sn, 0.0, 0.0),
+        c1: fm.vec4(-sn, cs, 0.0, 0.0),
+        c2: fm.vec4(0.0, 0.0, 1.0, 0.0),
+        c3: fm.vec4(0.0, 0.0, 0.0, 1.0)
+    }
+    rot := rotz.multiply(fm.rotation_y(ry)).multiply(fm.rotation_x(rx))
+    $m := rot.multiply(fm.scale_3d(scale))
+    m.c3 = fm.vec4(pos.x, pos.y, pos.z, 1.0)
+    << m
+}
+
+fn compose_transform_2d(x f64, y f64, rot_deg f64, sx f64, sy f64) fm.Transform2D {
+    rad := rot_deg * (PI_VAL / 180.0)
+    c := math.cos(rad)
+    s := math.sin(rad)
+    << fm.Transform2D{
+        a: c * sx,
+        b: s * sx,
+        c: -s * sy,
+        d: c * sy,
+        tx: x,
+        ty: y
+    }
+}
+
+fn read_vec3_field(doc &json.Doc, obj int, key string, fallback fm.Vec3) fm.Vec3 {
+    k := key + ""
+    if !doc.has(obj, k + "") { << fallback }
+    arr := doc.get(obj, k + "")
+    if arr < 0 || !doc.is_list(arr) || doc.count(arr) < 3 {
+        >> errors.new("scene.patch: '" + k + "' must be [x,y,z] array")
+    }
+    vx := doc.as_f64(doc.at(arr, 0)) >>>
+    vy := doc.as_f64(doc.at(arr, 1)) >>>
+    vz := doc.as_f64(doc.at(arr, 2)) >>>
+    << fm.vec3(vx, vy, vz)
+}
+
+fn read_f64_field(doc &json.Doc, obj int, key string, fallback f64) f64 {
+    k := key + ""
+    if !doc.has(obj, k + "") { << fallback }
+    << doc.as_f64(doc.get(obj, k + "")) >>>
+}
+
+fn resolve_node_ref(nodes &[]resource.NodeData, doc &json.Doc, obj int, key string) int {
+    k := key + ""
+    if !doc.has(obj, k + "") {
+        >> errors.new("scene.patch: missing '" + k + "' field")
+    }
+    n := doc.get(obj, k + "")
+    if doc.is_string(n) {
+        target := doc.as_string(n) >>>
+        for i in 0:nodes.len {
+            if nodes[i].name == target { << i }
+        }
+        parsed := strconv.atoi(&target) >>> (err) {
+            _ := err
+            >> errors.new("scene.patch: node not found: " + target)
+        }
+        if parsed < 0 || parsed >= nodes.len {
+            >> errors.new("scene.patch: node index out of range: " + str(parsed))
+        }
+        << parsed
+    }
+    idx := doc.as_int(n) >>>
+    if idx < 0 || idx >= nodes.len {
+        >> errors.new("scene.patch: node index out of range: " + str(idx))
+    }
+    << idx
+}
+
+fn subtree_end(nodes &[]resource.NodeData, idx int) int {
+    $end := idx + 1
+    while end < nodes.len && nodes[end].parent >= idx {
+        end = end + 1
+    }
+    << end
+}
+
+fn remap_index(old_idx int, map_idx &[]int) int {
+    if old_idx < 0 || old_idx >= map_idx.len { << -1 }
+    << map_idx[old_idx]
+}
+
+fn rebuild_document_remapped(
+    orig &resource.Document,
+    nodes_src &[]resource.NodeData,
+    old_to_new &[]int
+) resource.Document {
+    $nodes := []resource.NodeData{}
+    nodes.reserve(nodes_src.len)
+    for i in 0:nodes_src.len {
+        nodes.push(nodes_src[i])
+    }
+    base := resource.make_document(nodes) >>>
+
+    $surfaces := []resource.Surface{}
+    $used_uids := map[string]bool{}
+    for i in 0:orig.surface_count() {
+        sf := orig.surface(i) >>>
+        ni := remap_index(sf.node, old_to_new)
+        if ni >= 0 {
+            used_uids[sf.resource_uid + ""] = true
+            $lvs := []resource.SurfaceLevel{}
+            for j in 0:sf.levels.len {
+                lv := &sf.levels[j]
+                used_uids[lv.resource_uid + ""] = true
+                lvs.push(resource.SurfaceLevel{
+                    distance: lv.distance,
+                    resource_uid: lv.resource_uid + "",
+                    primitive: lv.primitive
+                })
+            }
+            surfaces.push(resource.Surface{
+                node: ni,
+                resource_uid: sf.resource_uid + "",
+                primitive: sf.primitive,
+                levels: lvs,
+                hysteresis: sf.hysteresis
+            })
+        }
+    }
+
+    $buses := []resource.AudioBus{}
+    for i in 0:orig.audio_bus_count() {
+        buses.push(orig.audio_bus(i) >>>)
+    }
+    $emitters := []resource.AudioEmitter{}
+    for i in 0:orig.audio_count() {
+        $em := orig.audio_emitter(i) >>>
+        ni := remap_index(em.node, old_to_new)
+        if ni < 0 { -> }
+        used_uids[em.resource_uid + ""] = true
+        em.node = ni
+        emitters.push(em)
+    }
+
+    $scripts := []resource.ScriptAttachment{}
+    for i in 0:orig.script_count() {
+        $sc := orig.script(i) >>>
+        ni := remap_index(sc.node, old_to_new)
+        if ni < 0 { -> }
+        used_uids[sc.resource_uid + ""] = true
+        sc.node = ni
+        scripts.push(sc)
+    }
+    $conns := []resource.ScriptConnection{}
+    for i in 0:orig.script_connection_count() {
+        $cn := orig.script_connection(i) >>>
+        sa := remap_index(cn.source, old_to_new)
+        ta := remap_index(cn.target, old_to_new)
+        if sa < 0 || ta < 0 { -> }
+        cn.source = sa
+        cn.target = ta
+        conns.push(cn)
+    }
+
+    $lights := []resource.LightAttachment{}
+    for i in 0:orig.light_count() {
+        $lt := orig.light(i) >>>
+        ni := remap_index(lt.node, old_to_new)
+        if ni < 0 { -> }
+        lt.node = ni
+        lights.push(lt)
+    }
+
+    $sprites := []resource.Sprite3DAttachment{}
+    for i in 0:orig.sprite_3d_count() {
+        $sp := orig.sprite_3d(i) >>>
+        ni := remap_index(sp.node, old_to_new)
+        if ni < 0 { -> }
+        used_uids[sp.resource_uid + ""] = true
+        sp.node = ni
+        sprites.push(sp)
+    }
+
+    $tilemaps := []resource.TileMap2DAttachment{}
+    for i in 0:orig.tilemap_2d_count() {
+        $tm := orig.tilemap_2d(i) >>>
+        ni := remap_index(tm.node, old_to_new)
+        if ni < 0 { -> }
+        if tm.resource_uid.len > 0 { used_uids[tm.resource_uid + ""] = true }
+        tm.node = ni
+        tilemaps.push(tm)
+    }
+
+    $envs := []resource.EnvironmentAttachment{}
+    for i in 0:orig.environment_count() {
+        $ev := orig.environment(i) >>>
+        ni := remap_index(ev.node, old_to_new)
+        if ni < 0 { -> }
+        ev.node = ni
+        envs.push(ev)
+    }
+
+    $bodies := []resource.RigidBody3DAttachment{}
+    for i in 0:orig.rigid_body_3d_count() {
+        $rb := orig.rigid_body_3d(i) >>>
+        ni := remap_index(rb.node, old_to_new)
+        if ni < 0 { -> }
+        rb.node = ni
+        bodies.push(rb)
+    }
+
+    $joints := []resource.Joint3DAttachment{}
+    for i in 0:orig.joint_3d_count() {
+        $jt := orig.joint_3d(i) >>>
+        na := remap_index(jt.node_a, old_to_new)
+        nb := remap_index(jt.node_b, old_to_new)
+        if na < 0 || nb < 0 { -> }
+        jt.node_a = na
+        jt.node_b = nb
+        joints.push(jt)
+    }
+
+    $terrains := []resource.TerrainAttachment{}
+    for i in 0:orig.terrain_count() {
+        $tr := orig.terrain(i) >>>
+        ni := remap_index(tr.node, old_to_new)
+        if ni < 0 { -> }
+        tr.node = ni
+        terrains.push(tr)
+    }
+
+    $particles := []resource.ParticleEmitter3DAttachment{}
+    for i in 0:orig.particle_emitter_3d_count() {
+        $pe := orig.particle_emitter_3d(i) >>>
+        ni := remap_index(pe.node, old_to_new)
+        if ni < 0 { -> }
+        pe.node = ni
+        particles.push(pe)
+    }
+
+    $prefabs := []resource.PrefabInstanceAttachment{}
+    for i in 0:orig.prefab_instance_count() {
+        $pf := orig.prefab_instance(i) >>>
+        ni := remap_index(pf.node, old_to_new)
+        if ni < 0 { -> }
+        used_uids[pf.scene_uid + ""] = true
+        pf.node = ni
+        prefabs.push(pf)
+    }
+
+    $edit_meshes := []resource.EditableMeshAttachment{}
+    for i in 0:orig.editable_mesh_count() {
+        $em := orig.editable_mesh(i) >>>
+        ni := remap_index(em.node, old_to_new)
+        if ni < 0 { -> }
+        em.node = ni
+        edit_meshes.push(em)
+    }
+
+    $csgs := []resource.CsgTreeAttachment{}
+    for i in 0:orig.csg_tree_count() {
+        $ct := orig.csg_tree(i) >>>
+        ni := remap_index(ct.node, old_to_new)
+        if ni < 0 { -> }
+        ct.node = ni
+        csgs.push(ct)
+    }
+
+    $mats := []resource.MaterialOverrideAttachment{}
+    for i in 0:orig.material_override_count() {
+        $mo := orig.material_override(i) >>>
+        ni := remap_index(mo.node, old_to_new)
+        if ni < 0 { -> }
+        if mo.material.base_texture_uid.len > 0 { used_uids[mo.material.base_texture_uid + ""] = true }
+        if mo.material.orm_texture_uid.len > 0 { used_uids[mo.material.orm_texture_uid + ""] = true }
+        if mo.material.normal_texture_uid.len > 0 { used_uids[mo.material.normal_texture_uid + ""] = true }
+        if mo.material.emission_texture_uid.len > 0 { used_uids[mo.material.emission_texture_uid + ""] = true }
+        if mo.material.occlusion_texture_uid.len > 0 { used_uids[mo.material.occlusion_texture_uid + ""] = true }
+        mo.node = ni
+        mats.push(mo)
+    }
+
+    $refs := []resource.ResourceReference{}
+    for i in 0:orig.resource_count() {
+        r := orig.resource(i) >>>
+        if !used_uids.has(r.uid) { -> }
+        refs.push(r)
+    }
+
+    modern := resource.with_modern_attachments(
+        &base, refs, surfaces, buses, emitters, scripts, conns, lights,
+        sprites, tilemaps, envs, bodies, joints, terrains, particles, prefabs
+    ) >>>
+    if edit_meshes.len > 0 || csgs.len > 0 || mats.len > 0 {
+        << resource.with_modeling_attachments(&modern, edit_meshes, csgs, mats) >>>
+    }
+    << modern
+}
+
+pub fn inspect_scene_summary_json(scene_path string) string {
+    raw := snapshot.read(scene_path + "", scene_fmt.MAX_BYTES) >>>
+    doc := scene_fmt.decode(&raw) >>>
+    $b := strings.new_byte_builder(1024)
+    sp := scene_path + ""
+    h := sha256.sum256(raw + "")
+    b.write_str("{\"path\":" + json.quote(&sp) +
+        ",\"sha256\":" + json.quote(&h) +
+        ",\"node_count\":" + str(doc.node_count()) +
+        ",\"resource_count\":" + str(doc.resource_count()) +
+        ",\"light_count\":" + str(doc.light_count()) +
+        ",\"material_override_count\":" + str(doc.material_override_count()) +
+        ",\"rigid_body_count\":" + str(doc.rigid_body_3d_count()) +
+        ",\"script_count\":" + str(doc.script_count()) +
+        ",\"nodes\":[")
+    for i in 0:doc.node_count() {
+        if i > 0 { b.write_str(",") }
+        nd := doc.node_at_ref(i) >>>
+        $kind_s := "Node3D"
+        if nd.kind == resource.NODE_GROUP { kind_s = "Node" }
+        if nd.kind == resource.NODE_2D { kind_s = "Node2D" }
+        nm := nd.name + ""
+        b.write_str("{\"index\":" + str(i) +
+            ",\"parent\":" + str(nd.parent) +
+            ",\"name\":" + json.quote(&nm) +
+            ",\"kind\":" + json.quote(&kind_s) +
+            ",\"visible\":" + bool_json(nd.visible))
+        if nd.kind == resource.NODE_2D {
+            b.write_str(",\"pos\":[" + fmt_num(nd.local.tx) + "," + fmt_num(nd.local.ty) + "]")
+        } else if nd.kind == resource.NODE_3D {
+            p := nd.local_3d.c3
+            b.write_str(",\"pos\":[" + fmt_num(p.x) + "," + fmt_num(p.y) + "," + fmt_num(p.z) + "]")
+        }
+        b.write_str("}")
+    }
+    b.write_str("],\"material_overrides\":[")
+    for i in 0:doc.material_override_count() {
+        if i > 0 { b.write_str(",") }
+        mo := doc.material_override(i) >>>
+        mn := mo.material.name + ""
+        bc := mo.material.base_color
+        b.write_str("{\"node\":" + str(mo.node) +
+            ",\"slot\":" + str(mo.slot) +
+            ",\"name\":" + json.quote(&mn) +
+            ",\"base_color\":[" + fmt_num(bc.x) + "," + fmt_num(bc.y) + "," + fmt_num(bc.z) + "]" +
+            ",\"metallic\":" + fmt_num(mo.material.metallic) +
+            ",\"roughness\":" + fmt_num(mo.material.roughness) +
+            ",\"alpha\":" + fmt_num(mo.material.alpha) + "}")
+    }
+    b.write_str("]")
+    write_scene_solid_summary_json(&doc, $&b)
+    b.write_str("}")
+    << b.to_string()
+}
+
+pub fn apply_scene_patch_json(scene_path string, ops_json &string, dry_run bool) ScenePatchResult {
+    raw := snapshot.read(scene_path + "", scene_fmt.MAX_BYTES) >>>
+    before_hash := sha256.sum256(raw + "")
+    $doc := scene_fmt.decode(&raw) >>>
+    ops_doc := json.parse_max(ops_json, 4194304)
+    if !ops_doc.ok() { >> errors.new("scene.patch: invalid ops JSON: " + ops_doc.error()) }
+    root := ops_doc.root()
+    if !ops_doc.is_list(root) { >> errors.new("scene.patch: ops JSON must be an array") }
+
+    $diffs := []string{}
+    $applied := 0
+    count := ops_doc.count(root)
+    for oi in 0:count {
+        op_obj := ops_doc.at(root, oi)
+        if !ops_doc.is_dict(op_obj) || !ops_doc.has(op_obj, "op") {
+            >> errors.new("scene.patch: op entry missing 'op' string")
+        }
+        op_name := ops_doc.as_string(ops_doc.get(op_obj, "op")) >>>
+        $nodes := []resource.NodeData{}
+        for ni in 0:doc.node_count() {
+            nodes.push(doc.describe_node(ni) >>>)
+        }
+        $old_to_new := []int{}
+        for ni in 0:nodes.len {
+            old_to_new.push(ni)
+        }
+
+        if op_name == "add_node" {
+            parent_idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "parent") >>>
+            if !ops_doc.has(op_obj, "name") {
+                >> errors.new("scene.patch: add_node requires 'name'")
+            }
+            new_name := ops_doc.as_string(ops_doc.get(op_obj, "name")) >>>
+            $kind := resource.NODE_3D
+            if ops_doc.has(op_obj, "kind") {
+                ks := ops_doc.as_string(ops_doc.get(op_obj, "kind")) >>>
+                if ks == "Node" { kind = resource.NODE_GROUP }
+                else if ks == "Node2D" { kind = resource.NODE_2D }
+                else if ks == "Node3D" { kind = resource.NODE_3D }
+                else { >> errors.new("scene.patch: unsupported kind: " + ks) }
+            }
+            $nd := resource.node(parent_idx, new_name + "", kind)
+            if kind == resource.NODE_3D {
+                pos := read_vec3_field(&ops_doc, op_obj, "position", fm.vec3(0.0, 0.0, 0.0)) >>>
+                rot := read_vec3_field(&ops_doc, op_obj, "rotation_deg", fm.vec3(0.0, 0.0, 0.0)) >>>
+                scl := read_vec3_field(&ops_doc, op_obj, "scale", fm.vec3(1.0, 1.0, 1.0)) >>>
+                nd.local_3d = compose_trs_mat4(pos, rot, scl)
+            } else if kind == resource.NODE_2D {
+                x := read_f64_field(&ops_doc, op_obj, "x", 0.0) >>>
+                y := read_f64_field(&ops_doc, op_obj, "y", 0.0) >>>
+                rd := read_f64_field(&ops_doc, op_obj, "rot_deg", 0.0) >>>
+                sx := read_f64_field(&ops_doc, op_obj, "sx", 1.0) >>>
+                sy := read_f64_field(&ops_doc, op_obj, "sy", 1.0) >>>
+                nd.local = compose_transform_2d(x, y, rd, sx, sy)
+            }
+            ins_at := subtree_end(&nodes, parent_idx)
+            $next_nodes := []resource.NodeData{}
+            $next_map := []int{}
+            $inserted := false
+            for i in 0:nodes.len {
+                if i == ins_at && !inserted {
+                    $ins := resource.node(parent_idx, new_name + "", kind)
+                    ins.local_3d = nd.local_3d
+                    ins.local = nd.local
+                    next_nodes.push(ins)
+                    inserted = true
+                }
+                $shifted := nodes[i]
+                if shifted.parent >= ins_at {
+                    shifted.parent = shifted.parent + 1
+                }
+                next_nodes.push(shifted)
+                if i >= ins_at {
+                    next_map.push(i + 1)
+                } else {
+                    next_map.push(i)
+                }
+            }
+            if !inserted {
+                $ins2 := resource.node(parent_idx, new_name + "", kind)
+                ins2.local_3d = nd.local_3d
+                ins2.local = nd.local
+                next_nodes.push(ins2)
+            }
+            doc = rebuild_document_remapped(&doc, &next_nodes, &next_map) >>>
+            diffs.push("+node " + new_name + " (parent=" + str(parent_idx) + ", index=" + str(ins_at) + ")")
+            applied += 1
+        } else if op_name == "remove_node" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            if idx == 0 {
+                >> errors.new("scene.patch: cannot remove root node 0")
+            }
+            end_i := subtree_end(&nodes, idx)
+            span := end_i - idx
+            rm_name := nodes[idx].name + ""
+            $next_nodes := []resource.NodeData{}
+            $next_map := []int{}
+            for i in 0:nodes.len {
+                if i >= idx && i < end_i {
+                    next_map.push(-1)
+                } else if i >= end_i {
+                    $shifted := nodes[i]
+                    if shifted.parent >= end_i {
+                        shifted.parent = shifted.parent - span
+                    }
+                    next_nodes.push(shifted)
+                    next_map.push(i - span)
+                } else {
+                    next_nodes.push(nodes[i])
+                    next_map.push(i)
+                }
+            }
+            doc = rebuild_document_remapped(&doc, &next_nodes, &next_map) >>>
+            diffs.push("-node " + rm_name + " (removed " + str(span) + " node(s))")
+            applied += 1
+        } else if op_name == "rename_node" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            new_name := ops_doc.as_string(ops_doc.get(op_obj, "name")) >>>
+            old_name := nodes[idx].name + ""
+            nodes[idx].name = new_name + ""
+            doc = rebuild_document_remapped(&doc, &nodes, &old_to_new) >>>
+            diffs.push("~rename " + old_name + " -> " + new_name)
+            applied += 1
+        } else if op_name == "set_visible" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            vis := ops_doc.as_bool(ops_doc.get(op_obj, "visible")) >>>
+            nm := nodes[idx].name + ""
+            nodes[idx].visible = vis
+            doc = rebuild_document_remapped(&doc, &nodes, &old_to_new) >>>
+            diffs.push("~visible " + nm + " = " + bool_json(vis))
+            applied += 1
+        } else if op_name == "set_trs_3d" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            if nodes[idx].kind != resource.NODE_3D {
+                >> errors.new("scene.patch: set_trs_3d requires Node3D")
+            }
+            cur_pos := nodes[idx].local_3d.c3.xyz()
+            pos := read_vec3_field(&ops_doc, op_obj, "position", cur_pos) >>>
+            rot := read_vec3_field(&ops_doc, op_obj, "rotation_deg", fm.vec3(0.0, 0.0, 0.0)) >>>
+            scl := read_vec3_field(&ops_doc, op_obj, "scale", fm.vec3(1.0, 1.0, 1.0)) >>>
+            nodes[idx].local_3d = compose_trs_mat4(pos, rot, scl)
+            nm := nodes[idx].name + ""
+            doc = rebuild_document_remapped(&doc, &nodes, &old_to_new) >>>
+            diffs.push("~trs3d " + nm + " pos=[" + fmt_num(pos.x) + "," + fmt_num(pos.y) + "," + fmt_num(pos.z) + "]")
+            applied += 1
+        } else if op_name == "set_transform_2d" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            if nodes[idx].kind != resource.NODE_2D {
+                >> errors.new("scene.patch: set_transform_2d requires Node2D")
+            }
+            x := read_f64_field(&ops_doc, op_obj, "x", nodes[idx].local.tx) >>>
+            y := read_f64_field(&ops_doc, op_obj, "y", nodes[idx].local.ty) >>>
+            rd := read_f64_field(&ops_doc, op_obj, "rot_deg", 0.0) >>>
+            sx := read_f64_field(&ops_doc, op_obj, "sx", 1.0) >>>
+            sy := read_f64_field(&ops_doc, op_obj, "sy", 1.0) >>>
+            nodes[idx].local = compose_transform_2d(x, y, rd, sx, sy)
+            nm := nodes[idx].name + ""
+            doc = rebuild_document_remapped(&doc, &nodes, &old_to_new) >>>
+            diffs.push("~xform2d " + nm + " pos=[" + fmt_num(x) + "," + fmt_num(y) + "]")
+            applied += 1
+        } else if op_name == "set_material_override" {
+            idx := resolve_node_ref(&nodes, &ops_doc, op_obj, "node") >>>
+            if nodes[idx].kind != resource.NODE_3D {
+                >> errors.new("scene.patch: set_material_override requires Node3D")
+            }
+            $slot := 0
+            if ops_doc.has(op_obj, "slot") {
+                slot = ops_doc.as_int(ops_doc.get(op_obj, "slot")) >>>
+            }
+            $mat_name := nodes[idx].name + "_mat"
+            if ops_doc.has(op_obj, "name") {
+                mat_name = ops_doc.as_string(ops_doc.get(op_obj, "name")) >>>
+            }
+            $mat := rm.default_material_asset(mat_name + "")
+            $edit_meshes := []resource.EditableMeshAttachment{}
+            for i in 0:doc.editable_mesh_count() { edit_meshes.push(doc.editable_mesh(i) >>>) }
+            $csgs := []resource.CsgTreeAttachment{}
+            for i in 0:doc.csg_tree_count() { csgs.push(doc.csg_tree(i) >>>) }
+            $mats := []resource.MaterialOverrideAttachment{}
+            $found := false
+            for i in 0:doc.material_override_count() {
+                mo := doc.material_override(i) >>>
+                if mo.node == idx && mo.slot == slot {
+                    sm := &mo.material
+                    mat = rm.MaterialAsset{
+                        name: sm.name + "",
+                        base_color: sm.base_color,
+                        alpha: sm.alpha,
+                        metallic: sm.metallic,
+                        roughness: sm.roughness,
+                        emission: sm.emission,
+                        normal_scale: sm.normal_scale,
+                        occlusion_strength: sm.occlusion_strength,
+                        alpha_mode: sm.alpha_mode,
+                        alpha_cutoff: sm.alpha_cutoff,
+                        double_sided: sm.double_sided,
+                        clearcoat: sm.clearcoat,
+                        clearcoat_roughness: sm.clearcoat_roughness,
+                        sheen_color: sm.sheen_color,
+                        sheen_roughness: sm.sheen_roughness,
+                        ior: sm.ior,
+                        base_texture_uid: sm.base_texture_uid + "",
+                        orm_texture_uid: sm.orm_texture_uid + "",
+                        normal_texture_uid: sm.normal_texture_uid + "",
+                        emission_texture_uid: sm.emission_texture_uid + "",
+                        occlusion_texture_uid: sm.occlusion_texture_uid + "",
+                        uv_offset: sm.uv_offset,
+                        uv_scale: sm.uv_scale,
+                        flip_u: sm.flip_u,
+                        flip_v: sm.flip_v
+                    }
+                    found = true
+                    ->
+                }
+                mats.push(mo)
+            }
+            if ops_doc.has(op_obj, "name") { mat.name = mat_name + "" }
+            mat.base_color = read_vec3_field(&ops_doc, op_obj, "base_color", mat.base_color) >>>
+            mat.emission = read_vec3_field(&ops_doc, op_obj, "emission", mat.emission) >>>
+            mat.metallic = read_f64_field(&ops_doc, op_obj, "metallic", mat.metallic) >>>
+            mat.roughness = read_f64_field(&ops_doc, op_obj, "roughness", mat.roughness) >>>
+            mat.alpha = read_f64_field(&ops_doc, op_obj, "alpha", mat.alpha) >>>
+            mat.clearcoat = read_f64_field(&ops_doc, op_obj, "clearcoat", mat.clearcoat) >>>
+            mat.ior = read_f64_field(&ops_doc, op_obj, "ior", mat.ior) >>>
+            mat.validate() >>>
+            bc_s := mat.base_color
+            m_s := mat.metallic
+            r_s := mat.roughness
+            mats.push(resource.material_override_attachment(idx, slot, mat))
+            doc = resource.with_modeling_attachments(&doc, edit_meshes, csgs, mats) >>>
+            $verb := "+material "
+            if found { verb = "~material " }
+            nm := nodes[idx].name + ""
+            diffs.push(verb + nm + "[" + str(slot) + "] base=[" +
+                fmt_num(bc_s.x) + "," + fmt_num(bc_s.y) + "," + fmt_num(bc_s.z) +
+                "] m=" + fmt_num(m_s) + " r=" + fmt_num(r_s))
+            applied += 1
+        } else if op_name == "set_solid_pipe" {
+            sp_str := scene_path + ""
+            doc = apply_set_solid_pipe_op(&doc, &nodes, &ops_doc, op_obj, &sp_str, $&diffs) >>>
+            applied += 1
+        } else if op_name == "spawn_solid_pipe" {
+            sp_str := scene_path + ""
+            doc = apply_spawn_solid_pipe_op(&doc, &nodes, &ops_doc, op_obj, &sp_str, $&diffs) >>>
+            applied += 1
+        } else {
+            >> errors.new("scene.patch: unsupported op '" + op_name + "'")
+        }
+    }
+
+    encoded := scene_fmt.encode(&doc) >>>
+    after_hash := sha256.sum256(encoded + "")
+    if !dry_run && after_hash != before_hash {
+        snapshot.write_atomic(scene_path + "", &encoded) >>>
+    }
+    << ScenePatchResult{
+        applied_ops: applied,
+        dry_run: dry_run,
+        before_hash: before_hash,
+        after_hash: after_hash,
+        diff_lines: diffs,
+        node_count: doc.node_count(),
+        encoded_scene: encoded
+    }
+}
+
+pub fn write_material_override_json(
+    scene_path string,
+    node_ref string,
+    slot int,
+    mat_json &string,
+    dry_run bool
+) ScenePatchResult {
+    mdoc := json.parse_max(mat_json, 65536)
+    if !mdoc.ok() || !mdoc.is_dict(mdoc.root()) {
+        >> errors.new("material.write: material must be a JSON object")
+    }
+    mr := mdoc.root()
+    nr := node_ref + ""
+    $ops := "[{\"op\":\"set_material_override\",\"node\":" + json.quote(&nr) + ",\"slot\":" + str(slot)
+    if mdoc.has(mr, "name") {
+        nv := mdoc.as_string(mdoc.get(mr, "name")) >>>
+        ops = ops + ",\"name\":" + json.quote(&nv)
+    }
+    if mdoc.has(mr, "base_color") {
+        bv := read_vec3_field(&mdoc, mr, "base_color", fm.vec3(0.8, 0.8, 0.8)) >>>
+        ops = ops + ",\"base_color\":[" + fmt_num(bv.x) + "," + fmt_num(bv.y) + "," + fmt_num(bv.z) + "]"
+    }
+    if mdoc.has(mr, "emission") {
+        ev := read_vec3_field(&mdoc, mr, "emission", fm.vec3(0.0, 0.0, 0.0)) >>>
+        ops = ops + ",\"emission\":[" + fmt_num(ev.x) + "," + fmt_num(ev.y) + "," + fmt_num(ev.z) + "]"
+    }
+    if mdoc.has(mr, "metallic") {
+        v := mdoc.as_f64(mdoc.get(mr, "metallic")) >>>
+        ops = ops + ",\"metallic\":" + fmt_num(v)
+    }
+    if mdoc.has(mr, "roughness") {
+        v := mdoc.as_f64(mdoc.get(mr, "roughness")) >>>
+        ops = ops + ",\"roughness\":" + fmt_num(v)
+    }
+    if mdoc.has(mr, "alpha") {
+        v := mdoc.as_f64(mdoc.get(mr, "alpha")) >>>
+        ops = ops + ",\"alpha\":" + fmt_num(v)
+    }
+    if mdoc.has(mr, "clearcoat") {
+        v := mdoc.as_f64(mdoc.get(mr, "clearcoat")) >>>
+        ops = ops + ",\"clearcoat\":" + fmt_num(v)
+    }
+    if mdoc.has(mr, "ior") {
+        v := mdoc.as_f64(mdoc.get(mr, "ior")) >>>
+        ops = ops + ",\"ior\":" + fmt_num(v)
+    }
+    ops = ops + "}]"
+    << apply_scene_patch_json(scene_path, &ops, dry_run) >>>
+}
+
+pub fn (r &ScenePatchResult) to_json() string {
+    $b := strings.new_byte_builder(512)
+    bh := r.before_hash + ""
+    ah := r.after_hash + ""
+    b.write_str("{\"applied_ops\":" + str(r.applied_ops) +
+        ",\"dry_run\":" + bool_json(r.dry_run) +
+        ",\"changed\":" + bool_json(r.before_hash != r.after_hash) +
+        ",\"before_hash\":" + json.quote(&bh) +
+        ",\"after_hash\":" + json.quote(&ah) +
+        ",\"node_count\":" + str(r.node_count) +
+        ",\"diff\":[")
+    for i in 0:r.diff_lines.len {
+        if i > 0 { b.write_str(",") }
+        d := r.diff_lines[i] + ""
+        b.write_str(json.quote(&d))
+    }
+    b.write_str("]}")
+    << b.to_string()
+}

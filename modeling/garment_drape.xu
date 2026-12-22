@@ -1,0 +1,398 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+obj #"github.com/xulang-org/nexus/formats/obj"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+phys #"github.com/xulang-org/nexus/physics3d"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#errors
+#math
+
+pub struct DrapeBakeCache {
+    pub valid bool
+    pub geometry_digest string
+    pub baked_positions []fm.Vec3
+    pub baked_uvs []fm.Vec2
+    pub baked_indices []int
+    pub baked_v_norm []f64
+    pub baked_weights []gltf.GlbSkinWeights4
+    pub xpbd_particle_count int
+    pub dihedral_fold_count int
+    pub seam_constraint_count int
+}
+
+pub struct GarmentDrapeResult {
+    pub mesh meshes.MeshData3D
+    pub skin_weights []gltf.GlbSkinWeights4
+    pub cache_reused bool
+    pub xpbd_steps_run int
+    pub particle_count int
+    pub dihedral_fold_count int
+    pub seam_constraint_count int
+    pub geometry_digest string
+}
+
+pub fn new_drape_bake_cache() DrapeBakeCache {
+    << DrapeBakeCache{
+        valid: false,
+        geometry_digest: "",
+        baked_positions: []fm.Vec3{},
+        baked_uvs: []fm.Vec2{},
+        baked_indices: []int{},
+        baked_v_norm: []f64{},
+        baked_weights: []gltf.GlbSkinWeights4{},
+        xpbd_particle_count: 0,
+        dihedral_fold_count: 0,
+        seam_constraint_count: 0
+    }
+}
+
+fn drape_pack_rgba8(rgb fm.Vec3) int {
+    r := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.x)) * 255.0 + 0.5))))
+    g := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.y)) * 255.0 + 0.5))))
+    b := int(math.max(0.0, math.min(255.0, math.floor(math.sqrt(math.max(0.0, rgb.z)) * 255.0 + 0.5))))
+    << (r << 24) | (g << 16) | (b << 8) | 255
+}
+
+fn colorize_draped_garment_from_cache(cache &DrapeBakeCache, dye &rm.GarmentDyeSpec) meshes.MeshData3D {
+    base_rgba := drape_pack_rgba8(dye.base_color)
+    trim_rgba := drape_pack_rgba8(dye.hem_trim_color)
+    nv := cache.baked_positions.len
+    $cols := []int{}
+    cols.reserve(nv)
+    for vi in 0:nv {
+        if cache.baked_v_norm[vi] > 0.88 {
+            cols.push(trim_rgba)
+        } else {
+            cols.push(base_rgba)
+        }
+    }
+    << build_validated_mesh_from_raw(&cache.baked_positions, &cols, &cache.baked_uvs, &cache.baked_indices) >>>
+}
+
+fn copy_skin_weights_slice(src &[]gltf.GlbSkinWeights4) []gltf.GlbSkinWeights4 {
+    $out := []gltf.GlbSkinWeights4{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn build_body_drape_colliders(doc &rm.CharacterStudioDoc, lm &CharacterLandmarks3D) []fm.Aabb3 {
+    h_ratio := (doc.body[rm.BP_HEIGHT_CM] * 0.01) / (rm.DEFAULT_HEIGHT_CM * 0.01)
+    mass := doc.body[rm.BP_MASS]
+    fat := doc.body[rm.BP_FAT]
+    waist_rx := 0.124 * h_ratio * (1.0 + 0.18 * doc.body[rm.BP_WAIST_GIRTH] + 0.10 * fat + 0.08 * mass)
+    waist_rz := 0.094 * h_ratio * (1.0 + 0.18 * doc.body[rm.BP_WAIST_GIRTH] + 0.12 * fat)
+    hip_rx := 0.156 * h_ratio * (1.0 + 0.14 * doc.body[rm.BP_HIP_WIDTH] + 0.10 * mass + 0.08 * fat)
+    hip_rz := 0.114 * h_ratio * (1.0 + 0.14 * doc.body[rm.BP_GLUTE_MASS] + 0.10 * fat)
+    thigh_r := 0.080 * h_ratio * (1.0 + 0.18 * doc.body[rm.BP_THIGH_GIRTH] + 0.08 * mass)
+
+    $boxes := []fm.Aabb3{}
+    boxes.push(fm.Aabb3{
+        minimum: fm.vec3(-waist_rx, lm.waist.y - 0.06 * h_ratio, -waist_rz),
+        maximum: fm.vec3(waist_rx, lm.waist.y + 0.08 * h_ratio, waist_rz)
+    })
+    boxes.push(fm.Aabb3{
+        minimum: fm.vec3(-hip_rx, lm.pelvis.y - 0.09 * h_ratio, -hip_rz),
+        maximum: fm.vec3(hip_rx, lm.pelvis.y + 0.06 * h_ratio, hip_rz)
+    })
+    boxes.push(fm.Aabb3{
+        minimum: fm.vec3(0.015 * h_ratio, lm.knees_mid.y, -thigh_r),
+        maximum: fm.vec3(0.015 * h_ratio + thigh_r * 2.0, lm.pelvis.y - 0.05 * h_ratio, thigh_r)
+    })
+    boxes.push(fm.Aabb3{
+        minimum: fm.vec3(-0.015 * h_ratio - thigh_r * 2.0, lm.knees_mid.y, -thigh_r),
+        maximum: fm.vec3(-0.015 * h_ratio, lm.pelvis.y - 0.05 * h_ratio, thigh_r)
+    })
+    << boxes
+}
+
+// Compiles a 2D millimeter GarmentPattern2D onto the parametric 3D human body and solves equilibrium cloth drape in
+// native `XpbdWorld3D`, mapping knife-pleat fold lines directly into explicit-angle `XpbdDihedralBendConstraint`s.
+// Automatically reuses baked geometry in O(N) when only `GarmentDyeSpec` changes (dye-only bake cache reuse).
+pub fn drape_garment_on_character(
+    pat &rm.GarmentPattern2D,
+    doc &rm.CharacterStudioDoc,
+    char_build &CharacterRiggedBuild,
+    cache $&DrapeBakeCache,
+    sim_steps int
+) GarmentDrapeResult {
+    pat.validate() >>>
+    geom_key := pat.geometry_drape_digest() + ":" + doc.body_pose_digest()
+
+    if cache.valid && cache.geometry_digest == geom_key && cache.baked_positions.len >= 3 {
+        recolored := colorize_draped_garment_from_cache(cache, &pat.dye) >>>
+        << GarmentDrapeResult{
+            mesh: recolored,
+            skin_weights: copy_skin_weights_slice(&cache.baked_weights),
+            cache_reused: true,
+            xpbd_steps_run: 0,
+            particle_count: cache.xpbd_particle_count,
+            dihedral_fold_count: cache.dihedral_fold_count,
+            seam_constraint_count: cache.seam_constraint_count,
+            geometry_digest: geom_key
+        }
+    }
+
+    meas := measure_character_full(doc, char_build)
+    lm := &meas.landmarks
+    colliders := build_body_drape_colliders(doc, lm)
+    $col_layers := []int{}
+    for _ in 0:colliders.len { col_layers.push(1) }
+    empty_tris := []phys.StaticTriangle3D{}
+
+    $world := phys.new_xpbd_world_3d(fm.vec3(0.0, -9.81, 0.0), 3.6, &colliders, &col_layers, &empty_tris) >>>
+
+    // Body-proportion refit: scale wrap radius to character's live waist & hip circumference.
+    live_waist_r := (meas.waist_circumference_mm * 0.001) / (2.0 * math.pi()) + 0.012
+    live_hip_r := (meas.hip_circumference_mm * 0.001) / (2.0 * math.pi()) + 0.016
+    pd_mm := math.max(12.0, pat.particle_distance_mm)
+
+    $panel_grid_ids := [][]int{}
+    $panel_cols := []int{}
+    $panel_rows := []int{}
+    $uvs := []fm.Vec2{}
+    $v_norms := []f64{}
+    $tri_indices := []int{}
+    $fold_bend_cnt := 0
+    $seam_cnt := 0
+
+    for pi in 0:pat.panels.len {
+        pn := &pat.panels[pi]
+        // Compute 2D millimeter bounding domain and contoured left/right widths per row.
+        $min_x := 1e30
+        $max_x := -1e30
+        $min_y := 1e30
+        $max_y := -1e30
+        for vi in 0:pn.points.len {
+            pt := &pn.points[vi]
+            if pt.x_mm < min_x { min_x = pt.x_mm }
+            if pt.x_mm > max_x { max_x = pt.x_mm }
+            if pt.y_mm < min_y { min_y = pt.y_mm }
+            if pt.y_mm > max_y { max_y = pt.y_mm }
+        }
+        width_mm := math.max(20.0, max_x - min_x)
+        height_mm := math.max(20.0, max_y - min_y)
+
+        $cols := int(math.floor(width_mm / pd_mm + 0.5)) + 1
+        $rows := int(math.floor(height_mm / pd_mm + 0.5)) + 1
+        if cols < 6 { cols = 6 }
+        if cols > 36 { cols = 36 }
+        if rows < 4 { rows = 4 }
+        if rows > 28 { rows = 28 }
+        $panel_div := pat.panels.len
+        if panel_div < 1 { panel_div = 1 }
+        max_panel_pts := 1800 / panel_div
+        while cols * rows > max_panel_pts && cols > 6 {
+            cols -= 1
+        }
+        while cols * rows > max_panel_pts && rows > 4 {
+            rows -= 1
+        }
+
+        // Top waist elastic rest ratio on this panel (if authored).
+        $top_elastic_ratio := 1.0
+        for ei in 0:pn.elastic_edges.len {
+            ee := &pn.elastic_edges[ei]
+            if ee.rest_ratio < top_elastic_ratio {
+                top_elastic_ratio = ee.rest_ratio
+            }
+        }
+
+        // Top & bottom half-widths from polygon points for A-line / contoured silhouette fidelity.
+        $top_hw_mm := width_mm * 0.38
+        $bot_hw_mm := width_mm * 0.50
+        for vi in 0:pn.points.len {
+            pt := &pn.points[vi]
+            if pt.y_mm > max_y - height_mm * 0.15 {
+                top_hw_mm = math.max(20.0, math.abs(pt.x_mm))
+            }
+            if pt.y_mm < min_y + height_mm * 0.15 {
+                bot_hw_mm = math.max(top_hw_mm, math.abs(pt.x_mm))
+            }
+        }
+
+        base_wrap_r := math.max(live_waist_r, pn.wrap_radius_m)
+        anchor_y := lm.waist.y + 0.012
+        $pids := []int{}
+
+        for r in 0:rows {
+            v_t := f64(r) / f64(rows - 1)
+            row_hw_mm := top_hw_mm + (bot_hw_mm - top_hw_mm) * v_t
+            drop_m := (height_mm * 0.001) * v_t
+            // Cylindrical body-proportion refit around waist -> hip -> flare cone, plus initial knife-pleat zigzag relief!
+            body_r := base_wrap_r * (1.0 - math.min(1.0, v_t * 2.2)) + live_hip_r * math.min(1.0, v_t * 2.2) + 0.022 * v_t
+            for c in 0:cols {
+                u_t := f64(c) / f64(cols - 1)
+                // Wrap panel across half-circumference [-pi/2 .. +pi/2] + panel.wrap_angle_offset_rad.
+                theta := pn.wrap_angle_offset_rad + (u_t - 0.5) * math.pi() * 0.98
+                $pleat_dr := 0.0
+                if pn.folds.len > 0 {
+                    pleat_wave := math.sin(u_t * f64(pn.folds.len) * math.pi())
+                    pleat_dr = 0.0065 * pleat_wave * (0.35 + 0.65 * v_t)
+                }
+                rr := body_r + pleat_dr
+                wx := pn.placement_origin.x + math.sin(theta) * rr
+                wy := anchor_y - drop_m
+                wz := pn.placement_origin.z + math.cos(theta) * rr
+
+                // Waistband row (r == 0) is anchored to the character's waistband ring (or pinned points) so garment stays fitted on waist.
+                $pmass := 0.025
+                if r == 0 { pmass = 0.0 }
+                pid := world.add_particle(fm.vec3(wx, wy, wz), 0.008, pmass, 0.02, 0.48, 2, 1) >>>
+                pids.push(pid)
+                uvs.push(fm.vec2(u_t * (row_hw_mm / math.max(1.0, bot_hw_mm)), v_t))
+                v_norms.push(v_t)
+            }
+        }
+
+        // Add structural + shear distance constraints (applying `top_elastic_ratio` intake near waist).
+        dv_m := (height_mm * 0.001) / f64(rows - 1)
+        for r in 0:rows {
+            v_t := f64(r) / f64(rows - 1)
+            row_w_m := ((top_hw_mm + (bot_hw_mm - top_hw_mm) * v_t) * 2.0) * 0.001
+            elastic_blend := top_elastic_ratio + (1.0 - top_elastic_ratio) * math.min(1.0, v_t * 2.4)
+            du_m := (row_w_m * elastic_blend) / f64(cols - 1)
+            dd_m := math.sqrt(du_m * du_m + dv_m * dv_m)
+            for c in 0:cols {
+                p00 := pids[r * cols + c]
+                if c + 1 < cols {
+                    p10 := pids[r * cols + c + 1]
+                    _ := world.add_distance_constraint(p00, p10, du_m, 0.00002) >>>
+                }
+                if r + 1 < rows {
+                    p01 := pids[(r + 1) * cols + c]
+                    _ := world.add_distance_constraint(p00, p01, dv_m, 0.00001) >>>
+                }
+                if c + 1 < cols && r + 1 < rows {
+                    p10 := pids[r * cols + c + 1]
+                    p01 := pids[(r + 1) * cols + c]
+                    p11 := pids[(r + 1) * cols + c + 1]
+                    _ := world.add_distance_constraint(p00, p11, dd_m, 0.00005) >>>
+                    _ := world.add_distance_constraint(p10, p01, dd_m, 0.00005) >>>
+
+                    // Outward CCW triangles (front & back panels wrap around +Y with theta increasing right-to-left or vice versa).
+                    tri_indices.push(p00)
+                    tri_indices.push(p01)
+                    tri_indices.push(p11)
+                    tri_indices.push(p00)
+                    tri_indices.push(p11)
+                    tri_indices.push(p10)
+                }
+            }
+        }
+
+        // Compile 2D knife-pleat fold lines into explicit-angle `XpbdDihedralBendConstraint` hinges along vertical columns!
+        for c in 1:(cols - 1) {
+            u_col := f64(c) / f64(cols - 1)
+            $target_ang := 0.0
+            $best_d := 0.5 / f64(cols)
+            $fold_str := 0.0
+            $stitch_mm := 0.0
+            for fi in 0:pn.folds.len {
+                fl := &pn.folds[fi]
+                d := math.abs(fl.u_ratio - u_col)
+                if d <= best_d {
+                    best_d = d
+                    target_ang = fl.target_angle_rad
+                    fold_str = fl.strength
+                    stitch_mm = fl.stitch_down_mm
+                }
+            }
+            for r in 0:(rows - 1) {
+                y_from_top_mm := (f64(r) / f64(rows - 1)) * height_mm
+                p_h0 := pids[r * cols + c]
+                p_h1 := pids[(r + 1) * cols + c]
+                p_left := pids[r * cols + (c - 1)]
+                p_right := pids[(r + 1) * cols + (c + 1)]
+                $comp := 0.0045
+                $ang := 0.0
+                if fold_str > 0.01 {
+                    ang = target_ang
+                    // Stiffer stitched-down hip yoke above `stitch_down_mm`, softer swinging pleat below.
+                    if y_from_top_mm <= stitch_mm {
+                        comp = 0.00008 / math.max(0.1, fold_str)
+                    } else {
+                        comp = 0.00065 / math.max(0.1, fold_str)
+                    }
+                    fold_bend_cnt += 1
+                }
+                _ := world.add_dihedral_bend_constraint_angle(p_h0, p_h1, p_left, p_right, ang, comp) >>>
+            }
+        }
+
+        panel_grid_ids.push(pids)
+        panel_cols.push(cols)
+        panel_rows.push(rows)
+    }
+
+    // Stitch front & back panel side boundaries together for authored PatternSeam2D entries.
+    if pat.panels.len >= 2 && pat.seams.len > 0 {
+        $rows0 := panel_rows[0]
+        if panel_rows[1] < rows0 { rows0 = panel_rows[1] }
+        cols0 := panel_cols[0]
+        cols1 := panel_cols[1]
+        for r in 0:rows0 {
+            // Right boundary of Panel 0 <-> Left boundary of Panel 1 (wrapped at +pi/2)
+            a_r := panel_grid_ids[0][r * cols0 + (cols0 - 1)]
+            b_l := panel_grid_ids[1][r * cols1]
+            _ := world.add_distance_constraint(a_r, b_l, 0.004, 0.00002) >>>
+            // Left boundary of Panel 0 <-> Right boundary of Panel 1 (wrapped at -pi/2)
+            a_l := panel_grid_ids[0][r * cols0]
+            b_r := panel_grid_ids[1][r * cols1 + (cols1 - 1)]
+            _ := world.add_distance_constraint(a_l, b_r, 0.004, 0.00002) >>>
+            seam_cnt += 2
+        }
+    }
+
+    $steps := sim_steps
+    if steps < 4 { steps = 4 }
+    if steps > 40 { steps = 40 }
+    for _ in 0:steps {
+        _ := world.step(1.0 / 60.0, 2, 5) >>>
+    }
+
+    n_particles := world.body_count()
+    $baked_pos := []fm.Vec3{}
+    $baked_w := []gltf.GlbSkinWeights4{}
+    baked_pos.reserve(n_particles)
+    baked_w.reserve(n_particles)
+    for pid in 0:n_particles {
+        p := world.position(pid) >>>
+        baked_pos.push(p)
+        baked_w.push(compute_vertex_skin_weights4(p, &char_build.skeleton, MHR_ROOT_PELVIS))
+    }
+
+    $copied_idx := []int{}
+    copied_idx.reserve(tri_indices.len)
+    for i in 0:tri_indices.len { copied_idx.push(tri_indices[i]) }
+
+    cache.valid = true
+    cache.geometry_digest = geom_key + ""
+    cache.baked_positions = baked_pos
+    cache.baked_uvs = uvs
+    cache.baked_indices = copied_idx
+    cache.baked_v_norm = v_norms
+    cache.baked_weights = baked_w
+    cache.xpbd_particle_count = n_particles
+    cache.dihedral_fold_count = fold_bend_cnt
+    cache.seam_constraint_count = seam_cnt
+
+    colored_mesh := colorize_draped_garment_from_cache(cache, &pat.dye) >>>
+
+    << GarmentDrapeResult{
+        mesh: colored_mesh,
+        skin_weights: copy_skin_weights_slice(&cache.baked_weights),
+        cache_reused: false,
+        xpbd_steps_run: steps,
+        particle_count: n_particles,
+        dihedral_fold_count: fold_bend_cnt,
+        seam_constraint_count: seam_cnt,
+        geometry_digest: geom_key
+    }
+}
+
+pub fn export_draped_garment_obj(res &GarmentDrapeResult) string {
+    << obj.encode(&res.mesh) >>>
+}

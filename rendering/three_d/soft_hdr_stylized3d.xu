@@ -1,0 +1,331 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+#errors
+#math
+
+pub struct StylizedToonConfig3D {
+    pub azimuth_deg f64
+    pub elevation_deg f64
+    pub shadow_pct f64
+    pub bands int
+    pub softness_pct f64
+    pub warmth_pct f64
+    pub highlight_pct f64
+    pub ink_pct f64
+    pub detail_ink_pct f64
+    pub relief_pct f64
+    pub surface_detail_pct f64
+    pub exposure f64
+}
+
+pub fn default_stylized_toon_config() StylizedToonConfig3D {
+    << StylizedToonConfig3D{
+        azimuth_deg: 35.0,
+        elevation_deg: 28.0,
+        shadow_pct: 42.0,
+        bands: 3,
+        softness_pct: 18.0,
+        warmth_pct: 35.0,
+        highlight_pct: 48.0,
+        ink_pct: 65.0,
+        detail_ink_pct: 38.0,
+        relief_pct: 40.0,
+        surface_detail_pct: 50.0,
+        exposure: 1.05
+    }
+}
+
+pub fn (cfg &StylizedToonConfig3D) validate() int {
+    if !fm.finite(cfg.azimuth_deg) || cfg.azimuth_deg < -180.0 || cfg.azimuth_deg > 180.0 {
+        >> errors.new("nexus 3D stylized: azimuth_deg must be in -180..180")
+    }
+    if !fm.finite(cfg.elevation_deg) || cfg.elevation_deg < -30.0 || cfg.elevation_deg > 90.0 {
+        >> errors.new("nexus 3D stylized: elevation_deg must be in -30..90")
+    }
+    if cfg.bands < 2 || cfg.bands > 6 {
+        >> errors.new("nexus 3D stylized: bands must be in 2..6")
+    }
+    if !fm.finite(cfg.shadow_pct) || cfg.shadow_pct < 0.0 || cfg.shadow_pct > 100.0 ||
+        !fm.finite(cfg.softness_pct) || cfg.softness_pct < 0.0 || cfg.softness_pct > 100.0 ||
+        !fm.finite(cfg.warmth_pct) || cfg.warmth_pct < 0.0 || cfg.warmth_pct > 100.0 ||
+        !fm.finite(cfg.highlight_pct) || cfg.highlight_pct < 0.0 || cfg.highlight_pct > 100.0 ||
+        !fm.finite(cfg.ink_pct) || cfg.ink_pct < 0.0 || cfg.ink_pct > 100.0 ||
+        !fm.finite(cfg.detail_ink_pct) || cfg.detail_ink_pct < 0.0 || cfg.detail_ink_pct > 100.0 ||
+        !fm.finite(cfg.relief_pct) || cfg.relief_pct < 0.0 || cfg.relief_pct > 100.0 ||
+        !fm.finite(cfg.surface_detail_pct) || cfg.surface_detail_pct < 0.0 || cfg.surface_detail_pct > 100.0 {
+        >> errors.new("nexus 3D stylized: percentage controls must be in 0..100")
+    }
+    if !fm.finite(cfg.exposure) || cfg.exposure <= 0.0 || cfg.exposure > 16.0 {
+        >> errors.new("nexus 3D stylized: exposure must be in (0, 16]")
+    }
+    << 0
+}
+
+// Extracts an exact target_width * target_height binary foreground silhouette mask (1 = drawn geometry, 0 = background)
+// directly from the software reverse-Z depth buffer.
+pub fn (device &Device3D) read_soft_silhouette_mask() []u8 {
+    tw := device.target_width
+    th := device.target_height
+    scale := soft_max_i(1, device.render_scale)
+    sw := tw * scale
+    sh := th * scale
+    $mask := []u8{}
+    mask.resize_zero(tw * th)
+    if device.soft_depth.len < sw * sh {
+        << mask
+    }
+    if scale == 1 {
+        for i in 0:(tw * th) {
+            if device.soft_depth[i] > 0.0 {
+                mask[i] = u8(1)
+            }
+        }
+        << mask
+    }
+    for ty in 0:th {
+        sy0 := ty * scale
+        for tx in 0:tw {
+            sx0 := tx * scale
+            $hit := false
+            for dy in 0:scale {
+                row := (sy0 + dy) * sw
+                for dx in 0:scale {
+                    if device.soft_depth[row + sx0 + dx] > 0.0 {
+                        hit = true
+                    }
+                }
+            }
+            if hit {
+                mask[ty * tw + tx] = u8(1)
+            }
+        }
+    }
+    << mask
+}
+
+fn stylized_smoothstep(edge0 f64, edge1 f64, x f64) f64 {
+    span := math.max(edge1 - edge0, 1e-6)
+    t := soft_clamp01((x - edge0) / span)
+    << t * t * (3.0 - 2.0 * t)
+}
+
+fn stylized_quantize_band(val f64, bands int, softness f64) f64 {
+    v := soft_clamp01(val)
+    nb := f64(bands - 1)
+    scaled := v * nb
+    idx := math.floor(scaled)
+    if idx >= nb { << 1.0 }
+    frac := scaled - idx
+    half_w := 0.03 + 0.44 * softness
+    step_t := stylized_smoothstep(0.5 - half_w, 0.5 + half_w, frac)
+    << soft_clamp01((idx + step_t) / math.max(nb, 1.0))
+}
+
+fn reconstruct_stylized_normal(
+    depth &[]f64,
+    norm_rough &[]int,
+    sw int,
+    sh int,
+    x int,
+    y int,
+    relief f64
+) fm.Vec3 {
+    idx := y * sw + x
+    cd := depth[idx]
+    xm := soft_max_i(0, x - 1)
+    xp := soft_min_i(sw - 1, x + 1)
+    ym := soft_max_i(0, y - 1)
+    yp := soft_min_i(sh - 1, y + 1)
+
+    $dl := depth[y * sw + xm]
+    $dr := depth[y * sw + xp]
+    $du := depth[ym * sw + x]
+    $dd := depth[yp * sw + x]
+    if dl <= 0.0 { dl = cd }
+    if dr <= 0.0 { dr = cd }
+    if du <= 0.0 { du = cd }
+    if dd <= 0.0 { dd = cd }
+
+    inv_d := 1.0 / math.max(cd, 1e-4)
+    gx := (dr - dl) * inv_d * 28.0 * (0.45 + 0.95 * relief)
+    gy := (du - dd) * inv_d * 28.0 * (0.45 + 0.95 * relief)
+    $screen_n := soft_unit_safe(fm.vec3(-gx, -gy, 1.0))
+
+    if idx < norm_rough.len {
+        pk := norm_rough[idx]
+        if pk != 0 {
+            wx := f64((pk >> 40) & SOFT_NR_COMP_MASK) * SOFT_NR_UNPACK_SCALE - 1.0
+            wy := f64((pk >> 20) & SOFT_NR_COMP_MASK) * SOFT_NR_UNPACK_SCALE - 1.0
+            wz := f64(pk & SOFT_NR_COMP_MASK) * SOFT_NR_UNPACK_SCALE - 1.0
+            wn := soft_unit_safe(fm.vec3(wx, wy, wz))
+            blend := 0.35 + 0.65 * relief
+            screen_n = soft_unit_safe(screen_n.lerp(wn, blend))
+        }
+    }
+    << screen_n
+}
+
+// Pure-CPU Anime Stylized Toon & Ink post-processor operating on Device3D's linear HDR, reverse-Z depth, and skin normal buffers.
+pub fn (device $&Device3D) apply_soft_stylized_toon(cfg &StylizedToonConfig3D) int {
+    device.validate_recording() >>>
+    if device.is_gpu() || !device.soft_hdr_active { << 0 }
+    cfg.validate() >>>
+    soft_ensure_color_luts(device)
+
+    tw := device.target_width
+    th := device.target_height
+    scale := soft_max_i(1, device.render_scale)
+    sw := tw * scale
+    sh := th * scale
+
+    deg2rad := math.pi() / 180.0
+    az := cfg.azimuth_deg * deg2rad
+    el := cfg.elevation_deg * deg2rad
+    key_dir := soft_unit_safe(fm.vec3(
+        math.sin(az) * math.cos(el),
+        math.sin(el),
+        math.cos(az) * math.cos(el)
+    ))
+    view_dir := fm.vec3(0.0, 0.0, 1.0)
+    half_dir := soft_unit_safe(key_dir.add(view_dir))
+
+    shadow_amt := cfg.shadow_pct * 0.01
+    softness := cfg.softness_pct * 0.01
+    warmth := cfg.warmth_pct * 0.01
+    highlight := cfg.highlight_pct * 0.01
+    ink_strength := cfg.ink_pct * 0.01
+    detail_ink := cfg.detail_ink_pct * 0.01
+    relief := cfg.relief_pct * 0.01
+    surf_detail := cfg.surface_detail_pct * 0.01
+    exp_v := cfg.exposure
+
+    bg_er := math.max(device.soft_bg_lr * exp_v, 0.0)
+    bg_eg := math.max(device.soft_bg_lg * exp_v, 0.0)
+    bg_eb := math.max(device.soft_bg_lb * exp_v, 0.0)
+    bg_r8 := soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, bg_er / (1.0 + bg_er)))
+    bg_g8 := soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, bg_eg / (1.0 + bg_eg)))
+    bg_b8 := soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, bg_eb / (1.0 + bg_eb)))
+
+    out_bytes := tw * th * 4
+    if device.pixels.len != out_bytes {
+        device.pixels.resize_zero(out_bytes)
+    }
+
+    for ty in 0:th {
+        sy := soft_min_i(sh - 1, ty * scale)
+        row := sy * sw
+        for tx in 0:tw {
+            sx := soft_min_i(sw - 1, tx * scale)
+            idx := row + sx
+            po := (ty * tw + tx) * 4
+            cd := device.soft_depth[idx]
+            if cd <= 0.0 {
+                device.pixels[po] = bg_r8
+                device.pixels[po + 1] = bg_g8
+                device.pixels[po + 2] = bg_b8
+                device.pixels[po + 3] = u8(255)
+                ->
+            }
+
+            ho := idx * 3
+            hr := math.max(0.0, device.soft_hdr_rgb[ho] * exp_v)
+            hg := math.max(0.0, device.soft_hdr_rgb[ho + 1] * exp_v)
+            hb := math.max(0.0, device.soft_hdr_rgb[ho + 2] * exp_v)
+
+            // Normalize albedo chroma from physically shaded HDR while preserving surface detail modulation.
+            luma := math.max(1e-4, hr * 0.2126 + hg * 0.7152 + hb * 0.0722)
+            base_lift := luma / (0.42 + luma)
+            inv_luma := 1.0 / luma
+            flat_r := soft_clamp01(hr * inv_luma * (0.58 + 0.34 * base_lift))
+            flat_g := soft_clamp01(hg * inv_luma * (0.58 + 0.34 * base_lift))
+            flat_b := soft_clamp01(hb * inv_luma * (0.58 + 0.34 * base_lift))
+
+            pbr_r := hr / (1.0 + hr)
+            pbr_g := hg / (1.0 + hg)
+            pbr_b := hb / (1.0 + hb)
+            alb_r := flat_r + (pbr_r - flat_r) * (surf_detail * 0.55)
+            alb_g := flat_g + (pbr_g - flat_g) * (surf_detail * 0.55)
+            alb_b := flat_b + (pbr_b - flat_b) * (surf_detail * 0.55)
+
+            nrm := reconstruct_stylized_normal(&device.soft_depth, &device.soft_norm_rough, sw, sh, sx, sy, relief)
+            ndotl := nrm.dot(key_dir) * 0.5 + 0.5
+            band_t := stylized_quantize_band(ndotl * (0.72 + 0.28 * relief) + base_lift * (1.0 - relief) * 0.28, cfg.bands, softness)
+
+            // Warm/cool cel shadow tinting.
+            sh_r := 1.0 - shadow_amt * (0.52 - 0.18 * warmth)
+            sh_g := 1.0 - shadow_amt * (0.62 + 0.04 * warmth)
+            sh_b := 1.0 - shadow_amt * (0.68 - 0.22 * (1.0 - warmth))
+
+            lit_r := alb_r * (sh_r + (1.0 - sh_r) * band_t)
+            lit_g := alb_g * (sh_g + (1.0 - sh_g) * band_t)
+            lit_b := alb_b * (sh_b + (1.0 - sh_b) * band_t)
+
+            // Stepped cel specular + anime rim accent.
+            ndoth := math.max(0.0, nrm.dot(half_dir))
+            spec_raw := math.pow_f64(ndoth, 24.0)
+            spec_step := stylized_smoothstep(0.42 - 0.18 * softness, 0.48 + 0.18 * softness, spec_raw)
+            rim_raw := 1.0 - math.max(0.0, nrm.z)
+            rim_step := stylized_smoothstep(0.66, 0.84, rim_raw) * math.max(0.0, key_dir.y * 0.5 + 0.5)
+            hi_add := highlight * (0.28 * spec_step + 0.14 * rim_step)
+
+            $cr := soft_clamp01(lit_r + hi_add)
+            $cg := soft_clamp01(lit_g + hi_add * (0.98 + 0.02 * warmth))
+            $cb := soft_clamp01(lit_b + hi_add * (0.95 - 0.05 * warmth))
+
+            // Outer silhouette ink & interior crease detail ink.
+            step_i := scale
+            xm := soft_max_i(0, sx - step_i)
+            xp := soft_min_i(sw - 1, sx + step_i)
+            ym := soft_max_i(0, sy - step_i)
+            yp := soft_min_i(sh - 1, sy + step_i)
+            dl := device.soft_depth[sy * sw + xm]
+            dr := device.soft_depth[sy * sw + xp]
+            du := device.soft_depth[ym * sw + sx]
+            dd := device.soft_depth[yp * sw + sx]
+
+            $outer_edge := 0.0
+            if dl <= 0.0 || dr <= 0.0 || du <= 0.0 || dd <= 0.0 {
+                outer_edge = 1.0
+            } else {
+                inv_cd := 1.0 / math.max(cd, 1e-4)
+                max_jump := math.max(
+                    math.max(math.abs(cd - dl), math.abs(cd - dr)),
+                    math.max(math.abs(cd - du), math.abs(cd - dd))
+                ) * inv_cd
+                if max_jump > 0.035 {
+                    outer_edge = stylized_smoothstep(0.035, 0.075, max_jump)
+                }
+            }
+
+            $crease_edge := 0.0
+            if dl > 0.0 && dr > 0.0 && du > 0.0 && dd > 0.0 {
+                inv_cd := 1.0 / math.max(cd, 1e-4)
+                lap := math.abs((dl + dr + du + dd) - 4.0 * cd) * inv_cd
+                if lap > 0.0045 {
+                    crease_edge = stylized_smoothstep(0.0045, 0.018, lap)
+                }
+            }
+
+            ink_mask := soft_clamp01(math.max(outer_edge * ink_strength, crease_edge * detail_ink))
+            if ink_mask > 0.001 {
+                ink_r := alb_r * (0.12 + 0.08 * warmth)
+                ink_g := alb_g * 0.09
+                ink_b := alb_b * (0.11 + 0.06 * (1.0 - warmth))
+                cr = cr * (1.0 - ink_mask) + ink_r * ink_mask
+                cg = cg * (1.0 - ink_mask) + ink_g * ink_mask
+                cb = cb * (1.0 - ink_mask) + ink_b * ink_mask
+            }
+
+            device.pixels[po] = soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, cr))
+            device.pixels[po + 1] = soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, cg))
+            device.pixels[po + 2] = soft_to_u8(soft_linear_to_srgb_lut(&device.soft_lin_to_srgb_lut, cb))
+            device.pixels[po + 3] = u8(255)
+        }
+    }
+
+    device.soft_hdr_active = false
+    device.cached = true
+    device.soft_frame_ready = false
+    << 0
+}

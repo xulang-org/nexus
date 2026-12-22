@@ -1,5 +1,20 @@
 # Nexus Engine Releases
 
+## v0.1.9
+
+Adds a Talos-inspired AI-Native closed-loop developer workflow across `input`, `integration/world`, `xacp`, `integration/inspect`, `integration/agent`, `cmd/nexus_mcp`, `cmd/project`, and `cmd/project_editor`, adds a deterministic CPU SAH-BVH path tracer and procedural CAD/CSG/character/garment/hair studio with glTF export, hardens the WebAssembly host-guest boundary, and aligns with **Xu SDK v0.20.5**.
+
+### Highlights
+
+- **Deterministic Simulation, State Fingerprinting & `InputTape` v2**: Adds `TAPE_VERSION_V2` metadata and SHA-256 checkpoints to `input/replay.xu`, plus deterministic PRNG, `step_fixed()`, canonical `state_fingerprint()`, and `DeterministicReplaySession` in `integration/world`.
+- **Argus Deep Subsystem Inspection & Parallel Headless XACP**: Adds read-only collectors (`integration/inspect`), 7 new XACP ops (`nexus.physics.inspect`, `nexus.anim.inspect`, `nexus.ecs.query`, `nexus.frame.profile`, `nexus.determinism.state`, `nexus.replay.load`, `nexus.replay.step`), and `xacp.parse_headless_cli()` supporting ephemeral `--xacp-port 0` for concurrent headless instances.
+- **Agent Workflow Core (`integration/agent`)**: Adds semantic `scene.patch` (with `dry_run` diff preview and attachment remapping), unified `critic.check` (doctor + transforms + PBR energy conservation + physics + budget warnings), deterministic headless NavMesh `critic.play` (unreachable goal, softlock, bounds, silent audio, and replay determinism verification), and pure-CPU multi-lighting HDR `material.compare` (`afternoon_sun` / `backlight` / `dusk`).
+- **Native MCP Server (`cmd/nexus_mcp`) & CLI Integration**: Adds standalone stdio JSON-RPC 2.0 `nexus-mcp` (8 tools + 4 recipe resources) and `critic` / `scene-patch` / `material-compare` subcommands on `nexus-project`.
+- **Editor Activity Feed & One-Click Revert (`cmd/project_editor`)**: Adds bounded 64-entry `ActivityFeed` with semantic `.xuscene` diff summaries and idempotent rollback exposed via XACP node `900025` (`activity:revert_last`).
+- **CPU SAH-BVH Path Tracer, À-Trous Denoiser & AgX Display Transform**: Adds `rendering/three_d/soft_pathtrace3d.xu`, `soft_pathtrace_bvh3d.xu`, `soft_pathtrace_denoise3d.xu`, and `soft_hdr_stylized3d.xu` with G-buffer edge-avoiding À-Trous wavelet denoising and Troy Sobotka / Blender 4.0 AgX tone mapping.
+- **Procedural CAD/CSG, Character/Garment/Hair Studio & glTF Export**: Adds `modeling/cad_ops.xu`, `cad_modifiers.xu`, `csg_fast.xu`, `character_anatomy.xu`, `character_skeleton.xu`, `garment_drape.xu`, `hair_groom.xu`, `topology_audit.xu`, `physics3d/softbody_tissue.xu`, and `formats/gltf/encode_scene_glb.xu` / `encode_skinned_glb.xu`.
+- **WebAssembly Host-Guest Boundary Hardening (`platform/webgl/wasm.js`)**: Enforces 4-byte WASI pointer alignment, `0xffffffff` bounds and `written` overflow guards, strict RFC 3629 UTF-8 decoding, iterative host-JSON depth/node/prototype-key validation, and `auxPacket` shrink-back after large raw calls, covered by `tests/wasm_boundary_checks.cjs`.
+
 ## v0.1.8
 
 Aligns with **Xu SDK v0.19.0**, completes pure-Xu platform/audio/GPU migration without SDL3 native bindings, adds `XUPERCP1` multimodal perception and `nx2d` vector/audio/compliance pipelines, hardens mini-game fortify/HarmonyOS support, and resolves NLL borrow-checking across all 62 static check targets and 69 headless test suites.

@@ -21,7 +21,7 @@ class AdManager {
         this.platform = detectPlatform(platform);
         this.api = options.api || getPlatformApi(this.platform);
         this.enableAds = Boolean(options.enableAds);
-        this.preApprovalMode = options.preApprovalMode || (this.platform === "web" ? "mock" : "free_trial");
+        this.preApprovalMode = options.preApprovalMode || "mock";
         this.rewardAdUnitId = options.rewardAdUnitId || "";
         this.interstitialAdUnitId = options.interstitialAdUnitId || "";
         this.bannerAdUnitId = options.bannerAdUnitId || "";
@@ -442,11 +442,14 @@ function createHostAdapter(platformName, options = {}) {
         }
         const resolvePayload = () => {
             const dyn = typeof config.getPayload === "function" ? (config.getPayload() || {}) : {};
-            return {
+            const payload = {
                 title: dyn.title || config.title || "《外星入侵》外星母舰压境，启动主炮一炮清屏！",
                 imageUrl: dyn.imageUrl || config.imageUrl || "",
                 query: dyn.query || config.query || "from=menu",
             };
+            const imageUrlId = dyn.imageUrlId || config.imageUrlId || "";
+            if (imageUrlId) payload.imageUrlId = imageUrlId;
+            return payload;
         };
         if (typeof api.onShareAppMessage === "function") {
             api.onShareAppMessage(resolvePayload);
@@ -466,6 +469,7 @@ function createHostAdapter(platformName, options = {}) {
         };
         const title = options.title || "《外星入侵》外星母舰压境，启动主炮一炮清屏！";
         const imageUrl = options.imageUrl || "";
+        const imageUrlId = options.imageUrlId || "";
         const query = options.query || "";
 
         if (platform === "douyin" && api && typeof api.shareAppMessage === "function") {
@@ -486,8 +490,10 @@ function createHostAdapter(platformName, options = {}) {
 
         if (platform === "wechat" && api && typeof api.shareAppMessage === "function") {
             const startedAt = Date.now();
+            const basePayload = { title: title, imageUrl: imageUrl, query: query };
+            if (imageUrlId) basePayload.imageUrlId = imageUrlId;
             if (options.instantMock) {
-                try { api.shareAppMessage({ title, imageUrl, query }); } catch (_) {}
+                try { api.shareAppMessage(basePayload); } catch (_) {}
                 finish({ status: "shared" });
                 return;
             }
@@ -501,10 +507,7 @@ function createHostAdapter(platformName, options = {}) {
                 };
                 try { api.onShow(onReturn); } catch (_) {}
                 try {
-                    api.shareAppMessage({
-                        title,
-                        imageUrl,
-                        query,
+                    api.shareAppMessage(Object.assign({}, basePayload, {
                         success: () => {
                             if (typeof api.offShow === "function") {
                                 try { api.offShow(onReturn); } catch (_) {}
@@ -517,7 +520,7 @@ function createHostAdapter(platformName, options = {}) {
                             }
                             finish({ status: "cancelled" });
                         },
-                    });
+                    }));
                 } catch (_) {
                     if (typeof api.offShow === "function") {
                         try { api.offShow(onReturn); } catch (_) {}
@@ -525,7 +528,7 @@ function createHostAdapter(platformName, options = {}) {
                     finish({ status: "cancelled" });
                 }
             } else {
-                try { api.shareAppMessage({ title, imageUrl, query }); } catch (_) {}
+                try { api.shareAppMessage(basePayload); } catch (_) {}
                 finish({ status: "shared" });
             }
             return;
@@ -757,6 +760,118 @@ function createHostAdapter(platformName, options = {}) {
         recommendActiveCallback = null;
     }
 
+    const getRankManagerFn = typeof options.getRankManager === "function"
+        ? options.getRankManager
+        : (api && typeof api.getRankManager === "function" ? function () { return api.getRankManager(); } : null);
+    let rankManagerInst = null;
+
+    function ensureRankManager() {
+        if (!getRankManagerFn) return null;
+        if (rankManagerInst) return rankManagerInst;
+        try {
+            const rm = getRankManagerFn();
+            if (rm && (typeof rm.update === "function" || typeof rm.getScore === "function")) {
+                rankManagerInst = rm;
+                return rm;
+            }
+        } catch (_e) {}
+        return null;
+    }
+
+    function canRankScore() {
+        return Boolean(ensureRankManager());
+    }
+
+    function updateRankScore(scoreKey, score, extraOrCb, maybeCb) {
+        const extra = (extraOrCb && typeof extraOrCb === "object") ? extraOrCb : null;
+        const done = typeof extraOrCb === "function"
+            ? extraOrCb
+            : (typeof maybeCb === "function" ? maybeCb : function () {});
+        let settled = false;
+        const finish = function (res) {
+            if (settled) return;
+            settled = true;
+            done(res);
+        };
+        const key = typeof scoreKey === "string" ? scoreKey.trim() : "";
+        const numScore = Math.floor(Number(score));
+        if (!key || !Number.isFinite(numScore)) {
+            finish({ ok: false, reason: "invalid" });
+            return;
+        }
+        const rm = ensureRankManager();
+        if (!rm || typeof rm.update !== "function") {
+            finish({ ok: false, reason: "unsupported" });
+            return;
+        }
+        const req = {
+            scoreKey: key,
+            score: numScore,
+            success: function (res) { finish({ ok: true, res: res }); },
+            fail: function (err) { finish({ ok: false, reason: "fail", err: err }); },
+        };
+        if (extra && typeof extra.subScoreKey === "number") {
+            const sub = extra.subScoreKey | 0;
+            if (sub >= 1 && sub <= 1000) req.subScoreKey = sub;
+        }
+        try {
+            rm.update(req);
+        } catch (err) {
+            finish({ ok: false, reason: "error", err: err });
+        }
+    }
+
+    function getRankScore(scoreKeys, periodType, extraOrCb, maybeCb) {
+        const extra = (extraOrCb && typeof extraOrCb === "object" && !Array.isArray(extraOrCb)) ? extraOrCb : null;
+        const done = typeof extraOrCb === "function"
+            ? extraOrCb
+            : (typeof maybeCb === "function" ? maybeCb : function () {});
+        let settled = false;
+        const finish = function (res) {
+            if (settled) return;
+            settled = true;
+            done(res);
+        };
+        const rawKeys = Array.isArray(scoreKeys)
+            ? scoreKeys
+            : (typeof scoreKeys === "string" && scoreKeys ? [scoreKeys] : []);
+        const keys = [];
+        for (let i = 0; i < rawKeys.length; i += 1) {
+            if (typeof rawKeys[i] === "string" && rawKeys[i].trim()) {
+                keys.push(rawKeys[i].trim());
+            }
+        }
+        if (keys.length === 0) {
+            finish({ ok: false, scores: {}, reason: "invalid" });
+            return;
+        }
+        const rm = ensureRankManager();
+        if (!rm || typeof rm.getScore !== "function") {
+            finish({ ok: false, scores: {}, reason: "unsupported" });
+            return;
+        }
+        const pType = (typeof periodType === "number" && periodType >= 1 && periodType <= 5) ? (periodType | 0) : 4;
+        const req = {
+            scoreKeys: keys,
+            periodType: pType,
+            success: function (res) {
+                const scores = (res && typeof res.scores === "object" && res.scores) ? res.scores : {};
+                finish({ ok: true, scores: scores, res: res });
+            },
+            fail: function (err) {
+                finish({ ok: false, scores: {}, reason: "fail", err: err });
+            },
+        };
+        if (extra && Array.isArray(extra.subScoreKeys) && extra.subScoreKeys.length > 0) {
+            req.subScoreKeys = extra.subScoreKeys.slice();
+        }
+        try {
+            rm.getScore(req);
+        } catch (err) {
+            finish({ ok: false, scores: {}, reason: "error", err: err });
+        }
+    }
+
     return {
         platform: platform,
         api: api,
@@ -784,6 +899,56 @@ function createHostAdapter(platformName, options = {}) {
         preloadRecommend: preloadRecommend,
         showRecommend: showRecommend,
         destroyRecommend: destroyRecommend,
+        canRankScore: canRankScore,
+        updateRankScore: updateRankScore,
+        getRankScore: getRankScore,
+        setupUpdateManager: (function () {
+            let updatePrompted = false;
+            function wireUpdateManager() {
+                if (!api || typeof api.getUpdateManager !== "function") return false;
+                try {
+                    const um = api.getUpdateManager();
+                    if (!um || typeof um.onUpdateReady !== "function" || typeof um.applyUpdate !== "function") return false;
+                    if (typeof um.onCheckForUpdate === "function") {
+                        um.onCheckForUpdate(function () {});
+                    }
+                    um.onUpdateReady(function () {
+                        if (updatePrompted) return;
+                        updatePrompted = true;
+                        if (typeof api.showModal === "function") {
+                            api.showModal({
+                                title: "发现新版本",
+                                content: "新版本已准备就绪，立即重启体验最新内容",
+                                showCancel: false,
+                                confirmText: "立即更新",
+                                success: function (res) {
+                                    updatePrompted = false;
+                                    if (!res || res.confirm !== false) {
+                                        try { um.applyUpdate(); } catch (_e) {}
+                                    }
+                                },
+                                fail: function () {
+                                    updatePrompted = false;
+                                    try { um.applyUpdate(); } catch (_e) {}
+                                },
+                            });
+                        } else {
+                            try { um.applyUpdate(); } catch (_e) {}
+                        }
+                    });
+                    if (typeof um.onUpdateFailed === "function") {
+                        um.onUpdateFailed(function () {});
+                    }
+                    return true;
+                } catch (_e) {
+                    return false;
+                }
+            }
+            if (options.autoUpdate !== false) {
+                wireUpdateManager();
+            }
+            return wireUpdateManager;
+        })(),
         getLoggedEvents: function () { return events.slice(); },
     };
 }

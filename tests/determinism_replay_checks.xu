@@ -1,0 +1,139 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+inp #"github.com/xulang-org/nexus/input"
+world #"github.com/xulang-org/nexus/integration/world"
+#errors
+#strings
+
+fn assert(ok bool, msg string) int {
+    if !ok { >> errors.new("determinism_replay_checks: " + msg) }
+    << 0
+}
+
+fn simulate_player(w $&world.RuntimeWorld, player int, input &inp.InputMap) int {
+    $dx := 0.0
+    if input.pressed("right") >>> { dx = dx + 1.0 }
+    if input.pressed("left") >>> { dx = dx - 1.0 }
+    jitter := w.rng.range_f64(-0.01, 0.01) >>>
+    pos := w.tree.local_position_3d(player) >>>
+    nx := pos.x + (dx * 0.25) + jitter
+    _ := w.set_transform_3d(player, fm.translation_3d(fm.vec3(nx, pos.y, pos.z))) >>>
+    << 0
+}
+
+fn run() int {
+    println("=== Nexus Deterministic Simulation & Replay Test Suite ===")
+
+    // 1. Run A records v2 tape with metadata and checkpoints.
+    $wa := world.new_deterministic_world_3d("SimWorld", 64, 60, 8, 64, 64, 4242) >>>
+    pa := wa.add_child_3d(wa.root(), "Player") >>>
+    $imap_a := inp.new_input_map()
+    imap_a.bind("right", 68) >>>
+    imap_a.bind("left", 65) >>>
+
+    $rec := inp.new_recorder()
+    rec.set_metadata(4242, 60) >>>
+    rec.record_key(0, 68, true) >>>
+    rec.record_key(5, 68, false) >>>
+    rec.record_key(5, 65, true) >>>
+    rec.record_key(9, 65, false) >>>
+
+    $src_tape := rec.encode_json_v2()
+    $sess_a := world.new_replay_session(&src_tape) >>>
+    $fp_mid := ""
+    for f in 0:12 {
+        _ := sess_a.step_one($&wa, $&imap_a) >>>
+        simulate_player($&wa, pa, &imap_a) >>>
+        fp := wa.state_fingerprint()
+        assert(fp.len == 64, "SHA-256 fingerprint must be 64 hex chars") >>>
+        if f == 4 || f == 11 {
+            rec.record_checkpoint(f, fp, "frame_" + str(f)) >>>
+        }
+        if f == 5 { fp_mid = fp }
+    }
+    final_a := wa.state_fingerprint()
+    tape_v2 := rec.encode_json_v2()
+    assert(strings.contains(&tape_v2, "\"version\":2"), "v2 tape encodes version 2") >>>
+    assert(strings.contains(&tape_v2, "\"seed\":4242"), "v2 tape encodes seed") >>>
+    assert(rec.checkpoint_count() == 2, "recorder tracks 2 checkpoints") >>>
+
+    // 2. Run B replays identical v2 tape on a fresh world -> bit-for-bit identical fingerprints.
+    $wb := world.new_deterministic_world_3d("SimWorld", 64, 60, 8, 64, 64, 4242) >>>
+    pb := wb.add_child_3d(wb.root(), "Player") >>>
+    $imap_b := inp.new_input_map()
+    imap_b.bind("right", 68) >>>
+    imap_b.bind("left", 65) >>>
+    $sess_b := world.new_replay_session(&tape_v2) >>>
+    assert(sess_b.replayer.seed() == 4242, "decoded seed matches") >>>
+    assert(sess_b.replayer.ticks_per_second() == 60, "decoded ticks_per_second matches") >>>
+    assert(sess_b.replayer.checkpoint_count() == 2, "decoded checkpoint count matches") >>>
+    for _ in 0:12 {
+        _ := sess_b.step_one($&wb, $&imap_b) >>>
+        simulate_player($&wb, pb, &imap_b) >>>
+    }
+    final_b := wb.state_fingerprint()
+    assert(final_a == final_b, "identical seed + tape must produce identical SHA-256 fingerprint") >>>
+    println("  [OK] identical replay produces bit-for-bit matching fingerprint: " + final_a[0:16] + "...")
+
+    // 3. Pure RuntimeWorld replay with built-in checkpoint matching via run_to_frame.
+    $w_pure_a := world.new_deterministic_world_3d("Pure", 32, 60, 8, 32, 32, 777) >>>
+    _ := w_pure_a.add_child_3d(w_pure_a.root(), "Actor") >>>
+    $pure_rec := inp.new_recorder()
+    pure_rec.set_metadata(777, 60) >>>
+    pure_rec.record_key(1, 32, true) >>>
+    for f in 0:10 {
+        _ := w_pure_a.step_fixed() >>>
+        _ := w_pure_a.flush_frame() >>>
+        if f == 3 || f == 9 {
+            pure_rec.record_checkpoint(f, w_pure_a.state_fingerprint(), "cp" + str(f)) >>>
+        }
+    }
+    pure_tape := pure_rec.encode_json_v2()
+
+    $w_pure_b := world.new_deterministic_world_3d("Pure", 32, 60, 8, 32, 32, 777) >>>
+    _ := w_pure_b.add_child_3d(w_pure_b.root(), "Actor") >>>
+    $pure_imap := inp.new_input_map()
+    $pure_sess := world.new_replay_session(&pure_tape) >>>
+    rep_ok := pure_sess.run_to_frame(9, $&w_pure_b, $&pure_imap) >>>
+    assert(rep_ok.ok, "pure run_to_frame checkpoints must all match") >>>
+    assert(rep_ok.checkpoints_checked == 2 && rep_ok.checkpoints_matched == 2, "2/2 checkpoints matched") >>>
+    assert(rep_ok.frames_executed == 10, "10 frames executed") >>>
+
+    // 4. Different seed triggers checkpoint mismatch detection immediately.
+    $w_bad := world.new_deterministic_world_3d("Pure", 32, 60, 8, 32, 32, 778) >>>
+    _ := w_bad.add_child_3d(w_bad.root(), "Actor") >>>
+    $bad_imap := inp.new_input_map()
+    $bad_sess := world.new_replay_session(&pure_tape) >>>
+    rep_bad := bad_sess.run_to_frame(9, $&w_bad, $&bad_imap) >>>
+    assert(!rep_bad.ok, "divergent seed must fail checkpoint check") >>>
+    assert(rep_bad.first_mismatch_frame == 3, "first mismatch detected at frame 3") >>>
+    assert(rep_bad.expected_hash != rep_bad.actual_hash, "expected and actual hashes differ") >>>
+    println("  [OK] checkpoint verification detects 1-bit seed divergence at frame 3")
+
+    // 5. v1 tape backward compatibility.
+    $rec_v1 := inp.new_recorder()
+    rec_v1.record_key(0, 87, true) >>>
+    tape_v1 := rec_v1.encode_json() >>>
+    assert(strings.contains(&tape_v1, "\"version\":1"), "encode_json stays v1 compatible") >>>
+    dec_v1 := inp.decode_tape_json(&tape_v1) >>>
+    assert(dec_v1.event_count() == 1 && dec_v1.checkpoint_count() == 0, "v1 tape decodes cleanly") >>>
+    println("  [OK] v1 tape backward compatibility preserved")
+
+    // 6. Fingerprint sensitivity to transform change.
+    $ws := world.new_deterministic_world_2d("Sens", 16, 60, 4, 16, 16, 1) >>>
+    n2 := ws.add_child_2d(ws.root(), "Hero") >>>
+    fp0 := ws.state_fingerprint()
+    _ := ws.set_position_2d(n2, fm.vec2(0.0001, 0.0)) >>>
+    fp1 := ws.state_fingerprint()
+    assert(fp0 != fp1 && fp_mid.len == 64, "tiny transform delta changes fingerprint") >>>
+    println("  [OK] state_fingerprint sensitive to tiny 2D/3D transform deltas")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

@@ -1,0 +1,623 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#errors
+#math
+
+pub const CSG_LOCALIZE_MIN_FACES = 16
+pub const CSG_LOCALIZE_MIN_UNTOUCHED = 8
+
+pub struct CsgBooleanStats {
+    pub fast_path string
+    pub untouched_faces int
+    pub active_faces int
+    pub bsp_nodes int
+}
+
+pub struct BooleanEvalResult {
+    pub mesh rm.EditableMesh
+    pub stats CsgBooleanStats
+}
+
+fn aabbs_disjoint_eps(a fm.Aabb3, b fm.Aabb3, eps f64) bool {
+    << a.maximum.x < b.minimum.x - eps || a.minimum.x > b.maximum.x + eps ||
+       a.maximum.y < b.minimum.y - eps || a.minimum.y > b.maximum.y + eps ||
+       a.maximum.z < b.minimum.z - eps || a.minimum.z > b.maximum.z + eps
+}
+
+fn face_aabb_overlaps_box(m &rm.EditableMesh, fi int, bmin fm.Vec3, bmax fm.Vec3) bool {
+    fc := &m.faces[fi].corners
+    if fc.len == 0 { << false }
+    c0 := fc[0]
+    v0 := m.corners[c0].vertex
+    p0 := m.vertices[v0].position
+    $fmin := p0
+    $fmax := p0
+    for k in 1:fc.len {
+        ck := fc[k]
+        vk := m.corners[ck].vertex
+        pk := m.vertices[vk].position
+        fmin = fm.min_vec3(fmin, pk)
+        fmax = fm.max_vec3(fmax, pk)
+    }
+    << !(fmax.x < bmin.x || fmin.x > bmax.x ||
+         fmax.y < bmin.y || fmin.y > bmax.y ||
+         fmax.z < bmin.z || fmin.z > bmax.z)
+}
+
+fn overwrite_editable_mesh(dst $&rm.EditableMesh, src &rm.EditableMesh) {
+    cloned := src.clone()
+    dst.name = cloned.name + ""
+    dst.vertices = ~cloned.vertices
+    dst.corners = ~cloned.corners
+    dst.faces = ~cloned.faces
+    dst.material_slots = ~cloned.material_slots
+}
+
+// Appends a translated (and optionally inverted) copy of `src` into `dst` without BSP splitting.
+pub fn append_editable_disjoint_ex(dst $&rm.EditableMesh, src &rm.EditableMesh, offset fm.Vec3, invert bool) int {
+    $vmap := []int{}
+    vmap.reserve(src.vertices.len)
+    for i in 0:src.vertices.len {
+        v := &src.vertices[i]
+        vmap.push(dst.add_vertex(v.position.add(offset), v.color) >>>)
+    }
+    for fi in 0:src.faces.len {
+        f := &src.faces[fi]
+        nc := f.corners.len
+        $verts := []int{}
+        $uvs := []fm.Vec2{}
+        verts.reserve(nc)
+        uvs.reserve(nc)
+        $has_uv := true
+        $has_n := true
+        $n := fm.vec3(0.0, 1.0, 0.0)
+        for k in 0:nc {
+            $idx := k
+            if invert { idx = nc - 1 - k }
+            cid := f.corners[idx]
+            c := &src.corners[cid]
+            verts.push(vmap[c.vertex])
+            uvs.push(c.uv)
+            if !c.has_uv { has_uv = false }
+            if !c.has_normal {
+                has_n = false
+            } else {
+                if invert { n = c.normal.neg() } else { n = c.normal }
+            }
+        }
+        dst.add_polygon(verts, uvs, has_uv, n, has_n, f.material_slot, f.smoothing_group) >>>
+    }
+    << 0
+}
+
+fn extract_winding_tri_soup(m &rm.EditableMesh) []fm.Vec3 {
+    $soup := []fm.Vec3{}
+    soup.reserve(m.faces.len * 6)
+    for fi in 0:m.faces.len {
+        fc := &m.faces[fi].corners
+        if fc.len < 3 { -> }
+        if fc.len == 3 {
+            soup.push(m.vertices[m.corners[fc[0]].vertex].position)
+            soup.push(m.vertices[m.corners[fc[1]].vertex].position)
+            soup.push(m.vertices[m.corners[fc[2]].vertex].position)
+            ->
+        }
+        if fc.len == 4 {
+            q0 := m.vertices[m.corners[fc[0]].vertex].position
+            q1 := m.vertices[m.corners[fc[1]].vertex].position
+            q2 := m.vertices[m.corners[fc[2]].vertex].position
+            q3 := m.vertices[m.corners[fc[3]].vertex].position
+            soup.push(q0)
+            soup.push(q1)
+            soup.push(q2)
+            soup.push(q0)
+            soup.push(q2)
+            soup.push(q3)
+            ->
+        }
+        tris := triangulate_face_indices(m, fi)
+        tcnt := tris.len / 3
+        for ti in 0:tcnt {
+            c0 := fc[tris[ti * 3]]
+            c1 := fc[tris[ti * 3 + 1]]
+            c2 := fc[tris[ti * 3 + 2]]
+            soup.push(m.vertices[m.corners[c0].vertex].position)
+            soup.push(m.vertices[m.corners[c1].vertex].position)
+            soup.push(m.vertices[m.corners[c2].vertex].position)
+        }
+    }
+    << soup
+}
+
+fn winding_number_from_soup(soup &[]fm.Vec3, p fm.Vec3) f64 {
+    $omega_sum := 0.0
+    tcnt := soup.len / 3
+    for ti in 0:tcnt {
+        base := ti * 3
+        p0 := soup[base].sub(p)
+        p1 := soup[base + 1].sub(p)
+        p2 := soup[base + 2].sub(p)
+        la := p0.length()
+        lb := p1.length()
+        lc := p2.length()
+        if la <= 1e-11 || lb <= 1e-11 || lc <= 1e-11 { -> }
+        num := p0.dot(p1.cross(p2))
+        den := la * lb * lc + p0.dot(p1) * lc + p1.dot(p2) * la + p2.dot(p0) * lb
+        omega_sum += 2.0 * math.atan2(num, den)
+    }
+    << omega_sum / (4.0 * math.pi())
+}
+
+// Exact van Oosterom & Strackee (1983) generalized 3D solid-angle winding number W(p).
+// Returns ~1.0 inside an outward-oriented closed solid, ~0.0 outside.
+pub fn generalized_winding_number_3d(m &rm.EditableMesh, p fm.Vec3) f64 {
+    soup := extract_winding_tri_soup(m)
+    << winding_number_from_soup(&soup, p)
+}
+
+fn push_editable_faces_to_polys(m &rm.EditableMesh, face_ids &[]int, polys $&[]BspPoly) {
+    for idx in 0:face_ids.len {
+        fi := face_ids[idx]
+        f := &m.faces[fi]
+        $verts := []BspVertex{}
+        verts.reserve(f.corners.len)
+        for cid in f.corners {
+            c := &m.corners[cid]
+            vid := c.vertex
+            v := &m.vertices[vid]
+            verts.push(BspVertex{pos: v.position, uv: c.uv, color: v.color})
+        }
+        if f.corners.len > 3 && !face_is_convex(m, fi) {
+            tris := triangulate_face_indices(m, fi)
+            $ti := 0
+            while ti + 2 < tris.len {
+                i0 := tris[ti]
+                i1 := tris[ti + 1]
+                i2 := tris[ti + 2]
+                tri_verts := [verts[i0], verts[i1], verts[i2]]
+                push_owned_face_to_bsp(~tri_verts, f.material_slot, f.smoothing_group, polys)
+                ti += 3
+            }
+        } else {
+            push_owned_face_to_bsp(~verts, f.material_slot, f.smoothing_group, polys)
+        }
+    }
+}
+
+// Splits `polys` across all planes of `tree`, retaining every leaf fragment (front, back, and coplanar)
+// so `tree` acts purely as a local surface-boundary partitioner without open-patch polarity errors.
+fn split_all_polys_by_bsp(tree &BspTree, polys []BspPoly) []BspPoly {
+    n0 := polys.len
+    if n0 == 0 || tree.root < 0 { << ~polys }
+    $pool := ~polys
+    pool.reserve(n0 * 2)
+    $init_ids := []int{}
+    init_ids.reserve(n0)
+    for i in 0:n0 { init_ids.push(i) }
+
+    $stack := [ClipFrameIds{node_idx: tree.root, ids: ~init_ids}]
+    $sp := 1
+    $fragments := []BspPoly{}
+    fragments.reserve(n0 * 2)
+    $types := []int{}
+    $dists := []f64{}
+
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp].node_idx
+        cur_ids := ~stack[sp].ids
+        stack[sp].ids = []int{}
+        if cur_ids.len == 0 { -> }
+        if nid < 0 || !tree.nodes[nid].has_plane {
+            for i in 0:cur_ids.len {
+                fragments.push(move_pool_poly($&pool, cur_ids[i]))
+            }
+            ->
+        }
+        node := &tree.nodes[nid]
+        $front_ids := []int{}
+        $back_ids := []int{}
+        $cop_f := []int{}
+        $cop_b := []int{}
+        for i in 0:cur_ids.len {
+            split_polygon_indexed(node.plane, cur_ids[i], $&pool, $&types, $&dists, $&cop_f, $&cop_b, $&front_ids, $&back_ids)
+        }
+        for ci in 0:cop_f.len { front_ids.push(cop_f[ci]) }
+        for ci in 0:cop_b.len { back_ids.push(cop_b[ci]) }
+
+        if back_ids.len > 0 {
+            if node.back >= 0 {
+                bf := ClipFrameIds{node_idx: node.back, ids: ~back_ids}
+                if sp >= stack.len { stack.push(~bf) } else { stack[sp] = ~bf }
+                sp += 1
+            } else {
+                for i in 0:back_ids.len {
+                    fragments.push(move_pool_poly($&pool, back_ids[i]))
+                }
+            }
+        }
+        if front_ids.len > 0 {
+            if node.front >= 0 {
+                ff := ClipFrameIds{node_idx: node.front, ids: ~front_ids}
+                if sp >= stack.len { stack.push(~ff) } else { stack[sp] = ~ff }
+                sp += 1
+            } else {
+                for i in 0:front_ids.len {
+                    fragments.push(move_pool_poly($&pool, front_ids[i]))
+                }
+            }
+        }
+    }
+    << fragments
+}
+
+fn poly_centroid_3d(p &BspPoly) fm.Vec3 {
+    if p.verts.len == 0 { << fm.vec3(0.0, 0.0, 0.0) }
+    $acc := fm.vec3(0.0, 0.0, 0.0)
+    for i in 0:p.verts.len {
+        acc = acc.add(p.verts[i].pos)
+    }
+    << acc.scaled(1.0 / f64(p.verts.len))
+}
+
+fn try_aabb_localized_boolean(
+    name string,
+    lhs &rm.EditableMesh,
+    rhs &rm.EditableMesh,
+    a_box fm.Aabb3,
+    near_face_ids &[]int,
+    far_face_ids &[]int,
+    op int,
+    out_mesh $&rm.EditableMesh,
+    out_bsp_nodes $&int
+) bool {
+    $near_polys := []BspPoly{}
+    near_polys.reserve(near_face_ids.len)
+    push_editable_faces_to_polys(lhs, near_face_ids, $&near_polys)
+    if near_polys.len == 0 { << false }
+
+    $near_polys_for_tree := []BspPoly{}
+    near_polys_for_tree.reserve(near_polys.len)
+    for i in 0:near_polys.len {
+        near_polys_for_tree.push(clone_bsp_poly(&near_polys[i]))
+    }
+
+    $local_a_tree := new_bsp_tree()
+    root_a := local_a_tree.build_into_owned(-1, ~near_polys_for_tree, 0) >>> (err) {
+        _ := err
+        << false
+    }
+    local_a_tree.root = root_a
+
+    $bsp_b := editable_to_bsp(rhs) >>> (err) {
+        _ := err
+        << false
+    }
+    *out_bsp_nodes = local_a_tree.nodes.len + bsp_b.nodes.len
+
+    $clip_stack := []ClipFrameIds{}
+    $types := []int{}
+    $dists := []f64{}
+    $kept_near_a := []BspPoly{}
+    if op == rm.CSG_OP_UNION {
+        kept_near_a = bsp_b.clip_polygons_owned(bsp_b.root, ~near_polys, $&clip_stack, $&types, $&dists)
+    } else {
+        $inv_near := []BspPoly{}
+        inv_near.reserve(near_polys.len)
+        for i in 0:near_polys.len { inv_near.push(flip_bsp_poly(&near_polys[i])) }
+        clipped_inv := bsp_b.clip_polygons_owned(bsp_b.root, ~inv_near, $&clip_stack, $&types, $&dists)
+        kept_near_a.reserve(clipped_inv.len)
+        for i in 0:clipped_inv.len { kept_near_a.push(flip_bsp_poly(&clipped_inv[i])) }
+    }
+
+    a_pad := fm.vec3(0.001, 0.001, 0.001)
+    a_exp_min := a_box.minimum.sub(a_pad)
+    a_exp_max := a_box.maximum.add(a_pad)
+    $b_near_ids := []int{}
+    $b_far_ids := []int{}
+    b_near_ids.reserve(rhs.faces.len)
+    for fi in 0:rhs.faces.len {
+        if face_aabb_overlaps_box(rhs, fi, a_exp_min, a_exp_max) {
+            b_near_ids.push(fi)
+        } else {
+            b_far_ids.push(fi)
+        }
+    }
+    $b_polys := []BspPoly{}
+    b_polys.reserve(b_near_ids.len)
+    push_editable_faces_to_polys(rhs, &b_near_ids, $&b_polys)
+
+    b_frags := split_all_polys_by_bsp(&local_a_tree, ~b_polys)
+    $kept_b := []BspPoly{}
+    kept_b.reserve(b_frags.len)
+    lhs_soup := extract_winding_tri_soup(lhs)
+    probe_eps := 0.0001
+    for i in 0:b_frags.len {
+        frag := &b_frags[i]
+        c := poly_centroid_3d(frag)
+        n := frag.plane.normal
+        w_plus := math.abs(winding_number_from_soup(&lhs_soup, c.add(n.scaled(probe_eps))))
+        w_minus := math.abs(winding_number_from_soup(&lhs_soup, c.sub(n.scaled(probe_eps))))
+        if op == rm.CSG_OP_SUBTRACT {
+            if w_plus > 0.5 && w_minus > 0.5 {
+                kept_b.push(flip_bsp_poly(frag))
+            }
+        } else {
+            if w_plus < 0.5 && w_minus < 0.5 {
+                kept_b.push(clone_bsp_poly(frag))
+            }
+        }
+    }
+
+    $combined := []BspPoly{}
+    combined.reserve(far_face_ids.len + b_far_ids.len + kept_near_a.len + kept_b.len)
+    push_editable_faces_to_polys(lhs, far_face_ids, $&combined)
+    if op == rm.CSG_OP_UNION && b_far_ids.len > 0 {
+        push_editable_faces_to_polys(rhs, &b_far_ids, $&combined)
+    }
+    for i in 0:kept_near_a.len { combined.push(move_pool_poly($&kept_near_a, i)) }
+    for i in 0:kept_b.len { combined.push(move_pool_poly($&kept_b, i)) }
+    if combined.len == 0 { << false }
+
+    welded := bsp_to_editable(name + "", &combined) >>> (err) {
+        _ := err
+        << false
+    }
+
+    rep := audit_editable_topology(&welded)
+    if !rep.watertight || rep.inconsistent_winding_edges > 0 {
+        << false
+    }
+    overwrite_editable_mesh(out_mesh, &welded)
+    << true
+}
+
+// Evaluates a boolean operation (`CSG_OP_UNION`, `CSG_OP_SUBTRACT`, `CSG_OP_INTERSECT`) between two EditableMeshes
+// using 3 tiers: (1) O(V+F) disjoint-AABB fast path (0 BSP nodes), (2) AABB-localized face partitioning + solid-angle
+// winding number with watertight verification, and (3) exact global Naylor-BSP fallback.
+pub fn evaluate_boolean_meshes_with_stats(
+    name string,
+    lhs &rm.EditableMesh,
+    rhs &rm.EditableMesh,
+    op int
+) BooleanEvalResult {
+    if lhs.faces.len == 0 || rhs.faces.len == 0 {
+        >> errors.new("nexus CSG: boolean operands must be non-empty")
+    }
+    if op != rm.CSG_OP_UNION && op != rm.CSG_OP_SUBTRACT && op != rm.CSG_OP_INTERSECT {
+        >> errors.new("nexus CSG: unsupported boolean op")
+    }
+
+    a_box := lhs.bounds() >>>
+    b_box := rhs.bounds() >>>
+
+    // Tier 1: O(V + F) Disjoint AABB fast path (0 BSP nodes)
+    if aabbs_disjoint_eps(a_box, b_box, 0.0001) {
+        if op == rm.CSG_OP_SUBTRACT {
+            $out := lhs.clone()
+            out.name = name + ""
+            << BooleanEvalResult{
+                mesh: out,
+                stats: CsgBooleanStats{
+                    fast_path: "disjoint_aabb",
+                    untouched_faces: lhs.faces.len,
+                    active_faces: 0,
+                    bsp_nodes: 0
+                }
+            }
+        }
+        if op == rm.CSG_OP_UNION {
+            $out := lhs.clone()
+            out.name = name + ""
+            append_editable_disjoint_ex($&out, rhs, fm.vec3(0.0, 0.0, 0.0), false) >>>
+            compute_normals($&out) >>>
+            << BooleanEvalResult{
+                mesh: out,
+                stats: CsgBooleanStats{
+                    fast_path: "disjoint_aabb",
+                    untouched_faces: lhs.faces.len + rhs.faces.len,
+                    active_faces: 0,
+                    bsp_nodes: 0
+                }
+            }
+        }
+        >> errors.new("nexus CSG: disjoint intersection collapsed to empty mesh")
+    }
+
+    // Tier 2: AABB-localized face partitioning on dense solids
+    if (op == rm.CSG_OP_SUBTRACT || op == rm.CSG_OP_UNION) && lhs.faces.len >= CSG_LOCALIZE_MIN_FACES {
+        pad := fm.vec3(0.001, 0.001, 0.001)
+        b_exp_min := b_box.minimum.sub(pad)
+        b_exp_max := b_box.maximum.add(pad)
+        $near_ids := []int{}
+        $far_ids := []int{}
+        for fi in 0:lhs.faces.len {
+            if face_aabb_overlaps_box(lhs, fi, b_exp_min, b_exp_max) {
+                near_ids.push(fi)
+            } else {
+                far_ids.push(fi)
+            }
+        }
+
+        if near_ids.len == 0 && rhs.vertices.len > 0 && lhs.vertices.len > 0 {
+            lhs_rep := audit_editable_topology(lhs)
+            rhs_rep := audit_editable_topology(rhs)
+            if lhs_rep.watertight && rhs_rep.watertight {
+                w_b_in_a := math.abs(generalized_winding_number_3d(lhs, rhs.vertices[0].position))
+                if w_b_in_a > 0.5 {
+                    if op == rm.CSG_OP_UNION {
+                        $out := lhs.clone()
+                        out.name = name + ""
+                        << BooleanEvalResult{
+                            mesh: out,
+                            stats: CsgBooleanStats{
+                                fast_path: "contained_interior",
+                                untouched_faces: lhs.faces.len,
+                                active_faces: 0,
+                                bsp_nodes: 0
+                            }
+                        }
+                    }
+                    $out := lhs.clone()
+                    out.name = name + ""
+                    append_editable_disjoint_ex($&out, rhs, fm.vec3(0.0, 0.0, 0.0), true) >>>
+                    compute_normals($&out) >>>
+                    << BooleanEvalResult{
+                        mesh: out,
+                        stats: CsgBooleanStats{
+                            fast_path: "contained_cavity",
+                            untouched_faces: lhs.faces.len,
+                            active_faces: 0,
+                            bsp_nodes: 0
+                        }
+                    }
+                }
+                w_a_in_b := math.abs(generalized_winding_number_3d(rhs, lhs.vertices[0].position))
+                if w_a_in_b < 0.5 {
+                    if op == rm.CSG_OP_SUBTRACT {
+                        $out := lhs.clone()
+                        out.name = name + ""
+                        << BooleanEvalResult{
+                            mesh: out,
+                            stats: CsgBooleanStats{
+                                fast_path: "disjoint_concavity",
+                                untouched_faces: lhs.faces.len,
+                                active_faces: 0,
+                                bsp_nodes: 0
+                            }
+                        }
+                    }
+                    $out := lhs.clone()
+                    out.name = name + ""
+                    append_editable_disjoint_ex($&out, rhs, fm.vec3(0.0, 0.0, 0.0), false) >>>
+                    compute_normals($&out) >>>
+                    << BooleanEvalResult{
+                        mesh: out,
+                        stats: CsgBooleanStats{
+                            fast_path: "disjoint_concavity",
+                            untouched_faces: lhs.faces.len + rhs.faces.len,
+                            active_faces: 0,
+                            bsp_nodes: 0
+                        }
+                    }
+                }
+            }
+        } else if near_ids.len > 0 && far_ids.len >= CSG_LOCALIZE_MIN_UNTOUCHED && near_ids.len < lhs.faces.len {
+            $loc_out := rm.new_editable_mesh(name + "")
+            $loc_nodes := 0
+            if try_aabb_localized_boolean(name + "", lhs, rhs, a_box, &near_ids, &far_ids, op, $&loc_out, $&loc_nodes) {
+                << BooleanEvalResult{
+                    mesh: loc_out,
+                    stats: CsgBooleanStats{
+                        fast_path: "aabb_localized",
+                        untouched_faces: far_ids.len,
+                        active_faces: near_ids.len,
+                        bsp_nodes: loc_nodes
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: Exact global BSP boolean
+    $bsp_a := editable_to_bsp(lhs) >>>
+    $bsp_b := editable_to_bsp(rhs) >>>
+    total_nodes := bsp_a.nodes.len + bsp_b.nodes.len
+    csg_boolean($&bsp_a, $&bsp_b, op) >>>
+    $out_polys := []BspPoly{}
+    bsp_a.take_polygons(bsp_a.root, $&out_polys) >>>
+    if out_polys.len == 0 {
+        >> errors.new("nexus CSG: boolean result is empty")
+    }
+    res_mesh := bsp_to_editable(name + "", &out_polys) >>>
+    << BooleanEvalResult{
+        mesh: res_mesh,
+        stats: CsgBooleanStats{
+            fast_path: "full_bsp",
+            untouched_faces: 0,
+            active_faces: lhs.faces.len,
+            bsp_nodes: total_nodes
+        }
+    }
+}
+
+pub fn evaluate_boolean_meshes(name string, lhs &rm.EditableMesh, rhs &rm.EditableMesh, op int) rm.EditableMesh {
+    $res := evaluate_boolean_meshes_with_stats(name, lhs, rhs, op) >>>
+    << ~res.mesh
+}
+
+// Evaluates a boolean operation (`union`, `cut`, or `intersect`) placing `cutter` at multiple 3D points `offsets` (`at=[...]`).
+pub fn evaluate_boolean_batch_at_with_stats(
+    name string,
+    lhs &rm.EditableMesh,
+    cutter &rm.EditableMesh,
+    offsets &[]fm.Vec3,
+    op int
+) BooleanEvalResult {
+    if offsets.len == 0 {
+        $out := lhs.clone()
+        out.name = name + ""
+        << BooleanEvalResult{
+            mesh: out,
+            stats: CsgBooleanStats{fast_path: "noop_empty_at", untouched_faces: lhs.faces.len, active_faces: 0, bsp_nodes: 0}
+        }
+    }
+    if op == rm.CSG_OP_INTERSECT && offsets.len > 1 {
+        $union_cutters := rm.new_editable_mesh("BatchCutter")
+        append_editable_disjoint_ex($&union_cutters, cutter, offsets[0], false) >>>
+        $inst_i := cutter.clone()
+        for i in 1:offsets.len {
+            off_i := offsets[i]
+            for vi in 0:inst_i.vertices.len {
+                inst_i.vertices[vi].position = cutter.vertices[vi].position.add(off_i)
+            }
+            union_cutters = evaluate_boolean_meshes("BatchCutter", &union_cutters, &inst_i, rm.CSG_OP_UNION) >>>
+        }
+        << evaluate_boolean_meshes_with_stats(name, lhs, &union_cutters, rm.CSG_OP_INTERSECT) >>>
+    }
+
+    $acc := lhs.clone()
+    acc.name = name + ""
+    $inst := cutter.clone()
+    $sum_untouched := 0
+    $sum_active := 0
+    $sum_nodes := 0
+    $last_path := "full_bsp"
+    for i in 0:offsets.len {
+        off := offsets[i]
+        if !off.is_finite() {
+            >> errors.new("nexus CSG: non-finite offset in batch boolean at=[...]")
+        }
+        for vi in 0:inst.vertices.len {
+            inst.vertices[vi].position = cutter.vertices[vi].position.add(off)
+        }
+        $step := evaluate_boolean_meshes_with_stats(name + "", &acc, &inst, op) >>>
+        acc = ~step.mesh
+        sum_untouched += step.stats.untouched_faces
+        sum_active += step.stats.active_faces
+        sum_nodes += step.stats.bsp_nodes
+        last_path = step.stats.fast_path + ""
+    }
+    << BooleanEvalResult{
+        mesh: acc,
+        stats: CsgBooleanStats{
+            fast_path: last_path,
+            untouched_faces: sum_untouched,
+            active_faces: sum_active,
+            bsp_nodes: sum_nodes
+        }
+    }
+}
+
+pub fn evaluate_boolean_batch_at(
+    name string,
+    lhs &rm.EditableMesh,
+    cutter &rm.EditableMesh,
+    offsets &[]fm.Vec3,
+    op int
+) rm.EditableMesh {
+    $res := evaluate_boolean_batch_at_with_stats(name, lhs, cutter, offsets, op) >>>
+    << ~res.mesh
+}

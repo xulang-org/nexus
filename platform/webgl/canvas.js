@@ -1114,7 +1114,18 @@ function playNxa1Score(audioCtx, noiseHolder, packet, onHaptic) {
     if (hapticKind > 0 && typeof onHaptic === "function") {
         try { onHaptic(hapticKind); } catch (_err) {}
     }
-    if (voiceCount === 0 || !audioCtx || audioCtx.state === "suspended") return hapticKind > 0;
+    if (voiceCount === 0 || !audioCtx) return hapticKind > 0;
+    if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
+        if (typeof audioCtx.resume === "function") {
+            try {
+                const resumed = audioCtx.resume();
+                if (resumed && typeof resumed.catch === "function") resumed.catch(function () {});
+            } catch (_err) {}
+        }
+        if (typeof GameGlobal === "undefined" && typeof window !== "undefined") {
+            return hapticKind > 0;
+        }
+    }
     if (typeof audioCtx.createOscillator !== "function" || typeof audioCtx.createGain !== "function") return false;
 
     const baseNow = audioCtx.currentTime || 0;
@@ -1150,22 +1161,26 @@ function playNxa1Score(audioCtx, noiseHolder, packet, onHaptic) {
                 osc.stop(t0 + dur + 0.012);
             } else if (kind === 2) {
                 const nbuf = _ensureNxa1Noise(audioCtx, noiseHolder, subType);
-                if (nbuf && typeof audioCtx.createBufferSource === "function" && typeof audioCtx.createBiquadFilter === "function") {
+                if (nbuf && typeof audioCtx.createBufferSource === "function") {
                     const src = audioCtx.createBufferSource();
-                    const flt = audioCtx.createBiquadFilter();
                     const gain = audioCtx.createGain();
                     src.buffer = nbuf;
-                    flt.type = _NXA1_FILTERS[filterKind & 3] === "none" ? "bandpass" : _NXA1_FILTERS[filterKind & 3];
-                    flt.Q.setValueAtTime(qVal, t0);
-                    flt.frequency.setValueAtTime(Math.max(40, freq0), t0);
-                    if (Math.abs(freq1 - freq0) > 1.0) {
-                        flt.frequency.exponentialRampToValueAtTime(Math.max(40, freq1), t0 + dur);
+                    if (typeof audioCtx.createBiquadFilter === "function") {
+                        const flt = audioCtx.createBiquadFilter();
+                        flt.type = _NXA1_FILTERS[filterKind & 3] === "none" ? "bandpass" : _NXA1_FILTERS[filterKind & 3];
+                        flt.Q.setValueAtTime(qVal, t0);
+                        flt.frequency.setValueAtTime(Math.max(40, freq0), t0);
+                        if (Math.abs(freq1 - freq0) > 1.0) {
+                            flt.frequency.exponentialRampToValueAtTime(Math.max(40, freq1), t0 + dur);
+                        }
+                        src.connect(flt);
+                        flt.connect(gain);
+                    } else {
+                        src.connect(gain);
                     }
                     gain.gain.setValueAtTime(0.0001, t0);
                     gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + attack);
                     gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-                    src.connect(flt);
-                    flt.connect(gain);
                     gain.connect(audioCtx.destination);
                     src.start(t0);
                     src.stop(t0 + dur + 0.012);

@@ -1,0 +1,571 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+mdl #"github.com/xulang-org/nexus/modeling"
+proj #"github.com/xulang-org/nexus/integration/project"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+resource #"github.com/xulang-org/nexus/resources/scene"
+rlight #"github.com/xulang-org/nexus/resources/lighting"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+scene #"github.com/xulang-org/nexus/scene"
+scene_fmt #"github.com/xulang-org/nexus/formats/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#encoding/json
+#errors
+#math
+#os
+#path/filepath
+#strings
+
+pub struct SceneRenderConfig {
+    pub mode string
+    pub width int
+    pub height int
+    pub spp int
+    pub bounces int
+    pub tonemap string
+    pub denoise bool
+    pub exposure f64
+    pub has_custom_eye bool
+    pub eye fm.Vec3
+    pub has_custom_target bool
+    pub target fm.Vec3
+    pub fov_deg f64
+}
+
+pub struct SceneRenderReport {
+    pub scene_path string
+    pub out_png_path string
+    pub mode string
+    pub tonemap string
+    pub width int
+    pub height int
+    pub spp int
+    pub instance_count int
+    pub total_triangles int
+    pub light_count int
+    pub bvh_nodes int
+    pub camera_eye fm.Vec3
+    pub camera_target fm.Vec3
+}
+
+pub fn default_scene_render_config() SceneRenderConfig {
+    z := fm.vec3(0.0, 0.0, 0.0)
+    << SceneRenderConfig{
+        mode: "pathtrace",
+        width: 640,
+        height: 480,
+        spp: 16,
+        bounces: 4,
+        tonemap: "agx",
+        denoise: true,
+        exposure: 1.0,
+        has_custom_eye: false,
+        eye: z,
+        has_custom_target: false,
+        target: z,
+        fov_deg: 0.0
+    }
+}
+
+fn map_scene_mat_to_pt(m &rm.MaterialAsset) ren3.PathTraceMaterial3D {
+    $trans := 0.0
+    if m.alpha_mode == rm.ALPHA_BLEND && m.alpha < 0.96 {
+        trans = math.max(0.0, math.min(0.95, 1.0 - m.alpha))
+    }
+    sh := math.max(m.sheen_color.x, math.max(m.sheen_color.y, m.sheen_color.z))
+    << ren3.PathTraceMaterial3D{
+        base_color: m.base_color,
+        secondary_color: m.base_color.scaled(0.75),
+        metallic: m.metallic,
+        roughness: math.max(0.04, m.roughness),
+        ior: math.max(1.0, math.min(3.0, m.ior)),
+        transmission: trans,
+        clearcoat: m.clearcoat,
+        clearcoat_roughness: math.max(0.04, m.clearcoat_roughness),
+        sheen: sh,
+        emission: m.emission,
+        proc_kind: 0,
+        proc_scale: 1.0,
+        proc_contrast: 0.0,
+        triplanar: false,
+        seed: 0
+    }
+}
+
+fn default_clay_pt_mat() ren3.PathTraceMaterial3D {
+    def := rm.default_material_asset("Clay")
+    << map_scene_mat_to_pt(&def)
+}
+
+fn try_file_exists_pt(p &string) bool {
+    info := os.stat(*p + "") >>> (err) {
+        _ := err
+        << false
+    }
+    << !info.is_dir && info.size > 0
+}
+
+fn resolve_scene_glb_path(
+    scene_dir &string,
+    project_path &string,
+    uid &string,
+    rel_path &string
+) string {
+    if project_path.len > 0 {
+        loaded := proj.load_project(*project_path + "") >>> (err) {
+            _ := err
+            << ""
+        }
+        src := loaded.asset_source(uid) >>> (err) {
+            _ := err
+            << ""
+        }
+        if src.len > 0 && try_file_exists_pt(&src) { << src }
+    }
+    c1 := filepath.join([*scene_dir + "", *rel_path + ""])
+    if try_file_exists_pt(&c1) { << c1 }
+    sd_copy := *scene_dir + ""
+    parent_dir := filepath.dir(sd_copy)
+    if parent_dir.len > 0 && parent_dir != *scene_dir {
+        pjson := filepath.join([parent_dir + "", "project.json"])
+        if try_file_exists_pt(&pjson) {
+            loaded2 := proj.load_project(pjson) >>> (err) {
+                _ := err
+                << ""
+            }
+            src2 := loaded2.asset_source(uid) >>> (err) {
+                _ := err
+                << ""
+            }
+            if src2.len > 0 && try_file_exists_pt(&src2) { << src2 }
+        }
+        c2 := filepath.join([parent_dir + "", *rel_path + ""])
+        if try_file_exists_pt(&c2) { << c2 }
+    }
+    << ""
+}
+
+fn load_glb_primitive_or_merged(glb_path &string, prim_idx int) rmesh.MeshData3D {
+    raw := snapshot.read(*glb_path + "", gltf.MAX_GLB_BYTES) >>> (err) {
+        _ := err
+        << rmesh.new_mesh_data_3d()
+    }
+    g := gltf.decode_glb_geometry(&raw) >>> (err) {
+        _ := err
+        << gltf.decode_scene_glb_merged_mesh(&raw) >>> (err2) {
+            _ := err2
+            << rmesh.new_mesh_data_3d()
+        }
+    }
+    if prim_idx >= 0 && prim_idx < g.primitive_count() {
+        << g.primitive_mesh_data(prim_idx, false) >>> (err) {
+            _ := err
+            << rmesh.new_mesh_data_3d()
+        }
+    }
+    << rmesh.new_mesh_data_3d()
+}
+
+fn extend_bounds_from_mesh(m &rmesh.MeshData3D, bmin $&fm.Vec3, bmax $&fm.Vec3, has_geom $&bool) {
+    vc := m.vertex_count()
+    $lo := fm.vec3(bmin.x, bmin.y, bmin.z)
+    $hi := fm.vec3(bmax.x, bmax.y, bmax.z)
+    for i in 0:vc {
+        p := m.vertices[i].position
+        lo = fm.min_vec3(lo, p)
+        hi = fm.max_vec3(hi, p)
+        *has_geom = true
+    }
+    bmin.x = lo.x
+    bmin.y = lo.y
+    bmin.z = lo.z
+    bmax.x = hi.x
+    bmax.y = hi.y
+    bmax.z = hi.z
+}
+
+fn render_xuscene_raster_rgba(
+    insts &[]ren3.PathTraceInstance3D,
+    pmats &[]ren3.PathTraceMaterial3D,
+    sky &ren3.PathTraceSky3D,
+    cam &ren3.PathTraceCamera3D,
+    width int,
+    height int
+) []u8 {
+    $dev := ren3.open_3d_headless(width, height) >>>
+    view_m := scene.look_at_3d(cam.eye, cam.target, fm.vec3(0.0, 1.0, 0.0)) >>>
+    fov_y := cam.fov_deg * (math.pi() / 180.0)
+    aspect := f64(width) / f64(height)
+    proj_m := scene.perspective_3d(fov_y, aspect, 0.03, 500.0) >>>
+    vp_m := proj_m.multiply(view_m)
+
+    key_dir := fm.vec3(-0.52, -0.70, -0.49).normalized() >>>
+    fill_dir := fm.vec3(0.60, -0.35, 0.72).normalized() >>>
+    kl := rlight.directional(key_dir, fm.vec3(2.4, 2.3, 2.15)) >>>
+    fl := rlight.directional(fill_dir, fm.vec3(0.75, 0.85, 1.05)) >>>
+    env := rlight.environment(fm.vec3(0.10, 0.11, 0.13), cam.eye, 1.0, [kl, fl]) >>>
+    dev.set_soft_ibl(sky.zenith, sky.horizon, sky.ground, key_dir, fm.vec3(2.4, 2.3, 2.15), sky.intensity) >>>
+
+    $gpus := []ren3.Mesh3D{}
+    $rmats := []ren3.Material3D{}
+    for i in 0:insts.len {
+        gm := dev.upload(&insts[i].mesh) >>>
+        gpus.push(gm)
+        midx_i := insts[i].material_index
+        pm := &pmats[midx_i]
+        em_clamped := fm.vec3(
+            math.min(16.0, pm.emission.x),
+            math.min(16.0, pm.emission.y),
+            math.min(16.0, pm.emission.z)
+        )
+        bm := ren3.material_3d(pm.base_color, pm.metallic, math.max(0.04, pm.roughness), em_clamped) >>>
+        mi := bm.with_ior(math.max(1.0, math.min(2.6, pm.ior))) >>>
+        rmats.push(mi)
+    }
+
+    dev.begin_soft_hdr(505555711) >>>
+    for i in 0:gpus.len {
+        _ := dev.draw_material_reference(gpus[i].reference(), fm.identity_3d(), vp_m, &rmats[i], &env) >>>
+    }
+    $pp := ren3.post_process_defaults_3d()
+    pp.ao_enabled = true
+    pp.aces_tonemap = true
+    dev.apply_soft_postprocess(proj_m, &pp) >>>
+    px := dev.read_pixels_rgba() >>>
+    dev.present() >>>
+    for i in 0:gpus.len { gpus[i].close() >>> }
+    dev.close() >>>
+    << px
+}
+
+// Extracts full 3D world hierarchy transforms, EditableMeshAttachment, CsgTreeAttachment, GLB Surface
+// primitives, MaterialOverrideAttachment, EnvironmentAttachment, LightAttachment, and camera nodes
+// from a `.xuscene` document and renders an AgX-tonemapped multi-core SAH-BVH path-traced (or soft-HDR raster) PNG.
+pub fn render_xuscene_preview(
+    scene_path string,
+    project_path string,
+    out_png_path string,
+    cfg &SceneRenderConfig
+) SceneRenderReport {
+    raw := snapshot.read(scene_path + "", scene_fmt.MAX_BYTES) >>>
+    doc := scene_fmt.decode(&raw) >>>
+    sp_copy := scene_path + ""
+    scene_dir := filepath.dir(sp_copy)
+
+    ncount := doc.node_count()
+    $vis := []bool{}
+    $world_xf := []fm.Mat4{}
+    vis.reserve(ncount)
+    world_xf.reserve(ncount)
+
+    $scene_cam_node := -1
+    for i in 0:ncount {
+        nd := doc.node_at_ref(i) >>>
+        if i == 0 {
+            vis.push(nd.visible)
+            if nd.kind == resource.NODE_3D {
+                world_xf.push(nd.local_3d)
+            } else {
+                world_xf.push(fm.identity_3d())
+            }
+        } else {
+            p := nd.parent
+            v := vis[p] && nd.visible
+            vis.push(v)
+            parent_xf := world_xf[p]
+            if nd.kind == resource.NODE_3D {
+                world_xf.push(parent_xf.multiply(nd.local_3d))
+            } else {
+                world_xf.push(parent_xf)
+            }
+        }
+        if vis[i] && nd.kind == resource.NODE_3D && nd.camera.is_set() && scene_cam_node < 0 {
+            scene_cam_node = i
+        }
+    }
+
+    // Index MaterialOverrideAttachments by "node:slot".
+    $mat_lookup := map[string]int{}
+    $pmats := []ren3.PathTraceMaterial3D{}
+    pmats.push(default_clay_pt_mat())
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>>
+        idx := pmats.len
+        pmats.push(map_scene_mat_to_pt(&mo.material))
+        key := str(mo.node) + ":" + str(mo.slot)
+        mat_lookup[key] = idx
+    }
+
+    // Map resource_uid -> relative path for GLB surfaces.
+    $ref_paths := map[string]string{}
+    for i in 0:doc.resource_count() {
+        r := doc.resource(i) >>>
+        if r.kind == "glb_model" {
+            ref_paths[r.uid + ""] = r.path + ""
+        }
+    }
+
+    $insts := []ren3.PathTraceInstance3D{}
+    $bmin := fm.vec3(1e30, 1e30, 1e30)
+    $bmax := fm.vec3(-1e30, -1e30, -1e30)
+    $has_geom := false
+    $tot_tris := 0
+
+    // 1. EditableMeshAttachments.
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>>
+        if em.node < 0 || em.node >= ncount || !vis[em.node] || em.mesh.faces.len == 0 { -> }
+        prims := mdl.compile_to_primitives(&em.mesh, false) >>> (err) {
+            _ := err
+            ->
+        }
+        xf := world_xf[em.node]
+        for pi in 0:prims.len {
+            pr := &prims[pi]
+            if pr.mesh.triangle_count() == 0 { -> }
+            wm := transform_mesh_data_affine(&pr.mesh, xf) >>>
+            extend_bounds_from_mesh(&wm, $&bmin, $&bmax, $&has_geom)
+            tot_tris += wm.triangle_count()
+            $midx := 0
+            k_slot := str(em.node) + ":" + str(pr.material_slot)
+            k_zero := str(em.node) + ":0"
+            if mat_lookup.has(k_slot) { midx = mat_lookup[k_slot] }
+            else if mat_lookup.has(k_zero) { midx = mat_lookup[k_zero] }
+            insts.push(ren3.PathTraceInstance3D{
+                mesh: wm,
+                transform: fm.identity_3d(),
+                material_index: midx
+            })
+        }
+    }
+
+    // 2. CsgTreeAttachments.
+    for i in 0:doc.csg_tree_count() {
+        ct := doc.csg_tree(i) >>>
+        if ct.node < 0 || ct.node >= ncount || !vis[ct.node] { -> }
+        lbl := scene_node_label(&doc, ct.node)
+        eval_em := mdl.evaluate_csg_tree(lbl, &ct.tree) >>> (err) {
+            _ := err
+            ->
+        }
+        if eval_em.faces.len == 0 { -> }
+        prims := mdl.compile_to_primitives(&eval_em, false) >>> (err) {
+            _ := err
+            ->
+        }
+        xf := world_xf[ct.node]
+        for pi in 0:prims.len {
+            pr := &prims[pi]
+            if pr.mesh.triangle_count() == 0 { -> }
+            wm := transform_mesh_data_affine(&pr.mesh, xf) >>>
+            extend_bounds_from_mesh(&wm, $&bmin, $&bmax, $&has_geom)
+            tot_tris += wm.triangle_count()
+            $midx := 0
+            k_slot := str(ct.node) + ":" + str(pr.material_slot)
+            k_zero := str(ct.node) + ":0"
+            if mat_lookup.has(k_slot) { midx = mat_lookup[k_slot] }
+            else if mat_lookup.has(k_zero) { midx = mat_lookup[k_zero] }
+            insts.push(ren3.PathTraceInstance3D{
+                mesh: wm,
+                transform: fm.identity_3d(),
+                material_index: midx
+            })
+        }
+    }
+
+    // 3. GLB Surface attachments.
+    pp_copy := project_path + ""
+    for i in 0:doc.surface_count() {
+        sf := doc.surface(i) >>>
+        if sf.node < 0 || sf.node >= ncount || !vis[sf.node] { -> }
+        if !ref_paths.has(sf.resource_uid) { -> }
+        rpath := ref_paths[sf.resource_uid] + ""
+        gpath := resolve_scene_glb_path(&scene_dir, &pp_copy, &sf.resource_uid, &rpath)
+        if gpath.len == 0 { -> }
+        gm := load_glb_primitive_or_merged(&gpath, sf.primitive)
+        if gm.triangle_count() == 0 { -> }
+        wm := transform_mesh_data_affine(&gm, world_xf[sf.node]) >>>
+        extend_bounds_from_mesh(&wm, $&bmin, $&bmax, $&has_geom)
+        tot_tris += wm.triangle_count()
+        $midx := 0
+        k_zero := str(sf.node) + ":0"
+        if mat_lookup.has(k_zero) { midx = mat_lookup[k_zero] }
+        insts.push(ren3.PathTraceInstance3D{
+            mesh: wm,
+            transform: fm.identity_3d(),
+            material_index: midx
+        })
+    }
+
+    if !has_geom {
+        bmin = fm.vec3(-1.0, -0.5, -1.0)
+        bmax = fm.vec3(1.0, 0.5, 1.0)
+    }
+    center := bmin.add(bmax).scaled(0.5)
+    diag := math.max(0.5, bmax.distance(bmin))
+
+    // Camera resolution: explicit override > scene Camera node > auto-framed bounding sphere.
+    $fov_deg := 38.0
+    if cfg.fov_deg > 1.0 && cfg.fov_deg < 160.0 {
+        fov_deg = cfg.fov_deg
+    } else if scene_cam_node >= 0 {
+        cnd := doc.node_at_ref(scene_cam_node) >>>
+        fov_deg = math.max(10.0, math.min(130.0, cnd.camera.vertical_fov() * (180.0 / math.pi())))
+    }
+    fov_rad := fov_deg * (math.pi() / 180.0)
+    auto_dist := (diag * 0.64) / math.tan(fov_rad * 0.5)
+    $eye := center.add(fm.vec3(0.64, 0.48, 0.78).normalized_or_zero().scaled(auto_dist))
+    $target := center
+    if scene_cam_node >= 0 && !cfg.has_custom_eye {
+        cxf := world_xf[scene_cam_node]
+        eye = cxf.c3.xyz()
+        $fwd := cxf.c2.xyz().neg().normalized_or_zero()
+        if fwd.length_sq() < 0.25 { fwd = fm.vec3(0.0, 0.0, -1.0) }
+        target = eye.add(fwd.scaled(math.max(1.0, diag)))
+    }
+    if cfg.has_custom_eye { eye = cfg.eye }
+    if cfg.has_custom_target { target = cfg.target }
+
+    cam := ren3.PathTraceCamera3D{
+        eye: eye,
+        target: target,
+        up: fm.vec3(0.0, 1.0, 0.0),
+        fov_deg: fov_deg,
+        aperture: 0.0,
+        focus_dist: math.max(0.2, eye.distance(target))
+    }
+
+    // Sky & lighting resolution from EnvironmentAttachment + LightAttachments (with studio fallback).
+    $psky := ren3.PathTraceSky3D{
+        zenith: fm.vec3(0.24, 0.34, 0.54),
+        horizon: fm.vec3(0.66, 0.72, 0.80),
+        ground: fm.vec3(0.14, 0.14, 0.16),
+        intensity: 1.0
+    }
+    $exposure := cfg.exposure
+    if exposure <= 0.01 { exposure = 1.0 }
+    $pt_lights := []ren3.PathTraceLight3D{}
+
+    if doc.environment_count() > 0 {
+        ev0 := doc.environment(0) >>>
+        psky.horizon = ev0.ambient.scaled(3.2).add(fm.vec3(0.18, 0.20, 0.24))
+        psky.zenith = ev0.ambient.scaled(2.2).add(fm.vec3(0.10, 0.18, 0.34))
+        psky.intensity = math.max(0.15, ev0.ibl_strength)
+        if ev0.sun_intensity > 0.01 {
+            sdir := ev0.sun_dir.normalized_or_zero()
+            spos := center.add(sdir.scaled(diag * 2.2))
+            pt_lights.push(ren3.make_pathtrace_sun_light(spos, center, fm.vec3(1.0, 0.96, 0.90), ev0.sun_intensity, 0.03))
+        }
+    }
+
+    for i in 0:doc.light_count() {
+        la := doc.light(i) >>>
+        if la.node < 0 || la.node >= ncount || !vis[la.node] { -> }
+        wl := la.source.transformed(world_xf[la.node]) >>> (err) {
+            _ := err
+            ->
+        }
+        rad := wl.radiance()
+        peak := math.max(rad.x, math.max(rad.y, rad.z))
+        if peak <= 1e-4 { -> }
+        col := rad.scaled(1.0 / peak)
+        if wl.kind() == rlight.DIRECTIONAL {
+            spos := center.add(wl.direction().scaled(diag * 2.2))
+            pt_lights.push(ren3.make_pathtrace_sun_light(spos, center, col, peak, 0.03))
+        } else if wl.kind() == rlight.POINT {
+            pt_lights.push(ren3.make_pathtrace_point_or_spot_light(false, wl.position(), center, col, peak, 0.05, 45.0))
+        } else if wl.kind() == rlight.SPOT {
+            cone_deg := math.acos(math.max(-1.0, math.min(1.0, wl.outer_cosine()))) * (180.0 / math.pi())
+            stgt := wl.position().add(wl.direction())
+            pt_lights.push(ren3.make_pathtrace_point_or_spot_light(true, wl.position(), stgt, col, peak, 0.05, cone_deg))
+        }
+    }
+
+    if pt_lights.len == 0 {
+        key_pos := center.add(fm.vec3(diag * 1.15, diag * 1.45, diag * 1.10))
+        area_sz := fm.vec2(diag * 0.85, diag * 0.85)
+        pt_lights.push(ren3.make_pathtrace_area_light(key_pos, center, area_sz, fm.vec3(1.0, 0.97, 0.93), 5.5))
+        rim_pos := center.add(fm.vec3(-diag * 1.35, diag * 0.85, -diag * 1.05))
+        pt_lights.push(ren3.make_pathtrace_sun_light(rim_pos, center, fm.vec3(0.75, 0.84, 1.0), 1.35, 0.04))
+    }
+
+    $w := cfg.width
+    if w < 16 { w = 16 } else if w > 4096 { w = 4096 }
+    $h := cfg.height
+    if h < 16 { h = 16 } else if h > 4096 { h = 4096 }
+    $spp := cfg.spp
+    if spp < 1 { spp = 1 } else if spp > 2048 { spp = 2048 }
+    $bnc := cfg.bounces
+    if bnc < 1 { bnc = 1 } else if bnc > 12 { bnc = 12 }
+    $rmode := cfg.mode + ""
+    if rmode != "raster" { rmode = "pathtrace" }
+    $tname := cfg.tonemap + ""
+    if tname.len == 0 { tname = "agx" }
+    $bvh_cnt := 0
+
+    if rmode == "raster" {
+        px := render_xuscene_raster_rgba(&insts, &pmats, &psky, &cam, w, h) >>>
+        if out_png_path.len > 0 {
+            ensure_parent_dir(out_png_path + "") >>>
+            ren3.write_rgba_png(&px, w, h, out_png_path + "") >>>
+        }
+    } else {
+        tmode := map_tonemap_mode(&tname)
+        pcfg := ren3.PathTraceConfig3D{
+            width: w,
+            height: h,
+            spp: spp,
+            max_bounces: bnc,
+            tonemap_mode: tmode,
+            denoise: cfg.denoise,
+            exposure: exposure,
+            workers: 8,
+            seed: 20261219
+        }
+        pt_res := ren3.render_pathtrace_scene_3d(&insts, &pmats, &pt_lights, &psky, &cam, &pcfg) >>>
+        bvh_cnt = pt_res.bvh_nodes
+        if out_png_path.len > 0 {
+            ensure_parent_dir(out_png_path + "") >>>
+            ren3.write_rgba_png(&pt_res.rgba_pixels, w, h, out_png_path + "") >>>
+        }
+    }
+
+    << SceneRenderReport{
+        scene_path: scene_path + "",
+        out_png_path: out_png_path + "",
+        mode: rmode,
+        tonemap: tname,
+        width: w,
+        height: h,
+        spp: spp,
+        instance_count: insts.len,
+        total_triangles: tot_tris,
+        light_count: pt_lights.len,
+        bvh_nodes: bvh_cnt,
+        camera_eye: cam.eye,
+        camera_target: cam.target
+    }
+}
+
+pub fn (r &SceneRenderReport) to_json() string {
+    sp := r.scene_path + ""
+    op := r.out_png_path + ""
+    md := r.mode + ""
+    tm := r.tonemap + ""
+    << "{\"scene_path\":" + json.quote(&sp) +
+        ",\"out_png_path\":" + json.quote(&op) +
+        ",\"mode\":" + json.quote(&md) +
+        ",\"tonemap\":" + json.quote(&tm) +
+        ",\"width\":" + str(r.width) +
+        ",\"height\":" + str(r.height) +
+        ",\"spp\":" + str(r.spp) +
+        ",\"instance_count\":" + str(r.instance_count) +
+        ",\"total_triangles\":" + str(r.total_triangles) +
+        ",\"light_count\":" + str(r.light_count) +
+        ",\"bvh_nodes\":" + str(r.bvh_nodes) +
+        ",\"camera_eye\":[" + fmt_num(r.camera_eye.x) + "," + fmt_num(r.camera_eye.y) + "," + fmt_num(r.camera_eye.z) + "]" +
+        ",\"camera_target\":[" + fmt_num(r.camera_target.x) + "," + fmt_num(r.camera_target.y) + "," + fmt_num(r.camera_target.z) + "]}"
+}

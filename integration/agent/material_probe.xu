@@ -1,0 +1,344 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+rlight #"github.com/xulang-org/nexus/resources/lighting"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+scene #"github.com/xulang-org/nexus/scene"
+#encoding/json
+#math
+#strconv
+#strings
+
+const PROBE_SIZE = 48
+
+pub struct MaterialProbeInput {
+    pub base_color fm.Vec3
+    pub metallic f64
+    pub roughness f64
+    pub emission fm.Vec3
+    pub has_ref_luma bool
+    pub ref_luma f64
+    pub has_ref_rgb bool
+    pub ref_rgb fm.Vec3
+    pub has_ref_contrast bool
+    pub ref_contrast f64
+    pub has_ref_highlight bool
+    pub ref_highlight f64
+}
+
+pub struct LightingRigMetrics {
+    pub rig string
+    pub mean_luma f64
+    pub mean_r f64
+    pub mean_g f64
+    pub mean_b f64
+    pub contrast f64
+    pub highlight_ratio f64
+    pub lit_pixels int
+}
+
+pub struct MaterialDeltaAdvice {
+    pub metric string
+    pub rig string
+    pub actual f64
+    pub target f64
+    pub delta_pct f64
+    pub multiplier f64
+    pub suggestion string
+}
+
+pub struct MaterialCompareReport {
+    pub passed bool
+    pub rigs []LightingRigMetrics
+    pub advices []MaterialDeltaAdvice
+    pub suggested_base_color fm.Vec3
+    pub suggested_roughness f64
+}
+
+fn clamp_f(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn render_rig_metrics(
+    input &MaterialProbeInput,
+    rig_name string,
+    sun_dir fm.Vec3,
+    sun_rad fm.Vec3,
+    sky_col fm.Vec3,
+    horizon_col fm.Vec3,
+    ground_col fm.Vec3
+) LightingRigMetrics {
+    w := PROBE_SIZE
+    h := PROBE_SIZE
+    $dev := ren3.open_3d_headless(w, h) >>>
+    eye := fm.vec3(0.0, 0.0, 2.05)
+    view := scene.look_at_3d(eye, fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj := scene.perspective_3d(0.85, 1.0, 0.25, 20.0) >>>
+    vp := proj.multiply(view)
+
+    ndir := sun_dir.normalized() >>>
+    sun := rlight.directional(ndir, sun_rad) >>>
+    env := rlight.environment(fm.vec3(0.06, 0.07, 0.08), eye, 1.0, [sun]) >>>
+    dev.set_soft_ibl(sky_col, horizon_col, ground_col, ndir, sun_rad, 0.9) >>>
+
+    sphere_cpu := rmesh.sphere_mesh_3d(0.82, 16, 12, 4294967295) >>>
+    $sphere_gpu := dev.upload(&sphere_cpu) >>>
+    mat := ren3.material_3d(input.base_color, input.metallic, input.roughness, input.emission) >>>
+    $pp := ren3.post_process_defaults_3d()
+    pp.ao_enabled = false
+    pp.ssss_enabled = false
+    pp.bloom_enabled = false
+    pp.aces_tonemap = true
+
+    dev.begin_soft_hdr(255) >>>
+    _ := dev.draw_material_reference(sphere_gpu.reference(), fm.identity_3d(), vp, &mat, &env) >>>
+    dev.apply_soft_postprocess(proj, &pp) >>>
+    px := dev.read_pixels_rgba() >>>
+    dev.present() >>>
+    sphere_gpu.close() >>>
+    dev.close() >>>
+
+    // Sample centered disk guaranteed to lie entirely on the rendered sphere.
+    cx := f64(w) * 0.5
+    cy := f64(h) * 0.5
+    rad_sq := (f64(w) * 0.36) * (f64(w) * 0.36)
+    $sum_r := 0.0
+    $sum_g := 0.0
+    $sum_b := 0.0
+    $sum_l := 0.0
+    $sum_l2 := 0.0
+    $hi_cnt := 0
+    $cnt := 0
+    for y in 0:h {
+        for x in 0:w {
+            dx := f64(x) + 0.5 - cx
+            dy := f64(y) + 0.5 - cy
+            if (dx * dx + dy * dy) > rad_sq { -> }
+            off := (y * w + x) * 4
+            rf := f64(int(px[off])) / 255.0
+            gf := f64(int(px[off + 1])) / 255.0
+            bf := f64(int(px[off + 2])) / 255.0
+            luma := 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+            sum_r += rf
+            sum_g += gf
+            sum_b += bf
+            sum_l += luma
+            sum_l2 += luma * luma
+            if luma > 0.75 { hi_cnt += 1 }
+            cnt += 1
+        }
+    }
+    if cnt == 0 {
+        << LightingRigMetrics{rig: rig_name, mean_luma: 0.0, mean_r: 0.0, mean_g: 0.0, mean_b: 0.0, contrast: 0.0, highlight_ratio: 0.0, lit_pixels: 0}
+    }
+    n := f64(cnt)
+    mean_l := sum_l / n
+    var_l := math.max(0.0, (sum_l2 / n) - (mean_l * mean_l))
+    << LightingRigMetrics{
+        rig: rig_name,
+        mean_luma: mean_l,
+        mean_r: sum_r / n,
+        mean_g: sum_g / n,
+        mean_b: sum_b / n,
+        contrast: math.sqrt(var_l),
+        highlight_ratio: f64(hi_cnt) / n,
+        lit_pixels: cnt
+    }
+}
+
+fn fmt_pct(v f64) string {
+    << strconv.format_float(v, 102, 1) >>> (err) {
+        _ := err
+        << "0.0"
+    }
+}
+
+fn fmt_mul(v f64) string {
+    << strconv.format_float(v, 102, 2) >>> (err) {
+        _ := err
+        << "1.00"
+    }
+}
+
+pub fn compare_material(input &MaterialProbeInput) MaterialCompareReport {
+    m_sun := render_rig_metrics(
+        input, "afternoon_sun",
+        fm.vec3(0.45, 0.72, 0.52), fm.vec3(2.6, 2.35, 2.05),
+        fm.vec3(0.45, 0.55, 0.72), fm.vec3(0.32, 0.34, 0.38), fm.vec3(0.18, 0.16, 0.14)
+    )
+    m_back := render_rig_metrics(
+        input, "backlight",
+        fm.vec3(-0.25, 0.35, -0.90), fm.vec3(2.8, 2.5, 2.2),
+        fm.vec3(0.35, 0.42, 0.55), fm.vec3(0.24, 0.26, 0.32), fm.vec3(0.12, 0.13, 0.16)
+    )
+    m_dusk := render_rig_metrics(
+        input, "dusk",
+        fm.vec3(0.80, 0.18, 0.57), fm.vec3(2.4, 1.35, 0.75),
+        fm.vec3(0.22, 0.24, 0.42), fm.vec3(0.30, 0.20, 0.18), fm.vec3(0.09, 0.08, 0.11)
+    )
+
+    $rigs := []LightingRigMetrics{}
+    rigs.push(m_sun)
+    rigs.push(m_back)
+    rigs.push(m_dusk)
+    ms := &rigs[0]
+    $advices := []MaterialDeltaAdvice{}
+    $sug_bc := input.base_color
+    $sug_rough := input.roughness
+    $passed := true
+
+    if input.has_ref_luma && ms.mean_luma > 1e-4 {
+        diff := (ms.mean_luma - input.ref_luma) / math.max(0.05, input.ref_luma)
+        if math.abs(diff) > 0.06 {
+            passed = false
+            // Approximate linear-to-ACES correction factor.
+            raw_mul := clamp_f(input.ref_luma / ms.mean_luma, 0.25, 4.0)
+            sug_bc = fm.vec3(
+                clamp_f(sug_bc.x * raw_mul, 0.02, 0.96),
+                clamp_f(sug_bc.y * raw_mul, 0.02, 0.96),
+                clamp_f(sug_bc.z * raw_mul, 0.02, 0.96)
+            )
+            $dir_lbl := "too dark"
+            if diff > 0.0 { dir_lbl = "too bright" }
+            advices.push(MaterialDeltaAdvice{
+                metric: "mean_luma",
+                rig: "afternoon_sun",
+                actual: ms.mean_luma,
+                target: input.ref_luma,
+                delta_pct: diff * 100.0,
+                multiplier: raw_mul,
+                suggestion: "about " + fmt_pct(math.abs(diff) * 100.0) + "% " + dir_lbl +
+                    ": multiply base_color by " + fmt_mul(raw_mul)
+            })
+        }
+    }
+
+    if input.has_ref_rgb {
+        mr := clamp_f(input.ref_rgb.x / math.max(0.02, ms.mean_r), 0.35, 3.0)
+        mg := clamp_f(input.ref_rgb.y / math.max(0.02, ms.mean_g), 0.35, 3.0)
+        mb := clamp_f(input.ref_rgb.z / math.max(0.02, ms.mean_b), 0.35, 3.0)
+        if math.abs(mr - 1.0) > 0.08 || math.abs(mg - 1.0) > 0.08 || math.abs(mb - 1.0) > 0.08 {
+            passed = false
+            sug_bc = fm.vec3(
+                clamp_f(input.base_color.x * mr, 0.02, 0.96),
+                clamp_f(input.base_color.y * mg, 0.02, 0.96),
+                clamp_f(input.base_color.z * mb, 0.02, 0.96)
+            )
+            advices.push(MaterialDeltaAdvice{
+                metric: "rgb_balance",
+                rig: "afternoon_sun",
+                actual: ms.mean_r,
+                target: input.ref_rgb.x,
+                delta_pct: (ms.mean_r - input.ref_rgb.x) * 100.0,
+                multiplier: mr,
+                suggestion: "tint mismatch: multiply base_color RGB by [" + fmt_mul(mr) + ", " + fmt_mul(mg) + ", " + fmt_mul(mb) + "]"
+            })
+        }
+    }
+
+    if input.has_ref_highlight {
+        hdiff := ms.highlight_ratio - input.ref_highlight
+        if math.abs(hdiff) > 0.05 {
+            passed = false
+            $r_delta := -0.10
+            $r_txt := "specular highlight too weak: lower roughness by 0.10"
+            if hdiff > 0.0 {
+                r_delta = 0.12
+                r_txt = "specular highlight too strong: raise roughness by 0.12"
+            }
+            sug_rough = clamp_f(sug_rough + r_delta, 0.04, 1.0)
+            advices.push(MaterialDeltaAdvice{
+                metric: "highlight_ratio",
+                rig: "afternoon_sun",
+                actual: ms.highlight_ratio,
+                target: input.ref_highlight,
+                delta_pct: hdiff * 100.0,
+                multiplier: sug_rough / math.max(0.04, input.roughness),
+                suggestion: r_txt
+            })
+        }
+    }
+
+    if input.has_ref_contrast {
+        cdiff := ms.contrast - input.ref_contrast
+        if math.abs(cdiff) > 0.06 {
+            passed = false
+            $c_txt := "low contrast: decrease roughness to sharpen shading falloff"
+            if cdiff > 0.0 { c_txt = "high contrast: increase roughness to soften terminator" }
+            advices.push(MaterialDeltaAdvice{
+                metric: "contrast",
+                rig: "afternoon_sun",
+                actual: ms.contrast,
+                target: input.ref_contrast,
+                delta_pct: cdiff * 100.0,
+                multiplier: input.ref_contrast / math.max(0.02, ms.contrast),
+                suggestion: c_txt
+            })
+        }
+    }
+
+    // Physical energy-conservation sanity even when no reference is given.
+    peak := math.max(input.base_color.x, math.max(input.base_color.y, input.base_color.z))
+    if input.metallic < 0.5 && peak > 0.96 {
+        passed = false
+        advices.push(MaterialDeltaAdvice{
+            metric: "energy_conservation",
+            rig: "all",
+            actual: peak,
+            target: 0.92,
+            delta_pct: (peak - 0.92) * 100.0,
+            multiplier: 0.92 / peak,
+            suggestion: "dielectric albedo > 0.96: multiply base_color by " + fmt_mul(0.92 / peak)
+        })
+    }
+
+    << MaterialCompareReport{
+        passed: passed,
+        rigs: rigs,
+        advices: advices,
+        suggested_base_color: sug_bc,
+        suggested_roughness: sug_rough
+    }
+}
+
+pub fn (r &MaterialCompareReport) to_json() string {
+    $b := strings.new_byte_builder(768)
+    b.write_str("{\"passed\":" + bool_json(r.passed) +
+        ",\"suggested_base_color\":[" + fmt_num(r.suggested_base_color.x) + "," +
+        fmt_num(r.suggested_base_color.y) + "," + fmt_num(r.suggested_base_color.z) + "]" +
+        ",\"suggested_roughness\":" + fmt_num(r.suggested_roughness) +
+        ",\"rigs\":[")
+    for i in 0:r.rigs.len {
+        if i > 0 { b.write_str(",") }
+        rg := &r.rigs[i]
+        rn := rg.rig + ""
+        b.write_str("{\"rig\":" + json.quote(&rn) +
+            ",\"mean_luma\":" + fmt_num(rg.mean_luma) +
+            ",\"mean_r\":" + fmt_num(rg.mean_r) +
+            ",\"mean_g\":" + fmt_num(rg.mean_g) +
+            ",\"mean_b\":" + fmt_num(rg.mean_b) +
+            ",\"contrast\":" + fmt_num(rg.contrast) +
+            ",\"highlight_ratio\":" + fmt_num(rg.highlight_ratio) +
+            ",\"lit_pixels\":" + str(rg.lit_pixels) + "}")
+    }
+    b.write_str("],\"advices\":[")
+    for i in 0:r.advices.len {
+        if i > 0 { b.write_str(",") }
+        a := &r.advices[i]
+        ms := a.metric + ""
+        rs := a.rig + ""
+        sg := a.suggestion + ""
+        b.write_str("{\"metric\":" + json.quote(&ms) +
+            ",\"rig\":" + json.quote(&rs) +
+            ",\"actual\":" + fmt_num(a.actual) +
+            ",\"target\":" + fmt_num(a.target) +
+            ",\"delta_pct\":" + fmt_num(a.delta_pct) +
+            ",\"multiplier\":" + fmt_num(a.multiplier) +
+            ",\"suggestion\":" + json.quote(&sg) + "}")
+    }
+    b.write_str("]}")
+    << b.to_string()
+}

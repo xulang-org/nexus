@@ -1,0 +1,286 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+mdl #"github.com/xulang-org/nexus/modeling"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+#errors
+#math
+
+fn assert(ok bool, msg string) int {
+    if !ok { >> errors.new("pathtrace_agx_checks: " + msg) }
+    << 0
+}
+
+fn clone_mesh(m &rmesh.MeshData3D) rmesh.MeshData3D {
+    $out := rmesh.new_mesh_data_3d()
+    vc := m.vertex_count()
+    for vi in 0:vc {
+        v := &m.vertices[vi]
+        if v.has_uv {
+            _ := out.vertex_lit_uv(v.position, v.color, v.normal, v.uv) >>>
+        } else {
+            _ := out.vertex_lit(v.position, v.color, v.normal) >>>
+        }
+    }
+    tc := m.triangle_count()
+    for ti in 0:tc {
+        o := ti * 3
+        out.triangle(m.indices[o], m.indices[o + 1], m.indices[o + 2]) >>>
+    }
+    out.validate() >>>
+    << out
+}
+
+fn patch_luma_variance(hdr &[]f64, width int, x0 int, y0 int, x1 int, y1 int) f64 {
+    $sum := 0.0
+    $cnt := 0
+    for y in y0:y1 {
+        for x in x0:x1 {
+            o := (y * width + x) * 3
+            lum := 0.2126 * hdr[o] + 0.7152 * hdr[o + 1] + 0.0722 * hdr[o + 2]
+            sum += lum
+            cnt += 1
+        }
+    }
+    if cnt <= 1 { << 0.0 }
+    mean := sum / f64(cnt)
+    $vsum := 0.0
+    for y in y0:y1 {
+        for x in x0:x1 {
+            o := (y * width + x) * 3
+            lum := 0.2126 * hdr[o] + 0.7152 * hdr[o + 1] + 0.0722 * hdr[o + 2]
+            d := lum - mean
+            vsum += d * d
+        }
+    }
+    << vsum / f64(cnt)
+}
+
+fn run() int {
+    println("=== Nexus Phase C: 3D Procedural Shaders, AgX Tonemap, Multi-Core SAH-BVH Path Tracer & Denoiser Checks ===")
+
+    // 1. All 12 material presets + all 6 UV-free 3D solid procedural shaders + triplanar blend
+    presets := [
+        "steel", "brushed_aluminum", "gold", "copper",
+        "glass", "frosted_glass", "ceramic", "walnut",
+        "oak", "rubber", "concrete", "marble"
+    ]
+    for i in 0:presets.len {
+        pm := rm.preset_solid_material(presets[i])
+        pm.validate() >>>
+        ma := pm.to_material_asset()
+        assert(ma.roughness >= 0.04 && ma.roughness <= 1.0 && ma.ior >= 1.0,
+            "preset '" + presets[i] + "' converts cleanly to runtime MaterialAsset") >>>
+    }
+    glass_m := rm.preset_solid_material("glass")
+    gold_m := rm.preset_solid_material("gold")
+    assert(glass_m.transmission > 0.90 && glass_m.ior > 1.50 && gold_m.metallic > 0.99,
+        "glass and gold physical preset properties verified") >>>
+
+    proc_names := ["checker", "noise", "marble", "wood", "brick", "voronoi"]
+    for ki in 0:proc_names.len {
+        pk := rm.parse_proc_tex_kind(&proc_names[ki]) >>>
+        assert(pk == ki + 1 && rm.proc_tex_kind_name(pk) == proc_names[ki],
+            "procedural kind roundtrip for " + proc_names[ki]) >>>
+        $v_min := 2.0
+        $v_max := -1.0
+        for si in 0:24 {
+            t := f64(si) * 0.19
+            p := fm.vec3(t, t * 0.73 + 0.11, t * 1.31 - 0.27)
+            n := fm.vec3(0.4, 0.7, 0.58).normalized_or_zero()
+            sv := rm.sample_procedural_pattern_3d(pk, p, n, 3.5, false, 1337)
+            tv := rm.sample_procedural_pattern_3d(pk, p, n, 3.5, true, 1337)
+            assert(sv >= 0.0 && sv <= 1.0 && tv >= 0.0 && tv <= 1.0,
+                "3D procedural shader output bounded in [0, 1]") >>>
+            if sv < v_min { v_min = sv }
+            if sv > v_max { v_max = sv }
+        }
+        assert(v_max - v_min > 0.12,
+            "3D procedural shader '" + proc_names[ki] + "' produces non-constant spatial variation without UVs") >>>
+    }
+    println("  [OK] 12 physical material presets & 6 UV-free 3D solid procedural shaders verified")
+
+    // 2. AgX (Default & Punchy) monotonic curve + highlight desaturation vs ACES chroma clipping
+    $prev_luma := -1.0
+    for ei in 0:16 {
+        ev_v := 0.02 * math.pow_f64(1.75, f64(ei))
+        c := ren3.agx_tonemap_linear_rgb(fm.vec3(ev_v, ev_v, ev_v), 1.0, false)
+        lum := 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+        assert(lum >= prev_luma - 1e-9 && c.x >= 0.0 && c.x <= 1.0,
+            "AgX gray ramp must be monotonically non-decreasing in [0, 1]") >>>
+        prev_luma = lum
+    }
+    // Intense saturated red-orange emitter (14.0, 1.4, 0.05): AgX inset/outset desaturates toward white (G & B rise)
+    hot_hdr := fm.vec3(14.0, 1.4, 0.05)
+    agx_hot := ren3.agx_tonemap_linear_rgb(hot_hdr, 1.0, false)
+    agx_punch := ren3.agx_tonemap_linear_rgb(hot_hdr, 1.0, true)
+    aces_hot := ren3.aces_tonemap_linear_rgb(hot_hdr, 1.0)
+    assert(agx_hot.z > aces_hot.z + 0.12 && agx_hot.y > 0.45,
+        "AgX gracefully desaturates intense highlights toward white rather than clipping to pure primary") >>>
+    mid_col := fm.vec3(0.32, 0.14, 0.09)
+    d_def := ren3.agx_tonemap_linear_rgb(mid_col, 1.0, false)
+    d_pnc := ren3.agx_tonemap_linear_rgb(mid_col, 1.0, true)
+    assert((d_pnc.x - d_pnc.z) > (d_def.x - d_def.z),
+        "AgX Punchy look increases midtone chroma separation & contrast") >>>
+    println("  [OK] AgX Default & Punchy 3x3 inset/outset + log2 polynomial highlight desaturation verified")
+
+    // 3. Multi-core SAH-BVH Path Tracer: workers=1 vs workers=8 bit-exact determinism + glass refraction + area light
+    scene_pipe := "floor = box(4.0, 0.12, 4.0) | move(0, -0.56, 0) | mat(\"concrete\", proc=\"checker\", scale=2.5)\n" +
+        "metal_orb = sphere(0.42, segs=20, rings=10) | move(-0.55, -0.08, 0.0) | mat(\"gold\")\n" +
+        "glass_orb = sphere(0.42, segs=20, rings=10) | move(0.55, -0.08, 0.15) | mat(\"glass\")\n"
+    ev := mdl.evaluate_pipe_script(&scene_pipe, 0.0) >>>
+
+    $insts1 := []ren3.PathTraceInstance3D{}
+    $insts8 := []ren3.PathTraceInstance3D{}
+    $mats := []ren3.PathTraceMaterial3D{}
+    for i in 0:ev.parts.len {
+        sm := &ev.parts[i].material
+        mats.push(ren3.PathTraceMaterial3D{
+            base_color: sm.base_color,
+            secondary_color: sm.secondary_color,
+            metallic: sm.metallic,
+            roughness: sm.roughness,
+            ior: sm.ior,
+            transmission: sm.transmission,
+            clearcoat: sm.clearcoat,
+            clearcoat_roughness: sm.clearcoat_roughness,
+            sheen: sm.sheen,
+            emission: sm.emission,
+            proc_kind: sm.proc_kind,
+            proc_scale: sm.proc_scale,
+            proc_contrast: sm.proc_contrast,
+            triplanar: sm.triplanar,
+            seed: sm.seed
+        })
+        insts1.push(ren3.PathTraceInstance3D{
+            mesh: clone_mesh(&ev.parts[i].compiled) >>>,
+            transform: fm.identity_3d(),
+            material_index: i
+        })
+        insts8.push(ren3.PathTraceInstance3D{
+            mesh: clone_mesh(&ev.parts[i].compiled) >>>,
+            transform: fm.identity_3d(),
+            material_index: i
+        })
+    }
+
+    lights := [
+        ren3.make_pathtrace_area_light(fm.vec3(1.6, 2.2, 1.8), fm.vec3(0.0, -0.1, 0.0), fm.vec2(1.4, 1.4), fm.vec3(1.0, 0.97, 0.92), 6.0),
+        ren3.make_pathtrace_sun_light(fm.vec3(-2.0, 1.5, -1.2), fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.75, 0.85, 1.0), 1.2, 0.04)
+    ]
+    sky := ren3.PathTraceSky3D{
+        zenith: fm.vec3(0.18, 0.24, 0.36),
+        horizon: fm.vec3(0.42, 0.45, 0.50),
+        ground: fm.vec3(0.10, 0.10, 0.11),
+        intensity: 0.85
+    }
+    cam := ren3.PathTraceCamera3D{
+        eye: fm.vec3(0.0, 0.65, 2.35),
+        target: fm.vec3(0.0, -0.10, 0.0),
+        up: fm.vec3(0.0, 1.0, 0.0),
+        fov_deg: 38.0,
+        aperture: 0.015,
+        focus_dist: 2.40
+    }
+
+    cfg_w1 := ren3.PathTraceConfig3D{
+        width: 48, height: 36, spp: 3, max_bounces: 4,
+        tonemap_mode: ren3.PT_TONEMAP_AGX_DEFAULT, denoise: true,
+        exposure: 1.0, workers: 1, seed: 777111
+    }
+    cfg_w8 := ren3.PathTraceConfig3D{
+        width: 48, height: 36, spp: 3, max_bounces: 4,
+        tonemap_mode: ren3.PT_TONEMAP_AGX_DEFAULT, denoise: true,
+        exposure: 1.0, workers: 8, seed: 777111
+    }
+
+    res1 := ren3.render_pathtrace_scene_3d(&insts1, &mats, &lights, &sky, &cam, &cfg_w1) >>>
+    res8 := ren3.render_pathtrace_scene_3d(&insts8, &mats, &lights, &sky, &cam, &cfg_w8) >>>
+    assert(res1.bvh_nodes > 40 && res1.bvh_nodes == res8.bvh_nodes && res1.triangles == res8.triangles,
+        "SAH-BVH builds deterministic hierarchy across worker counts") >>>
+    assert(res1.rgba_pixels.len == 48 * 36 * 4 && res1.rgba_pixels.len == res8.rgba_pixels.len,
+        "RGBA pixel buffer matches 48x36x4") >>>
+
+    for bi in 0:res1.rgba_pixels.len {
+        if res1.rgba_pixels[bi] != res8.rgba_pixels[bi] {
+            >> errors.new("pathtrace_agx_checks: workers=1 vs workers=8 RGBA mismatch at byte " + str(bi))
+        }
+    }
+    for hi in 0:res1.raw_hdr_rgb.len {
+        if math.abs(res1.raw_hdr_rgb[hi] - res8.raw_hdr_rgb[hi]) > 1e-12 {
+            >> errors.new("pathtrace_agx_checks: workers=1 vs workers=8 HDR mismatch at index " + str(hi))
+        }
+    }
+    println("  [OK] Multi-core SAH-BVH path tracer bit-exact determinism (workers=1 == workers=8) verified")
+
+    // 4. G-buffer À-Trous wavelet denoiser variance reduction & sharp normal/depth edge preservation
+    w := 32
+    h := 32
+    tot := w * h
+    $syn_hdr := []f64{}
+    $syn_alb := []f64{}
+    $syn_nrm := []fm.Vec3{}
+    $syn_dep := []f64{}
+    $syn_hit := []u8{}
+    syn_hdr.resize_zero(tot * 3)
+    syn_alb.resize_zero(tot * 3)
+    syn_dep.resize_zero(tot)
+    syn_hit.resize_zero(tot)
+    for y in 0:h {
+        for x in 0:w {
+            idx := y * w + x
+            o := idx * 3
+            syn_hit[idx] = u8(1)
+            // Checker albedo inside left half vs darker background wall on right half across sharp normal+depth edge at x=16
+            noise_jit := (f64(((x * 73 + y * 151) & 15)) / 15.0 - 0.5) * 0.55
+            if x < 16 {
+                syn_nrm.push(fm.vec3(0.0, 0.0, 1.0))
+                syn_dep[idx] = 2.0
+                $alb_v := 0.80
+                if ((x / 4 + y / 4) & 1) != 0 { alb_v = 0.35 }
+                syn_alb[o] = alb_v
+                syn_alb[o + 1] = alb_v
+                syn_alb[o + 2] = alb_v
+                irr := math.max(0.1, 1.20 + noise_jit)
+                syn_hdr[o] = alb_v * irr
+                syn_hdr[o + 1] = alb_v * irr
+                syn_hdr[o + 2] = alb_v * irr
+            } else {
+                syn_nrm.push(fm.vec3(1.0, 0.0, 0.0))
+                syn_dep[idx] = 6.5
+                syn_alb[o] = 0.50
+                syn_alb[o + 1] = 0.50
+                syn_alb[o + 2] = 0.50
+                irr := math.max(0.05, 0.30 + noise_jit * 0.3)
+                syn_hdr[o] = 0.50 * irr
+                syn_hdr[o + 1] = 0.50 * irr
+                syn_hdr[o + 2] = 0.50 * irr
+            }
+        }
+    }
+    den_hdr := ren3.denoise_atrous_gbuffer(&syn_hdr, &syn_alb, &syn_nrm, &syn_dep, &syn_hit, w, h, 3)
+    // Uniform-albedo 4x4 tile [4..8, 4..8]: denoiser must reduce Monte Carlo variance by > 75%
+    var_before := patch_luma_variance(&syn_hdr, w, 4, 4, 8, 8)
+    var_after := patch_luma_variance(&den_hdr, w, 4, 4, 8, 8)
+    assert(var_after < var_before * 0.25,
+        "À-Trous denoiser reduces Monte Carlo irradiance variance by >75% on flat G-buffer patch") >>>
+
+    // Sharp depth + orthogonal normal boundary between x=15 (bright front) and x=16 (dim side wall): zero cross-bleeding & crisp checker!
+    left_bright_r := den_hdr[(12 * w + 15) * 3]
+    left_dark_r := den_hdr[(16 * w + 15) * 3]
+    right_edge_r := den_hdr[(16 * w + 16) * 3]
+    assert(left_bright_r > 0.75 && (left_dark_r / 0.35) > 1.00 && left_dark_r < 0.50 && right_edge_r < 0.24,
+        "G-buffer normal+depth stopping functions & albedo demodulation preserve checker + silhouette discontinuity") >>>
+    println("  [OK] Albedo-demodulated G-buffer 5x5 À-Trous denoiser (>75% variance cut & crisp edge stopping) verified")
+    println("PASS: pathtrace_agx_checks")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

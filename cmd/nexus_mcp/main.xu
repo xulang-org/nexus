@@ -1,0 +1,261 @@
+@main
+
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+
+const MCP_PROTOCOL_VERSION = "2024-11-05"
+const MCP_SERVER_NAME = "nexus-mcp"
+const MCP_SERVER_VERSION = "0.1.9"
+
+fn mcp_id_json(doc &json.Doc, root int) string {
+    if !doc.has(root, "id") { << "null" }
+    n := doc.get(root, "id")
+    if doc.is_string(n) {
+        s := doc.as_string(n) >>> (err) {
+            _ := err
+            << ""
+        }
+        << json.quote(&s)
+    }
+    if doc.is_number(n) {
+        << doc.text(n)
+    }
+    << "null"
+}
+
+fn mcp_ok(id_json &string, result_json &string) string {
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + *id_json + ",\"result\":" + *result_json + "}"
+}
+
+fn mcp_err(id_json &string, code int, msg &string) string {
+    m := *msg + ""
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + *id_json + ",\"error\":{\"code\":" + str(code) + ",\"message\":" + json.quote(&m) + "}}"
+}
+
+fn handle_jsonrpc_message(raw &string) string {
+    doc := json.parse_max(raw, 4194304)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        msg := "invalid JSON-RPC payload"
+        << mcp_err(&"null", -32700, &msg)
+    }
+    root := doc.root()
+    id_json := mcp_id_json(&doc, root)
+    has_id := doc.has(root, "id")
+    if !doc.has(root, "method") {
+        msg := "missing method"
+        << mcp_err(&id_json, -32600, &msg)
+    }
+    method := doc.as_string(doc.get(root, "method")) >>> (err) {
+        m := err.msg()
+        << mcp_err(&id_json, -32600, &m)
+    }
+    $params := -1
+    if doc.has(root, "params") {
+        params = doc.get(root, "params")
+    }
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        << ""
+    }
+    if !has_id && strings.has_prefix(&method, "notifications/") {
+        << ""
+    }
+    if method == "initialize" {
+        res := "{\"protocolVersion\":\"" + MCP_PROTOCOL_VERSION +
+            "\",\"capabilities\":{\"tools\":{},\"resources\":{}}," +
+            "\"serverInfo\":{\"name\":\"" + MCP_SERVER_NAME +
+            "\",\"version\":\"" + MCP_SERVER_VERSION + "\"}}"
+        << mcp_ok(&id_json, &res)
+    }
+    if method == "ping" {
+        << mcp_ok(&id_json, &"{}")
+    }
+    if method == "tools/list" {
+        res := "{\"tools\":" + list_tools_json() + "}"
+        << mcp_ok(&id_json, &res)
+    }
+    if method == "tools/call" {
+        if params < 0 || !doc.is_dict(params) || !doc.has(params, "name") {
+            msg := "tools/call requires params.name"
+            << mcp_err(&id_json, -32602, &msg)
+        }
+        tname := doc.as_string(doc.get(params, "name")) >>> (err) {
+            m := err.msg()
+            << mcp_err(&id_json, -32602, &m)
+        }
+        $targs := -1
+        if doc.has(params, "arguments") {
+            targs = doc.get(params, "arguments")
+        }
+        out := call_tool(&tname, &doc, targs) >>> (err) {
+            em := err.msg()
+            res := "{\"content\":[{\"type\":\"text\",\"text\":" + json.quote(&em) + "}],\"isError\":true}"
+            << mcp_ok(&id_json, &res)
+        }
+        res := "{\"content\":[{\"type\":\"text\",\"text\":" + json.quote(&out) + "}],\"isError\":false}"
+        << mcp_ok(&id_json, &res)
+    }
+    if method == "resources/list" {
+        res := "{\"resources\":" + list_recipes_json() + "}"
+        << mcp_ok(&id_json, &res)
+    }
+    if method == "resources/read" {
+        if params < 0 || !doc.is_dict(params) || !doc.has(params, "uri") {
+            msg := "resources/read requires params.uri"
+            << mcp_err(&id_json, -32602, &msg)
+        }
+        uri := doc.as_string(doc.get(params, "uri")) >>> (err) {
+            m := err.msg()
+            << mcp_err(&id_json, -32602, &m)
+        }
+        text := read_recipe_markdown(&uri)
+        if text.len == 0 {
+            msg := "resource not found: " + uri
+            << mcp_err(&id_json, -32002, &msg)
+        }
+        res := "{\"contents\":[{\"uri\":" + json.quote(&uri) + ",\"mimeType\":\"text/markdown\",\"text\":" + json.quote(&text) + "}]}"
+        << mcp_ok(&id_json, &res)
+    }
+    msg := "method not found: " + method
+    << mcp_err(&id_json, -32601, &msg)
+}
+
+struct StdioReader {
+    buf string
+}
+
+fn find_header_end(buf &string) int {
+    if buf.len < 4 { << -1 }
+    for i in 0:(buf.len - 3) {
+        if (*buf)[i] == 13 && (*buf)[i + 1] == 10 && (*buf)[i + 2] == 13 && (*buf)[i + 3] == 10 {
+            << i
+        }
+    }
+    << -1
+}
+
+fn parse_clen(s &string) int {
+    << strconv.atoi(s) >>> (err) {
+        _ := err
+        << -1
+    }
+}
+
+fn (r $&StdioReader) read_message() string {
+    while true {
+        trimmed := strings.trim_left(&r.buf, " \t\r\n")
+        if trimmed.len != r.buf.len {
+            r.buf = trimmed
+        }
+        if strings.has_prefix(&r.buf, "Content-Length:") || strings.has_prefix(&r.buf, "content-length:") {
+            hdr_end := find_header_end(&r.buf)
+            if hdr_end >= 0 {
+                hdr := r.buf[0:hdr_end]
+                colon := strings.index_byte(&hdr, 58)
+                len_s := strings.trim_space(&(hdr[colon + 1:hdr.len]))
+                clen := parse_clen(&len_s)
+                if clen < 0 || clen > 16777216 {
+                    r.buf = r.buf[hdr_end + 4:r.buf.len]
+                    ->
+                }
+                need := hdr_end + 4 + clen
+                while r.buf.len < need {
+                    chunk := os_fd_read(0, 4096) >>> (err) {
+                        _ := err
+                        << ""
+                    }
+                    if chunk.len == 0 { << "" }
+                    r.buf = r.buf + chunk
+                }
+                body := r.buf[hdr_end + 4:need]
+                r.buf = r.buf[need:r.buf.len]
+                << body
+            }
+        } else {
+            nl := strings.index_byte(&r.buf, 10)
+            if nl >= 0 {
+                line := strings.trim_space(&(r.buf[0:nl]))
+                r.buf = r.buf[nl + 1:r.buf.len]
+                if line.len > 0 { << line }
+                ->
+            }
+        }
+        chunk := os_fd_read(0, 4096) >>> (err) {
+            _ := err
+            << ""
+        }
+        if chunk.len == 0 {
+            last := strings.trim_space(&r.buf)
+            r.buf = ""
+            << last
+        }
+        r.buf = r.buf + chunk
+    }
+    << ""
+}
+
+fn run_self_test() int {
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    r1 := handle_jsonrpc_message(&req)
+    if !strings.contains(&r1, "nexus-mcp") {
+        >> errors.new("self-test failed: initialize")
+    }
+    req2 := "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    r2 := handle_jsonrpc_message(&req2)
+    if !strings.contains(&r2, "scene.patch") || !strings.contains(&r2, "material.compare") ||
+        !strings.contains(&r2, "controls.set") || !strings.contains(&r2, "viewport.capture_triptych") ||
+        !strings.contains(&r2, "character.measurements") || !strings.contains(&r2, "fitting.critic") ||
+        !strings.contains(&r2, "character.studio") || !strings.contains(&r2, "solid.spec") ||
+        !strings.contains(&r2, "solid.eval") || !strings.contains(&r2, "solid.audit") ||
+        !strings.contains(&r2, "character.attach_prop") || !strings.contains(&r2, "scene.render") {
+        >> errors.new("self-test failed: tools/list")
+    }
+    req3 := "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}"
+    r3 := handle_jsonrpc_message(&req3)
+    if !strings.contains(&r3, "nexus://recipes/index") || !strings.contains(&r3, "nexus://recipes/character-studio") ||
+        !strings.contains(&r3, "nexus://recipes/solid-pipe") {
+        >> errors.new("self-test failed: resources/list")
+    }
+    println("PASS: nexus-mcp self-test")
+    << 0
+}
+
+fn run() int {
+    args := os.args()
+    if args.len >= 2 {
+        flag := args[1] + ""
+        if flag == "-h" || flag == "--help" {
+            println("usage: nexus-mcp [--list-tools | --self-test]")
+            println("Speaks MCP JSON-RPC 2.0 over stdin/stdout (newline JSON or Content-Length framing).")
+            << 0
+        }
+        if flag == "--list-tools" {
+            println(list_tools_json())
+            << 0
+        }
+        if flag == "--self-test" {
+            << run_self_test() >>>
+        }
+    }
+
+    $reader := StdioReader{buf: ""}
+    while true {
+        msg := reader.read_message()
+        if msg.len == 0 { <- }
+        resp := handle_jsonrpc_message(&msg)
+        if resp.len > 0 {
+            println(resp)
+        }
+    }
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

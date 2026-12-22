@@ -1,0 +1,894 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+obj #"github.com/xulang-org/nexus/formats/obj"
+mdl #"github.com/xulang-org/nexus/modeling"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+rlight #"github.com/xulang-org/nexus/resources/lighting"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+scene #"github.com/xulang-org/nexus/scene"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+#crypto/sha256
+#encoding/json
+#errors
+#math
+#os
+#path/filepath
+#strconv
+#strings
+
+pub const TRIPTYCH_PANEL_SIZE = 512
+pub const TRIPTYCH_WIDTH = 1536
+pub const TRIPTYCH_HEIGHT = 512
+pub const SINGLE_VIEW_DEFAULT_SIZE = 1024
+pub const FITTING_MAX_IOU_DROP = 0.002
+pub const FITTING_MAX_SOLE_GAP_MM = 0.5
+
+pub struct CharacterViewCapture {
+    pub view_name string
+    pub region string
+    pub width int
+    pub height int
+    pub camera_key string
+    pub is_anime bool
+    pub foreground_pixels int
+    pub mean_luma f64
+    pub sole_ground_gap_mm f64
+    pub png_path string
+    pub rgba_pixels []u8
+    pub silhouette_mask []u8
+}
+
+pub struct CharacterTriptychCapture {
+    pub region string
+    pub panel_size int
+    pub width int
+    pub height int
+    pub triptych_camera_key string
+    pub is_anime bool
+    pub sole_ground_gap_mm f64
+    pub png_path string
+    pub panels []CharacterViewCapture
+    pub stitched_rgba []u8
+}
+
+pub struct FittingViewMetric {
+    pub view_name string
+    pub camera_key string
+    pub camera_key_matched bool
+    pub baseline_fg int
+    pub candidate_fg int
+    pub iou f64
+    pub iou_drop f64
+    pub passed bool
+}
+
+pub struct FittingCriticReport {
+    pub passed bool
+    pub camera_keys_matched bool
+    pub sole_grounded bool
+    pub sole_ground_gap_mm f64
+    pub max_allowed_sole_gap_mm f64
+    pub worst_iou f64
+    pub worst_iou_drop f64
+    pub max_allowed_iou_drop f64
+    pub views []FittingViewMetric
+    pub issues []string
+}
+
+pub struct CharacterStudioExportBundle {
+    pub out_dir string
+    pub xuhuman_path string
+    pub posed_glb_path string
+    pub neutral_rig_glb_path string
+    pub measurements_csv_path string
+    pub garment_obj_path string
+    pub hair_cards_obj_path string
+    pub triptych_png_path string
+    pub joint_count int
+    pub body_triangles int
+    pub garment_triangles int
+    pub hair_card_triangles int
+}
+
+struct StudioAssembledScene {
+    body_build mdl.CharacterRiggedBuild
+    landmarks mdl.CharacterLandmarks3D
+    has_garment bool
+    garment_dye rm.GarmentDyeSpec
+    garment_mesh rmesh.MeshData3D
+    garment_weights []gltf.GlbSkinWeights4
+    hair_meshes []rmesh.MeshData3D
+    hair_root_color fm.Vec3
+}
+
+struct CameraFraming3D {
+    eye fm.Vec3
+    target fm.Vec3
+    view fm.Mat4
+    proj fm.Mat4
+    vp fm.Mat4
+    camera_key string
+}
+
+fn studio_fmt_fixed6(v f64) string {
+    if !fm.finite(v) { << "0.000000" }
+    $clean := v
+    if math.abs(clean) < 1e-9 { clean = 0.0 }
+    $s := ""
+    strconv.append_float_into($&s, clean, 102, 6)
+    << s
+}
+
+fn compute_camera_key_digest(width int, height int, vp fm.Mat4) string {
+    $b := strings.new_byte_builder(256)
+    b.write_str("w=" + str(width) + ";h=" + str(height) + ";vp=")
+    b.write_str(studio_fmt_fixed6(vp.c0.x) + "," + studio_fmt_fixed6(vp.c0.y) + "," + studio_fmt_fixed6(vp.c0.z) + "," + studio_fmt_fixed6(vp.c0.w) + ",")
+    b.write_str(studio_fmt_fixed6(vp.c1.x) + "," + studio_fmt_fixed6(vp.c1.y) + "," + studio_fmt_fixed6(vp.c1.z) + "," + studio_fmt_fixed6(vp.c1.w) + ",")
+    b.write_str(studio_fmt_fixed6(vp.c2.x) + "," + studio_fmt_fixed6(vp.c2.y) + "," + studio_fmt_fixed6(vp.c2.z) + "," + studio_fmt_fixed6(vp.c2.w) + ",")
+    b.write_str(studio_fmt_fixed6(vp.c3.x) + "," + studio_fmt_fixed6(vp.c3.y) + "," + studio_fmt_fixed6(vp.c3.z) + "," + studio_fmt_fixed6(vp.c3.w))
+    raw := b.to_string()
+    $h := sha256.new()
+    _ := h.write(&raw)
+    << h.sum()
+}
+
+fn build_landmark_camera(
+    lm &mdl.CharacterLandmarks3D,
+    sk &mdl.CharacterSkeleton127,
+    view_name &string,
+    region &string,
+    width int,
+    height int
+) CameraFraming3D {
+    bmin := lm.bounds_min
+    bmax := lm.bounds_max
+    full_h := math.max(0.35, bmax.y - bmin.y)
+
+    $target := fm.vec3(0.0, bmin.y + full_h * 0.51, 0.0)
+    $span := full_h * 1.14
+    if *region == "upper" {
+        top_y := lm.crown.y + 0.05
+        bot_y := lm.pelvis.y - 0.06
+        target = fm.vec3(0.0, (bot_y + top_y) * 0.5, 0.0)
+        span = math.max(0.30, (top_y - bot_y) * 1.18)
+    } else if *region == "head" {
+        target = lm.head_center
+        span = math.max(0.22, (lm.crown.y - lm.chin.y) * 1.95)
+    } else if *region == "hands" {
+        target = sk.posed_joint_pos(mdl.MHR_PALM_L)
+        span = 0.34
+    } else if *region == "feet" {
+        target = fm.vec3(0.0, bmin.y + 0.11, 0.04)
+        span = 0.44
+    }
+
+    $az_deg := 0.0
+    if *view_name == "three_quarter" || *view_name == "3/4" {
+        az_deg = 38.0
+    } else if *view_name == "profile" || *view_name == "left_profile" {
+        az_deg = 90.0
+    } else if *view_name == "right_profile" {
+        az_deg = -90.0
+    } else if *view_name == "back" {
+        az_deg = 180.0
+    }
+
+    fov_y_rad := 0.62
+    aspect := f64(width) / math.max(1.0, f64(height))
+    $eff_span := span
+    if aspect < 1.0 {
+        eff_span = span / math.max(0.35, aspect)
+    }
+    dist := (eff_span * 0.5) / math.tan(fov_y_rad * 0.5)
+    az_rad := az_deg * (math.pi() / 180.0)
+    eye := target.add(fm.vec3(math.sin(az_rad) * dist, span * 0.025, math.cos(az_rad) * dist))
+
+    view_m := scene.look_at_3d(eye, target, fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj_m := scene.perspective_3d(fov_y_rad, aspect, 0.05, math.max(20.0, dist * 4.0)) >>>
+    vp_m := proj_m.multiply(view_m)
+    ckey := compute_camera_key_digest(width, height, vp_m)
+
+    << CameraFraming3D{
+        eye: eye,
+        target: target,
+        view: view_m,
+        proj: proj_m,
+        vp: vp_m,
+        camera_key: ckey
+    }
+}
+
+fn assemble_studio_scene(doc &rm.CharacterStudioDoc, moving_hair bool) StudioAssembledScene {
+    body_b := mdl.build_character_rigged_mesh(doc) >>>
+    lm := mdl.compute_character_landmarks(&body_b)
+
+    $has_g := false
+    $gdye := rm.default_garment_dye()
+    $gmesh := rmesh.new_mesh_data_3d()
+    $gw := []gltf.GlbSkinWeights4{}
+    if doc.garment_json.len > 2 {
+        pat := rm.decode_garment_pattern_json(&doc.garment_json) >>>
+        $cache := mdl.new_drape_bake_cache()
+        draped := mdl.drape_garment_on_character(&pat, doc, &body_b, $&cache, 12) >>>
+        // Skin the draped rest garment to match posed character joints cleanly.
+        gmesh = mdl.apply_lbs_skin_mesh(&draped.mesh, &draped.skin_weights, &body_b.skeleton) >>>
+        gw = ~draped.skin_weights
+        gdye = rm.GarmentDyeSpec{
+            name: pat.dye.name + "",
+            base_color: pat.dye.base_color,
+            roughness: pat.dye.roughness,
+            sheen_color: pat.dye.sheen_color,
+            hem_trim_color: pat.dye.hem_trim_color
+        }
+        has_g = true
+    }
+
+    $hmeshes := []rmesh.MeshData3D{}
+    $hcol := fm.vec3(0.14, 0.10, 0.07)
+    if doc.hair_json.len > 2 {
+        $hspec := rm.decode_hair_groom_json(&doc.hair_json) >>>
+        if doc.is_anime_style() && hspec.anime_lock_cluster < 0.55 {
+            hspec.anime_lock_cluster = 0.65
+        }
+        if hspec.strands.len > 0 {
+            hcol = hspec.strands[0].root_color.lerp(hspec.strands[0].tip_color, 0.4)
+            hb := mdl.build_hair_strand_mesh(&hspec, moving_hair) >>>
+            hmeshes = ~hb.primitives
+        }
+    }
+
+    << StudioAssembledScene{
+        body_build: body_b,
+        landmarks: lm,
+        has_garment: has_g,
+        garment_dye: gdye,
+        garment_mesh: gmesh,
+        garment_weights: gw,
+        hair_meshes: hmeshes,
+        hair_root_color: hcol
+    }
+}
+
+fn render_assembled_view(
+    doc &rm.CharacterStudioDoc,
+    assembled &StudioAssembledScene,
+    view_name string,
+    region string,
+    width int,
+    height int,
+    out_png_path string
+) CharacterViewCapture {
+    $w := width
+    $h := height
+    if w < 32 { w = SINGLE_VIEW_DEFAULT_SIZE }
+    if h < 32 { h = SINGLE_VIEW_DEFAULT_SIZE }
+    if w > 2048 { w = 2048 }
+    if h > 2048 { h = 2048 }
+
+    vnm := view_name + ""
+    reg := region + ""
+    cam := build_landmark_camera(&assembled.landmarks, &assembled.body_build.skeleton, &vnm, &reg, w, h) >>>
+
+    $dev := ren3.open_3d_headless(w, h) >>>
+
+    deg2rad := math.pi() / 180.0
+    az := doc.style[rm.ST_AZIMUTH_DEG] * deg2rad
+    el := doc.style[rm.ST_ELEVATION_DEG] * deg2rad
+    // Key light illuminates toward origin along -key_dir.
+    key_from := fm.vec3(math.sin(az) * math.cos(el), math.max(0.15, math.sin(el)), math.cos(az) * math.cos(el))
+    key_ndir := key_from.scaled(-1.0).normalized() >>>
+    fill_ndir := fm.vec3(0.45, -0.35, -0.82).normalized() >>>
+
+    key_l := rlight.directional(key_ndir, fm.vec3(2.35, 2.22, 2.08)) >>>
+    fill_l := rlight.directional(fill_ndir, fm.vec3(0.65, 0.74, 0.92)) >>>
+    env := rlight.environment(fm.vec3(0.08, 0.09, 0.11), cam.eye, 1.05, [key_l, fill_l]) >>>
+    dev.set_soft_ibl(
+        fm.vec3(0.38, 0.46, 0.62),
+        fm.vec3(0.26, 0.28, 0.32),
+        fm.vec3(0.14, 0.13, 0.12),
+        key_ndir,
+        fm.vec3(2.35, 2.22, 2.08),
+        0.85
+    ) >>>
+
+    skin_rough := clamp_f(doc.style[rm.ST_SKIN_ROUGHNESS], 0.15, 0.85)
+    skin_base := ren3.material_3d(doc.skin_albedo_linear(), 0.0, skin_rough, fm.vec3(0.0, 0.0, 0.0)) >>>
+    skin_ior := skin_base.with_ior(1.40) >>>
+    skin_sss := skin_ior.with_subsurface(0.68) >>>
+    skin_mat := skin_sss.with_sheen(fm.vec3(0.06, 0.05, 0.05), 0.62) >>>
+
+    $body_gpu := dev.upload(&assembled.body_build.posed_mesh) >>>
+
+    $garment_gpus := []ren3.Mesh3D{}
+    $g_mat := skin_mat
+    if assembled.has_garment && assembled.garment_mesh.triangle_count() > 0 {
+        gb_col := fm.vec3(
+            clamp_f(assembled.garment_dye.base_color.x, 0.02, 0.96),
+            clamp_f(assembled.garment_dye.base_color.y, 0.02, 0.96),
+            clamp_f(assembled.garment_dye.base_color.z, 0.02, 0.96)
+        )
+        g_rough := clamp_f(assembled.garment_dye.roughness, 0.08, 0.96)
+        g_base := ren3.material_3d(gb_col, 0.0, g_rough, fm.vec3(0.0, 0.0, 0.0)) >>>
+        g_ior := g_base.with_ior(1.50) >>>
+        g_sheen_c := fm.vec3(
+            clamp_f(assembled.garment_dye.sheen_color.x, 0.0, 0.95),
+            clamp_f(assembled.garment_dye.sheen_color.y, 0.0, 0.95),
+            clamp_f(assembled.garment_dye.sheen_color.z, 0.0, 0.95)
+        )
+        g_mat = g_ior.with_sheen(g_sheen_c, 0.55) >>>
+        gg := dev.upload(&assembled.garment_mesh) >>>
+        garment_gpus.push(gg)
+    }
+
+    $hair_gpus := []ren3.Mesh3D{}
+    $h_mat := skin_mat
+    if assembled.hair_meshes.len > 0 {
+        hc := fm.vec3(
+            clamp_f(assembled.hair_root_color.x, 0.02, 0.95),
+            clamp_f(assembled.hair_root_color.y, 0.02, 0.95),
+            clamp_f(assembled.hair_root_color.z, 0.02, 0.95)
+        )
+        h_base := ren3.material_3d(hc, 0.0, 0.34, fm.vec3(0.0, 0.0, 0.0)) >>>
+        h_mat = h_base.with_ior(1.55) >>>
+        for hi in 0:assembled.hair_meshes.len {
+            if assembled.hair_meshes[hi].triangle_count() > 0 {
+                hg := dev.upload(&assembled.hair_meshes[hi]) >>>
+                hair_gpus.push(hg)
+            }
+        }
+    }
+
+    // Dark neutral studio backdrop (RGBA8: 0x1E222AFF = 505555711).
+    dev.begin_soft_hdr(505555711) >>>
+    _ := dev.draw_material_reference(body_gpu.reference(), fm.identity_3d(), cam.vp, &skin_mat, &env) >>>
+    for gi in 0:garment_gpus.len {
+        _ := dev.draw_material_reference(garment_gpus[gi].reference(), fm.identity_3d(), cam.vp, &g_mat, &env) >>>
+    }
+    for hi in 0:hair_gpus.len {
+        _ := dev.draw_material_reference(hair_gpus[hi].reference(), fm.identity_3d(), cam.vp, &h_mat, &env) >>>
+    }
+
+    mask := dev.read_soft_silhouette_mask()
+    is_anime := doc.is_anime_style()
+    if is_anime {
+        $bands := int(math.floor(doc.style[rm.ST_BANDS] + 0.5))
+        if bands < 2 { bands = 2 }
+        if bands > 6 { bands = 6 }
+        toon_cfg := ren3.StylizedToonConfig3D{
+            azimuth_deg: clamp_f(doc.style[rm.ST_AZIMUTH_DEG], -180.0, 180.0),
+            elevation_deg: clamp_f(doc.style[rm.ST_ELEVATION_DEG], -30.0, 90.0),
+            shadow_pct: clamp_f(doc.style[rm.ST_SHADOW], 0.0, 100.0),
+            bands: bands,
+            softness_pct: clamp_f(doc.style[rm.ST_SOFTNESS], 0.0, 100.0),
+            warmth_pct: clamp_f(doc.style[rm.ST_WARMTH], 0.0, 100.0),
+            highlight_pct: clamp_f(doc.style[rm.ST_HIGHLIGHT], 0.0, 100.0),
+            ink_pct: clamp_f(doc.style[rm.ST_INK], 0.0, 100.0),
+            detail_ink_pct: clamp_f(doc.style[rm.ST_DETAIL_INK], 0.0, 100.0),
+            relief_pct: clamp_f(doc.style[rm.ST_RELIEF], 0.0, 100.0),
+            surface_detail_pct: clamp_f(doc.style[rm.ST_SURFACE_DETAIL], 0.0, 100.0),
+            exposure: 1.05
+        }
+        dev.apply_soft_stylized_toon(&toon_cfg) >>>
+    } else {
+        $pp := ren3.post_process_defaults_3d()
+        pp.ao_enabled = true
+        pp.ssss_enabled = true
+        pp.bloom_enabled = false
+        pp.aces_tonemap = true
+        dev.apply_soft_postprocess(cam.proj, &pp) >>>
+    }
+
+    px := dev.read_pixels_rgba() >>>
+    dev.present() >>>
+    for i in 0:hair_gpus.len { hair_gpus[i].close() >>> }
+    for i in 0:garment_gpus.len { garment_gpus[i].close() >>> }
+    body_gpu.close() >>>
+    dev.close() >>>
+
+    $fg_cnt := 0
+    $luma_sum := 0.0
+    total_px := w * h
+    for i in 0:total_px {
+        if mask[i] != u8(0) {
+            fg_cnt += 1
+            po := i * 4
+            rf := f64(int(px[po])) / 255.0
+            gf := f64(int(px[po + 1])) / 255.0
+            bf := f64(int(px[po + 2])) / 255.0
+            luma_sum += 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+        }
+    }
+    $mean_l := 0.0
+    if fg_cnt > 0 { mean_l = luma_sum / f64(fg_cnt) }
+
+    if out_png_path.len > 0 {
+        png_p := out_png_path + ""
+        dir_p := filepath.dir(png_p)
+        if dir_p.len > 0 && dir_p != "." {
+            os.mkdir_all(dir_p) >>>
+        }
+        ren3.write_rgba_png(&px, w, h, out_png_path + "") >>>
+    }
+
+    << CharacterViewCapture{
+        view_name: vnm,
+        region: reg,
+        width: w,
+        height: h,
+        camera_key: cam.camera_key,
+        is_anime: is_anime,
+        foreground_pixels: fg_cnt,
+        mean_luma: mean_l,
+        sole_ground_gap_mm: assembled.body_build.sole_ground_gap_mm,
+        png_path: out_png_path + "",
+        rgba_pixels: px,
+        silhouette_mask: mask
+    }
+}
+
+pub fn create_default_studio_doc(name string, with_garment bool, with_hair bool) rm.CharacterStudioDoc {
+    $doc := rm.new_character_studio_doc(name)
+    build := mdl.build_character_rigged_mesh(&doc) >>>
+    meas := mdl.measure_character_full(&doc, &build)
+    if with_garment {
+        pspec := rm.default_knife_pleated_skirt_spec(
+            meas.waist_circumference_mm,
+            meas.hip_circumference_mm,
+            meas.landmarks.waist.y
+        )
+        pat := rm.generate_knife_pleated_skirt(&pspec) >>>
+        doc.garment_json = pat.encode_json() >>>
+    }
+    if with_hair {
+        h_ratio := (doc.body[rm.BP_HEIGHT_CM] * 0.01) / (rm.DEFAULT_HEIGHT_CM * 0.01)
+        head_r := 0.092 * h_ratio * build.skeleton.head_effective_scale
+        groom := rm.generate_procedural_hair_groom(
+            "StudioBobGroom",
+            meas.landmarks.head_center,
+            head_r,
+            48,
+            0.23 * h_ratio,
+            0.015 * h_ratio
+        )
+        doc.hair_json = groom.encode_json() >>>
+    }
+    << doc
+}
+
+pub fn load_xuhuman_file(path string) rm.CharacterStudioDoc {
+    raw := snapshot.read(path + "", rm.MAX_XUHUMAN_JSON_BYTES) >>>
+    << rm.decode_xuhuman_json(&raw) >>>
+}
+
+pub fn save_xuhuman_file(path string, doc &rm.CharacterStudioDoc) int {
+    encoded := rm.encode_xuhuman_json(doc) >>>
+    p_str := path + ""
+    dir_p := filepath.dir(p_str)
+    if dir_p.len > 0 && dir_p != "." {
+        os.mkdir_all(dir_p) >>>
+    }
+    snapshot.write_atomic(path + "", &encoded) >>>
+    << 0
+}
+
+pub fn studio_controls_list_file(xuhuman_path string, group_filter string, only_non_default bool) string {
+    doc := load_xuhuman_file(xuhuman_path) >>>
+    << rm.encode_controls_list_json(&doc, group_filter, only_non_default)
+}
+
+pub fn studio_controls_set_file(
+    xuhuman_path string,
+    mutations_json &string,
+    tolerance f64,
+    dry_run bool
+) rm.CasApplyResult {
+    $doc := load_xuhuman_file(xuhuman_path + "") >>>
+    muts := rm.parse_mutations_json(mutations_json) >>>
+    res := doc.apply_controls_cas(&muts, tolerance)
+    if res.applied && !dry_run {
+        save_xuhuman_file(xuhuman_path + "", &doc) >>>
+    }
+    << res
+}
+
+pub fn studio_undo_file(xuhuman_path string) bool {
+    $doc := load_xuhuman_file(xuhuman_path + "") >>>
+    ok := doc.undo_last()
+    if ok {
+        save_xuhuman_file(xuhuman_path + "", &doc) >>>
+    }
+    << ok
+}
+
+pub fn capture_character_single_view(
+    doc &rm.CharacterStudioDoc,
+    view_name string,
+    region string,
+    width int,
+    height int,
+    moving_hair bool,
+    out_png_path string
+) CharacterViewCapture {
+    $reg := region + ""
+    if reg.len == 0 { reg = "full" }
+    $vnm := view_name + ""
+    if vnm.len == 0 { vnm = "front" }
+    assembled := assemble_studio_scene(doc, moving_hair) >>>
+    << render_assembled_view(doc, &assembled, vnm, reg, width, height, out_png_path) >>>
+}
+
+// Captures a deterministic landmark-framed 3-panel triptych (front | three_quarter | profile),
+// default 1536x512 (3 x 512x512), returning per-panel camera_keys, binary silhouette masks, and optional PNG output.
+pub fn capture_character_triptych(
+    doc &rm.CharacterStudioDoc,
+    region string,
+    panel_size int,
+    moving_hair bool,
+    out_png_path string
+) CharacterTriptychCapture {
+    $ps := panel_size
+    if ps <= 0 { ps = TRIPTYCH_PANEL_SIZE }
+    if ps < 64 { ps = 64 }
+    if ps > 1024 { ps = 1024 }
+    $reg := region + ""
+    if reg.len == 0 { reg = "full" }
+
+    assembled := assemble_studio_scene(doc, moving_hair) >>>
+    p_front := render_assembled_view(doc, &assembled, "front", reg + "", ps, ps, "") >>>
+    p_tq := render_assembled_view(doc, &assembled, "three_quarter", reg + "", ps, ps, "") >>>
+    p_prof := render_assembled_view(doc, &assembled, "profile", reg + "", ps, ps, "") >>>
+
+    total_w := ps * 3
+    total_h := ps
+    $stitched := []u8{}
+    stitched.resize_zero(total_w * total_h * 4)
+
+    $panels := []CharacterViewCapture{}
+    panels.push(p_front)
+    panels.push(p_tq)
+    panels.push(p_prof)
+
+    for pi in 0:3 {
+        x_off := pi * ps
+        src_px := &panels[pi].rgba_pixels
+        for y in 0:ps {
+            src_row := y * ps * 4
+            dst_row := (y * total_w + x_off) * 4
+            for b in 0:(ps * 4) {
+                stitched[dst_row + b] = src_px[src_row + b]
+            }
+        }
+    }
+
+    if out_png_path.len > 0 {
+        out_p := out_png_path + ""
+        dir_p := filepath.dir(out_p)
+        if dir_p.len > 0 && dir_p != "." {
+            os.mkdir_all(dir_p) >>>
+        }
+        ren3.write_rgba_png(&stitched, total_w, total_h, out_png_path + "") >>>
+    }
+
+    combined_raw := panels[0].camera_key + ":" + panels[1].camera_key + ":" + panels[2].camera_key
+    $kh := sha256.new()
+    _ := kh.write(&combined_raw)
+    t_key := kh.sum()
+
+    << CharacterTriptychCapture{
+        region: reg,
+        panel_size: ps,
+        width: total_w,
+        height: total_h,
+        triptych_camera_key: t_key,
+        is_anime: doc.is_anime_style(),
+        sole_ground_gap_mm: assembled.body_build.sole_ground_gap_mm,
+        png_path: out_png_path + "",
+        panels: panels,
+        stitched_rgba: stitched
+    }
+}
+
+pub fn (c &CharacterViewCapture) to_json() string {
+    vn := c.view_name + ""
+    rg := c.region + ""
+    ck := c.camera_key + ""
+    pp := c.png_path + ""
+    << "{\"mode\":\"single\",\"view\":" + json.quote(&vn) +
+        ",\"region\":" + json.quote(&rg) +
+        ",\"width\":" + str(c.width) +
+        ",\"height\":" + str(c.height) +
+        ",\"camera_key\":" + json.quote(&ck) +
+        ",\"is_anime\":" + bool_json(c.is_anime) +
+        ",\"foreground_pixels\":" + str(c.foreground_pixels) +
+        ",\"mean_luma\":" + fmt_num(c.mean_luma) +
+        ",\"sole_ground_gap_mm\":" + fmt_num(c.sole_ground_gap_mm) +
+        ",\"png_path\":" + json.quote(&pp) + "}"
+}
+
+pub fn (t &CharacterTriptychCapture) to_json() string {
+    $b := strings.new_byte_builder(768)
+    rg := t.region + ""
+    ck := t.triptych_camera_key + ""
+    pp := t.png_path + ""
+    b.write_str("{\"mode\":\"triptych\",\"region\":" + json.quote(&rg) +
+        ",\"panel_size\":" + str(t.panel_size) +
+        ",\"width\":" + str(t.width) +
+        ",\"height\":" + str(t.height) +
+        ",\"camera_key\":" + json.quote(&ck) +
+        ",\"is_anime\":" + bool_json(t.is_anime) +
+        ",\"sole_ground_gap_mm\":" + fmt_num(t.sole_ground_gap_mm) +
+        ",\"png_path\":" + json.quote(&pp) +
+        ",\"panels\":[")
+    for i in 0:t.panels.len {
+        if i > 0 { b.write_str(",") }
+        p := &t.panels[i]
+        vn := p.view_name + ""
+        pck := p.camera_key + ""
+        b.write_str("{\"view\":" + json.quote(&vn) +
+            ",\"camera_key\":" + json.quote(&pck) +
+            ",\"foreground_pixels\":" + str(p.foreground_pixels) +
+            ",\"mean_luma\":" + fmt_num(p.mean_luma) + "}")
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
+
+pub fn compute_silhouette_iou(mask_a &[]u8, mask_b &[]u8) f64 {
+    if mask_a.len == 0 || mask_a.len != mask_b.len { << 0.0 }
+    $inter := 0
+    $uni := 0
+    for i in 0:mask_a.len {
+        a := mask_a[i] != u8(0)
+        b := mask_b[i] != u8(0)
+        if a && b { inter += 1 }
+        if a || b { uni += 1 }
+    }
+    if uni == 0 { << 1.0 }
+    << f64(inter) / f64(uni)
+}
+
+// Evaluates silhouette non-regression across all 3 triptych views (< 0.2 percentage-point IoU drop default)
+// with camera_key pixel-comparability enforcement and grounded-sole gap verification (<= 0.5 mm default).
+pub fn evaluate_fitting_critic_triptych(
+    baseline &CharacterTriptychCapture,
+    candidate &CharacterTriptychCapture,
+    max_iou_drop f64,
+    max_sole_gap_mm f64
+) FittingCriticReport {
+    $allowed_drop := max_iou_drop
+    if !fm.finite(allowed_drop) || allowed_drop <= 0.0 { allowed_drop = FITTING_MAX_IOU_DROP }
+    $allowed_gap := max_sole_gap_mm
+    if !fm.finite(allowed_gap) || allowed_gap < 0.0 { allowed_gap = FITTING_MAX_SOLE_GAP_MM }
+
+    $views := []FittingViewMetric{}
+    $issues := []string{}
+    $all_keys_ok := baseline.panels.len == candidate.panels.len && baseline.panels.len > 0
+    $worst_iou := 1.0
+    $worst_drop := 0.0
+    $all_views_ok := all_keys_ok
+
+    n := math.min(f64(baseline.panels.len), f64(candidate.panels.len))
+    ni := int(n)
+    for i in 0:ni {
+        bp := &baseline.panels[i]
+        cp := &candidate.panels[i]
+        key_ok := bp.camera_key == cp.camera_key && bp.width == cp.width && bp.height == cp.height
+        if !key_ok {
+            all_keys_ok = false
+            all_views_ok = false
+            issues.push("CAMERA_KEY_MISMATCH on view '" + cp.view_name + "': controlled camera matrix/resolution changed between captures")
+        }
+        iou := compute_silhouette_iou(&bp.silhouette_mask, &cp.silhouette_mask)
+        drop := math.max(0.0, 1.0 - iou)
+        if iou < worst_iou { worst_iou = iou }
+        if drop > worst_drop { worst_drop = drop }
+        view_pass := key_ok && (drop <= allowed_drop + 1e-9) && cp.foreground_pixels > 0
+        if !view_pass {
+            all_views_ok = false
+            if key_ok {
+                issues.push("SILHOUETTE_REGRESSION on view '" + cp.view_name + "': IoU drop=" + fmt_num(drop * 100.0) + " pp exceeds " + fmt_num(allowed_drop * 100.0) + " pp gate")
+            }
+        }
+        views.push(FittingViewMetric{
+            view_name: cp.view_name + "",
+            camera_key: cp.camera_key + "",
+            camera_key_matched: key_ok,
+            baseline_fg: bp.foreground_pixels,
+            candidate_fg: cp.foreground_pixels,
+            iou: iou,
+            iou_drop: drop,
+            passed: view_pass
+        })
+    }
+
+    sole_ok := candidate.sole_ground_gap_mm <= allowed_gap + 1e-6
+    if !sole_ok {
+        issues.push("FLOATING_SOLE: sole_ground_gap_mm=" + fmt_num(candidate.sole_ground_gap_mm) + " exceeds " + fmt_num(allowed_gap) + " mm")
+    }
+
+    << FittingCriticReport{
+        passed: all_views_ok && all_keys_ok && sole_ok,
+        camera_keys_matched: all_keys_ok,
+        sole_grounded: sole_ok,
+        sole_ground_gap_mm: candidate.sole_ground_gap_mm,
+        max_allowed_sole_gap_mm: allowed_gap,
+        worst_iou: worst_iou,
+        worst_iou_drop: worst_drop,
+        max_allowed_iou_drop: allowed_drop,
+        views: views,
+        issues: issues
+    }
+}
+
+pub fn evaluate_fitting_critic_docs(
+    base_doc &rm.CharacterStudioDoc,
+    cand_doc &rm.CharacterStudioDoc,
+    region string,
+    panel_size int,
+    max_iou_drop f64,
+    max_sole_gap_mm f64
+) FittingCriticReport {
+    base_trip := capture_character_triptych(base_doc, region + "", panel_size, false, "") >>>
+    cand_trip := capture_character_triptych(cand_doc, region + "", panel_size, false, "") >>>
+    << evaluate_fitting_critic_triptych(&base_trip, &cand_trip, max_iou_drop, max_sole_gap_mm)
+}
+
+pub fn (r &FittingCriticReport) to_json() string {
+    $b := strings.new_byte_builder(768)
+    b.write_str("{\"passed\":" + bool_json(r.passed) +
+        ",\"camera_keys_matched\":" + bool_json(r.camera_keys_matched) +
+        ",\"sole_grounded\":" + bool_json(r.sole_grounded) +
+        ",\"sole_ground_gap_mm\":" + fmt_num(r.sole_ground_gap_mm) +
+        ",\"max_allowed_sole_gap_mm\":" + fmt_num(r.max_allowed_sole_gap_mm) +
+        ",\"worst_iou\":" + fmt_num(r.worst_iou) +
+        ",\"worst_iou_drop_pp\":" + fmt_num(r.worst_iou_drop * 100.0) +
+        ",\"max_allowed_iou_drop_pp\":" + fmt_num(r.max_allowed_iou_drop * 100.0) +
+        ",\"views\":[")
+    for i in 0:r.views.len {
+        if i > 0 { b.write_str(",") }
+        v := &r.views[i]
+        vn := v.view_name + ""
+        ck := v.camera_key + ""
+        b.write_str("{\"view\":" + json.quote(&vn) +
+            ",\"camera_key\":" + json.quote(&ck) +
+            ",\"camera_key_matched\":" + bool_json(v.camera_key_matched) +
+            ",\"baseline_fg\":" + str(v.baseline_fg) +
+            ",\"candidate_fg\":" + str(v.candidate_fg) +
+            ",\"iou\":" + fmt_num(v.iou) +
+            ",\"iou_drop_pp\":" + fmt_num(v.iou_drop * 100.0) +
+            ",\"passed\":" + bool_json(v.passed) + "}")
+    }
+    b.write_str("],\"issues\":[")
+    for i in 0:r.issues.len {
+        if i > 0 { b.write_str(",") }
+        is_s := r.issues[i] + ""
+        b.write_str(json.quote(&is_s))
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
+
+// Exports the complete studio bundle (.xuhuman, 127-joint posed GLB 2.0, Neutral Animation Rig GLB 2.0,
+// measurements CSV, draped garment OBJ, mobile/minigame hair cards OBJ, and 1536x512 triptych PNG).
+pub fn export_character_studio_bundle(
+    doc &rm.CharacterStudioDoc,
+    out_dir string,
+    triptych_panel_size int
+) CharacterStudioExportBundle {
+    os.mkdir_all(out_dir + "") >>>
+    stem := doc.name + ""
+
+    xuhuman_p := filepath.join([out_dir + "", stem + ".xuhuman"])
+    save_xuhuman_file(xuhuman_p + "", doc) >>>
+
+    build := mdl.build_character_rigged_mesh(doc) >>>
+    meas := mdl.measure_character_full(doc, &build)
+    csv_raw := mdl.measurements_to_csv(&meas)
+    csv_p := filepath.join([out_dir + "", stem + "_measurements.csv"])
+    snapshot.write_atomic(csv_p + "", &csv_raw) >>>
+
+    $skin_mat_desc := gltf.default_material()
+    skin_mat_desc.base = doc.skin_albedo_linear()
+    skin_mat_desc.metallic = 0.0
+    skin_mat_desc.roughness = clamp_f(doc.style[rm.ST_SKIN_ROUGHNESS], 0.15, 0.85)
+
+    $mats := []gltf.MaterialDescription{}
+    mats.push(skin_mat_desc)
+
+    $prims := []gltf.GlbSkinnedPrimitive{}
+    prims.push(gltf.GlbSkinnedPrimitive{
+        mesh: ~build.morphed_rest_mesh,
+        material: 0,
+        weights: ~build.skin_weights
+    })
+
+    $garment_p := ""
+    $garment_tris := 0
+    if doc.garment_json.len > 2 {
+        pat := rm.decode_garment_pattern_json(&doc.garment_json) >>>
+        $cache := mdl.new_drape_bake_cache()
+        draped := mdl.drape_garment_on_character(&pat, doc, &build, $&cache, 12) >>>
+        garment_tris = draped.mesh.triangle_count()
+        $gmat := gltf.default_material()
+        gmat.base = pat.dye.base_color
+        gmat.metallic = 0.0
+        gmat.roughness = clamp_f(pat.dye.roughness, 0.08, 0.96)
+        gmat.double_sided = true
+        mats.push(gmat)
+        prims.push(gltf.GlbSkinnedPrimitive{
+            mesh: ~draped.mesh,
+            material: 1,
+            weights: ~draped.skin_weights
+        })
+        garment_obj := mdl.export_draped_garment_obj(&draped) >>>
+        garment_p = filepath.join([out_dir + "", stem + "_garment.obj"])
+        snapshot.write_atomic(garment_p + "", &garment_obj) >>>
+    }
+
+    posed_glb := mdl.export_character_skinned_glb(stem + "", &build.skeleton, &prims, &mats, false) >>>
+    posed_p := filepath.join([out_dir + "", stem + "_posed.glb"])
+    snapshot.write_atomic(posed_p + "", &posed_glb) >>>
+
+    neutral_glb := mdl.export_character_skinned_glb(stem + "_Neutral", &build.skeleton, &prims, &mats, true) >>>
+    neutral_p := filepath.join([out_dir + "", stem + "_neutral_rig.glb"])
+    snapshot.write_atomic(neutral_p + "", &neutral_glb) >>>
+
+    $cards_p := ""
+    $card_tris := 0
+    if doc.hair_json.len > 2 {
+        hspec := rm.decode_hair_groom_json(&doc.hair_json) >>>
+        if hspec.strands.len > 0 {
+            baked := mdl.bake_hair_cards(&hspec) >>>
+            card_tris = baked.triangle_count
+            cards_obj := obj.encode(&baked.mesh) >>>
+            cards_p = filepath.join([out_dir + "", stem + "_hair_cards.obj"])
+            snapshot.write_atomic(cards_p + "", &cards_obj) >>>
+        }
+    }
+
+    $ps := triptych_panel_size
+    if ps <= 0 { ps = TRIPTYCH_PANEL_SIZE }
+    trip_p := filepath.join([out_dir + "", stem + "_triptych.png"])
+    _ := capture_character_triptych(doc, "full", ps, false, trip_p + "") >>>
+
+    << CharacterStudioExportBundle{
+        out_dir: out_dir + "",
+        xuhuman_path: xuhuman_p,
+        posed_glb_path: posed_p,
+        neutral_rig_glb_path: neutral_p,
+        measurements_csv_path: csv_p,
+        garment_obj_path: garment_p,
+        hair_cards_obj_path: cards_p,
+        triptych_png_path: trip_p,
+        joint_count: mdl.MHR_JOINT_COUNT,
+        body_triangles: build.posed_mesh.triangle_count(),
+        garment_triangles: garment_tris,
+        hair_card_triangles: card_tris
+    }
+}
+
+pub fn (b &CharacterStudioExportBundle) to_json() string {
+    od := b.out_dir + ""
+    xh := b.xuhuman_path + ""
+    pg := b.posed_glb_path + ""
+    ng := b.neutral_rig_glb_path + ""
+    mc := b.measurements_csv_path + ""
+    go := b.garment_obj_path + ""
+    hc := b.hair_cards_obj_path + ""
+    tp := b.triptych_png_path + ""
+    << "{\"out_dir\":" + json.quote(&od) +
+        ",\"xuhuman_path\":" + json.quote(&xh) +
+        ",\"posed_glb_path\":" + json.quote(&pg) +
+        ",\"neutral_rig_glb_path\":" + json.quote(&ng) +
+        ",\"measurements_csv_path\":" + json.quote(&mc) +
+        ",\"garment_obj_path\":" + json.quote(&go) +
+        ",\"hair_cards_obj_path\":" + json.quote(&hc) +
+        ",\"triptych_png_path\":" + json.quote(&tp) +
+        ",\"joint_count\":" + str(b.joint_count) +
+        ",\"body_triangles\":" + str(b.body_triangles) +
+        ",\"garment_triangles\":" + str(b.garment_triangles) +
+        ",\"hair_card_triangles\":" + str(b.hair_card_triangles) + "}"
+}

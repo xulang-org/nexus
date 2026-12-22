@@ -1,0 +1,662 @@
+@main
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+gltf #"github.com/xulang-org/nexus/formats/gltf"
+snapshot #"github.com/xulang-org/nexus/internal/file_snapshot"
+mod #"github.com/xulang-org/nexus/modeling"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+resource #"github.com/xulang-org/nexus/resources/scene"
+#errors
+#math
+
+pub struct NodeManifoldTelemetry {
+    pub has_mesh bool
+    pub watertight bool
+    pub manifold bool
+    pub boundary_edges int
+    pub non_manifold_edges int
+    pub non_manifold_vertices int
+    pub degenerate_faces int
+    pub shells int
+    pub genus int
+    pub volume_m3 f64
+    pub area_m2 f64
+}
+
+pub fn inspect_node_manifold(doc &resource.Document, node_idx int) NodeManifoldTelemetry {
+    $out := NodeManifoldTelemetry{
+        has_mesh: false,
+        watertight: false,
+        manifold: false,
+        boundary_edges: 0,
+        non_manifold_edges: 0,
+        non_manifold_vertices: 0,
+        degenerate_faces: 0,
+        shells: 0,
+        genus: 0,
+        volume_m3: 0.0,
+        area_m2: 0.0
+    }
+    if node_idx < 0 || node_idx >= doc.node_count() { << out }
+    meshes := extract_node_editable_mesh(doc, node_idx)
+    if meshes.len == 0 { << out }
+    rep := mod.audit_editable_topology(&meshes[0])
+    out.has_mesh = rep.faces > 0
+    out.watertight = rep.watertight
+    out.manifold = rep.manifold
+    out.boundary_edges = rep.boundary_edges
+    out.non_manifold_edges = rep.non_manifold_edges
+    out.non_manifold_vertices = rep.non_manifold_vertices
+    out.degenerate_faces = rep.degenerate_faces
+    out.shells = rep.shell_count
+    out.genus = rep.genus
+    out.volume_m3 = rep.volume_m3
+    out.area_m2 = rep.area_m2
+    << out
+}
+
+pub fn format_node_manifold_badge(tf &NodeManifoldTelemetry, lang int) string {
+    if !tf.has_mesh {
+        << ""
+    }
+    if tf.watertight && tf.manifold {
+        vol_s := fmt_coord(tf.volume_m3)
+        $shell_s := ""
+        if tf.shells > 1 {
+            shell_s = tr(lang, ", " + str(tf.shells) + "sh", ", " + str(tf.shells) + "壳")
+        }
+        << tr(
+            lang,
+            " · 2-Manifold (g=" + str(tf.genus) + ", " + vol_s + "m³" + shell_s + ")",
+            " · 封闭流形 (g=" + str(tf.genus) + ", " + vol_s + "m³" + shell_s + ")"
+        )
+    }
+    if tf.non_manifold_edges > 0 || tf.non_manifold_vertices > 0 || tf.degenerate_faces > 0 {
+        << tr(
+            lang,
+            " · Non-Manifold (" + str(tf.non_manifold_edges) + "nm)",
+            " · 非流形 (" + str(tf.non_manifold_edges) + "边)"
+        )
+    }
+    << tr(
+        lang,
+        " · Open (" + str(tf.boundary_edges) + "b)",
+        " · 开放曲面 (" + str(tf.boundary_edges) + "边界)"
+    )
+}
+
+fn clamp01_editor_solid(v f64) f64 {
+    << math.max(0.0, math.min(1.0, v))
+}
+
+pub fn solid_pipe_mat_to_editor(part_name &string, sm &rm.SolidMaterialSpec) rm.MaterialAsset {
+    $mat := rm.default_material_asset(*part_name + "_mat")
+    mat.base_color = fm.vec3(
+        clamp01_editor_solid(sm.base_color.x),
+        clamp01_editor_solid(sm.base_color.y),
+        clamp01_editor_solid(sm.base_color.z)
+    )
+    mat.metallic = clamp01_editor_solid(sm.metallic)
+    mat.roughness = math.max(0.045, math.min(1.0, sm.roughness))
+    mat.emission = fm.vec3(
+        math.max(0.0, math.min(16.0, sm.emission.x)),
+        math.max(0.0, math.min(16.0, sm.emission.y)),
+        math.max(0.0, math.min(16.0, sm.emission.z))
+    )
+    mat.clearcoat = clamp01_editor_solid(sm.clearcoat)
+    mat.clearcoat_roughness = math.max(0.045, math.min(1.0, sm.clearcoat_roughness))
+    if sm.sheen > 0.01 {
+        mat.sheen_color = fm.vec3(
+            clamp01_editor_solid(sm.base_color.x * sm.sheen),
+            clamp01_editor_solid(sm.base_color.y * sm.sheen),
+            clamp01_editor_solid(sm.base_color.z * sm.sheen)
+        )
+        mat.sheen_roughness = 0.45
+    }
+    mat.ior = math.max(1.0, math.min(2.5, sm.ior))
+    if sm.transmission > 0.05 {
+        mat.alpha_mode = rm.ALPHA_BLEND
+        mat.alpha = math.max(0.08, math.min(0.95, 1.0 - sm.transmission * 0.82))
+    }
+    << mat
+}
+
+fn verify_editor_pipe_parts(ev &mod.EvaluatedPipeScene) int {
+    if ev.parts.len == 0 {
+        >> errors.new("nexus editor: .xupipe script produced zero parts")
+    }
+    for i in 0:ev.parts.len {
+        pt := &ev.parts[i]
+        if pt.editable.vertices.len > resource.MAX_INLINE_EDITABLE_VERTICES {
+            >> errors.new("nexus editor: part '" + pt.name + "' exceeds 8192 inline scene vertices")
+        }
+        if !pt.topology.watertight || !pt.topology.manifold {
+            $hint := "non-watertight or non-manifold solid"
+            if pt.topology.hints.len > 0 { hint = pt.topology.hints[0] + "" }
+            >> errors.new("nexus editor: part '" + pt.name + "' failed 2-manifold gate (" + hint + ")")
+        }
+    }
+    << 0
+}
+
+fn pipe_scene_ground_lift_y(ev &mod.EvaluatedPipeScene) f64 {
+    $min_y := 1e18
+    $found := false
+    for pi in 0:ev.parts.len {
+        verts := &ev.parts[pi].editable.vertices
+        for vi in 0:verts.len {
+            vy := verts[vi].position.y
+            if !found || vy < min_y {
+                min_y = vy
+                found = true
+            }
+        }
+    }
+    if !found { << 0.0 }
+    if min_y < 0.0 { << -min_y }
+    << 0.0
+}
+
+fn merge_pipe_parts_editable(name string, parts &[]mod.EvaluatedPipePart) rm.EditableMesh {
+    if parts.len == 1 {
+        $single := parts[0].editable.clone()
+        single.name = name + ""
+        << single
+    }
+    $out := rm.new_editable_mesh(name + "")
+    for pi in 0:parts.len {
+        src := &parts[pi].editable
+        v_off := out.vertices.len
+        c_off := out.corners.len
+        for vi in 0:src.vertices.len {
+            sv := &src.vertices[vi]
+            out.vertices.push(rm.PolyVertex{position: sv.position, color: sv.color})
+        }
+        for ci in 0:src.corners.len {
+            sc := &src.corners[ci]
+            out.corners.push(rm.PolyCorner{
+                vertex: sc.vertex + v_off,
+                uv: sc.uv,
+                has_uv: sc.has_uv,
+                normal: sc.normal,
+                has_normal: sc.has_normal
+            })
+        }
+        for fi in 0:src.faces.len {
+            sf := &src.faces[fi]
+            $fc := []int{}
+            fc.reserve(sf.corners.len)
+            for k in 0:sf.corners.len {
+                fc.push(sf.corners[k] + c_off)
+            }
+            out.faces.push(rm.PolyFace{
+                corners: fc,
+                material_slot: 0,
+                smoothing_group: sf.smoothing_group
+            })
+        }
+    }
+    out.validate() >>>
+    << out
+}
+
+pub fn (draft $&Draft) spawn_solid_pipe_script(
+    parent_idx int,
+    script &string,
+    time_t f64,
+    ax f64,
+    az f64,
+    snap_step f64
+) []int {
+    doc := draft.document() >>>
+    $p := parent_idx
+    if p < 0 || p >= doc.node_count() { p = 0 }
+    ev := mod.evaluate_pipe_script(script, time_t) >>>
+    verify_editor_pipe_parts(&ev) >>>
+
+    needed := ev.parts.len + 1
+    if doc.node_count() + needed > resource.MAX_NODES {
+        >> errors.new("nexus editor: scene node limit reached")
+    }
+    lift_y := pipe_scene_ground_lift_y(&ev)
+    pos := choose_clear_spawn_pos_near(&doc, lift_y * 2.0, ax, az, snap_step)
+    $nodes := document_nodes_and_refs(&doc) >>>
+    $children := children_table(&nodes)
+
+    if ev.parts.len == 1 {
+        pt := &ev.parts[0]
+        label := unique_sibling_name(&nodes, &children, p, pt.name + "") >>>
+        $nd := resource.node(p, label + "", resource.NODE_3D)
+        nd.local_3d = fm.identity_3d()
+        nd.local_3d.c3 = fm.vec4(pos.x, lift_y, pos.z, 1.0)
+        new_raw := nodes.len
+        nodes.push(nd)
+        children.push([]int{})
+        children[p].push(new_raw)
+
+        $remap := []int{}
+        rebuilt := rebuild_from_children(
+            &doc,
+            nodes,
+            children,
+            []resource.ResourceReference{},
+            []resource.Surface{},
+            []resource.AudioEmitter{},
+            []resource.ScriptAttachment{},
+            []resource.ScriptConnection{},
+            []resource.LightAttachment{},
+            []resource.Sprite3DAttachment{},
+            []resource.TileMap2DAttachment{},
+            $&remap
+        ) >>>
+        new_idx := remap[new_raw]
+        $mesh := pt.editable.clone()
+        mesh.name = label + ""
+        mat := solid_pipe_mat_to_editor(&label, &pt.material)
+        mat.validate() >>>
+        with_mesh := replace_node_editable_in_doc(&rebuilt, new_idx, mesh, true) >>>
+        next := replace_node_mat_in_doc(&with_mesh, new_idx, 0, mat, false) >>>
+        draft.replace(&next) >>>
+        << [new_idx]
+    }
+
+    grp_label := unique_sibling_name(&nodes, &children, p, "SolidPipe") >>>
+    $grp_nd := resource.node(p, grp_label + "", resource.NODE_3D)
+    grp_nd.local_3d = fm.identity_3d()
+    grp_nd.local_3d.c3 = fm.vec4(pos.x, lift_y, pos.z, 1.0)
+    grp_raw := nodes.len
+    nodes.push(grp_nd)
+    children.push([]int{})
+    children[p].push(grp_raw)
+
+    $part_raws := []int{}
+    for pi in 0:ev.parts.len {
+        pt := &ev.parts[pi]
+        clabel := unique_sibling_name(&nodes, &children, grp_raw, pt.name + "") >>>
+        $cnd := resource.node(grp_raw, clabel + "", resource.NODE_3D)
+        cnd.local_3d = fm.identity_3d()
+        craw := nodes.len
+        nodes.push(cnd)
+        children.push([]int{})
+        children[grp_raw].push(craw)
+        part_raws.push(craw)
+    }
+
+    $remap := []int{}
+    $cur := rebuild_from_children(
+        &doc,
+        nodes,
+        children,
+        []resource.ResourceReference{},
+        []resource.Surface{},
+        []resource.AudioEmitter{},
+        []resource.ScriptAttachment{},
+        []resource.ScriptConnection{},
+        []resource.LightAttachment{},
+        []resource.Sprite3DAttachment{},
+        []resource.TileMap2DAttachment{},
+        $&remap
+    ) >>>
+    $spawned := [remap[grp_raw]]
+    for pi in 0:ev.parts.len {
+        pt := &ev.parts[pi]
+        cidx := remap[part_raws[pi]]
+        cnd_desc := cur.describe_node(cidx) >>>
+        cnm := cnd_desc.name + ""
+        $mesh := pt.editable.clone()
+        mesh.name = cnm + ""
+        mat := solid_pipe_mat_to_editor(&cnm, &pt.material)
+        mat.validate() >>>
+        cur = replace_node_editable_in_doc(&cur, cidx, mesh, true) >>>
+        cur = replace_node_mat_in_doc(&cur, cidx, 0, mat, false) >>>
+        spawned.push(cidx)
+    }
+    draft.replace(&cur) >>>
+    << spawned
+}
+
+pub fn (draft $&Draft) spawn_solid_pipe_file(
+    parent_idx int,
+    pipe_path &string,
+    time_t f64,
+    ax f64,
+    az f64,
+    snap_step f64
+) []int {
+    script := snapshot.read(*pipe_path + "", rm.MAX_PIPE_SCRIPT_BYTES) >>>
+    << draft.spawn_solid_pipe_script(parent_idx, &script, time_t, ax, az, snap_step) >>>
+}
+
+pub fn (draft $&Draft) apply_solid_pipe_to_node(node_idx int, script &string, time_t f64) int {
+    doc := draft.document() >>>
+    if node_idx <= 0 || node_idx >= doc.node_count() {
+        >> errors.new("nexus editor: select a 3D node first")
+    }
+    nd := doc.describe_node(node_idx) >>>
+    if nd.kind != resource.NODE_3D {
+        >> errors.new("nexus editor: apply_solid_pipe_to_node requires Node3D")
+    }
+    ev := mod.evaluate_pipe_script(script, time_t) >>>
+    verify_editor_pipe_parts(&ev) >>>
+    nm := nd.name + ""
+    mesh := merge_pipe_parts_editable(nm + "", &ev.parts) >>>
+    if mesh.vertices.len > resource.MAX_INLINE_EDITABLE_VERTICES {
+        >> errors.new("nexus editor: merged .xupipe exceeds 8192 inline scene vertices")
+    }
+    mat := solid_pipe_mat_to_editor(&nm, &ev.parts[0].material)
+    mat.validate() >>>
+    with_mesh := replace_node_editable_in_doc(&doc, node_idx, mesh, true) >>>
+    next := replace_node_mat_in_doc(&with_mesh, node_idx, 0, mat, false) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) patch_nodes_material_override(
+    node_indices &[]int,
+    slot int,
+    set_color bool,
+    base_color fm.Vec3,
+    set_metal bool,
+    metallic f64,
+    set_rough bool,
+    roughness f64,
+    set_emit bool,
+    emit_strength f64,
+    set_twosided bool,
+    double_sided bool,
+    set_tex bool,
+    base_texture_uid string
+) int {
+    doc := draft.document() >>>
+    $valid := []int{}
+    $targets := map[int]bool{}
+    for i in 0:node_indices.len {
+        nid := node_indices[i]
+        if nid > 0 && nid < doc.node_count() && !targets.has(nid) {
+            nd := doc.describe_node(nid) >>>
+            if nd.kind == resource.NODE_3D {
+                targets[nid] = true
+                valid.push(nid)
+            }
+        }
+    }
+    if valid.len == 0 {
+        >> errors.new("nexus editor: select a 3D node first")
+    }
+    $ems := []resource.EditableMeshAttachment{}
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>>
+        ems.push(~em)
+    }
+    $csgs := []resource.CsgTreeAttachment{}
+    for i in 0:doc.csg_tree_count() {
+        cs := doc.csg_tree(i) >>>
+        csgs.push(~cs)
+    }
+    $mats := []resource.MaterialOverrideAttachment{}
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>>
+        if !targets.has(mo.node) || mo.slot != slot { mats.push(~mo) }
+    }
+    for i in 0:valid.len {
+        nid := valid[i]
+        $m := find_node_material_override(&doc, nid, slot)
+        $prev_ev := 0.0
+        if m.base_color.x > 1e-5 { prev_ev = m.emission.x / m.base_color.x }
+        else if m.base_color.y > 1e-5 { prev_ev = m.emission.y / m.base_color.y }
+        else if m.base_color.z > 1e-5 { prev_ev = m.emission.z / m.base_color.z }
+        if set_color { m.base_color = base_color }
+        if set_metal { m.metallic = metallic }
+        if set_rough { m.roughness = roughness }
+        if set_emit {
+            ev_use := math.max(0.0, math.min(16.0, emit_strength))
+            m.emission = fm.vec3(ev_use * m.base_color.x, ev_use * m.base_color.y, ev_use * m.base_color.z)
+        } else if set_color && prev_ev > 1e-6 {
+            m.emission = fm.vec3(prev_ev * m.base_color.x, prev_ev * m.base_color.y, prev_ev * m.base_color.z)
+        }
+        if set_twosided { m.double_sided = double_sided }
+        if set_tex { m.base_texture_uid = base_texture_uid + "" }
+        m.validate() >>>
+        mats.push(resource.material_override_attachment(nid, slot, clone_material_asset(&m)))
+    }
+    next := resource.with_modeling_attachments(&doc, ems, csgs, mats) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) ensure_image_asset_ref(project &Project, uid &string) int {
+    if uid.len == 0 { << 0 }
+    doc := draft.document() >>>
+    $refs := document_refs(&doc) >>>
+    for i in 0:refs.len {
+        if refs[i].uid == *uid { << 0 }
+    }
+    ref := asset_ref_for_uid(project, &draft.source, uid, "image_rgba") >>>
+    upsert_ref($&refs, ref)
+    next := resource.with_references(&doc, &doc, refs) >>>
+    draft.replace_without_undo(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) apply_nodes_material_preset(node_indices &[]int, slot int, preset_mat &rm.MaterialAsset) int {
+    doc := draft.document() >>>
+    $valid := []int{}
+    $targets := map[int]bool{}
+    for i in 0:node_indices.len {
+        nid := node_indices[i]
+        if nid > 0 && nid < doc.node_count() && !targets.has(nid) {
+            nd := doc.describe_node(nid) >>>
+            if nd.kind == resource.NODE_3D {
+                targets[nid] = true
+                valid.push(nid)
+            }
+        }
+    }
+    if valid.len == 0 {
+        >> errors.new("nexus editor: select a 3D node first")
+    }
+    $ems := []resource.EditableMeshAttachment{}
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>>
+        ems.push(~em)
+    }
+    $csgs := []resource.CsgTreeAttachment{}
+    for i in 0:doc.csg_tree_count() {
+        cs := doc.csg_tree(i) >>>
+        csgs.push(~cs)
+    }
+    $mats := []resource.MaterialOverrideAttachment{}
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>>
+        if !targets.has(mo.node) || mo.slot != slot { mats.push(~mo) }
+    }
+    for i in 0:valid.len {
+        nid := valid[i]
+        cur := find_node_material_override(&doc, nid, slot)
+        $m := clone_material_asset(preset_mat)
+        m.base_texture_uid = cur.base_texture_uid + ""
+        m.uv_offset = cur.uv_offset
+        m.uv_scale = cur.uv_scale
+        m.flip_u = cur.flip_u
+        m.flip_v = cur.flip_v
+        m.validate() >>>
+        mats.push(resource.material_override_attachment(nid, slot, m))
+    }
+    next := resource.with_modeling_attachments(&doc, ems, csgs, mats) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) patch_nodes_material_surface_ext(
+    node_indices &[]int,
+    slot int,
+    set_alpha bool,
+    alpha f64,
+    set_coat bool,
+    clearcoat f64,
+    set_ior bool,
+    ior f64
+) int {
+    doc := draft.document() >>>
+    $valid := []int{}
+    $targets := map[int]bool{}
+    for i in 0:node_indices.len {
+        nid := node_indices[i]
+        if nid > 0 && nid < doc.node_count() && !targets.has(nid) {
+            nd := doc.describe_node(nid) >>>
+            if nd.kind == resource.NODE_3D {
+                targets[nid] = true
+                valid.push(nid)
+            }
+        }
+    }
+    if valid.len == 0 {
+        >> errors.new("nexus editor: select a 3D node first")
+    }
+    $ems := []resource.EditableMeshAttachment{}
+    for i in 0:doc.editable_mesh_count() {
+        em := doc.editable_mesh(i) >>>
+        ems.push(~em)
+    }
+    $csgs := []resource.CsgTreeAttachment{}
+    for i in 0:doc.csg_tree_count() {
+        cs := doc.csg_tree(i) >>>
+        csgs.push(~cs)
+    }
+    $mats := []resource.MaterialOverrideAttachment{}
+    for i in 0:doc.material_override_count() {
+        mo := doc.material_override(i) >>>
+        if !targets.has(mo.node) || mo.slot != slot { mats.push(~mo) }
+    }
+    for i in 0:valid.len {
+        nid := valid[i]
+        $m := find_node_material_override(&doc, nid, slot)
+        if set_alpha {
+            av := math.max(0.0, math.min(1.0, alpha))
+            m.alpha = av
+            if av < 0.995 {
+                m.alpha_mode = rm.ALPHA_BLEND
+            } else {
+                m.alpha_mode = rm.ALPHA_OPAQUE
+            }
+        }
+        if set_coat {
+            cv := math.max(0.0, math.min(1.0, clearcoat))
+            m.clearcoat = cv
+            if cv > 0.0 && m.clearcoat_roughness > 0.12 {
+                m.clearcoat_roughness = 0.08
+            }
+        }
+        if set_ior {
+            m.ior = math.max(1.0, math.min(2.5, ior))
+        }
+        m.validate() >>>
+        mats.push(resource.material_override_attachment(nid, slot, clone_material_asset(&m)))
+    }
+    next := resource.with_modeling_attachments(&doc, ems, csgs, mats) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) clear_nodes_material_override(node_indices &[]int, slot int) int {
+    doc := draft.document() >>>
+    $valid := []int{}
+    $seen := map[int]bool{}
+    for i in 0:node_indices.len {
+        nid := node_indices[i]
+        if nid >= 0 && nid < doc.node_count() && !seen.has(nid) {
+            seen[nid] = true
+            valid.push(nid)
+        }
+    }
+    if valid.len == 0 { << 0 }
+    next := replace_nodes_mat_in_doc(&doc, &valid, slot, default_studio_material(), true) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) set_tilemap_2d_layer(layer_idx int, layer &resource.TileMap2DAttachment) int {
+    before := draft.document() >>>
+    if layer_idx < 0 || layer_idx >= before.tilemap_2d_count() {
+        >> errors.new("nexus editor: tile layer does not match scene")
+    }
+    cur_layer := before.tilemap_2d(layer_idx) >>>
+    if cur_layer.node != layer.node {
+        >> errors.new("nexus editor: tile layer does not match scene")
+    }
+    $refs := document_refs(&before) >>>
+    $layers := []resource.TileMap2DAttachment{}
+    for i in 0:before.tilemap_2d_count() {
+        if i == layer_idx {
+            layers.push(clone_tilemap_2d(layer, layer.node))
+        } else {
+            tm := before.tilemap_2d(i) >>>
+            layers.push(clone_tilemap_2d(&tm, tm.node))
+        }
+    }
+    v9 := resource.with_tilemaps_2d(&before, refs, layers) >>>
+    next := copy_modeling_attachments(&before, &v9) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn (draft $&Draft) move_tilemap_exit(exit_idx int, position fm.Vec2) int {
+    doc := draft.document() >>>
+    if exit_idx <= 0 || exit_idx >= doc.node_count() {
+        >> errors.new("nexus editor: invalid exit node index")
+    }
+    $nodes := document_nodes_and_refs(&doc) >>>
+    if nodes[exit_idx].kind != resource.NODE_2D {
+        >> errors.new("nexus editor: exit node must be Node2D")
+    }
+    nodes[exit_idx].local.tx = position.x
+    nodes[exit_idx].local.ty = position.y
+    children := children_table(&nodes)
+    $remap := []int{}
+    next := rebuild_from_children(
+        &doc,
+        nodes,
+        children,
+        []resource.ResourceReference{},
+        []resource.Surface{},
+        []resource.AudioEmitter{},
+        []resource.ScriptAttachment{},
+        []resource.ScriptConnection{},
+        []resource.LightAttachment{},
+        []resource.Sprite3DAttachment{},
+        []resource.TileMap2DAttachment{},
+        $&remap
+    ) >>>
+    draft.replace(&next) >>>
+    << 0
+}
+
+pub fn export_node_glb_to_project(
+    doc &resource.Document,
+    node_idx int,
+    proj_path &string,
+    rel_path string,
+    validator_bin &string
+) AssetImportResult {
+    meshes := extract_node_editable_mesh(doc, node_idx)
+    if meshes.len == 0 {
+        >> errors.new("nexus editor: select an EditableMesh or CSG node to export GLB")
+    }
+    prims := mod.compile_to_primitives(&meshes[0], true) >>>
+    mat_asset := find_node_material_override(doc, node_idx, 0)
+    $g_prims := []gltf.GlbExportPrimitive{}
+    $mats := []gltf.MaterialDescription{}
+    for i in 0:prims.len {
+        $m := gltf.default_material()
+        m.base = mat_asset.base_color
+        m.metallic = mat_asset.metallic
+        m.roughness = mat_asset.roughness
+        mats.push(m)
+        p := &prims[i]
+        g_prims.push(gltf.GlbExportPrimitive{mesh: ~p.mesh, material: i})
+    }
+    nd := doc.describe_node(node_idx) >>>
+    nd_name := nd.name + ""
+    glb_raw := gltf.encode_primitives_glb(nd_name + "", &g_prims, &mats) >>>
+    << export_glb_bytes_to_project(*proj_path + "", rel_path + "", &glb_raw, *validator_bin + "") >>>
+}

@@ -17,6 +17,29 @@ xacp-test: sdk
 	$(XU) build tests/xacp_checks.xu -o build/xacp-tests
 	./build/xacp-tests
 
+agent-ai-test: sdk
+	mkdir -p build
+	$(XU) build tests/determinism_replay_checks.xu -o build/determinism-replay-checks
+	./build/determinism-replay-checks
+	$(XU) build tests/argus_xacp_checks.xu -o build/argus-xacp-checks
+	./build/argus-xacp-checks
+	$(XU) build tests/agent_workflow_checks.xu -o build/agent-workflow-checks
+	./build/agent-workflow-checks
+	$(XU) build tests/character_anatomy_checks.xu -o build/character-anatomy-checks
+	./build/character-anatomy-checks
+	$(XU) build tests/garment_drape_checks.xu -o build/garment-drape-checks
+	./build/garment-drape-checks
+	$(XU) build tests/hair_studio_checks.xu -o build/hair-studio-checks
+	./build/hair-studio-checks
+	$(XU) build tests/solid_pipe_checks.xu -o build/solid-pipe-checks
+	./build/solid-pipe-checks
+	$(XU) build tests/pathtrace_agx_checks.xu -o build/pathtrace-agx-checks
+	./build/pathtrace-agx-checks
+	$(XU) build tests/solid_pipe_bench_checks.xu -o build/solid-pipe-bench-checks
+	./build/solid-pipe-bench-checks
+	$(XU) build cmd/nexus_mcp -o build/nexus-mcp
+	$(PYTHON) tests/nexus_mcp_checks.py --bin build/nexus-mcp
+
 native: native-steam native-console native-taptap
 
 native-image: sdk
@@ -107,6 +130,14 @@ check: layers native canvas-shaders mesh-shaders
 	$(XU) check examples/ui_hud/main.xu
 	$(XU) check examples/tetris_3d
 	$(XU) check examples/face_sculpt_3d
+	$(XU) check examples/character_studio_3d
+	$(XU) check examples/solid_pipe_3d
+	$(XU) check tests/character_anatomy_checks.xu
+	$(XU) check tests/garment_drape_checks.xu
+	$(XU) check tests/hair_studio_checks.xu
+	$(XU) check tests/solid_pipe_checks.xu
+	$(XU) check tests/pathtrace_agx_checks.xu
+	$(XU) check tests/solid_pipe_bench_checks.xu
 
 script-tool: sdk
 	mkdir -p build
@@ -160,7 +191,7 @@ demo-course-editor: project-cli project-editor project-validator character-cours
 	./build/nexus-project-editor build/course-authoring/project.json --output build/course-edits --preview build/nexus-character-course
 
 project-editor-test: project-cli project-editor project-validator project-preview character-course project-viewport
-	XU_UI_SIM=1 XU_UI_PACK=1 $(XU) test cmd/project_editor/draft.xu cmd/project_editor/draft_delta.xu cmd/project_editor/draft_components.xu cmd/project_editor/draft_hierarchy.xu cmd/project_editor/draft_modeling.xu cmd/project_editor/editor.xu cmd/project_editor/editor_actions.xu cmd/project_editor/editor_components.xu cmd/project_editor/editor_components_actions.xu cmd/project_editor/editor_components_sync.xu cmd/project_editor/editor_i18n.xu cmd/project_editor/editor_icons.xu cmd/project_editor/editor_input.xu cmd/project_editor/editor_input_route.xu cmd/project_editor/editor_inspector.xu cmd/project_editor/editor_layout.xu cmd/project_editor/editor_modals.xu cmd/project_editor/editor_modals_route.xu cmd/project_editor/editor_modeling.xu cmd/project_editor/editor_modeling_actions.xu cmd/project_editor/editor_modeling_ui.xu cmd/project_editor/editor_paint.xu cmd/project_editor/editor_panels.xu cmd/project_editor/editor_state.xu cmd/project_editor/editor_tilemap.xu cmd/project_editor/editor_viewport3d.xu cmd/project_editor/editor_viewport3d_paint.xu cmd/project_editor/project.xu cmd/project_editor/snap_modal.xu cmd/project_editor/theme.xu cmd/project_editor/top_view.xu cmd/project_editor/ui_checks.xu cmd/project_editor/test.editor.xu
+	XU_UI_SIM=1 XU_UI_PACK=1 $(XU) test cmd/project_editor/draft.xu cmd/project_editor/draft_delta.xu cmd/project_editor/draft_components.xu cmd/project_editor/draft_hierarchy.xu cmd/project_editor/draft_modeling.xu cmd/project_editor/draft_solid_pipe.xu cmd/project_editor/editor.xu cmd/project_editor/editor_actions.xu cmd/project_editor/editor_activity.xu cmd/project_editor/editor_components.xu cmd/project_editor/editor_components_actions.xu cmd/project_editor/editor_components_sync.xu cmd/project_editor/editor_i18n.xu cmd/project_editor/editor_icons.xu cmd/project_editor/editor_input.xu cmd/project_editor/editor_input_route.xu cmd/project_editor/editor_inspector.xu cmd/project_editor/editor_layout.xu cmd/project_editor/editor_modals.xu cmd/project_editor/editor_modals_route.xu cmd/project_editor/editor_modeling.xu cmd/project_editor/editor_modeling_actions.xu cmd/project_editor/editor_modeling_ui.xu cmd/project_editor/editor_paint.xu cmd/project_editor/editor_panels.xu cmd/project_editor/editor_state.xu cmd/project_editor/editor_tilemap.xu cmd/project_editor/editor_viewport3d.xu cmd/project_editor/editor_viewport3d_paint.xu cmd/project_editor/project.xu cmd/project_editor/snap_modal.xu cmd/project_editor/theme.xu cmd/project_editor/top_view.xu cmd/project_editor/ui_checks.xu cmd/project_editor/test.editor.xu cmd/project_editor/test.solid_pipe.xu
 	$(XU) build tests/project_editor_checks.xu -o build/project-editor-checks
 	./build/project-editor-checks --editor build/nexus-project-editor --project-cli build/nexus-project --validator build/nexus-project-validate --preview build/nexus-project-preview --viewport build/nexus-project-viewport --course build/nexus-character-course
 

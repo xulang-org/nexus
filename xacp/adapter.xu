@@ -245,6 +245,73 @@ fn dispatch_core(ctrl $&GameControl, job &GameJob, doc &xun.Doc, args int, tree 
         << GameReply{ok: true, err_code: "", err_msg: "", data: res}
     }
 
+    if job.op == "nexus.physics.inspect" {
+        << GameReply{ok: true, err_code: "", err_msg: "", data: handle_physics_inspect(&*ctrl, doc, args)}
+    }
+
+    if job.op == "nexus.anim.inspect" {
+        << GameReply{ok: true, err_code: "", err_msg: "", data: handle_anim_inspect(&*ctrl)}
+    }
+
+    if job.op == "nexus.ecs.query" {
+        << GameReply{ok: true, err_code: "", err_msg: "", data: handle_ecs_query(&*ctrl, doc, args)}
+    }
+
+    if job.op == "nexus.frame.profile" {
+        if ctrl.has_profile_snap {
+            << GameReply{ok: true, err_code: "", err_msg: "", data: format_frame_profile(&ctrl.profile_snap)}
+        }
+        empty := empty_frame_profile_snapshot()
+        << GameReply{ok: true, err_code: "", err_msg: "", data: format_frame_profile(&empty)}
+    }
+
+    if job.op == "nexus.determinism.state" {
+        << GameReply{ok: true, err_code: "", err_msg: "", data: handle_determinism_state(&*ctrl)}
+    }
+
+    if job.op == "nexus.replay.load" {
+        if args < 0 {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: "nexus.replay.load requires args.tape", data: ""}
+        }
+        tape_node := doc.get(args, "tape")
+        if tape_node < 0 {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: "nexus.replay.load requires args.tape", data: ""}
+        }
+        tape_raw := decode_scalar(doc, tape_node) >>> (err) {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: err.msg(), data: ""}
+        }
+        rep := controls.decode_tape_json(&tape_raw) >>> (err) {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: err.msg(), data: ""}
+        }
+        ctrl.load_replay_tape_json(tape_raw)
+        res := "  loaded: !b true\n" +
+            "  events: !i " + str(rep.event_count()) + "\n" +
+            "  checkpoints: !i " + str(rep.checkpoint_count()) + "\n" +
+            "  seed: !i " + str(rep.seed()) + "\n"
+        << GameReply{ok: true, err_code: "", err_msg: "", data: res}
+    }
+
+    if job.op == "nexus.replay.step" {
+        target := read_opt_int(doc, args, "target_frame", ctrl.frame_number + 1)
+        if target < 0 {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: "nexus.replay.step target_frame must be >= 0", data: ""}
+        }
+        ctrl.replay_target_frame = target
+        ctrl.bump_revision()
+        res := "  scheduled: !b true\n" +
+            "  target_frame: !i " + str(target) + "\n" +
+            "  has_tape: !b " + bool_text(ctrl.has_replay_tape) + "\n"
+        << GameReply{ok: true, err_code: "", err_msg: "", data: res}
+    }
+
+    if job.op == "nexus.controls.list" {
+        << ctrl.handle_studio_controls_list(doc, args)
+    }
+
+    if job.op == "nexus.controls.set" {
+        << ctrl.handle_studio_controls_set(doc, args)
+    }
+
     << GameReply{ok: false, err_code: "not_implemented", err_msg: "unsupported nexus operation: " + job.op, data: ""}
 }
 
@@ -280,6 +347,14 @@ pub fn (ctrl $&GameControl) dispatch_job_full(job &GameJob, tree $&scene.SceneTr
         << GameReply{ok: true, err_code: "", err_msg: "", data: res}
     }
 
+    if job.op == "nexus.frame.profile" {
+        if ctrl.has_profile_snap {
+            << GameReply{ok: true, err_code: "", err_msg: "", data: format_frame_profile(&ctrl.profile_snap)}
+        }
+        snap := profile_snapshot_from_profiler(profiler)
+        << GameReply{ok: true, err_code: "", err_msg: "", data: format_frame_profile(&snap)}
+    }
+
     if job.op == "nexus.state" {
         base := ctrl.handle_state_base(&*tree, &*input) >>> (err) {
             << GameReply{ok: false, err_code: "adapter_error", err_msg: err.msg(), data: ""}
@@ -299,7 +374,11 @@ pub fn (ctrl $&GameControl) dispatch_job_full(job &GameJob, tree $&scene.SceneTr
 fn (ctrl &GameControl) handle_state_base(tree &scene.SceneTree, input &controls.InputMap) string {
     all_nodes := tree.subtree(tree.root()) >>>
     pos := input.mouse_position()
+    safe_busy := redact_paths(&ctrl.busy_reason)
     << "  paused: !b " + bool_text(tree.paused) + "\n" +
+        "  busy: !b " + bool_text(ctrl.busy_reason.len > 0) + "\n" +
+        "  busy_reason: " + quote_xun_string(&safe_busy) + "\n" +
+        "  studio_control_count: !i " + str(ctrl.studio_controls.len) + "\n" +
         "  node_count: !i " + str(all_nodes.len) + "\n" +
         "  ui_node_count: !i " + str(ctrl.ui_nodes.len) + "\n" +
         "  root_id: !i " + str(tree.root()) + "\n" +
@@ -310,6 +389,129 @@ fn (ctrl &GameControl) handle_state_base(tree &scene.SceneTree, input &controls.
         "  canvas_height: !i " + str(ctrl.resolved_height()) + "\n" +
         "  mouse_x: !f " + serialize_float(pos.x) + "\n" +
         "  mouse_y: !f " + serialize_float(pos.y) + "\n"
+}
+
+fn find_studio_slot_idx(ctrl &GameControl, id &string) int {
+    for i in 0:ctrl.studio_controls.len {
+        if ctrl.studio_controls[i].id == *id { << i }
+    }
+    << -1
+}
+
+fn (ctrl &GameControl) handle_studio_controls_list(doc &xun.Doc, args int) GameReply {
+    $group_filter := ""
+    if args >= 0 {
+        gn := doc.get(args, "group")
+        if gn >= 0 { group_filter = doc.text(gn) }
+    }
+    safe_busy := redact_paths(&ctrl.busy_reason)
+    $out := strings.builder()
+    append_str($&out, "  revision: !i " + str(ctrl.revision) +
+        "\n  busy: !b " + bool_text(ctrl.busy_reason.len > 0) +
+        "\n  busy_reason: " + quote_xun_string(&safe_busy) + "\n")
+    $matched := []int{}
+    for i in 0:ctrl.studio_controls.len {
+        s := &ctrl.studio_controls[i]
+        if group_filter.len == 0 || group_filter == "all" || s.group == group_filter {
+            matched.push(i)
+        }
+    }
+    append_str($&out, "  count: !i " + str(matched.len) + "\n")
+    if matched.len == 0 {
+        append_str($&out, "  controls: []\n")
+    } else {
+        append_str($&out, "  controls:\n")
+        for k in 0:matched.len {
+            idx := matched[k]
+            s := &ctrl.studio_controls[idx]
+            append_str($&out, "    - id: " + quote_xun_string(&s.id) +
+                "\n      group: " + quote_xun_string(&s.group) +
+                "\n      label: " + quote_xun_string(&s.label) +
+                "\n      value: !f " + serialize_float(s.value) +
+                "\n      min: !f " + serialize_float(s.min_val) +
+                "\n      max: !f " + serialize_float(s.max_val) +
+                "\n      default: !f " + serialize_float(s.default_val) +
+                "\n      unit: " + quote_xun_string(&s.unit) + "\n")
+        }
+    }
+    << GameReply{ok: true, err_code: "", err_msg: "", data: out.text()}
+}
+
+struct PendingStudioWrite {
+    slot_idx int
+    new_val f64
+}
+
+fn (ctrl $&GameControl) handle_studio_controls_set(doc &xun.Doc, args int) GameReply {
+    if ctrl.busy_reason.len > 0 {
+        << GameReply{ok: false, err_code: "editor_busy", err_msg: "studio busy: " + redact_paths(&ctrl.busy_reason), data: ""}
+    }
+    if args < 0 {
+        << GameReply{ok: false, err_code: "schema_error", err_msg: "nexus.controls.set requires args.mutations", data: ""}
+    }
+    muts_node := doc.get(args, "mutations")
+    if muts_node < 0 || doc.kind(muts_node) != xun.KIND_LIST {
+        << GameReply{ok: false, err_code: "schema_error", err_msg: "nexus.controls.set requires mutations list", data: ""}
+    }
+    $tol := 0.0001
+    tol_node := doc.get(args, "tolerance")
+    if tol_node >= 0 {
+        parsed_tol := read_num_f64(doc, tol_node, 0.0001)
+        if !math.is_nan(parsed_tol) && !math.is_inf(parsed_tol) && parsed_tol > 0.0 {
+            tol = parsed_tol
+        }
+    }
+    n := doc.count(muts_node)
+    if n > 1024 {
+        << GameReply{ok: false, err_code: "schema_error", err_msg: "mutations batch exceeds 1024 controls", data: ""}
+    }
+    $writes := []PendingStudioWrite{}
+    for i in 0:n {
+        item := doc.at(muts_node, i)
+        id_node := doc.get(item, "id")
+        val_node := doc.get(item, "value")
+        if id_node < 0 || val_node < 0 {
+            << GameReply{ok: false, err_code: "schema_error", err_msg: "each mutation requires id and value", data: ""}
+        }
+        cid := doc.text(id_node)
+        sidx := find_studio_slot_idx(&*ctrl, &cid)
+        if sidx < 0 {
+            << GameReply{ok: false, err_code: "unknown_control", err_msg: "unknown studio control: " + cid, data: ""}
+        }
+        slot := &ctrl.studio_controls[sidx]
+        v := read_num_f64(doc, val_node, 0.0)
+        if math.is_nan(v) || math.is_inf(v) || v < slot.min_val - 1e-9 || v > slot.max_val + 1e-9 {
+            << GameReply{ok: false, err_code: "out_of_range", err_msg: "value out of range for " + cid, data: ""}
+        }
+        exp_node := doc.get(item, "expected")
+        if exp_node >= 0 {
+            exp_v := read_num_f64(doc, exp_node, 0.0)
+            if math.abs(slot.value - exp_v) > tol {
+                << GameReply{
+                    ok: false,
+                    err_code: "cas_conflict",
+                    err_msg: "concurrent modification on " + cid + ": actual=" + serialize_float(slot.value) + " expected=" + serialize_float(exp_v),
+                    data: ""
+                }
+            }
+        }
+        $clamped := v
+        if clamped < slot.min_val { clamped = slot.min_val }
+        if clamped > slot.max_val { clamped = slot.max_val }
+        writes.push(PendingStudioWrite{slot_idx: sidx, new_val: clamped})
+    }
+    for i in 0:writes.len {
+        wi := writes[i].slot_idx
+        ctrl.studio_controls[wi].value = writes[i].new_val
+    }
+    if writes.len > 0 {
+        ctrl.bump_revision()
+        ctrl.record_event("controls.set\tcount=" + str(writes.len) + "\trev=" + str(ctrl.revision))
+    }
+    res := "  applied: !b true\n" +
+        "  updated_count: !i " + str(writes.len) + "\n" +
+        "  revision: !i " + str(ctrl.revision) + "\n"
+    << GameReply{ok: true, err_code: "", err_msg: "", data: res}
 }
 
 fn ui_node_in_subtree(nodes &[]UiNodeSnapshot, root_id int, id int) bool {

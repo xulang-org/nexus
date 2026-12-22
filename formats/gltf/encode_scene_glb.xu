@@ -1,0 +1,696 @@
+@"github.com/xulang-org/nexus/formats/gltf"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+#encoding/json
+#errors
+#math
+#strings
+
+pub struct GlbRichMaterial {
+    pub name string
+    pub base fm.Vec3
+    pub alpha f64
+    pub metallic f64
+    pub roughness f64
+    pub ior f64
+    pub transmission f64
+    pub clearcoat f64
+    pub clearcoat_roughness f64
+    pub emission fm.Vec3
+    pub double_sided bool
+}
+
+pub struct GlbPunctualLight {
+    pub name string
+    pub kind string // "directional", "point", "spot"
+    pub color fm.Vec3
+    pub intensity f64
+    pub range f64
+    pub inner_cone_rad f64
+    pub outer_cone_rad f64
+    pub position fm.Vec3
+    pub target fm.Vec3
+}
+
+pub struct GlbPerspectiveCamera {
+    pub name string
+    pub yfov_rad f64
+    pub aspect_ratio f64
+    pub znear f64
+    pub zfar f64
+    pub eye fm.Vec3
+    pub target fm.Vec3
+}
+
+pub struct GlbScenePart {
+    pub name string
+    pub mesh meshes.MeshData3D
+    pub material_index int
+    pub translation fm.Vec3
+    pub rotation fm.Vec4
+    pub scale fm.Vec3
+}
+
+pub struct GlbSceneExportSpec {
+    pub generator string
+    pub parts []GlbScenePart
+    pub materials []GlbRichMaterial
+    pub lights []GlbPunctualLight
+    pub has_camera bool
+    pub camera GlbPerspectiveCamera
+}
+
+// Computes a unit quaternion rotating glTF's local -Z axis (`(0, 0, -1)`) to align with `eye -> target` (`+Y` up).
+pub fn gltf_look_rotation_quat(eye fm.Vec3, target fm.Vec3) fm.Vec4 {
+    $fwd := target.sub(eye).normalized_or_zero()
+    if fwd.length_sq() < 0.25 { fwd = fm.vec3(0.0, 0.0, -1.0) }
+    // Local -Z maps to fwd => local +Z maps to back = -fwd
+    back := fwd.neg()
+    $up_ref := fm.vec3(0.0, 1.0, 0.0)
+    if math.abs(back.dot(up_ref)) > 0.96 { up_ref = fm.vec3(0.0, 0.0, 1.0) }
+    right := up_ref.cross(back).normalized_or_zero()
+    up := back.cross(right).normalized_or_zero()
+
+    // Extract unit quaternion from 3x3 rotation basis [right, up, back]
+    m00 := right.x
+    m01 := up.x
+    m02 := back.x
+    m10 := right.y
+    m11 := up.y
+    m12 := back.y
+    m20 := right.z
+    m21 := up.z
+    m22 := back.z
+    tr := m00 + m11 + m22
+
+    $qx := 0.0
+    $qy := 0.0
+    $qz := 0.0
+    $qw := 1.0
+    if tr > 0.0 {
+        s := math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    } else if m00 > m11 && m00 > m22 {
+        s := math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    } else if m11 > m22 {
+        s := math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    } else {
+        s := math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    }
+    inv_l := 1.0 / math.max(1e-12, math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+    << fm.vec4(qx * inv_l, qy * inv_l, qz * inv_l, qw * inv_l)
+}
+
+// Encodes a Y-up GLB 2.0 scene containing multi-part PBR meshes (`KHR_materials_transmission`,
+// `KHR_materials_ior`, `KHR_materials_clearcoat`), `KHR_lights_punctual` lights, and perspective `cameras`.
+pub fn encode_scene_glb(spec &GlbSceneExportSpec) string {
+    if spec.parts.len < 1 || spec.parts.len > 256 {
+        >> errors.new("nexus GLB scene encode: part count must be in 1..256")
+    }
+    if spec.materials.len > 128 || spec.lights.len > 64 {
+        >> errors.new("nexus GLB scene encode: material or light count exceeds profile")
+    }
+
+    $use_trans := false
+    $use_ior := false
+    $use_cc := false
+    for i in 0:spec.materials.len {
+        mt := &spec.materials[i]
+        if mt.transmission > 0.001 { use_trans = true }
+        if math.abs(mt.ior - 1.5) > 0.001 || mt.transmission > 0.001 { use_ior = true }
+        if mt.clearcoat > 0.001 { use_cc = true }
+    }
+    use_lights := spec.lights.len > 0
+
+    $bin_sb := strings.new_byte_builder(65536)
+    $views := []EncodedView{}
+    $accessors := []EncodedAccessor{}
+    $mesh_prims := []EncodedPrimJson{}
+
+    $total_verts := 0
+    $total_indices := 0
+
+    for pi in 0:spec.parts.len {
+        pt := &spec.parts[pi]
+        pt.mesh.validate() >>>
+        vc := pt.mesh.vertex_count()
+        ic := pt.mesh.indices.len
+        if vc > MAX_ASSET_VERTICES - total_verts || ic > MAX_ASSET_INDICES - total_indices {
+            >> errors.new("nexus GLB scene encode: vertex or index budget exceeded")
+        }
+        total_verts += vc
+        total_indices += ic
+
+        $has_normals := true
+        $has_uvs := true
+        verts_ref := &pt.mesh.vertices
+        for vi in 0:vc {
+            v := &verts_ref[vi]
+            if v.normal.length_sq() < 0.5 { has_normals = false }
+            if !v.has_uv { has_uvs = false }
+        }
+
+        $stride := 12
+        $off_norm := -1
+        if has_normals {
+            off_norm = stride
+            stride += 12
+        }
+        $off_uv := -1
+        if has_uvs {
+            off_uv = stride
+            stride += 8
+        }
+        off_col := stride
+        stride += 4
+
+        pad_4_zero($&bin_sb)
+        v_view_off := bin_sb.len
+        $min_x := 1e30
+        $min_y := 1e30
+        $min_z := 1e30
+        $max_x := -1e30
+        $max_y := -1e30
+        $max_z := -1e30
+
+        for vi in 0:vc {
+            v := &verts_ref[vi]
+            bx := glb_f32_bits_checked(v.position.x) >>>
+            by := glb_f32_bits_checked(v.position.y) >>>
+            bz := glb_f32_bits_checked(v.position.z) >>>
+            $px := 0.0
+            if (bx & 2147483647) != 0 { px = math.float32_from_bits(bx) }
+            $py := 0.0
+            if (by & 2147483647) != 0 { py = math.float32_from_bits(by) }
+            $pz := 0.0
+            if (bz & 2147483647) != 0 { pz = math.float32_from_bits(bz) }
+            if px < min_x { min_x = px }
+            if py < min_y { min_y = py }
+            if pz < min_z { min_z = pz }
+            if px > max_x { max_x = px }
+            if py > max_y { max_y = py }
+            if pz > max_z { max_z = pz }
+
+            write_u32_le($&bin_sb, bx)
+            write_u32_le($&bin_sb, by)
+            write_u32_le($&bin_sb, bz)
+            if has_normals {
+                write_f32_le($&bin_sb, v.normal.x) >>>
+                write_f32_le($&bin_sb, v.normal.y) >>>
+                write_f32_le($&bin_sb, v.normal.z) >>>
+            }
+            if has_uvs {
+                write_f32_le($&bin_sb, v.uv.x) >>>
+                write_f32_le($&bin_sb, v.uv.y) >>>
+            }
+            col := v.color
+            bin_sb.write_byte((col >> 24) & 255)
+            bin_sb.write_byte((col >> 16) & 255)
+            bin_sb.write_byte((col >> 8) & 255)
+            bin_sb.write_byte(255)
+        }
+
+        min_p := fm.vec3(min_x, min_y, min_z)
+        max_p := fm.vec3(max_x, max_y, max_z)
+        v_view_len := bin_sb.len - v_view_off
+        v_view_idx := views.len
+        views.push(EncodedView{byte_offset: v_view_off, byte_length: v_view_len, byte_stride: stride, target: 34962})
+
+        pos_acc := accessors.len
+        accessors.push(EncodedAccessor{
+            view: v_view_idx, byte_offset: 0, component_type: 5126, normalized: false,
+            count: vc, kind: "VEC3", has_bounds: true, min_v: min_p, max_v: max_p
+        })
+        $norm_acc := -1
+        if has_normals {
+            norm_acc = accessors.len
+            accessors.push(EncodedAccessor{
+                view: v_view_idx, byte_offset: off_norm, component_type: 5126, normalized: false,
+                count: vc, kind: "VEC3", has_bounds: false, min_v: min_p, max_v: max_p
+            })
+        }
+        $uv_acc := -1
+        if has_uvs {
+            uv_acc = accessors.len
+            accessors.push(EncodedAccessor{
+                view: v_view_idx, byte_offset: off_uv, component_type: 5126, normalized: false,
+                count: vc, kind: "VEC2", has_bounds: false, min_v: min_p, max_v: max_p
+            })
+        }
+        col_acc := accessors.len
+        accessors.push(EncodedAccessor{
+            view: v_view_idx, byte_offset: off_col, component_type: 5121, normalized: true,
+            count: vc, kind: "VEC4", has_bounds: false, min_v: min_p, max_v: max_p
+        })
+
+        pad_4_zero($&bin_sb)
+        i_view_off := bin_sb.len
+        use_u16 := vc < 65535
+        $idx_comp := 5125
+        idxs_ref := &pt.mesh.indices
+        if use_u16 {
+            idx_comp = 5123
+            for ii in 0:ic { write_u16_le($&bin_sb, idxs_ref[ii]) }
+        } else {
+            for ii in 0:ic { write_u32_le($&bin_sb, idxs_ref[ii]) }
+        }
+        i_view_len := bin_sb.len - i_view_off
+        i_view_idx := views.len
+        views.push(EncodedView{byte_offset: i_view_off, byte_length: i_view_len, byte_stride: 0, target: 34963})
+        idx_acc := accessors.len
+        accessors.push(EncodedAccessor{
+            view: i_view_idx, byte_offset: 0, component_type: idx_comp, normalized: false,
+            count: ic, kind: "SCALAR", has_bounds: false, min_v: min_p, max_v: max_p
+        })
+
+        $midx := pt.material_index
+        if midx < -1 || midx >= spec.materials.len { midx = -1 }
+        mesh_prims.push(EncodedPrimJson{
+            pos_acc: pos_acc, norm_acc: norm_acc, uv_acc: uv_acc, col_acc: col_acc,
+            tan_acc: -1, idx_acc: idx_acc, mat_idx: midx
+        })
+    }
+
+    bin_byte_length := bin_sb.len
+    pad_4_zero($&bin_sb)
+    bin := bin_sb.to_string()
+    if bin.len > MAX_BIN_BYTES {
+        >> errors.new("nexus GLB scene encode: binary chunk exceeds 8 MiB")
+    }
+
+    $js := strings.new_byte_builder(4096)
+    $gen := spec.generator + ""
+    if gen.len == 0 { gen = "Nexus Solid Pipe v0.1.9" }
+    js.write_str("{\"asset\":{\"version\":\"2.0\",\"minVersion\":\"2.0\",\"generator\":" + json.quote(&gen) + "}")
+
+    $exts := []string{}
+    if use_lights { exts.push("\"KHR_lights_punctual\"") }
+    if use_trans { exts.push("\"KHR_materials_transmission\"") }
+    if use_ior { exts.push("\"KHR_materials_ior\"") }
+    if use_cc { exts.push("\"KHR_materials_clearcoat\"") }
+    if exts.len > 0 {
+        js.write_str(",\"extensionsUsed\":[")
+        for ei in 0:exts.len {
+            if ei > 0 { js.write_str(",") }
+            js.write_str(exts[ei])
+        }
+        js.write_str("]")
+    }
+
+    if use_lights {
+        js.write_str(",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[")
+        for li in 0:spec.lights.len {
+            if li > 0 { js.write_str(",") }
+            lt := &spec.lights[li]
+            lnm := lt.name + ""
+            lkind := lt.kind + ""
+            js.write_str("{\"name\":" + json.quote(&lnm) + ",\"type\":" + json.quote(&lkind) +
+                ",\"color\":[" + fmt_num(math.max(0.0, math.min(1.0, lt.color.x))) + "," +
+                fmt_num(math.max(0.0, math.min(1.0, lt.color.y))) + "," +
+                fmt_num(math.max(0.0, math.min(1.0, lt.color.z))) + "]" +
+                ",\"intensity\":" + fmt_num(math.max(0.0, lt.intensity)))
+            if lt.range > 0.0 {
+                js.write_str(",\"range\":" + fmt_num(lt.range))
+            }
+            if lkind == "spot" {
+                js.write_str(",\"spot\":{\"innerConeAngle\":" + fmt_num(lt.inner_cone_rad) +
+                    ",\"outerConeAngle\":" + fmt_num(lt.outer_cone_rad) + "}")
+            }
+            js.write_str("}")
+        }
+        js.write_str("]}}")
+    }
+
+    if spec.has_camera {
+        cnm := spec.camera.name + ""
+        js.write_str(",\"cameras\":[{\"name\":" + json.quote(&cnm) +
+            ",\"type\":\"perspective\",\"perspective\":{\"aspectRatio\":" + fmt_num(math.max(0.1, spec.camera.aspect_ratio)) +
+            ",\"yfov\":" + fmt_num(math.max(0.05, spec.camera.yfov_rad)) +
+            ",\"znear\":" + fmt_num(math.max(0.001, spec.camera.znear)) +
+            ",\"zfar\":" + fmt_num(math.max(1.0, spec.camera.zfar)) + "}}]")
+    }
+
+    js.write_str(",\"buffers\":[{\"byteLength\":" + str(bin_byte_length) + "}]")
+    js.write_str(",\"bufferViews\":[")
+    for i in 0:views.len {
+        if i > 0 { js.write_str(",") }
+        vw := &views[i]
+        js.write_str("{\"buffer\":0,\"byteOffset\":" + str(vw.byte_offset) + ",\"byteLength\":" + str(vw.byte_length))
+        if vw.byte_stride > 0 { js.write_str(",\"byteStride\":" + str(vw.byte_stride)) }
+        if vw.target > 0 { js.write_str(",\"target\":" + str(vw.target)) }
+        js.write_str("}")
+    }
+    js.write_str("]")
+
+    js.write_str(",\"accessors\":[")
+    for i in 0:accessors.len {
+        if i > 0 { js.write_str(",") }
+        ac := &accessors[i]
+        kt := ac.kind + ""
+        js.write_str("{\"bufferView\":" + str(ac.view) + ",\"byteOffset\":" + str(ac.byte_offset) +
+            ",\"componentType\":" + str(ac.component_type) + ",\"count\":" + str(ac.count) +
+            ",\"type\":" + json.quote(&kt))
+        if ac.normalized { js.write_str(",\"normalized\":true") }
+        if ac.has_bounds {
+            js.write_str(",\"min\":[" + fmt_num(ac.min_v.x) + "," + fmt_num(ac.min_v.y) + "," + fmt_num(ac.min_v.z) + "]")
+            js.write_str(",\"max\":[" + fmt_num(ac.max_v.x) + "," + fmt_num(ac.max_v.y) + "," + fmt_num(ac.max_v.z) + "]")
+        }
+        js.write_str("}")
+    }
+    js.write_str("]")
+
+    if spec.materials.len > 0 {
+        js.write_str(",\"materials\":[")
+        for i in 0:spec.materials.len {
+            if i > 0 { js.write_str(",") }
+            mt := &spec.materials[i]
+            mnm := mt.name + ""
+            $amode := "OPAQUE"
+            $alpha_v := math.max(0.0, math.min(1.0, mt.alpha))
+            if mt.transmission > 0.05 && alpha_v >= 0.99 {
+                // Keep OPAQUE when KHR_materials_transmission drives refraction so standard decoders & PBR viewers both work cleanly
+                amode = "OPAQUE"
+            } else if alpha_v < 0.99 {
+                amode = "BLEND"
+            }
+            js.write_str("{\"name\":" + json.quote(&mnm) + ",\"alphaMode\":\"" + amode + "\",\"doubleSided\":" + str(mt.double_sided))
+            js.write_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[" +
+                fmt_num(math.max(0.0, math.min(1.0, mt.base.x))) + "," +
+                fmt_num(math.max(0.0, math.min(1.0, mt.base.y))) + "," +
+                fmt_num(math.max(0.0, math.min(1.0, mt.base.z))) + "," +
+                fmt_num(alpha_v) +
+                "],\"metallicFactor\":" + fmt_num(math.max(0.0, math.min(1.0, mt.metallic))) +
+                ",\"roughnessFactor\":" + fmt_num(math.max(0.0, math.min(1.0, mt.roughness))) + "}")
+            if mt.emission.x > 0.0 || mt.emission.y > 0.0 || mt.emission.z > 0.0 {
+                js.write_str(",\"emissiveFactor\":[" +
+                    fmt_num(math.max(0.0, math.min(1.0, mt.emission.x))) + "," +
+                    fmt_num(math.max(0.0, math.min(1.0, mt.emission.y))) + "," +
+                    fmt_num(math.max(0.0, math.min(1.0, mt.emission.z))) + "]")
+            }
+            $m_exts := []string{}
+            if mt.transmission > 0.001 {
+                m_exts.push("\"KHR_materials_transmission\":{\"transmissionFactor\":" + fmt_num(math.min(1.0, mt.transmission)) + "}")
+            }
+            if math.abs(mt.ior - 1.5) > 0.001 || mt.transmission > 0.001 {
+                m_exts.push("\"KHR_materials_ior\":{\"ior\":" + fmt_num(math.max(1.0, math.min(2.6, mt.ior))) + "}")
+            }
+            if mt.clearcoat > 0.001 {
+                m_exts.push("\"KHR_materials_clearcoat\":{\"clearcoatFactor\":" + fmt_num(math.min(1.0, mt.clearcoat)) +
+                    ",\"clearcoatRoughnessFactor\":" + fmt_num(math.max(0.0, math.min(1.0, mt.clearcoat_roughness))) + "}")
+            }
+            if m_exts.len > 0 {
+                js.write_str(",\"extensions\":{")
+                for mei in 0:m_exts.len {
+                    if mei > 0 { js.write_str(",") }
+                    js.write_str(m_exts[mei])
+                }
+                js.write_str("}")
+            }
+            js.write_str("}")
+        }
+        js.write_str("]")
+    }
+
+    js.write_str(",\"meshes\":[")
+    for mi in 0:spec.parts.len {
+        if mi > 0 { js.write_str(",") }
+        mn := spec.parts[mi].name + ""
+        pj := &mesh_prims[mi]
+        js.write_str("{\"name\":" + json.quote(&mn) + ",\"primitives\":[{\"mode\":4,\"attributes\":{\"POSITION\":" + str(pj.pos_acc))
+        if pj.norm_acc >= 0 { js.write_str(",\"NORMAL\":" + str(pj.norm_acc)) }
+        if pj.uv_acc >= 0 { js.write_str(",\"TEXCOORD_0\":" + str(pj.uv_acc)) }
+        js.write_str(",\"COLOR_0\":" + str(pj.col_acc) + "},\"indices\":" + str(pj.idx_acc))
+        if pj.mat_idx >= 0 { js.write_str(",\"material\":" + str(pj.mat_idx)) }
+        js.write_str("}]}")
+    }
+    js.write_str("]")
+
+    $root_indices := []int{}
+    js.write_str(",\"nodes\":[")
+    for ni in 0:spec.parts.len {
+        if ni > 0 { js.write_str(",") }
+        pt := &spec.parts[ni]
+        nn := pt.name + ""
+        js.write_str("{\"name\":" + json.quote(&nn) + ",\"mesh\":" + str(ni) +
+            ",\"translation\":[" + fmt_num(pt.translation.x) + "," + fmt_num(pt.translation.y) + "," + fmt_num(pt.translation.z) + "]" +
+            ",\"rotation\":[" + fmt_num(pt.rotation.x) + "," + fmt_num(pt.rotation.y) + "," + fmt_num(pt.rotation.z) + "," + fmt_num(pt.rotation.w) + "]" +
+            ",\"scale\":[" + fmt_num(pt.scale.x) + "," + fmt_num(pt.scale.y) + "," + fmt_num(pt.scale.z) + "]}")
+        ri0 := root_indices.len
+        root_indices.push(ri0)
+    }
+    for li in 0:spec.lights.len {
+        lt := &spec.lights[li]
+        lnm := lt.name + ""
+        lq := gltf_look_rotation_quat(lt.position, lt.target)
+        js.write_str(",{\"name\":" + json.quote(&lnm) +
+            ",\"translation\":[" + fmt_num(lt.position.x) + "," + fmt_num(lt.position.y) + "," + fmt_num(lt.position.z) + "]" +
+            ",\"rotation\":[" + fmt_num(lq.x) + "," + fmt_num(lq.y) + "," + fmt_num(lq.z) + "," + fmt_num(lq.w) + "]" +
+            ",\"extensions\":{\"KHR_lights_punctual\":{\"light\":" + str(li) + "}}}")
+        ri1 := root_indices.len
+        root_indices.push(ri1)
+    }
+    if spec.has_camera {
+        cnm := spec.camera.name + ""
+        cq := gltf_look_rotation_quat(spec.camera.eye, spec.camera.target)
+        js.write_str(",{\"name\":" + json.quote(&cnm) + ",\"camera\":0" +
+            ",\"translation\":[" + fmt_num(spec.camera.eye.x) + "," + fmt_num(spec.camera.eye.y) + "," + fmt_num(spec.camera.eye.z) + "]" +
+            ",\"rotation\":[" + fmt_num(cq.x) + "," + fmt_num(cq.y) + "," + fmt_num(cq.z) + "," + fmt_num(cq.w) + "]}")
+        ri2 := root_indices.len
+        root_indices.push(ri2)
+    }
+    js.write_str("]")
+
+    js.write_str(",\"scenes\":[{\"name\":\"Scene\",\"nodes\":[")
+    for ri in 0:root_indices.len {
+        if ri > 0 { js.write_str(",") }
+        js.write_str(str(root_indices[ri]))
+    }
+    js.write_str("]}],\"scene\":0}")
+
+    while (js.len % 4) != 0 {
+        js.write_byte(32)
+    }
+    if js.len > MAX_JSON_BYTES {
+        >> errors.new("nexus GLB scene encode: JSON chunk exceeds 512 KiB")
+    }
+
+    total_len := 12 + 8 + js.len + 8 + bin.len
+    if total_len > MAX_GLB_BYTES {
+        >> errors.new("nexus GLB scene encode: total GLB exceeds 16 MiB")
+    }
+
+    $hdr_sb := strings.new_byte_builder(20)
+    write_u32_le($&hdr_sb, 1179937895)
+    write_u32_le($&hdr_sb, 2)
+    write_u32_le($&hdr_sb, total_len)
+    write_u32_le($&hdr_sb, js.len)
+    write_u32_le($&hdr_sb, 1313821514)
+
+    $bin_hdr_sb := strings.new_byte_builder(8)
+    write_u32_le($&bin_hdr_sb, bin.len)
+    write_u32_le($&bin_hdr_sb, 5130562)
+
+    << strings.join([hdr_sb.to_string(), js.to_string(), bin_hdr_sb.to_string(), bin], "")
+}
+
+fn scene_glb_u16_le(bin &string, off int) int {
+    << ((*bin)[off] & 255) | (((*bin)[off + 1] & 255) << 8)
+}
+
+fn scene_glb_u32_le(bin &string, off int) int {
+    << ((*bin)[off] & 255) |
+        (((*bin)[off + 1] & 255) << 8) |
+        (((*bin)[off + 2] & 255) << 16) |
+        (((*bin)[off + 3] & 255) << 24)
+}
+
+fn scene_glb_f32_le(bin &string, off int) f64 {
+    bits := scene_glb_u32_le(bin, off)
+    if ((bits >> 23) & 255) == 255 {
+        >> errors.new("nexus scene GLB decode: non-finite float32")
+    }
+    if (bits & 2147483647) == 0 { << 0.0 }
+    << math.float32_from_bits(bits)
+}
+
+fn try_decode_strict_glb_mesh(raw &string, ok_out $&bool) meshes.MeshData3D {
+    *ok_out = false
+    g := decode_glb_geometry(raw) >>> (err) {
+        _ := err
+        << meshes.new_mesh_data_3d()
+    }
+    m := g.merged_mesh_data(false) >>> (err) {
+        _ := err
+        << meshes.new_mesh_data_3d()
+    }
+    *ok_out = true
+    << m
+}
+
+// Decodes all mesh primitives from either a strict runtime GLB 2.0 or a rich scene GLB 2.0
+// (containing `KHR_lights_punctual`, `cameras`, or `KHR_materials_*` extensions) into a merged MeshData3D.
+pub fn decode_scene_glb_merged_mesh(raw &string) meshes.MeshData3D {
+    if raw.len < 28 || raw.len > MAX_GLB_BYTES {
+        >> errors.new("nexus scene GLB decode: file size outside profile")
+    }
+    if header_word(raw, 0) >>> != 1179937895 || header_word(raw, 4) >>> != 2 || header_word(raw, 8) >>> != raw.len {
+        >> errors.new("nexus scene GLB decode: invalid GLB header")
+    }
+    $strict_ok := false
+    strict_m := try_decode_strict_glb_mesh(raw, $&strict_ok)
+    if strict_ok {
+        << strict_m
+    }
+
+    j_len := header_word(raw, 12) >>>
+    j_kind := header_word(raw, 16) >>>
+    if j_kind != 1313821514 || j_len < 4 || 20 + j_len + 8 > raw.len {
+        >> errors.new("nexus scene GLB decode: invalid JSON chunk")
+    }
+    b_off_hdr := 20 + j_len
+    b_len := header_word(raw, b_off_hdr) >>>
+    b_kind := header_word(raw, b_off_hdr + 4) >>>
+    if b_kind != 5130562 || b_off_hdr + 8 + b_len > raw.len {
+        >> errors.new("nexus scene GLB decode: invalid BIN chunk")
+    }
+    json_txt := (*raw)[20 : 20 + j_len] + ""
+    bin_bytes := (*raw)[b_off_hdr + 8 : b_off_hdr + 8 + b_len] + ""
+
+    doc := json.parse_max(&json_txt, MAX_JSON_BYTES)
+    if !doc.ok() || !glb_doc_is_dict(&doc, doc.root()) {
+        >> errors.new("nexus scene GLB decode: malformed JSON")
+    }
+    root := doc.root()
+    if !glb_doc_has_lit(&doc, root, "bufferViews") || !glb_doc_has_lit(&doc, root, "accessors") || !glb_doc_has_lit(&doc, root, "meshes") {
+        >> errors.new("nexus scene GLB decode: missing bufferViews/accessors/meshes")
+    }
+    bv_items := array_property(&doc, root, "bufferViews", 1, 4096) >>>
+    acc_items := array_property(&doc, root, "accessors", 1, 8192) >>>
+    msh_items := array_property(&doc, root, "meshes", 1, 1024) >>>
+
+    $mesh_trs_t := []fm.Vec3{}
+    $mesh_trs_r := []fm.Vec4{}
+    $mesh_trs_s := []fm.Vec3{}
+    for _ in 0:msh_items.len {
+        mesh_trs_t.push(fm.vec3(0.0, 0.0, 0.0))
+        mesh_trs_r.push(fm.vec4(0.0, 0.0, 0.0, 1.0))
+        mesh_trs_s.push(fm.vec3(1.0, 1.0, 1.0))
+    }
+    if glb_doc_has_lit(&doc, root, "nodes") {
+        nd_items := array_property(&doc, root, "nodes", 0, 2048) >>>
+        for ni in 0:nd_items.len {
+            nd := nd_items[ni]
+            if !glb_doc_is_dict(&doc, nd) { -> }
+            mid := integer(&doc, nd, "mesh", -1, -1, msh_items.len - 1) >>>
+            if mid >= 0 && mid < msh_items.len {
+                mesh_trs_t[mid] = property_vec3(&doc, nd, "translation", fm.vec3(0.0, 0.0, 0.0)) >>>
+                mesh_trs_s[mid] = property_vec3(&doc, nd, "scale", fm.vec3(1.0, 1.0, 1.0)) >>>
+                rot_n := glb_doc_get_lit(&doc, nd, "rotation")
+                if rot_n >= 0 && glb_doc_is_list(&doc, rot_n) {
+                    rv := float_vector(&doc, rot_n, 4) >>>
+                    mesh_trs_r[mid] = fm.vec4(rv[0], rv[1], rv[2], rv[3])
+                }
+            }
+        }
+    }
+
+    $out := meshes.new_mesh_data_3d()
+    for mi in 0:msh_items.len {
+        m_node := msh_items[mi]
+        if !glb_doc_has_lit(&doc, m_node, "primitives") { -> }
+        prim_items := array_property(&doc, m_node, "primitives", 0, 256) >>>
+        tr_t := mesh_trs_t[mi]
+        tr_q := mesh_trs_r[mi]
+        tr_s := mesh_trs_s[mi]
+
+        for pi in 0:prim_items.len {
+            pr := prim_items[pi]
+            if !glb_doc_has_lit(&doc, pr, "attributes") || !glb_doc_has_lit(&doc, pr, "indices") { -> }
+            attrs := glb_doc_get_lit(&doc, pr, "attributes")
+            if !glb_doc_has_lit(&doc, attrs, "POSITION") { -> }
+            pos_ai := integer(&doc, attrs, "POSITION", -1, 0, acc_items.len - 1) >>>
+            idx_ai := integer(&doc, pr, "indices", -1, 0, acc_items.len - 1) >>>
+
+            pos_acc := acc_items[pos_ai]
+            pos_bvi := integer(&doc, pos_acc, "bufferView", 0, 0, bv_items.len - 1) >>>
+            pos_bv := bv_items[pos_bvi]
+            v_cnt := integer(&doc, pos_acc, "count", 0, 1, MAX_ASSET_VERTICES) >>>
+            $pos_boff := integer(&doc, pos_bv, "byteOffset", 0, 0, MAX_BIN_BYTES) >>>
+            pos_boff += integer(&doc, pos_acc, "byteOffset", 0, 0, MAX_BIN_BYTES) >>>
+            $pos_stride := integer(&doc, pos_bv, "byteStride", 12, 0, 256) >>>
+            if pos_stride < 12 { pos_stride = 12 }
+
+            idx_acc := acc_items[idx_ai]
+            idx_bvi := integer(&doc, idx_acc, "bufferView", 0, 0, bv_items.len - 1) >>>
+            idx_bv := bv_items[idx_bvi]
+            i_cnt := integer(&doc, idx_acc, "count", 0, 3, MAX_ASSET_INDICES) >>>
+            i_comp := integer(&doc, idx_acc, "componentType", 5123, 5120, 5130) >>>
+            $idx_boff := integer(&doc, idx_bv, "byteOffset", 0, 0, MAX_BIN_BYTES) >>>
+            idx_boff += integer(&doc, idx_acc, "byteOffset", 0, 0, MAX_BIN_BYTES) >>>
+
+            v_base := out.vertex_count()
+            for vi in 0:v_cnt {
+                vo := pos_boff + vi * pos_stride
+                if vo + 12 > bin_bytes.len { >> errors.new("nexus scene GLB decode: vertex out of bounds") }
+                px := scene_glb_f32_le(&bin_bytes, vo) >>>
+                py := scene_glb_f32_le(&bin_bytes, vo + 4) >>>
+                pz := scene_glb_f32_le(&bin_bytes, vo + 8) >>>
+                sx := px * tr_s.x
+                sy := py * tr_s.y
+                sz := pz * tr_s.z
+                qv := fm.vec3(tr_q.x, tr_q.y, tr_q.z)
+                sv := fm.vec3(sx, sy, sz)
+                uv := qv.cross(sv).scaled(2.0)
+                rv := sv.add(uv.scaled(tr_q.w)).add(qv.cross(uv)).add(tr_t)
+                _ := out.vertex_lit(rv, 4294967295, fm.vec3(0.0, 1.0, 0.0)) >>>
+            }
+
+            tri_cnt := i_cnt / 3
+            for ti in 0:tri_cnt {
+                $ia := 0
+                $ib := 0
+                $ic := 0
+                if i_comp == 5123 {
+                    io := idx_boff + ti * 6
+                    if io + 6 > bin_bytes.len { >> errors.new("nexus scene GLB decode: u16 index out of bounds") }
+                    ia = scene_glb_u16_le(&bin_bytes, io)
+                    ib = scene_glb_u16_le(&bin_bytes, io + 2)
+                    ic = scene_glb_u16_le(&bin_bytes, io + 4)
+                } else if i_comp == 5125 {
+                    io := idx_boff + ti * 12
+                    if io + 12 > bin_bytes.len { >> errors.new("nexus scene GLB decode: u32 index out of bounds") }
+                    ia = scene_glb_u32_le(&bin_bytes, io)
+                    ib = scene_glb_u32_le(&bin_bytes, io + 4)
+                    ic = scene_glb_u32_le(&bin_bytes, io + 8)
+                } else if i_comp == 5121 {
+                    io := idx_boff + ti * 3
+                    if io + 3 > bin_bytes.len { >> errors.new("nexus scene GLB decode: u8 index out of bounds") }
+                    ia = bin_bytes[io] & 255
+                    ib = bin_bytes[io + 1] & 255
+                    ic = bin_bytes[io + 2] & 255
+                } else {
+                    >> errors.new("nexus scene GLB decode: unsupported index componentType " + str(i_comp))
+                }
+                out.triangle(v_base + ia, v_base + ib, v_base + ic) >>>
+            }
+        }
+    }
+    out.validate() >>>
+    << out
+}

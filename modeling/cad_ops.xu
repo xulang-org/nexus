@@ -1,0 +1,649 @@
+@"github.com/xulang-org/nexus/modeling"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+rm #"github.com/xulang-org/nexus/resources/modeling"
+#errors
+#math
+#strings
+
+pub const CAD_DEFAULT_RGBA = 4294967295
+pub const MAX_SUBSURF_LEVELS = 3
+pub const MAX_BEVEL_SEGS = 12
+
+fn flip_all_editable_faces(m $&rm.EditableMesh) {
+    for fi in 0:m.faces.len {
+        cids := &m.faces[fi].corners
+        $rev := []int{}
+        rev.reserve(cids.len)
+        for k in 0:cids.len {
+            cid := cids[cids.len - 1 - k]
+            if m.corners[cid].has_normal {
+                m.corners[cid].normal = m.corners[cid].normal.neg()
+            }
+            rev.push(cid)
+        }
+        m.faces[fi].corners = rev
+    }
+}
+
+// Extrudes a closed 2D polygon [(x0, z0), ...] along the Y axis centered at [-height/2, +height/2].
+pub fn extrude_profile_2d(pts &[]fm.Vec2, height f64, color int, mat_slot int) rm.EditableMesh {
+    if pts.len < 3 || pts.len > 512 {
+        >> errors.new("nexus CAD extrude: polygon requires 3..512 2D points")
+    }
+    if !fm.finite(height) || height <= 0.0001 || height > 100000.0 {
+        >> errors.new("nexus CAD extrude: invalid extrusion height")
+    }
+    $clean := []fm.Vec2{}
+    for i in 0:pts.len {
+        p := pts[i]
+        if !fm.finite(p.x) || !fm.finite(p.y) {
+            >> errors.new("nexus CAD extrude: non-finite 2D coordinate")
+        }
+        if clean.len > 0 && math.hypot(p.x - clean[clean.len - 1].x, p.y - clean[clean.len - 1].y) <= 1e-7 {
+            ->
+        }
+        clean.push(p)
+    }
+    if clean.len >= 3 && math.hypot(clean[0].x - clean[clean.len - 1].x, clean[0].y - clean[clean.len - 1].y) <= 1e-7 {
+        $trimmed := []fm.Vec2{}
+        for i in 0:(clean.len - 1) { trimmed.push(clean[i]) }
+        clean = ~trimmed
+    }
+    n := clean.len
+    if n < 3 {
+        >> errors.new("nexus CAD extrude: polygon collapsed to < 3 distinct points")
+    }
+
+    $area2 := 0.0
+    for i in 0:n {
+        $ni := i + 1
+        if ni >= n { ni = 0 }
+        area2 += clean[i].x * clean[ni].y - clean[ni].x * clean[i].y
+    }
+    if math.abs(area2) <= 1e-12 {
+        >> errors.new("nexus CAD extrude: collinear zero-area 2D polygon")
+    }
+    if area2 < 0.0 {
+        $rev := []fm.Vec2{}
+        rev.reserve(n)
+        for i in 0:n { rev.push(clean[n - 1 - i]) }
+        clean = ~rev
+    }
+
+    $m := rm.new_editable_mesh("Extrude")
+    hy := height * 0.5
+    $bot := []int{}
+    $top := []int{}
+    bot.reserve(n)
+    top.reserve(n)
+    for i in 0:n {
+        p := clean[i]
+        bot.push(m.add_vertex(fm.vec3(p.x, -hy, p.y), color) >>>)
+        top.push(m.add_vertex(fm.vec3(p.x, hy, p.y), color) >>>)
+    }
+
+    for i in 0:n {
+        $ni := i + 1
+        if ni >= n { ni = 0 }
+        a := bot[i]
+        b := top[i]
+        c := top[ni]
+        d := bot[ni]
+        pa := m.vertices[a].position
+        pb := m.vertices[b].position
+        pd := m.vertices[d].position
+        sn := pb.sub(pa).cross(pd.sub(pa)).normalized_or_zero()
+        m.add_polygon([a, b, c, d],
+            [fm.vec2(0.0, 1.0), fm.vec2(0.0, 0.0), fm.vec2(1.0, 0.0), fm.vec2(1.0, 1.0)],
+            true, sn, sn.length_sq() > 0.5, mat_slot, 0) >>>
+    }
+
+    $top_rev := []int{}
+    $top_uvs := []fm.Vec2{}
+    $bot_uvs := []fm.Vec2{}
+    for i in 0:n {
+        ri := n - 1 - i
+        top_rev.push(top[ri])
+        top_uvs.push(clean[ri])
+        bot_uvs.push(clean[i])
+    }
+    m.add_polygon(top_rev, top_uvs, true, fm.vec3(0.0, 1.0, 0.0), true, mat_slot, 0) >>>
+    m.add_polygon(bot, bot_uvs, true, fm.vec3(0.0, -1.0, 0.0), true, mat_slot, 0) >>>
+
+    rep := audit_editable_topology(&m)
+    if rep.signed_volume_m3 < 0.0 {
+        flip_all_editable_faces($&m)
+    }
+    project_uv_box_all($&m, 1.0) >>>
+    compute_normals($&m) >>>
+    << m
+}
+
+// Revolves a 2D (r, y) profile around the Y axis.
+// Profiles touching or auto-closed onto r=0 produce a watertight genus-0 lathe solid;
+// closed off-axis profiles (all r > 0) produce a watertight genus-1 ring solid.
+pub fn revolve_profile_2d(profile &[]fm.Vec2, segments int, color int, mat_slot int) rm.EditableMesh {
+    if profile.len < 2 || profile.len > 256 {
+        >> errors.new("nexus CAD revolve: profile requires 2..256 (r, y) points")
+    }
+    if segments < 4 || segments > 96 {
+        >> errors.new("nexus CAD revolve: segments must be in 4..96")
+    }
+    $pts := []fm.Vec2{}
+    $touches_axis := false
+    for i in 0:profile.len {
+        p := profile[i]
+        if !fm.finite(p.x) || !fm.finite(p.y) || p.x < -1e-6 {
+            >> errors.new("nexus CAD revolve: radius r must be finite and >= 0")
+        }
+        r := math.max(0.0, p.x)
+        if r <= 1e-4 { touches_axis = true }
+        if pts.len > 0 && math.hypot(r - pts[pts.len - 1].x, p.y - pts[pts.len - 1].y) <= 1e-7 {
+            ->
+        }
+        pts.push(fm.vec2(r, p.y))
+    }
+    if pts.len < 2 {
+        >> errors.new("nexus CAD revolve: degenerate profile")
+    }
+
+    $m := rm.new_editable_mesh("Revolve")
+    if touches_axis {
+        if pts[0].x > 1e-4 {
+            $with_head := [fm.vec2(0.0, pts[0].y)]
+            for i in 0:pts.len { with_head.push(pts[i]) }
+            pts = ~with_head
+        }
+        if pts[pts.len - 1].x > 1e-4 {
+            last_y := pts[pts.len - 1].y
+            pts.push(fm.vec2(0.0, last_y))
+        }
+        if pts.len < 3 {
+            >> errors.new("nexus CAD revolve: axis-closed profile needs at least 1 off-axis point")
+        }
+
+        $rings := [][]int{}
+        for k in 0:pts.len {
+            rk := pts[k].x
+            yk := pts[k].y
+            if rk <= 1e-4 {
+                pv := m.add_vertex(fm.vec3(0.0, yk, 0.0), color) >>>
+                rings.push([pv])
+            } else {
+                $ring := []int{}
+                ring.reserve(segments)
+                for s in 0:segments {
+                    th := f64(s) / f64(segments) * 2.0 * math.pi()
+                    ring.push(m.add_vertex(fm.vec3(rk * math.cos(th), yk, rk * math.sin(th)), color) >>>)
+                }
+                rings.push(ring)
+            }
+        }
+
+        for k in 0:(pts.len - 1) {
+            kp1 := k + 1
+            r0 := &rings[k]
+            r1 := &rings[kp1]
+            if r0.len == 1 && r1.len == segments {
+                pole := r0[0]
+                for s in 0:segments {
+                    $ns := s + 1
+                    if ns >= segments { ns = 0 }
+                    a := pole
+                    b := r1[ns]
+                    c := r1[s]
+                    n := m.vertices[b].position.sub(m.vertices[a].position).cross(m.vertices[c].position.sub(m.vertices[a].position)).normalized_or_zero()
+                    m.add_polygon([a, b, c], [fm.vec2(0.5, 0.0), fm.vec2(1.0, 1.0), fm.vec2(0.0, 1.0)],
+                        true, n, false, mat_slot, 1) >>>
+                }
+            } else if r0.len == segments && r1.len == 1 {
+                pole := r1[0]
+                for s in 0:segments {
+                    $ns := s + 1
+                    if ns >= segments { ns = 0 }
+                    a := r0[s]
+                    b := r0[ns]
+                    c := pole
+                    n := m.vertices[b].position.sub(m.vertices[a].position).cross(m.vertices[c].position.sub(m.vertices[a].position)).normalized_or_zero()
+                    m.add_polygon([a, b, c], [fm.vec2(0.0, 0.0), fm.vec2(1.0, 0.0), fm.vec2(0.5, 1.0)],
+                        true, n, false, mat_slot, 1) >>>
+                }
+            } else if r0.len == segments && r1.len == segments {
+                for s in 0:segments {
+                    $ns := s + 1
+                    if ns >= segments { ns = 0 }
+                    a := r0[s]
+                    b := r0[ns]
+                    c := r1[ns]
+                    d := r1[s]
+                    n := m.vertices[b].position.sub(m.vertices[a].position).cross(m.vertices[d].position.sub(m.vertices[a].position)).normalized_or_zero()
+                    m.add_polygon([a, b, c, d],
+                        [fm.vec2(0.0, 1.0), fm.vec2(1.0, 1.0), fm.vec2(1.0, 0.0), fm.vec2(0.0, 0.0)],
+                        true, n, false, mat_slot, 1) >>>
+                }
+            }
+        }
+    } else {
+        if pts.len >= 3 && math.hypot(pts[0].x - pts[pts.len - 1].x, pts[0].y - pts[pts.len - 1].y) <= 1e-7 {
+            $trimmed := []fm.Vec2{}
+            for i in 0:(pts.len - 1) { trimmed.push(pts[i]) }
+            pts = ~trimmed
+        }
+        if pts.len < 3 {
+            >> errors.new("nexus CAD revolve: off-axis closed ring requires >= 3 distinct points")
+        }
+        plen := pts.len
+        $rings := [][]int{}
+        for k in 0:plen {
+            rk := pts[k].x
+            yk := pts[k].y
+            $ring := []int{}
+            ring.reserve(segments)
+            for s in 0:segments {
+                th := f64(s) / f64(segments) * 2.0 * math.pi()
+                ring.push(m.add_vertex(fm.vec3(rk * math.cos(th), yk, rk * math.sin(th)), color) >>>)
+            }
+            rings.push(ring)
+        }
+        for k in 0:plen {
+            $nk := k + 1
+            if nk >= plen { nk = 0 }
+            r0 := &rings[k]
+            r1 := &rings[nk]
+            for s in 0:segments {
+                $ns := s + 1
+                if ns >= segments { ns = 0 }
+                a := r0[s]
+                b := r0[ns]
+                c := r1[ns]
+                d := r1[s]
+                n := m.vertices[b].position.sub(m.vertices[a].position).cross(m.vertices[d].position.sub(m.vertices[a].position)).normalized_or_zero()
+                m.add_polygon([a, b, c, d],
+                    [fm.vec2(0.0, 1.0), fm.vec2(1.0, 1.0), fm.vec2(1.0, 0.0), fm.vec2(0.0, 0.0)],
+                    true, n, false, mat_slot, 1) >>>
+            }
+        }
+    }
+
+    rep := audit_editable_topology(&m)
+    if rep.signed_volume_m3 < 0.0 {
+        flip_all_editable_faces($&m)
+    }
+    project_uv_box_all($&m, 1.0) >>>
+    compute_normals($&m) >>>
+    << m
+}
+
+struct SelectedEdgePairs {
+    v0 []int
+    v1 []int
+}
+
+fn select_crease_edges(m &rm.EditableMesh, selector &string) SelectedEdgePairs {
+    trimmed := strings.trim_space(selector)
+    sel := strings.to_lower(&trimmed)
+    edges := m.build_edges()
+    bounds := m.bounds() >>>
+    h := math.max(1e-5, bounds.maximum.y - bounds.minimum.y)
+    top_thr := bounds.maximum.y - 0.08 * h
+    bot_thr := bounds.minimum.y + 0.08 * h
+
+    $ev0 := []int{}
+    $ev1 := []int{}
+    for i in 0:edges.len {
+        e := &edges[i]
+        if e.faces.len != 2 { -> }
+        f0 := e.faces[0]
+        f1 := e.faces[1]
+        n0 := safe_face_normal(m, f0)
+        n1 := safe_face_normal(m, f1)
+        if n0.dot(n1) >= 0.985 { -> }
+        p0 := m.vertices[e.v0].position
+        p1 := m.vertices[e.v1].position
+        dir := p1.sub(p0).normalized_or_zero()
+        ay := math.abs(dir.y)
+
+        $keep := false
+        if sel == "" || sel == "all" || sel == "sharp" {
+            keep = true
+        } else if sel == "vertical" || sel == "vert" {
+            keep = ay > 0.72
+        } else if sel == "horizontal" || sel == "horiz" {
+            keep = ay < 0.28
+        } else if sel == "top" {
+            keep = ay < 0.28 && math.min(p0.y, p1.y) >= top_thr
+        } else if sel == "bottom" || sel == "bot" {
+            keep = ay < 0.28 && math.max(p0.y, p1.y) <= bot_thr
+        } else {
+            >> errors.new("nexus CAD bevel: unknown edge selector '" + *selector + "'")
+        }
+        if keep {
+            ev0.push(e.v0)
+            ev1.push(e.v1)
+        }
+    }
+    << SelectedEdgePairs{v0: ev0, v1: ev1}
+}
+
+struct FilletRailArc {
+    lo int
+    hi int
+    mids []int
+    bulge f64
+}
+
+fn build_fillet_rail_arc(
+    m $&rm.EditableMesh,
+    v_lo int,
+    v_hi int,
+    n_lo fm.Vec3,
+    n_hi fm.Vec3,
+    segs int
+) FilletRailArc {
+    p_lo := m.vertices[v_lo].position
+    p_hi := m.vertices[v_hi].position
+    col := m.vertices[v_lo].color
+    d := p_hi.sub(p_lo)
+    mid := p_lo.add(p_hi).scaled(0.5)
+
+    axis_raw := n_lo.cross(n_hi)
+    axis_len := axis_raw.length()
+    $axis := fm.vec3(0.0, 0.0, 0.0)
+    if axis_len > 1e-7 {
+        axis = axis_raw.scaled(1.0 / axis_len)
+    }
+    bis := n_lo.add(n_hi).normalized_or_zero()
+    t_dir := n_hi.sub(n_lo).normalized_or_zero()
+
+    cos_theta := math.max(-0.98, math.min(0.98, n_lo.dot(n_hi)))
+    theta := math.acos(cos_theta)
+    half_th := theta * 0.5
+    sin_half := math.sin(half_th)
+    cos_half := math.cos(half_th)
+
+    $mids := []int{}
+    mids.reserve(segs - 1)
+    $bulge := 0.0
+    if sin_half <= 0.02 || bis.length_sq() < 0.25 || t_dir.length_sq() < 0.25 {
+        for s in 1:segs {
+            t := f64(s) / f64(segs)
+            vid := m.add_vertex(p_lo.lerp(p_hi, t), col) >>>
+            mids.push(vid)
+        }
+    } else {
+        d_axis := d.dot(axis)
+        h_perp := 0.5 * d.dot(t_dir)
+        rad := math.abs(h_perp) / sin_half
+        bulge = rad * (1.0 - cos_half)
+        for s in 1:segs {
+            t := f64(s) / f64(segs)
+            ang := (t - 0.5) * theta
+            p_ax := mid.add(axis.scaled((t - 0.5) * d_axis))
+            p_tan := p_ax.add(t_dir.scaled(h_perp * (math.sin(ang) / sin_half)))
+            pos := p_tan.add(bis.scaled(rad * (math.cos(ang) - cos_half)))
+            vid := m.add_vertex(pos, col) >>>
+            mids.push(vid)
+        }
+    }
+    << FilletRailArc{lo: v_lo, hi: v_hi, mids: mids, bulge: bulge}
+}
+
+// Multi-segment tangent circular-arc fillet (`segs = 2..12`) or flat chamfer (`segs = 1`)
+// preserving 100% watertight 2-manifold topology across cap faces and 3-way rounded corners.
+pub fn bevel_edges_fillet(m $&rm.EditableMesh, selector string, width f64, segs int) int {
+    if segs < 1 || segs > MAX_BEVEL_SEGS {
+        >> errors.new("nexus CAD bevel: segs must be in 1..12")
+    }
+    pairs := select_crease_edges(m, &selector) >>>
+    if pairs.v0.len == 0 { << 0 }
+
+    orig_face_count := m.faces.len
+    chamfer_faces := bevel_edges(m, &pairs.v0, &pairs.v1, width) >>>
+    if segs == 1 || chamfer_faces.len == 0 {
+        << chamfer_faces.len
+    }
+
+    post_edges := m.build_edges()
+    $edge_adj := map[string][]int{}
+    for i in 0:post_edges.len {
+        pe := &post_edges[i]
+        k := edge_key(pe.v0, pe.v1)
+        $fs := []int{}
+        for fi in pe.faces { fs.push(fi) }
+        edge_adj[k] = fs
+    }
+
+    $is_edge_quad := map[int]bool{}
+    $edge_quad_ids := []int{}
+    $corner_cap_ids := []int{}
+    $max_eq := pairs.v0.len
+    if max_eq > chamfer_faces.len { max_eq = chamfer_faces.len }
+    for idx in 0:chamfer_faces.len {
+        fi := chamfer_faces[idx]
+        if idx < max_eq && m.faces[fi].corners.len == 4 {
+            fc := &m.faces[fi].corners
+            c0 := fc[0]
+            c1 := fc[1]
+            c2 := fc[2]
+            c3 := fc[3]
+            q0 := m.corners[c0].vertex
+            q1 := m.corners[c1].vertex
+            q2 := m.corners[c2].vertex
+            q3 := m.corners[c3].vertex
+            k01 := edge_key(q0, q1)
+            k23 := edge_key(q2, q3)
+            $has_orig0 := false
+            $has_orig1 := false
+            if edge_adj.has(k01) {
+                for af in edge_adj[k01] {
+                    if af != fi && af < orig_face_count { has_orig0 = true }
+                }
+            }
+            if edge_adj.has(k23) {
+                for af in edge_adj[k23] {
+                    if af != fi && af < orig_face_count { has_orig1 = true }
+                }
+            }
+            if has_orig0 && has_orig1 {
+                is_edge_quad[fi] = true
+                edge_quad_ids.push(fi)
+            } else {
+                corner_cap_ids.push(fi)
+            }
+        } else {
+            corner_cap_ids.push(fi)
+        }
+    }
+
+    $rail_arcs := map[string]FilletRailArc{}
+    for idx in 0:edge_quad_ids.len {
+        fi := edge_quad_ids[idx]
+        fc := &m.faces[fi].corners
+        c0 := fc[0]
+        c1 := fc[1]
+        c2 := fc[2]
+        c3 := fc[3]
+        q0 := m.corners[c0].vertex
+        q1 := m.corners[c1].vertex
+        q2 := m.corners[c2].vertex
+        q3 := m.corners[c3].vertex
+
+        $n_rail0 := safe_face_normal(m, fi)
+        k01 := edge_key(q0, q1)
+        if edge_adj.has(k01) {
+            for af in edge_adj[k01] {
+                if af != fi && af < orig_face_count {
+                    n_rail0 = safe_face_normal(m, af)
+                }
+            }
+        }
+        $n_rail1 := safe_face_normal(m, fi)
+        k23 := edge_key(q2, q3)
+        if edge_adj.has(k23) {
+            for af in edge_adj[k23] {
+                if af != fi && af < orig_face_count {
+                    n_rail1 = safe_face_normal(m, af)
+                }
+            }
+        }
+
+        ka := edge_key(q0, q3)
+        if !rail_arcs.has(ka) {
+            if q0 < q3 {
+                rail_arcs[ka] = build_fillet_rail_arc(m, q0, q3, n_rail0, n_rail1, segs) >>>
+            } else {
+                rail_arcs[ka] = build_fillet_rail_arc(m, q3, q0, n_rail1, n_rail0, segs) >>>
+            }
+        }
+        kb := edge_key(q1, q2)
+        if !rail_arcs.has(kb) {
+            if q1 < q2 {
+                rail_arcs[kb] = build_fillet_rail_arc(m, q1, q2, n_rail0, n_rail1, segs) >>>
+            } else {
+                rail_arcs[kb] = build_fillet_rail_arc(m, q2, q1, n_rail1, n_rail0, segs) >>>
+            }
+        }
+    }
+
+    for fi in 0:m.faces.len {
+        if is_edge_quad.has(fi) { -> }
+        orig_c := ~m.faces[fi].corners
+        nc := orig_c.len
+        $new_c := []int{}
+        new_c.reserve(nc * segs)
+        $changed := false
+        fnorm := safe_face_normal(m, fi)
+        for k in 0:nc {
+            $nk := k + 1
+            if nk >= nc { nk = 0 }
+            ca := orig_c[k]
+            cb := orig_c[nk]
+            new_c.push(ca)
+            va := m.corners[ca].vertex
+            vb := m.corners[cb].vertex
+            ek := edge_key(va, vb)
+            if rail_arcs.has(ek) {
+                changed = true
+                arc := &rail_arcs[ek]
+                uva := m.corners[ca].uv
+                uvb := m.corners[cb].uv
+                has_uv := m.corners[ca].has_uv && m.corners[cb].has_uv
+                for s in 0:arc.mids.len {
+                    $mid_v := 0
+                    if va == arc.lo {
+                        mid_v = arc.mids[s]
+                    } else {
+                        mid_v = arc.mids[arc.mids.len - 1 - s]
+                    }
+                    t := f64(s + 1) / f64(segs)
+                    muv := uva.lerp(uvb, t)
+                    mcid := m.add_corner(mid_v, muv, has_uv, fnorm, false) >>>
+                    new_c.push(mcid)
+                }
+            }
+        }
+        m.faces[fi].corners = new_c
+        if changed && fi >= orig_face_count {
+            m.faces[fi].smoothing_group = 2
+        }
+    }
+
+    $corner_set := map[int]bool{}
+    for ci in 0:corner_cap_ids.len {
+        corner_set[corner_cap_ids[ci]] = true
+    }
+
+    $next_faces := []rm.PolyFace{}
+    next_faces.reserve(m.faces.len + edge_quad_ids.len * segs + corner_cap_ids.len * segs * 3)
+    z_uv := fm.vec2(0.0, 0.0)
+    z_n := fm.vec3(0.0, 1.0, 0.0)
+
+    for fi in 0:m.faces.len {
+        if is_edge_quad.has(fi) {
+            fc := &m.faces[fi].corners
+            mat_s := m.faces[fi].material_slot
+            fc0 := fc[0]
+            fc1 := fc[1]
+            fc2 := fc[2]
+            fc3 := fc[3]
+            q0 := m.corners[fc0].vertex
+            q1 := m.corners[fc1].vertex
+            q2 := m.corners[fc2].vertex
+            q3 := m.corners[fc3].vertex
+
+            $chain_a := [q0]
+            ka := edge_key(q0, q3)
+            arc_a := &rail_arcs[ka]
+            for s in 0:arc_a.mids.len {
+                if q0 == arc_a.lo { chain_a.push(arc_a.mids[s]) }
+                else { chain_a.push(arc_a.mids[arc_a.mids.len - 1 - s]) }
+            }
+            chain_a.push(q3)
+
+            $chain_b := [q1]
+            kb := edge_key(q1, q2)
+            arc_b := &rail_arcs[kb]
+            for s in 0:arc_b.mids.len {
+                if q1 == arc_b.lo { chain_b.push(arc_b.mids[s]) }
+                else { chain_b.push(arc_b.mids[arc_b.mids.len - 1 - s]) }
+            }
+            chain_b.push(q2)
+
+            for s in 0:segs {
+                c0 := m.add_corner(chain_a[s], z_uv, true, z_n, false) >>>
+                c1 := m.add_corner(chain_b[s], z_uv, true, z_n, false) >>>
+                c2 := m.add_corner(chain_b[s + 1], z_uv, true, z_n, false) >>>
+                c3 := m.add_corner(chain_a[s + 1], z_uv, true, z_n, false) >>>
+                next_faces.push(rm.PolyFace{
+                    corners: [c0, c1, c2, c3],
+                    material_slot: mat_s,
+                    smoothing_group: 2
+                })
+            }
+        } else if corner_set.has(fi) && m.faces[fi].corners.len >= 6 {
+            fc_orig := ~m.faces[fi].corners
+            mat_s := m.faces[fi].material_slot
+            cn := safe_face_normal(m, fi)
+            $ctr := fm.vec3(0.0, 0.0, 0.0)
+            $col0 := CAD_DEFAULT_RGBA
+            $ring_v := []int{}
+            ring_v.reserve(fc_orig.len)
+            for k in 0:fc_orig.len {
+                cid_k := fc_orig[k]
+                vk := m.corners[cid_k].vertex
+                ring_v.push(vk)
+                ctr = ctr.add(m.vertices[vk].position)
+                if k == 0 { col0 = m.vertices[vk].color }
+            }
+            ctr = ctr.scaled(1.0 / f64(ring_v.len))
+            $avg_r := 0.0
+            for k in 0:ring_v.len {
+                vk := ring_v[k]
+                avg_r += m.vertices[vk].position.distance(ctr)
+            }
+            avg_r = avg_r / f64(ring_v.len)
+            apex_pos := ctr.add(cn.scaled(avg_r * 0.24))
+            apex_v := m.add_vertex(apex_pos, col0) >>>
+            for k in 0:ring_v.len {
+                $nk := k + 1
+                if nk >= ring_v.len { nk = 0 }
+                c0 := m.add_corner(ring_v[k], z_uv, true, z_n, false) >>>
+                c1 := m.add_corner(ring_v[nk], z_uv, true, z_n, false) >>>
+                c2 := m.add_corner(apex_v, z_uv, true, z_n, false) >>>
+                next_faces.push(rm.PolyFace{
+                    corners: [c0, c1, c2],
+                    material_slot: mat_s,
+                    smoothing_group: 2
+                })
+            }
+        } else {
+            next_faces.push(clone_poly_face(&m.faces[fi]))
+        }
+    }
+
+    m.faces = next_faces
+    project_uv_box_all(m, 1.0) >>>
+    compute_normals(m) >>>
+    << edge_quad_ids.len * segs
+}

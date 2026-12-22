@@ -1,0 +1,645 @@
+@"github.com/xulang-org/nexus/rendering/three_d"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+meshes #"github.com/xulang-org/nexus/resources/mesh"
+#math
+
+pub const PT_LIGHT_SUN = 0
+pub const PT_LIGHT_POINT = 1
+pub const PT_LIGHT_SPOT = 2
+pub const PT_LIGHT_AREA = 3
+
+const PT_BVH_LEAF_MAX = 4
+const PT_BVH_BINS = 8
+const PT_MAX_WORKERS = 16
+
+pub struct PathTraceMaterial3D {
+    pub base_color fm.Vec3
+    pub secondary_color fm.Vec3
+    pub metallic f64
+    pub roughness f64
+    pub ior f64
+    pub transmission f64
+    pub clearcoat f64
+    pub clearcoat_roughness f64
+    pub sheen f64
+    pub emission fm.Vec3
+    pub proc_kind int
+    pub proc_scale f64
+    pub proc_contrast f64
+    pub triplanar bool
+    pub seed int
+}
+
+pub struct PathTraceLight3D {
+    pub kind int
+    pub position fm.Vec3
+    pub direction fm.Vec3
+    pub u_axis fm.Vec3
+    pub v_axis fm.Vec3
+    pub half_size fm.Vec2
+    pub color fm.Vec3
+    pub intensity f64
+    pub radius f64
+    pub cos_inner f64
+    pub cos_outer f64
+}
+
+pub struct PathTraceSky3D {
+    pub zenith fm.Vec3
+    pub horizon fm.Vec3
+    pub ground fm.Vec3
+    pub intensity f64
+}
+
+pub struct PathTraceCamera3D {
+    pub eye fm.Vec3
+    pub target fm.Vec3
+    pub up fm.Vec3
+    pub fov_deg f64
+    pub aperture f64
+    pub focus_dist f64
+}
+
+pub struct PathTraceInstance3D {
+    pub mesh meshes.MeshData3D
+    pub transform fm.Mat4
+    pub material_index int
+}
+
+pub struct PathTraceConfig3D {
+    pub width int
+    pub height int
+    pub spp int
+    pub max_bounces int
+    pub tonemap_mode int
+    pub denoise bool
+    pub exposure f64
+    pub workers int
+    pub seed int
+}
+
+pub struct PathTraceResult3D {
+    pub width int
+    pub height int
+    pub spp int
+    pub bvh_nodes int
+    pub triangles int
+    pub raw_hdr_rgb []f64
+    pub denoised_hdr_rgb []f64
+    pub rgba_pixels []u8
+}
+
+struct PtTriangle {
+    p0 fm.Vec3
+    e1 fm.Vec3
+    e2 fm.Vec3
+    n0 fm.Vec3
+    n1 fm.Vec3
+    n2 fm.Vec3
+    geom_n fm.Vec3
+    lp0 fm.Vec3
+    lp1 fm.Vec3
+    lp2 fm.Vec3
+    centroid fm.Vec3
+    bmin fm.Vec3
+    bmax fm.Vec3
+    mat_idx int
+}
+
+struct PtBvhNode {
+    bmin fm.Vec3
+    bmax fm.Vec3
+    left_or_first int
+    count int
+}
+
+struct PtSceneData {
+    tris []PtTriangle
+    nodes []PtBvhNode
+    materials []PathTraceMaterial3D
+    lights []PathTraceLight3D
+    sky PathTraceSky3D
+    cam_eye fm.Vec3
+    cam_fwd fm.Vec3
+    cam_right fm.Vec3
+    cam_up fm.Vec3
+    half_w f64
+    half_h f64
+    aperture f64
+    focus_dist f64
+}
+
+struct PtHit {
+    hit bool
+    t f64
+    pos fm.Vec3
+    local_pos fm.Vec3
+    geom_n fm.Vec3
+    shade_n fm.Vec3
+    mat_idx int
+}
+
+struct PtRng {
+    state int
+}
+
+struct PtBandResult {
+    band_id int
+    y0 int
+    y1 int
+    hdr []f64
+    albedo []f64
+    normals []fm.Vec3
+    depths []f64
+    hits []u8
+}
+
+struct BvhBuildJob {
+    node_idx int
+    first int
+    count int
+}
+
+pub fn default_pathtrace_material() PathTraceMaterial3D {
+    << PathTraceMaterial3D{
+        base_color: fm.vec3(0.76, 0.77, 0.80),
+        secondary_color: fm.vec3(0.52, 0.54, 0.58),
+        metallic: 0.0,
+        roughness: 0.42,
+        ior: 1.50,
+        transmission: 0.0,
+        clearcoat: 0.0,
+        clearcoat_roughness: 0.08,
+        sheen: 0.0,
+        emission: fm.vec3(0.0, 0.0, 0.0),
+        proc_kind: PT_PROC_NONE,
+        proc_scale: 4.0,
+        proc_contrast: 0.65,
+        triplanar: false,
+        seed: 1337
+    }
+}
+
+pub fn make_pathtrace_area_light(
+    pos fm.Vec3,
+    target fm.Vec3,
+    size fm.Vec2,
+    color fm.Vec3,
+    intensity f64
+) PathTraceLight3D {
+    dir := target.sub(pos).normalized_or_zero()
+    $fwd := dir
+    if fwd.length_sq() < 0.25 { fwd = fm.vec3(0.0, -1.0, 0.0) }
+    $up_ref := fm.vec3(0.0, 1.0, 0.0)
+    if math.abs(fwd.dot(up_ref)) > 0.92 { up_ref = fm.vec3(1.0, 0.0, 0.0) }
+    u_ax := up_ref.cross(fwd).normalized_or_zero()
+    v_ax := fwd.cross(u_ax).normalized_or_zero()
+    << PathTraceLight3D{
+        kind: PT_LIGHT_AREA,
+        position: pos,
+        direction: fwd,
+        u_axis: u_ax,
+        v_axis: v_ax,
+        half_size: fm.vec2(math.max(0.05, size.x * 0.5), math.max(0.05, size.y * 0.5)),
+        color: color,
+        intensity: math.max(0.0, intensity),
+        radius: 0.0,
+        cos_inner: 1.0,
+        cos_outer: 0.0
+    }
+}
+
+pub fn make_pathtrace_sun_light(from_pos fm.Vec3, target fm.Vec3, color fm.Vec3, intensity f64, angular_radius f64) PathTraceLight3D {
+    to_light := from_pos.sub(target).normalized_or_zero()
+    $l_dir := to_light
+    if l_dir.length_sq() < 0.25 { l_dir = fm.vec3(0.45, 0.80, 0.40).normalized_or_zero() }
+    $up_ref := fm.vec3(0.0, 1.0, 0.0)
+    if math.abs(l_dir.dot(up_ref)) > 0.92 { up_ref = fm.vec3(1.0, 0.0, 0.0) }
+    u_ax := up_ref.cross(l_dir).normalized_or_zero()
+    v_ax := l_dir.cross(u_ax).normalized_or_zero()
+    << PathTraceLight3D{
+        kind: PT_LIGHT_SUN,
+        position: from_pos,
+        direction: l_dir,
+        u_axis: u_ax,
+        v_axis: v_ax,
+        half_size: fm.vec2(0.0, 0.0),
+        color: color,
+        intensity: math.max(0.0, intensity),
+        radius: math.max(0.0, math.min(0.25, angular_radius)),
+        cos_inner: 1.0,
+        cos_outer: 0.0
+    }
+}
+
+pub fn make_pathtrace_point_or_spot_light(
+    is_spot bool,
+    pos fm.Vec3,
+    target fm.Vec3,
+    color fm.Vec3,
+    intensity f64,
+    radius f64,
+    cone_deg f64
+) PathTraceLight3D {
+    fwd := target.sub(pos).normalized_or_zero()
+    $dir := fwd
+    if dir.length_sq() < 0.25 { dir = fm.vec3(0.0, -1.0, 0.0) }
+    $up_ref := fm.vec3(0.0, 1.0, 0.0)
+    if math.abs(dir.dot(up_ref)) > 0.92 { up_ref = fm.vec3(1.0, 0.0, 0.0) }
+    u_ax := up_ref.cross(dir).normalized_or_zero()
+    v_ax := dir.cross(u_ax).normalized_or_zero()
+    outer_rad := math.max(2.0, math.min(89.0, cone_deg)) * (math.pi() / 180.0)
+    inner_rad := outer_rad * 0.72
+    $k := PT_LIGHT_POINT
+    if is_spot { k = PT_LIGHT_SPOT }
+    << PathTraceLight3D{
+        kind: k,
+        position: pos,
+        direction: dir,
+        u_axis: u_ax,
+        v_axis: v_ax,
+        half_size: fm.vec2(0.0, 0.0),
+        color: color,
+        intensity: math.max(0.0, intensity),
+        radius: math.max(0.0, radius),
+        cos_inner: math.cos(inner_rad),
+        cos_outer: math.cos(outer_rad)
+    }
+}
+
+fn (rng $&PtRng) next_f64() f64 {
+    $h := (rng.state + 0x9e3779b9) & 0xFFFFFFFF
+    rng.state = h
+    h = ((h ^ (h >> 16)) * 0x85ebca6b) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 0xc2b2ae35) & 0xFFFFFFFF
+    h = (h ^ (h >> 16)) & 0x7FFFFFFF
+    << f64(h) / 2147483648.0
+}
+
+fn pt_aabb_surface_area(bmin fm.Vec3, bmax fm.Vec3) f64 {
+    d := fm.max_vec3(fm.vec3(0.0, 0.0, 0.0), bmax.sub(bmin))
+    << 2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+}
+
+fn pt_vec_axis(v fm.Vec3, ax int) f64 {
+    if ax == 0 { << v.x }
+    if ax == 1 { << v.y }
+    << v.z
+}
+
+fn build_sah_bvh(tris &[]PtTriangle, tri_order $&[]int) []PtBvhNode {
+    n_tris := tris.len
+    if n_tris == 0 { << []PtBvhNode{} }
+    $nodes := []PtBvhNode{}
+    nodes.reserve(n_tris * 2)
+    z := fm.vec3(0.0, 0.0, 0.0)
+    nodes.push(PtBvhNode{bmin: z, bmax: z, left_or_first: 0, count: n_tris})
+
+    $stack := [BvhBuildJob{node_idx: 0, first: 0, count: n_tris}]
+    $sp := 1
+
+    $bin_cnt := []int{}
+    $bin_min := []fm.Vec3{}
+    $bin_max := []fm.Vec3{}
+    $right_area := []f64{}
+    $right_cnt := []int{}
+    bin_cnt.resize_zero(PT_BVH_BINS)
+    right_area.resize_zero(PT_BVH_BINS)
+    right_cnt.resize_zero(PT_BVH_BINS)
+    for _ in 0:PT_BVH_BINS {
+        bin_min.push(z)
+        bin_max.push(z)
+    }
+
+    while sp > 0 {
+        sp -= 1
+        job := stack[sp]
+        nid := job.node_idx
+        first := job.first
+        cnt := job.count
+
+        t_first := tri_order[first]
+        $bmin := tris[t_first].bmin
+        $bmax := tris[t_first].bmax
+        $cmin := tris[t_first].centroid
+        $cmax := cmin
+        for i in 1:cnt {
+            ti := tri_order[first + i]
+            bmin = fm.min_vec3(bmin, tris[ti].bmin)
+            bmax = fm.max_vec3(bmax, tris[ti].bmax)
+            cmin = fm.min_vec3(cmin, tris[ti].centroid)
+            cmax = fm.max_vec3(cmax, tris[ti].centroid)
+        }
+        nodes[nid].bmin = bmin
+        nodes[nid].bmax = bmax
+
+        if cnt <= PT_BVH_LEAF_MAX {
+            nodes[nid].left_or_first = first
+            nodes[nid].count = cnt
+            ->
+        }
+
+        ext := cmax.sub(cmin)
+        $axis := 0
+        if ext.y > ext.x && ext.y >= ext.z { axis = 1 }
+        else if ext.z > ext.x && ext.z > ext.y { axis = 2 }
+
+        axis_span := pt_vec_axis(cmax, axis) - pt_vec_axis(cmin, axis)
+        if axis_span <= 1e-7 {
+            nodes[nid].left_or_first = first
+            nodes[nid].count = cnt
+            ->
+        }
+
+        big := fm.vec3(1e30, 1e30, 1e30)
+        neg_big := fm.vec3(-1e30, -1e30, -1e30)
+        for b in 0:PT_BVH_BINS {
+            bin_cnt[b] = 0
+            bin_min[b] = big
+            bin_max[b] = neg_big
+        }
+        c_lo := pt_vec_axis(cmin, axis)
+        scale_b := f64(PT_BVH_BINS) / axis_span
+        for i in 0:cnt {
+            ti := tri_order[first + i]
+            cv := pt_vec_axis(tris[ti].centroid, axis)
+            $bi := int((cv - c_lo) * scale_b)
+            if bi < 0 { bi = 0 }
+            if bi >= PT_BVH_BINS { bi = PT_BVH_BINS - 1 }
+            bin_cnt[bi] = bin_cnt[bi] + 1
+            bin_min[bi] = fm.min_vec3(bin_min[bi], tris[ti].bmin)
+            bin_max[bi] = fm.max_vec3(bin_max[bi], tris[ti].bmax)
+        }
+
+        $r_min := big
+        $r_max := neg_big
+        $r_c := 0
+        $bi_rev := PT_BVH_BINS - 1
+        while bi_rev >= 1 {
+            if bin_cnt[bi_rev] > 0 {
+                r_min = fm.min_vec3(r_min, bin_min[bi_rev])
+                r_max = fm.max_vec3(r_max, bin_max[bi_rev])
+                r_c += bin_cnt[bi_rev]
+            }
+            right_cnt[bi_rev] = r_c
+            if r_c > 0 { right_area[bi_rev] = pt_aabb_surface_area(r_min, r_max) }
+            else { right_area[bi_rev] = 0.0 }
+            bi_rev -= 1
+        }
+
+        parent_area := math.max(1e-12, pt_aabb_surface_area(bmin, bmax))
+        $best_cost := f64(cnt)
+        $best_split := -1
+        $l_min := big
+        $l_max := neg_big
+        $l_c := 0
+        for s in 0:(PT_BVH_BINS - 1) {
+            if bin_cnt[s] > 0 {
+                l_min = fm.min_vec3(l_min, bin_min[s])
+                l_max = fm.max_vec3(l_max, bin_max[s])
+                l_c += bin_cnt[s]
+            }
+            sp1 := s + 1
+            rc := right_cnt[sp1]
+            if l_c > 0 && rc > 0 {
+                l_area := pt_aabb_surface_area(l_min, l_max)
+                cost := 0.5 + (f64(l_c) * l_area + f64(rc) * right_area[sp1]) / parent_area
+                if cost < best_cost {
+                    best_cost = cost
+                    best_split = s
+                }
+            }
+        }
+
+        $split_val := c_lo + axis_span * 0.5
+        if best_split >= 0 {
+            split_val = c_lo + (f64(best_split + 1) / f64(PT_BVH_BINS)) * axis_span
+        }
+        $i_lo := first
+        $i_hi := first + cnt - 1
+        while i_lo <= i_hi {
+            ti := tri_order[i_lo]
+            if pt_vec_axis(tris[ti].centroid, axis) < split_val {
+                i_lo += 1
+            } else {
+                tmp := tri_order[i_lo]
+                tri_order[i_lo] = tri_order[i_hi]
+                tri_order[i_hi] = tmp
+                i_hi -= 1
+            }
+        }
+        $left_cnt := i_lo - first
+        if left_cnt <= 0 || left_cnt >= cnt {
+            left_cnt = cnt / 2
+        }
+
+        left_child := nodes.len
+        nodes.push(PtBvhNode{bmin: z, bmax: z, left_or_first: 0, count: 0})
+        nodes.push(PtBvhNode{bmin: z, bmax: z, left_or_first: 0, count: 0})
+        nodes[nid].left_or_first = left_child
+        nodes[nid].count = 0
+
+        rj := BvhBuildJob{node_idx: left_child + 1, first: first + left_cnt, count: cnt - left_cnt}
+        lj := BvhBuildJob{node_idx: left_child, first: first, count: left_cnt}
+        if sp >= stack.len { stack.push(rj) } else { stack[sp] = rj }
+        sp += 1
+        if sp >= stack.len { stack.push(lj) } else { stack[sp] = lj }
+        sp += 1
+    }
+    << nodes
+}
+
+fn pt_ray_aabb(ro fm.Vec3, inv_d fm.Vec3, bmin fm.Vec3, bmax fm.Vec3, t_max f64) f64 {
+    tx0 := (bmin.x - ro.x) * inv_d.x
+    tx1 := (bmax.x - ro.x) * inv_d.x
+    $tmin := math.min(tx0, tx1)
+    $tmax := math.max(tx0, tx1)
+
+    ty0 := (bmin.y - ro.y) * inv_d.y
+    ty1 := (bmax.y - ro.y) * inv_d.y
+    tmin = math.max(tmin, math.min(ty0, ty1))
+    tmax = math.min(tmax, math.max(ty0, ty1))
+
+    tz0 := (bmin.z - ro.z) * inv_d.z
+    tz1 := (bmax.z - ro.z) * inv_d.z
+    tmin = math.max(tmin, math.min(tz0, tz1))
+    tmax = math.min(tmax, math.max(tz0, tz1))
+
+    if tmax >= math.max(0.0, tmin) && tmin < t_max {
+        << math.max(0.0, tmin)
+    }
+    << 1e30
+}
+
+fn pt_safe_inv(v f64) f64 {
+    if math.abs(v) < 1e-12 {
+        if v < 0.0 { << -1e12 }
+        << 1e12
+    }
+    << 1.0 / v
+}
+
+fn pt_intersect_bvh(
+    nodes &[]PtBvhNode,
+    tris &[]PtTriangle,
+    ro fm.Vec3,
+    rd fm.Vec3,
+    t_min f64,
+    t_max f64,
+    stack $&[]int
+) PtHit {
+    $res := PtHit{
+        hit: false,
+        t: t_max,
+        pos: fm.vec3(0.0, 0.0, 0.0),
+        local_pos: fm.vec3(0.0, 0.0, 0.0),
+        geom_n: fm.vec3(0.0, 1.0, 0.0),
+        shade_n: fm.vec3(0.0, 1.0, 0.0),
+        mat_idx: 0
+    }
+    if nodes.len == 0 { << res }
+    inv_d := fm.vec3(pt_safe_inv(rd.x), pt_safe_inv(rd.y), pt_safe_inv(rd.z))
+    if pt_ray_aabb(ro, inv_d, nodes[0].bmin, nodes[0].bmax, res.t) >= 1e29 {
+        << res
+    }
+
+    if stack.len == 0 { stack.push(0) } else { stack[0] = 0 }
+    $sp := 1
+    $best_tri := -1
+    $best_u := 0.0
+    $best_v := 0.0
+
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp]
+        nd := &nodes[nid]
+        if nd.count > 0 {
+            for i in 0:nd.count {
+                ti := nd.left_or_first + i
+                tr := &tris[ti]
+                pvec := rd.cross(tr.e2)
+                det := tr.e1.dot(pvec)
+                if math.abs(det) <= 1e-11 { -> }
+                inv_det := 1.0 / det
+                tvec := ro.sub(tr.p0)
+                u := tvec.dot(pvec) * inv_det
+                if u < 0.0 || u > 1.0 { -> }
+                qvec := tvec.cross(tr.e1)
+                v := rd.dot(qvec) * inv_det
+                if v < 0.0 || u + v > 1.0 { -> }
+                t := tr.e2.dot(qvec) * inv_det
+                if t > t_min && t < res.t {
+                    res.hit = true
+                    res.t = t
+                    best_tri = ti
+                    best_u = u
+                    best_v = v
+                }
+            }
+        } else {
+            c0 := nd.left_or_first
+            c1 := c0 + 1
+            d0 := pt_ray_aabb(ro, inv_d, nodes[c0].bmin, nodes[c0].bmax, res.t)
+            d1 := pt_ray_aabb(ro, inv_d, nodes[c1].bmin, nodes[c1].bmax, res.t)
+            if d0 < d1 {
+                if d1 < 1e29 {
+                    if sp >= stack.len { stack.push(c1) } else { stack[sp] = c1 }
+                    sp += 1
+                }
+                if d0 < 1e29 {
+                    if sp >= stack.len { stack.push(c0) } else { stack[sp] = c0 }
+                    sp += 1
+                }
+            } else {
+                if d0 < 1e29 {
+                    if sp >= stack.len { stack.push(c0) } else { stack[sp] = c0 }
+                    sp += 1
+                }
+                if d1 < 1e29 {
+                    if sp >= stack.len { stack.push(c1) } else { stack[sp] = c1 }
+                    sp += 1
+                }
+            }
+        }
+    }
+
+    if best_tri >= 0 {
+        tr := &tris[best_tri]
+        w := 1.0 - best_u - best_v
+        res.pos = ro.add(rd.scaled(res.t))
+        res.local_pos = tr.lp0.scaled(w).add(tr.lp1.scaled(best_u)).add(tr.lp2.scaled(best_v))
+        res.geom_n = tr.geom_n
+        sn := tr.n0.scaled(w).add(tr.n1.scaled(best_u)).add(tr.n2.scaled(best_v)).normalized_or_zero()
+        if sn.length_sq() > 0.25 { res.shade_n = sn } else { res.shade_n = tr.geom_n }
+        res.mat_idx = tr.mat_idx
+    }
+    << res
+}
+
+fn pt_occluded_bvh(
+    nodes &[]PtBvhNode,
+    tris &[]PtTriangle,
+    ro fm.Vec3,
+    rd fm.Vec3,
+    t_min f64,
+    t_max f64,
+    materials &[]PathTraceMaterial3D,
+    stack $&[]int
+) fm.Vec3 {
+    if nodes.len == 0 { << fm.vec3(1.0, 1.0, 1.0) }
+    inv_d := fm.vec3(pt_safe_inv(rd.x), pt_safe_inv(rd.y), pt_safe_inv(rd.z))
+    if pt_ray_aabb(ro, inv_d, nodes[0].bmin, nodes[0].bmax, t_max) >= 1e29 {
+        << fm.vec3(1.0, 1.0, 1.0)
+    }
+    if stack.len == 0 { stack.push(0) } else { stack[0] = 0 }
+    $sp := 1
+    $trans := fm.vec3(1.0, 1.0, 1.0)
+
+    while sp > 0 {
+        sp -= 1
+        nid := stack[sp]
+        nd := &nodes[nid]
+        if nd.count > 0 {
+            for i in 0:nd.count {
+                ti := nd.left_or_first + i
+                tr := &tris[ti]
+                pvec := rd.cross(tr.e2)
+                det := tr.e1.dot(pvec)
+                if math.abs(det) <= 1e-11 { -> }
+                inv_det := 1.0 / det
+                tvec := ro.sub(tr.p0)
+                u := tvec.dot(pvec) * inv_det
+                if u < 0.0 || u > 1.0 { -> }
+                qvec := tvec.cross(tr.e1)
+                v := rd.dot(qvec) * inv_det
+                if v < 0.0 || u + v > 1.0 { -> }
+                t := tr.e2.dot(qvec) * inv_det
+                if t > t_min && t < t_max {
+                    midx := tr.mat_idx
+                    mt := &materials[midx]
+                    if mt.transmission <= 0.02 {
+                        << fm.vec3(0.0, 0.0, 0.0)
+                    }
+                    tr_f := mt.transmission * 0.85
+                    trans = trans.mul_components(mt.base_color.scaled(tr_f))
+                    if trans.x + trans.y + trans.z < 0.01 {
+                        << fm.vec3(0.0, 0.0, 0.0)
+                    }
+                }
+            }
+        } else {
+            c0 := nd.left_or_first
+            c1 := c0 + 1
+            if pt_ray_aabb(ro, inv_d, nodes[c0].bmin, nodes[c0].bmax, t_max) < 1e29 {
+                if sp >= stack.len { stack.push(c0) } else { stack[sp] = c0 }
+                sp += 1
+            }
+            if pt_ray_aabb(ro, inv_d, nodes[c1].bmin, nodes[c1].bmax, t_max) < 1e29 {
+                if sp >= stack.len { stack.push(c1) } else { stack[sp] = c1 }
+                sp += 1
+            }
+        }
+    }
+    << trans
+}

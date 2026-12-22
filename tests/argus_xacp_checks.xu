@@ -1,0 +1,260 @@
+@main
+
+controls #"github.com/xulang-org/nexus/input"
+diag #"github.com/xulang-org/nexus/foundation/diagnostics"
+ecs #"github.com/xulang-org/nexus/ecs"
+fm #"github.com/xulang-org/nexus/foundation/math"
+inspect #"github.com/xulang-org/nexus/integration/inspect"
+phys #"github.com/xulang-org/nexus/physics3d"
+scene #"github.com/xulang-org/nexus/scene"
+skel #"github.com/xulang-org/nexus/animation/skeletal"
+timing #"github.com/xulang-org/nexus/timing"
+world #"github.com/xulang-org/nexus/integration/world"
+xacp #"github.com/xulang-org/nexus/xacp"
+#encoding/xun
+#errors
+#os
+#strconv
+#strings
+#time
+
+struct Reader {
+    fd int
+    remainder string
+}
+
+fn send_frame(fd int, body &string) int {
+    raw := "XACP/1\n" + str(body.len) + "\n" + *body
+    $off := 0
+    while off < raw.len {
+        $end := off + 512
+        if end > raw.len { end = raw.len }
+        n := os.socket_write(fd, raw[off:end]) >>>
+        if n <= 0 { >> errors.new("socket write failed") }
+        off += n
+    }
+    << 0
+}
+
+fn (r $&Reader) wait_readable() int {
+    for _ in 0:2000 {
+        ready := os.socket_poll(r.fd, 1) >>>
+        if ready != 0 { << 0 }
+        time.sleep(1000000)
+    }
+    >> errors.new("argus test: socket timeout")
+}
+
+fn (r $&Reader) read_line() string {
+    while true {
+        idx := strings.index_byte(&r.remainder, 10)
+        if idx >= 0 {
+            line := r.remainder[0:idx]
+            r.remainder = r.remainder[idx + 1:r.remainder.len]
+            << line
+        }
+        r.wait_readable() >>>
+        chunk := os.socket_read(r.fd, 4096) >>>
+        if chunk.len == 0 { >> errors.new("EOF") }
+        r.remainder = r.remainder + chunk
+    }
+}
+
+fn (r $&Reader) read_frame() string {
+    magic := r.read_line() >>>
+    if magic != "XACP/1" { >> errors.new("bad magic: " + magic) }
+    len_s := r.read_line() >>>
+    n := strconv.atoi(&len_s) >>>
+    while r.remainder.len < n {
+        r.wait_readable() >>>
+        chunk := os.socket_read(r.fd, 4096) >>>
+        if chunk.len == 0 { >> errors.new("EOF") }
+        r.remainder = r.remainder + chunk
+    }
+    body := r.remainder[0:n]
+    r.remainder = r.remainder[n:r.remainder.len]
+    doc := xun.parse(&body)
+    if !doc.ok() {
+        >> errors.new("invalid XUN response: " + doc.error() + " body=" + body)
+    }
+    << body
+}
+
+fn wait_poll_full(ctrl $&xacp.GameControl, tree $&scene.SceneTree, input $&controls.InputMap,
+                  logger $&diag.Logger, cvars $&diag.CVarRegistry, profiler $&timing.FrameProfiler) int {
+    for _ in 0:200 {
+        if ctrl.poll_full(tree, input, logger, cvars, profiler) { << 0 }
+        time.sleep(1000000)
+    }
+    >> errors.new("argus test: ctrl.poll_full timeout")
+}
+
+fn assert(ok bool, msg string) int {
+    if !ok { >> errors.new("argus_xacp_checks: " + msg) }
+    << 0
+}
+
+fn run() int {
+    println("=== Nexus Argus XACP & Parallel Ephemeral Port Test Suite ===")
+
+    // 1. Two concurrent headless XACP servers bound on ephemeral port 0.
+    tok := "argus-secret"
+    $c1 := xacp.attach_tcp_with_token(0, tok + "")
+    $c2 := xacp.attach_tcp_with_token(0, tok + "")
+    assert(c1.is_open() && c2.is_open(), "both ephemeral servers open") >>>
+    assert(c1.port > 0 && c2.port > 0 && c1.port != c2.port, "ephemeral ports distinct and non-zero") >>>
+    println("  [OK] concurrent ephemeral XACP ports: " + str(c1.port) + " and " + str(c2.port))
+
+    // 2. Build real subsystems and collect snapshots through integration/inspect.
+    $rw := phys.new_rigid_world(fm.vec3(0.0, -9.81, 0.0), []phys.StaticBox3D{}, []phys.StaticRamp3D{}, []phys.StaticTriangle3D{}) >>>
+    b0 := phys.dynamic_sphere_3d(fm.vec3(1.0, 2.0, 3.0), 0.5, 1.0, 0.2, 0.5) >>>
+    _ := rw.add_body(b0) >>>
+    rep := rw.step(1.0 / 60.0, 1, 4) >>>
+    c1.publish_physics_snapshot(inspect.collect_physics3d(&rw, &rep))
+
+    $sm := skel.new_state_machine()
+    st_idle := sm.add_clip_state("Idle", 0, true, 1.0) >>>
+    sm.set_initial_state(st_idle) >>>
+    sm.set_float("speed", 1.5)
+    c1.publish_anim_snapshot(inspect.collect_animation("HeroRig", &sm))
+
+    $ew := ecs.new_ecs_world()
+    e0 := ew.spawn(ecs.COMP_TRANSFORM | ecs.COMP_VELOCITY | ecs.COMP_HEALTH) >>>
+    _ := ew.set_transform(e0, fm.vec3(4.0, 5.0, 6.0), fm.vec3(1.0, 1.0, 1.0)) >>>
+    _ := ew.set_health(e0, 75.0, 100.0, 1.0) >>>
+    _ := ew.spawn(ecs.COMP_TRANSFORM) >>>
+    c1.publish_ecs_snapshot(inspect.collect_ecs(&ew, 0, 16))
+
+    $prof := timing.new_frame_profiler()
+    prof.record_frame_ms(16.5)
+    prof.record_scope_ms("ShadowPass", 2.4)
+    prof.set_counter("draw_calls", 42)
+
+    $sim := world.new_deterministic_world_3d("ArgusWorld", 32, 60, 8, 32, 32, 99) >>>
+    _ := sim.add_child_3d(sim.root(), "Probe") >>>
+    _ := sim.step_fixed() >>>
+    c1.publish_determinism_snapshot(inspect.collect_world_determinism($&sim))
+
+    $tree := scene.new_scene_tree_3d("ArgusTree", 32) >>>
+    $imap := controls.new_input_map()
+    $logger := diag.new_logger(32) >>>
+    $cvars := diag.new_cvar_registry()
+
+    fd := os.socket(2, 1, 0) >>>
+    os.connect4(fd, 127, 0, 0, 1, c1.port) >>>
+    $r := Reader{fd: fd, remainder: ""}
+
+    hello := "id: !i 1\nop: xacp.hello\nargs:\n  ver: !ver 1.0.0\n  nonce: \"argus-n1\"\n  token: \"" + tok + "\"\n"
+    send_frame(fd, &hello) >>>
+    hres := r.read_frame() >>>
+    assert(strings.contains(&hres, "ok: !b true"), "hello ok") >>>
+
+    // nexus.physics.inspect
+    q_phys := "id: !i 2\nop: nexus.physics.inspect\nargs:\n  only_awake: !b true\n  limit: !i 8\n"
+    send_frame(fd, &q_phys) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_phys := r.read_frame() >>>
+    assert(strings.contains(&r_phys, "body_count: !i 1"), "physics body_count == 1") >>>
+    assert(strings.contains(&r_phys, "returned: !i 1"), "physics returned == 1") >>>
+
+    // nexus.anim.inspect
+    q_anim := "id: !i 3\nop: nexus.anim.inspect\nargs: {}\n"
+    send_frame(fd, &q_anim) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_anim := r.read_frame() >>>
+    assert(strings.contains(&r_anim, "HeroRig") && strings.contains(&r_anim, "Idle"), "anim rig and state reported") >>>
+    assert(strings.contains(&r_anim, "param_count: !i 1"), "anim param_count == 1") >>>
+
+    // nexus.ecs.query with mask filter
+    q_ecs := "id: !i 4\nop: nexus.ecs.query\nargs:\n  mask: !i 8\n  limit: !i 10\n"
+    send_frame(fd, &q_ecs) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_ecs := r.read_frame() >>>
+    assert(strings.contains(&r_ecs, "live_count: !i 2"), "ecs live_count == 2") >>>
+    assert(strings.contains(&r_ecs, "returned: !i 1"), "ecs mask filter returned 1 entity with health") >>>
+
+    // nexus.frame.profile falls back to live FrameProfiler when snapshot not explicitly published
+    q_prof := "id: !i 5\nop: nexus.frame.profile\nargs: {}\n"
+    send_frame(fd, &q_prof) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_prof := r.read_frame() >>>
+    assert(strings.contains(&r_prof, "ShadowPass") && strings.contains(&r_prof, "draw_calls"), "profiler scopes and counters reported") >>>
+
+    // nexus.determinism.state
+    q_det := "id: !i 6\nop: nexus.determinism.state\nargs: {}\n"
+    send_frame(fd, &q_det) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_det := r.read_frame() >>>
+    assert(strings.contains(&r_det, "rng_seed: !i 99") && strings.contains(&r_det, "tick_count: !i 1"), "determinism state reported") >>>
+
+    // nexus.replay.load + nexus.replay.step
+    $rec := controls.new_recorder()
+    rec.set_metadata(99, 60) >>>
+    rec.record_key(2, 68, true) >>>
+    tape_json := rec.encode_json_v2()
+    esc_tape := strings.replace(&tape_json, "\"", "\\\"", -1)
+    q_load := "id: !i 7\nop: nexus.replay.load\nargs:\n  tape: \"" + esc_tape + "\"\n"
+    send_frame(fd, &q_load) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_load := r.read_frame() >>>
+    assert(strings.contains(&r_load, "loaded: !b true") && strings.contains(&r_load, "events: !i 1"), "replay tape loaded") >>>
+
+    q_step := "id: !i 8\nop: nexus.replay.step\nargs:\n  target_frame: !i 15\n"
+    send_frame(fd, &q_step) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_step := r.read_frame() >>>
+    assert(strings.contains(&r_step, "target_frame: !i 15"), "replay step scheduled") >>>
+    assert(c1.drain_replay_step_target() == 15, "replay target drained == 15") >>>
+
+    // nexus.controls.list & atomic optimistic CAS nexus.controls.set + busy_reason guard
+    c1.register_studio_control(xacp.StudioControlSlot{
+        id: "body.height_cm", group: "body", label: "Height",
+        value: 173.0, min_val: 135.0, max_val: 215.0, default_val: 173.0, unit: "cm"
+    })
+    c1.register_studio_control(xacp.StudioControlSlot{
+        id: "torso.waist_girth", group: "torso", label: "Waist",
+        value: 0.0, min_val: -1.0, max_val: 1.0, default_val: 0.0, unit: "norm"
+    })
+    q_clist := "id: !i 9\nop: nexus.controls.list\nargs:\n  group: \"all\"\n"
+    send_frame(fd, &q_clist) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_clist := r.read_frame() >>>
+    assert(strings.contains(&r_clist, "count: !i 2") && strings.contains(&r_clist, "body.height_cm"), "XACP controls.list returned 2 slots") >>>
+
+    // Stale CAS expected value rejects entire batch atomically
+    q_cbad := "id: !i 10\nop: nexus.controls.set\nargs:\n  mutations:\n    - id: \"torso.waist_girth\"\n      value: !f 0.25\n      expected: !f 0.0\n    - id: \"body.height_cm\"\n      value: !f 178.0\n      expected: !f 190.0\n"
+    send_frame(fd, &q_cbad) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_cbad := r.read_frame() >>>
+    assert(strings.contains(&r_cbad, "cas_conflict"), "XACP controls.set rejected stale expected value") >>>
+    assert(c1.studio_control_value("torso.waist_girth", -9.0) == 0.0, "XACP controls.set preserved sibling slot on CAS conflict") >>>
+
+    // Busy reason blocks mutation
+    c1.set_busy_reason("cloth_drape_active")
+    q_cbusy := "id: !i 11\nop: nexus.controls.set\nargs:\n  mutations:\n    - id: \"body.height_cm\"\n      value: !f 175.0\n      expected: !f 173.0\n"
+    send_frame(fd, &q_cbusy) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_cbusy := r.read_frame() >>>
+    assert(strings.contains(&r_cbusy, "editor_busy"), "XACP controls.set rejected while busy_reason active") >>>
+
+    // Clear busy reason -> CAS mutation succeeds
+    c1.set_busy_reason("")
+    q_cok := "id: !i 12\nop: nexus.controls.set\nargs:\n  mutations:\n    - id: \"body.height_cm\"\n      value: !f 175.5\n      expected: !f 173.0\n"
+    send_frame(fd, &q_cok) >>>
+    wait_poll_full($&c1, $&tree, $&imap, $&logger, $&cvars, $&prof) >>>
+    r_cok := r.read_frame() >>>
+    assert(strings.contains(&r_cok, "applied: !b true") && c1.studio_control_value("body.height_cm", 0.0) == 175.5, "XACP CAS controls.set applied") >>>
+
+    _ := os.socket_close(fd)
+    c1.close()
+    c2.close()
+    println("  [OK] all Argus XACP inspection, replay, and CAS control operations verified")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}
