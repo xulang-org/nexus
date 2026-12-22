@@ -358,6 +358,24 @@ def main() -> int:
             })
             assert not err and xh_exp["foreground_pixels"] > 100 and (xh_out / "xuhead.glb").is_file() and (xh_out / "portrait.png").is_file(), xh_exp
 
+            studio_xh = Path(td) / "studio.xuhead"
+            err, xh_bld = call_tool(proc, 33, "xuhead.studio", {
+                "action": "build_studio",
+                "out_xuhead_path": str(studio_xh),
+            })
+            assert not err and studio_xh.is_file() and xh_bld["vertex_count"] > 1000 and xh_bld["triangle_count"] > 2000, xh_bld
+
+            studio_png = Path(td) / "studio_frame.png"
+            err, xh_rf = call_tool(proc, 34, "xuhead.studio", {
+                "action": "render_frame",
+                "xuhead_path": str(studio_xh),
+                "out_png_path": str(studio_png),
+                "panel_size": 256,
+                "head_yaw_deg": 14.0,
+                "openxr_weights": oxr_w,
+            })
+            assert not err and studio_png.is_file() and xh_rf["foreground_pixels"] > 4000, xh_rf
+
             assert proc.stdin is not None
             proc.stdin.close()
             proc.wait(timeout=10)
