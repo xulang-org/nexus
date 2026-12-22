@@ -124,7 +124,7 @@ def _group_mask(
 
 
 def build_region_and_udim(
-    nv: int, vg: Optional[np.ndarray], vg_names: List[str]
+    nv: int, pos: np.ndarray, vg: Optional[np.ndarray], vg_names: List[str]
 ) -> Tuple[np.ndarray, np.ndarray]:
     region = np.full(nv, XUHEAD_REGION_SKIN, dtype=np.uint8)
     udim = np.full(nv, 1001, dtype=np.uint16)
@@ -141,6 +141,44 @@ def build_region_and_udim(
         m = _group_mask(vg, vg_names, gname, nv)
         region[m] = rid
         udim[m] = tile
+
+    # Sub-material UDIM enrichment (backward-compatible u16; vertex_region stays 0..6)
+    eye_l = _group_mask(vg, vg_names, "left_eye", nv)
+    eye_r = _group_mask(vg, vg_names, "right_eye", nv)
+    irises = _group_mask(vg, vg_names, "irises", nv)
+    pupils = _group_mask(vg, vg_names, "pupils", nv)
+    udim[eye_l & irises] = 1022
+    udim[eye_r & irises] = 1023
+    udim[eye_l & pupils] = 1032
+    udim[eye_r & pupils] = 1033
+
+    teeth_u = _group_mask(vg, vg_names, "upper_teeth_and_gums", nv)
+    teeth_l = _group_mask(vg, vg_names, "lower_teeth_and_gums", nv)
+    gums = _group_mask(vg, vg_names, "gums", nv)
+    teeth = _group_mask(vg, vg_names, "teeth", nv)
+    udim[teeth_u & gums & ~teeth] = 1014
+    udim[teeth_l & gums & ~teeth] = 1015
+
+    lips = _group_mask(vg, vg_names, "upper_lip", nv) | _group_mask(vg, vg_names, "lower_lip", nv)
+    mouth_sock = _group_mask(vg, vg_names, "mouth_sock", nv)
+    udim[mouth_sock & ~lips] = 1013
+    udim[lips] = 1011
+
+    brow_zone = _group_mask(vg, vg_names, "left_brow_region", nv) | _group_mask(vg, vg_names, "right_brow_region", nv)
+    if np.any(brow_zone):
+        ax = np.abs(pos[:, 0])
+        py = pos[:, 1]
+        pz = pos[:, 2]
+        t_brow = np.clip((ax - 0.013) / 0.043, 0.0, 1.0)
+        y_center = 0.317 + 0.0035 * np.sin(np.pi * t_brow)
+        brow_arch = (
+            brow_zone
+            & (ax >= 0.013)
+            & (ax <= 0.056)
+            & (np.abs(py - y_center) <= 0.0045)
+            & (pz >= 0.098)
+        )
+        udim[brow_arch] = 1012
     return region, udim
 
 
@@ -300,6 +338,7 @@ def decimate_anatomical_lod(
 
     # Vertex anatomical preservation priorities (higher = keep detail)
     prio = np.ones(nv, dtype=np.float64)
+    prio[pos[:, 2] > 0.05] = np.maximum(prio[pos[:, 2] > 0.05], 2.2)
     prio_groups = [
         ("irises", 60.0),
         ("pupils", 80.0),
@@ -329,10 +368,10 @@ def decimate_anatomical_lod(
             key = (u, v) if u < v else (v, u)
             edge_count[key] = edge_count.get(key, 0) + 1
 
-    # Lock boundary & cross-region vertices so anatomical seams never tear
+    # Lock boundary, cross-region & cross-sub-material UDIM vertices so seams stay crisp
     locked = [False] * nv
     for (u, v), cnt in edge_count.items():
-        if cnt != 2 or region[u] != region[v]:
+        if cnt != 2 or region[u] != region[v] or udim[u] != udim[v]:
             locked[u] = True
             locked[v] = True
 
@@ -594,7 +633,7 @@ def convert_npz_to_xuhead(
     tri_uvs = d["triangle_uvs"].astype(np.float32) if "triangle_uvs" in d.files else None
 
     uvs = build_vertex_uvs(nv, tris, tri_uvs)
-    region, udim = build_region_and_udim(nv, vg, vg_names)
+    region, udim = build_region_and_udim(nv, pos, vg, vg_names)
     joints4, weights4 = normalize_skinning_top4(d["skinning_weights"], nv, nj)
 
     if drop_cornea:
