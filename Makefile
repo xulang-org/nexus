@@ -1302,7 +1302,7 @@ face-sculpt-3d-test: mesh-shaders canvas-shaders
 	$(PYTHON) tools/package_face_studio_app.py
 	./build/face-sculpt-3d-checks build/nexus-face-sculpt-3d
 
-.PHONY: site site-serve xuhead-test
+.PHONY: site site-serve xuhead-test gnm-import
 xuhead-test: sdk
 	mkdir -p build
 	$(XU) build $(XU_BUILD_FLAGS) tests/xuhead_checks.xu -o build/xuhead-checks
@@ -1311,6 +1311,12 @@ xuhead-test: sdk
 	./build/nexus-xuhead-3d --output build/xuhead_demo --panel-size 256
 	$(XU) build $(XU_BUILD_FLAGS) cmd/nexus_mcp -o build/nexus-mcp
 	$(PYTHON) tests/nexus_mcp_checks.py --bin build/nexus-mcp
+
+gnm-import:
+	mkdir -p build/gnm
+	$(PYTHON) tools/import_gnm_xuhead.py --from-hf --variant openxr_head --output build/gnm/gnm_openxr_head.xuhead
+	$(PYTHON) tools/import_gnm_xuhead.py --from-hf --variant openxr_head --live-lod --output build/gnm/gnm_openxr_head_live.xuhead
+	$(PYTHON) tools/import_gnm_xuhead.py --from-hf --variant head --keep-cornea --output build/gnm/gnm_head_pca.xuhead
 
 site:
 	python3 ../xulang-org/site-kit/build.py --repo . --output site/dist

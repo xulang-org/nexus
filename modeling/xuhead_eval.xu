@@ -60,6 +60,12 @@ pub fn openxr68_to_xuhead_expression(model &xuhead.XuHeadModel, oxr &[]f64) []f6
     d_ex := model.header.expression_dim
     $out := []f64{}
     for _ in 0:d_ex { out.push(0.0) }
+    if model.header.is_openxr68_direct() {
+        for i in 0:rm.OPENXR_FACE_PARAM_COUNT {
+            out[i] = clamp_xuhead_f64(oxr[i], 0.0, 1.0)
+        }
+        << out
+    }
     if d_ex > xuhead.XUHEAD_EXPR_BLINK_L {
         out[xuhead.XUHEAD_EXPR_BLINK_L] = clamp_xuhead_f64(oxr[rm.OXR_EYES_CLOSED_L], 0.0, 1.0)
     }
@@ -173,52 +179,43 @@ fn clone_xuhead_mat4(src &[]fm.Mat4) []fm.Mat4 {
     << out
 }
 
-pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHeadEvalResult {
+pub struct XuHeadIdentityCache {
+    pub identity []f64
+    pub base_pos []f32
+    pub joint_rest []fm.Vec3
+    pub expr_v_min []int
+    pub expr_v_max []int
+}
+
+pub fn prepare_xuhead_identity_cache(model &xuhead.XuHeadModel, identity &[]f64) XuHeadIdentityCache {
     model.validate() >>>
-    params.validate() >>>
     h := &model.header
     nv := h.vertex_count
     j_cnt := h.joint_count
     d_id := h.identity_dim
     d_ex := h.expression_dim
-
-    if params.identity.len > d_id {
+    if identity.len > d_id {
         >> errors.new("nexus xuhead: identity param vector exceeds model identity_dim")
     }
-    if params.expression.len > d_ex {
-        >> errors.new("nexus xuhead: expression param vector exceeds model expression_dim")
-    }
-    if params.joint_rotations.len > j_cnt {
-        >> errors.new("nexus xuhead: joint_rotations exceeds model joint_count")
-    }
-
     n3 := nv * 3
-    $bind_f32 := []f32{}
-    bind_f32.reserve(n3)
-    for k in 0:n3 { bind_f32.push(model.template_pos[k]) }
+    $id_copy := []f64{}
+    id_copy.reserve(identity.len)
+    for i in 0:identity.len { id_copy.push(identity[i]) }
 
-    for i in 0:params.identity.len {
-        w := params.identity[i]
+    $base_pos := []f32{}
+    base_pos.reserve(n3)
+    for k in 0:n3 { base_pos.push(model.template_pos[k]) }
+    for i in 0:identity.len {
+        w := identity[i]
         if math.abs(w) > 1e-9 {
             alpha := f32(w)
             base := i * n3
             for k in 0:n3 {
-                bind_f32[k] = bind_f32[k] + alpha * model.identity_basis[base + k]
-            }
-        }
-    }
-    for i in 0:params.expression.len {
-        w := params.expression[i]
-        if math.abs(w) > 1e-9 {
-            alpha := f32(w)
-            base := i * n3
-            for k in 0:n3 {
-                bind_f32[k] = bind_f32[k] + alpha * model.expression_basis[base + k]
+                base_pos[k] = base_pos[k] + alpha * model.identity_basis[base + k]
             }
         }
     }
 
-    // Identity-conditioned joint centers: J_B = J + sum_i beta_i * Q_i
     $joint_rest := []fm.Vec3{}
     joint_rest.reserve(j_cnt)
     for j in 0:j_cnt {
@@ -231,8 +228,8 @@ pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHea
     }
     if model.joint_id_deltas.len > 0 {
         j3 := j_cnt * 3
-        for i in 0:params.identity.len {
-            w := params.identity[i]
+        for i in 0:identity.len {
+            w := identity[i]
             if math.abs(w) > 1e-9 {
                 base := i * j3
                 for j in 0:j_cnt {
@@ -247,6 +244,45 @@ pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHea
         }
     }
 
+    $emin := []int{}
+    $emax := []int{}
+    emin.reserve(d_ex)
+    emax.reserve(d_ex)
+    for e in 0:d_ex {
+        base := e * n3
+        $lo := nv
+        $hi := -1
+        for vi in 0:nv {
+            k := base + vi * 3
+            if math.abs(f64(model.expression_basis[k])) > 1e-7 ||
+                math.abs(f64(model.expression_basis[k + 1])) > 1e-7 ||
+                math.abs(f64(model.expression_basis[k + 2])) > 1e-7 {
+                if vi < lo { lo = vi }
+                hi = vi
+            }
+        }
+        emin.push(lo)
+        emax.push(hi)
+    }
+
+    << XuHeadIdentityCache{
+        identity: id_copy,
+        base_pos: base_pos,
+        joint_rest: joint_rest,
+        expr_v_min: emin,
+        expr_v_max: emax
+    }
+}
+
+fn evaluate_xuhead_from_bind(
+    model &xuhead.XuHeadModel,
+    bind_f32 &[]f32,
+    joint_rest &[]fm.Vec3,
+    params &rm.XuHeadParams
+) XuHeadEvalResult {
+    h := &model.header
+    nv := h.vertex_count
+    j_cnt := h.joint_count
     $world_mats := []fm.Mat4{}
     $inv_binds := []fm.Mat4{}
     $skin_mats := []fm.Mat4{}
@@ -323,12 +359,16 @@ pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHea
         eye_r = world_mats[xuhead.XUHEAD_JOINT_EYE_R].transform_point(fm.vec3(0.0, 0.0, 0.0)).add(tau)
     }
 
+    $jr_out := []fm.Vec3{}
+    jr_out.reserve(j_cnt)
+    for j in 0:j_cnt { jr_out.push(joint_rest[j]) }
+
     << XuHeadEvalResult{
         bind_mesh: bind_mesh,
         posed_mesh: posed_mesh,
         skin_weights: skin_w,
         joint_names: xuhead.default_xuhead_joint_names(j_cnt),
-        joint_rest_positions: joint_rest,
+        joint_rest_positions: jr_out,
         joint_world_matrices: world_mats,
         inverse_bind_matrices: inv_binds,
         skin_matrices: skin_mats,
@@ -337,6 +377,121 @@ pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHea
         head_bounds: fm.Aabb3{minimum: bmin, maximum: bmax},
         region_vertex_counts: model.region_vertex_counts()
     }
+}
+
+pub fn evaluate_xuhead_cached(
+    model &xuhead.XuHeadModel,
+    cache &XuHeadIdentityCache,
+    params &rm.XuHeadParams
+) XuHeadEvalResult {
+    params.validate() >>>
+    h := &model.header
+    nv := h.vertex_count
+    d_ex := h.expression_dim
+    if params.expression.len > d_ex {
+        >> errors.new("nexus xuhead: expression param vector exceeds model expression_dim")
+    }
+    if params.joint_rotations.len > h.joint_count {
+        >> errors.new("nexus xuhead: joint_rotations exceeds model joint_count")
+    }
+    n3 := nv * 3
+    $bind_f32 := []f32{}
+    bind_f32.reserve(n3)
+    for k in 0:n3 { bind_f32.push(cache.base_pos[k]) }
+    for i in 0:params.expression.len {
+        w := params.expression[i]
+        if math.abs(w) > 1e-6 && i < cache.expr_v_min.len {
+            v0 := cache.expr_v_min[i]
+            v1 := cache.expr_v_max[i]
+            if v1 >= v0 {
+                alpha := f32(w)
+                base := i * n3
+                k_start := v0 * 3
+                k_end := (v1 + 1) * 3
+                for k in k_start:k_end {
+                    bind_f32[k] = bind_f32[k] + alpha * model.expression_basis[base + k]
+                }
+            }
+        }
+    }
+    << evaluate_xuhead_from_bind(model, &bind_f32, &cache.joint_rest, params) >>>
+}
+
+pub fn evaluate_xuhead(model &xuhead.XuHeadModel, params &rm.XuHeadParams) XuHeadEvalResult {
+    model.validate() >>>
+    params.validate() >>>
+    h := &model.header
+    nv := h.vertex_count
+    j_cnt := h.joint_count
+    d_id := h.identity_dim
+    d_ex := h.expression_dim
+
+    if params.identity.len > d_id {
+        >> errors.new("nexus xuhead: identity param vector exceeds model identity_dim")
+    }
+    if params.expression.len > d_ex {
+        >> errors.new("nexus xuhead: expression param vector exceeds model expression_dim")
+    }
+    if params.joint_rotations.len > j_cnt {
+        >> errors.new("nexus xuhead: joint_rotations exceeds model joint_count")
+    }
+
+    n3 := nv * 3
+    $bind_f32 := []f32{}
+    bind_f32.reserve(n3)
+    for k in 0:n3 { bind_f32.push(model.template_pos[k]) }
+
+    for i in 0:params.identity.len {
+        w := params.identity[i]
+        if math.abs(w) > 1e-9 {
+            alpha := f32(w)
+            base := i * n3
+            for k in 0:n3 {
+                bind_f32[k] = bind_f32[k] + alpha * model.identity_basis[base + k]
+            }
+        }
+    }
+    for i in 0:params.expression.len {
+        w := params.expression[i]
+        if math.abs(w) > 1e-9 {
+            alpha := f32(w)
+            base := i * n3
+            for k in 0:n3 {
+                bind_f32[k] = bind_f32[k] + alpha * model.expression_basis[base + k]
+            }
+        }
+    }
+
+    // Identity-conditioned joint centers: J_B = J + sum_i beta_i * Q_i
+    $joint_rest := []fm.Vec3{}
+    joint_rest.reserve(j_cnt)
+    for j in 0:j_cnt {
+        jb := j * 3
+        joint_rest.push(fm.vec3(
+            f64(model.joint_rest_pos[jb]),
+            f64(model.joint_rest_pos[jb + 1]),
+            f64(model.joint_rest_pos[jb + 2])
+        ))
+    }
+    if model.joint_id_deltas.len > 0 {
+        j3 := j_cnt * 3
+        for i in 0:params.identity.len {
+            w := params.identity[i]
+            if math.abs(w) > 1e-9 {
+                base := i * j3
+                for j in 0:j_cnt {
+                    jb := base + j * 3
+                    joint_rest[j] = joint_rest[j].add(fm.vec3(
+                        w * f64(model.joint_id_deltas[jb]),
+                        w * f64(model.joint_id_deltas[jb + 1]),
+                        w * f64(model.joint_id_deltas[jb + 2])
+                    ))
+                }
+            }
+        }
+    }
+
+    << evaluate_xuhead_from_bind(model, &bind_f32, &joint_rest, params) >>>
 }
 
 pub fn build_xuhead_skinned_glb_spec(

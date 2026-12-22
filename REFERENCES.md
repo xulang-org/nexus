@@ -73,7 +73,7 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 
 ### Parametric Digital Humans & Facial Expression Standards
 
-- **Generative aNthropometric Model (Architectural Inspiration)**: Google Research (July 2026), [*GNM Head: A Generative aNthropometric Model of the human head*](https://arxiv.org/abs/2607.23687) — architectural design inspiration (spatially isolated anatomical regions, internal oral/ocular geometry, and identity-conditioned joint centers); independently implemented from scratch in pure Xu with zero external weights or runtime dependencies in `formats/xuhead/`, `resources/modeling/xuhead_params.xu`, `modeling/xuhead_eval.xu`, and `integration/agent/xuhead_agent.xu`.
+- **Generative aNthropometric Model (Weights Importer & Architectural Inspiration)**: Google Research (July 2026), [*GNM Head: A Generative aNthropometric Model of the human head*](https://arxiv.org/abs/2607.23687), official Apache-2.0 weights [`google/gnm-v4`](https://huggingface.co/google/gnm-v4) — pure-Xu `.xuhead` v1 runtime (`formats/xuhead/`, `resources/modeling/xuhead_params.xu`, `modeling/xuhead_eval.xu`, `integration/agent/xuhead_agent.xu`) plus optional offline `.npz` -> `.xuhead` converter in `tools/import_gnm_xuhead.py` (SHA-256 verified, zero runtime Python/NumPy dependency, no large weights committed to git).
 - **OpenXR Facial Tracking (`XR_ANDROID_face_tracking`)**: Khronos Group OpenXR Specification ([`XrFaceParameterIndicesANDROID`, 68 facial & tongue parameters](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrFaceParameterIndicesANDROID.html)) — implemented in `resources/modeling/xuhead_params.xu`.
 
 ### WebAssembly Host Boundary & Text Encoding
