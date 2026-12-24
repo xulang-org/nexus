@@ -71,6 +71,14 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 - **AgX Filmic Display Transform**: Troy Sobotka, [*AgX Display Transform*](https://github.com/sobotka/AgX) — implemented in `rendering/three_d/soft_pathtrace_denoise3d.xu`.
 - **Marschner Hair Scattering**: Stephen R. Marschner, Henrik Wann Jensen, Mike Cammarano, Steve Worley, Pat Hanrahan (ACM TOG / SIGGRAPH 2003), [*Light Scattering from Human Hair Fibers*](https://doi.org/10.1145/882262.882345) — implemented in `modeling/hair_groom.xu` and `rendering/three_d/soft_hdr_hair3d.xu`.
 
+### Graphics APIs, Shading Languages & 3D Interchange Standards
+
+- **Apple Metal Shading Language (MSL)**: Apple Inc., [*Metal Shading Language Specification*](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf) — targeted natively in `rendering/three_d/shaders/*.msl` and `rendering/two_d/shaders/`.
+- **Khronos OpenGL Shading Language (GLSL 4.50) & SPIR-V**: Khronos Group, [*The OpenGL Shading Language, Version 4.50*](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.450.pdf) and [*SPIR-V Specification*](https://registry.khronos.org/SPIR-V/) — targeted natively in `rendering/three_d/shaders/*.{vert,frag,comp}` and `rendering/two_d/shaders/`, with cross-backend parity verified by `tests/shader_cross_backend_checks.py`.
+- **Microsoft HLSL Shader Model 6.0**: Microsoft Corporation, [*HLSL Specification (Shader Model 6.0)*](https://microsoft.github.io/hlsl-specs/specs/hlsl.pdf) — targeted natively in `rendering/three_d/shaders/*.hlsl`.
+- **Khronos WebGL 2.0**: Khronos Group, [*WebGL 2.0 Specification*](https://registry.khronos.org/webgl/specs/latest/2.0/) — targeted in `platform/webgl/canvas.js`, `platform/webgl/minigame_host.js`, and `platform/webgl/wasm.js`.
+- **Khronos glTF 2.0**: Khronos Group, [*glTF 2.0 Specification*](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) — implemented in `formats/gltf/glb.xu`, `formats/gltf/encode_glb.xu`, `formats/gltf/glb_meshes.xu`, and `formats/gltf/skin_pose.xu`.
+
 ### WebAssembly Host Boundary & Text Encoding
 
 - **WASI Preview 1 & Strict UTF-8**: WASI [*wasi_snapshot_preview1*](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md) and IETF [*RFC 3629 (UTF-8)*](https://www.rfc-editor.org/rfc/rfc3629) — implemented in `platform/webgl/wasm.js`.

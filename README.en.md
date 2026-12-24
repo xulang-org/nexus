@@ -124,6 +124,8 @@ For GPU and window stdlib details and cross-backend samples, see [guides/RENDERI
 | XuScript bytecode, zero-alloc scalar VM, Fibers, dual-track AOT | Xu stdlib `script/{bytecode,vm,compiler,aot}` (34 host ABIs registered via `script/profile`) |
 | Scene tree, FrameGraph/PBR/IBL/DDGI pipelines, physics/nav/AI/audio/editor | Nexus Engine |
 
+> **Pure-Xu GPU & Shader Stack**: Nexus Engine's GPU rendering and 56-shader 3D pipeline are implemented natively in pure Xu over the Xu standard library `gpu` / `window` packages, targeting native backend shader languages (MSL / GLSL 450 / HLSL SM 6.0 / WebGL 2.0) with **zero dependency on Rust `wgpu` or `naga`**. Optional desktop interactive windowing links system SDL 3.4+ solely for OS surface and input presentation; headless core checks and software rendering (`make check-core test-core`) have zero SDL or GPU runtime dependency.
+
 ## CI & Releases
 
 - `python3 tools/ci_run.py --modes all`: cross-platform CI entry point covering architecture/boundary/cross-backend shader & release-identity contract checks (`contracts`), 3 native `.xulib` bridge builds (`native`: `nexus_steam` / `nexus_console` / `nexus_taptap`), per-backend shader generation (`shaders`), static checks on core entry points (`check`), windowless/GPU-free core regression suite (`test`), and 7 distributable CLI/Studio tool builds (`build-tools`).

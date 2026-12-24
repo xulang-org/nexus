@@ -124,6 +124,8 @@ GPU 与窗口标准库细则及跨后端样例见 [guides/RENDERING.zh-CN.md](gu
 | XuScript 字节码、零分配标量 VM、协程 Fiber 与双轨 AOT | Xu 标准库 `script/{bytecode,vm,compiler,aot}`（通过 `script/profile` 注册 34 项宿主 ABI） |
 | 场景树、帧图/PBR/IBL/DDGI 管线、物理/导航/AI/音频/编辑器 | Nexus 游戏引擎负责 |
 
+> **纯 Xu GPU 与着色器栈说明**：Nexus Engine 的 GPU 渲染与 56 套 3D 着色器管线完全基于纯 Xu 与标准库 `gpu` / `window` 构建，直接面向原生后端着色器语言（MSL / GLSL 450 / HLSL SM 6.0 / WebGL 2.0），**不依赖 Rust `wgpu` 或 `naga`**。桌面交互窗口可选动态链接系统 SDL 3.4+ 仅用于操作系统表面与输入呈现；无头核心检查与软件渲染路径（`make check-core test-core`）零 SDL、零 GPU 运行时依赖。
+
 ## CI 与版本发布
 
 - `python3 tools/ci_run.py --modes all`：跨平台 CI 入口，涵盖架构/边界/跨后端着色器与版本身份契约检查（`contracts`）、3 个原生 `.xulib` 桥接构建（`native`：`nexus_steam` / `nexus_console` / `nexus_taptap`）、各后端着色器生成（`shaders`）、核心入口静态检查（`check`）、无窗口/无 GPU 核心回归测试集（`test`）及 7 个发行 CLI/Studio 工具构建（`build-tools`）。
