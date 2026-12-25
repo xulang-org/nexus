@@ -10,22 +10,22 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.9`（对齐 **Xu SDK v0.20.5**）。
+Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.9`（对齐 **Xu SDK v0.20.24**）。
 
 引擎以组合与显式生命周期为核心架构：2D/3D 渲染与窗口全面建立在 Xu 标准库 `gpu` / `window` 之上；场景树（`SceneTree` + `RuntimeWorld`）、显式帧图（`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`）、Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer、Clustered Forward（`16×16×24`，最高 1024 光源）、Split-Sum GGX IBL、L1 SH + DDGI、GTAO / SSR / Karis Bloom / ACES / TAA、模块化软件 HDR/光栅渲染（`soft_hdr_*3d` / `software_*3d`）、GPU Compute 3×4 线性蒙皮与动画状态机、6-DOF 刚体（`MAX_RIGID_BODIES = 1024`）/ XPBD / 关节布娃娃 / 载具物理、分块 NavMesh + RVO 避障、零分配 XuScript VM 与双轨 C99/Xu AOT、`AssetVfs` / `AssetServer` 签名资源包管线、Audio DSP 与 Spatial 2.0、XACP 自动化控制、XUUI 编辑器（`cmd/project_editor`）与多平台导出均由 Nexus 独立提供；全部 56 套 3D 着色器已提供 MSL / GLSL 450 / HLSL SM 6.0 三后端源码与一致性校验（实机 GPU 像素验证当前覆盖 macOS arm64 / Metal，并包含 iOS / Android / 微信小游戏 / 抖音小游戏工程导出）。
 
-当前使用 Xu **0.20.5**（编译器、标准库与原生桥接工具必须来自同一 SDK）。关于手机实机历史基线（Android Sony XQ-BE72 / iOS iPhone 8）与小程序/小游戏详情，请查阅 [多平台构建与商店发行指南](guides/PLATFORMS.zh-CN.md)。
+当前使用 Xu **0.20.24**（编译器、标准库与原生桥接工具必须来自同一 SDK）。关于手机实机历史基线（Android Sony XQ-BE72 / iOS iPhone 8）与小程序/小游戏详情，请查阅 [多平台构建与商店发行指南](guides/PLATFORMS.zh-CN.md)。
 
 ## 构建所需的 Xu SDK
 
-使用 Xu **0.20.5** 工具链（可直接复用本地已安装或自举构建的 SDK）：
+使用 Xu **0.20.24** 工具链（可直接复用本地已安装或自举构建的 SDK）：
 
 ```sh
 # 1. 若已将同一版本 SDK 安装到 ~/.xu 或设置 env，先激活环境：
 source ~/.xu/env.sh
 make sdk
 
-# 2. 或直接使用工作区内/旁侧的 Xu 0.20.5 SDK：
+# 2. 或直接使用工作区内/旁侧的 Xu 0.20.24 SDK：
 NEXUS_XU_SDK="$(pwd)/build/xu-sdk-0.19.0"
 export NEXUS_XU_SDK
 export XU_ROOT="$NEXUS_XU_SDK" XU_STDLIB_ROOT="$NEXUS_XU_SDK/src" XUPATH="$NEXUS_XU_SDK/src:$NEXUS_XU_SDK/packages" XU="$NEXUS_XU_SDK/bin/xu"
@@ -33,12 +33,12 @@ export PATH="$NEXUS_XU_SDK/bin:$PATH"
 make sdk
 ```
 
-`make sdk` 应输出 `PASS: Xu SDK 0.20.5`。最小消费项目清单 `xu.xun` 示例：
+`make sdk` 应输出 `PASS: Xu SDK 0.20.24`。最小消费项目清单 `xu.xun` 示例：
 
 ```yaml
 module: example/my_game
 version: !ver 0.1.0
-xu: !ver 0.20.5
+xu: !ver 0.20.24
 deps:
   nexus: github.com/xulang-org/nexus@^0.1.9
 ```
@@ -68,10 +68,10 @@ deps:
 
 ## 快速开始与常用命令
 
-构建与运行需要 **Xu 0.20.5**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库（macOS 可通过 `brew install sdl3 pkg-config` 安装；详细环境与着色器准备见 [渲染指南](guides/RENDERING.zh-CN.md#gpu-后端)）。
+构建与运行需要 **Xu 0.20.24**、Clang、Python 3，以及 SDL 3.4+ 开发头文件和运行库（macOS 可通过 `brew install sdl3 pkg-config` 安装；详细环境与着色器准备见 [渲染指南](guides/RENDERING.zh-CN.md#gpu-后端)）。
 
 ```sh
-# 1. 验证工具链（默认使用 PATH 中的 xu，也可用 XU 选择 Xu 0.20.5 SDK）
+# 1. 验证工具链（默认使用 PATH 中的 xu，也可用 XU 选择 Xu 0.20.24 SDK）
 make sdk
 
 # 2. 跨平台全模式 CI 检查（契约 + 原生桥 + 着色器 + 62 静态检查 + 69 无头测试 + 6 工具构建）
@@ -123,6 +123,8 @@ GPU 与窗口标准库细则及跨后端样例见 [guides/RENDERING.zh-CN.md](gu
 | 标量数学、二进制、序列化、密码学、PNG/JPEG 编码 | Xu 标准库 `math`、`encoding/*`、`crypto/*`、`image/{png,jpeg}` |
 | XuScript 字节码、零分配标量 VM、协程 Fiber 与双轨 AOT | Xu 标准库 `script/{bytecode,vm,compiler,aot}`（通过 `script/profile` 注册 34 项宿主 ABI） |
 | 场景树、帧图/PBR/IBL/DDGI 管线、物理/导航/AI/音频/编辑器 | Nexus 游戏引擎负责 |
+
+> **纯 Xu GPU 与着色器栈说明**：Nexus Engine 的 GPU 渲染与 56 套 3D 着色器管线完全基于纯 Xu 与标准库 `gpu` / `window` 构建，直接面向原生后端着色器语言（MSL / GLSL 450 / HLSL SM 6.0 / WebGL 2.0），**不依赖 Rust `wgpu` 或 `naga`**。桌面交互窗口可选动态链接系统 SDL 3.4+ 仅用于操作系统表面与输入呈现；无头核心检查与软件渲染路径（`make check-core test-core`）零 SDL、零 GPU 运行时依赖。
 
 ## CI 与版本发布
 

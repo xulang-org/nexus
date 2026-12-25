@@ -231,7 +231,7 @@ CPU 与真实 GPU 回归用两个场景共享一个 GLB，同时保留第三个�
 ```yaml
 module: example/my_game
 version: !ver 0.1.0
-xu: !ver 0.20.5
+xu: !ver 0.20.24
 require:
   "github.com/xulang-org/nexus": file:/path/to/nexus
 ```
