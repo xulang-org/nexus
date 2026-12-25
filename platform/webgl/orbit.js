@@ -94,6 +94,8 @@ class OrbitController {
         this._lastPinchDist = 0;
         this._lastPinchMidX = 0;
         this._lastPinchMidY = 0;
+        this._lastPair0 = null;
+        this._lastPair1 = null;
 
         this._velYaw = 0;
         this._velPitch = 0;
@@ -165,7 +167,14 @@ class OrbitController {
         const midY = (a.y + b.y) * 0.5;
         let changed = false;
 
-        if (this._lastPinchDist > 1 && dist > 1) {
+        var dx0 = this._lastPair0 ? (a.x - this._lastPair0[0]) : 0;
+        var dy0 = this._lastPair0 ? (a.y - this._lastPair0[1]) : 0;
+        var dx1 = this._lastPair1 ? (b.x - this._lastPair1[0]) : 0;
+        var dy1 = this._lastPair1 ? (b.y - this._lastPair1[1]) : 0;
+        var step0 = Math.hypot(dx0, dy0);
+        var step1 = Math.hypot(dx1, dy1);
+        var cosSim = (step0 > 0.2 && step1 > 0.2) ? ((dx0 * dx1 + dy0 * dy1) / (step0 * step1)) : 0.0;
+        if (cosSim <= 0.55 && this._lastPinchDist > 1 && dist > 1) {
             const scale = this._lastPinchDist / dist;
             const nextDistance = clamp(this.distance * scale, this.minDistance, this.maxDistance);
             if (nextDistance !== this.distance) {
@@ -183,6 +192,8 @@ class OrbitController {
         this._lastPinchDist = dist;
         this._lastPinchMidX = midX;
         this._lastPinchMidY = midY;
+        this._lastPair0 = [a.x, a.y];
+        this._lastPair1 = [b.x, b.y];
         return changed;
     }
 
@@ -478,6 +489,8 @@ class OrbitController {
         this._lastPinchDist = Math.hypot(b.x - a.x, b.y - a.y);
         this._lastPinchMidX = (a.x + b.x) * 0.5;
         this._lastPinchMidY = (a.y + b.y) * 0.5;
+        this._lastPair0 = [a.x, a.y];
+        this._lastPair1 = [b.x, b.y];
     }
 
     _applyPanDelta(dx, dy, trackVelocity) {

@@ -51,6 +51,41 @@ PNG 解码与音频输出直接由纯 Xu 标准库 `#image/png` 与 `#audio/stre
 使用上文的 SDK 和 Node.js，在 Nexus 根目录运行 `make douyin-test`。
 
 `make douyin` 仅生成 `build/nexus-douyin`。在抖音开发者工具中按「小游戏」导入此目录并选择自己的小游戏 AppID，也可用 `tools/build_miniprogram.py --platform douyin --appid <AppID>` 写入工程配置。 [导入指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/guide/minigame/develop/)
+
+## 抖音小站高性能运行时（`xiaozhan_runtime.js`）
+
+`platform/webgl/xiaozhan_runtime.js` 提供面向抖音小站（`dy` 容器）的 ES2017 零依赖运行时底座（兼容 `minigame_fortify_checks.py` 静态审计）：
+
+- `detectSoftwareWebGL(gl)`：仅识别 SwiftShader / llvmpipe 等软件渲染器，避免真机硬件 GPU 误触发降频锁死。
+- `createTwoFingerTracker()`：校准的双指捏合缩放（张开放大 / 捏合缩小）+ `cosSim > 0.55` 平行平移防误触 + 单指锚点保护。
+- `createXiaozhanScheduler()`：硬件 GPU 直驱原生 `requestAnimationFrame` 并主动设置 `dy.setPreferredFramesPerSecond(60)` 与 `dy.platform.setTouchThrottle(0)`；静态空闲 0% GPU 休眠；按实测帧耗时平滑调整分辨率倍率（`1.0 → 0.85 → 0.72`）与阴影更新间隔（软件渲染器仍按固定间隔让出主线程）。
+- `createXiaozhanHudGate()`：交互拖拽/缩放期间抑制动态引导元素的离屏 2D 纹理重传，仅在离散 UI 状态变化或松手后提交上传。
+- `createXiaozhanInput()`：直连 `dy.onTouchStart/Move/End/Cancel` 与桌面鼠标 `pointer*` 兜底，内置触点去重且不读取 `canvasX/canvasY`。
+- `createXiaozhanCloudArchive()` / `createXiaozhanLifecycle()`：封装 `dy.loadArchive/saveArchive`（先读后写 + 3.1s 合并防限频）以及 `deferFeedReady` / `onLifecycleChange` / `watchSafeArea` 生命周期。
+
+运行 `make douyin-xiaozhan-test` 执行全部回归测试。
+
+## 统一 WebGL 3D 管线（`NX3D` v1 / `NXH1`）、双格式 SDK 与统一构建器
+
+Nexus 为微信/抖音小游戏、抖音小站与 Web 提供官方统一 WebGL 1 3D 栈，消除各游戏自造 `renderer3d.js`、手写字节偏移 `codec.xu` 与跨项目拷贝运行时脚本：
+
+- **轻量纯 Xu 3D 核心**：
+  - `resources/camera/gl_camera.xu`：标准 OpenGL `[-1, 1]` NDC 透视（含竖屏光轴偏移 `shift_ndc_y`）、`mat4_look_at`、轨道/FPS 相机、射线反投影与世界坐标投影。
+  - `resources/mesh/builder3d.xu`：变换拼接、26 面圆角倒角盒、车削旋转体、圆环与平滑法线重算。
+- **游标编解码器与 `NX3D` v1 帧协议（`integration/rendering/webgl/`）**：
+  - `state_codec.xu`：`BinWriter` / `BinReader`（带版本头与越界保护，零字符串拷贝）及 `O(n)` 转义安全的 `HostJsonWriter`。
+  - `scene3d_wire.xu`：统一可扩展的 `NX3D` v1 帧编码器（144 B 基头 + 最多 32 个 `custom_f32`、16 B/20 B 量化网格、56 B 实例、自动不透明按网格排序与半透明从远到近排序）。
+  - `NXE1` 默认状态/宿主预算升级为 `MAX_STATE_BYTES = 524288`（512 KiB）、`MAX_HOST_BYTES = 131072`（128 KiB），`wasm.js` 支持按需配置（硬上限 4 MiB / 1 MiB）。
+- **官方 JS 运行时模块（`platform/webgl/`，严格 ES2017 IIFE+CJS）**：
+  - `renderer3d.js`：`NexusRenderer3D`（内置 `NX3D` v1 与兼容 `NXS3` 88/104/132 B 解码、`NXH1` 高模包保护槽位、阴影 FBO、多材质 PBR/金属/塑料/发光/玻璃/阴影着色、自定义 `backdropFS`/`objectFS`/`extraUniforms` 钩子、单 Quad 2D HUD 叠加层与上下文丢失恢复）。
+  - `audio.js`：`WebGLAudioBank` / `createAudioBank`（统一 `dy`/`wx`/`tt`/Web AudioContext 解码缓冲与 `createInnerAudioContext`/`HTMLAudioElement` 池、首击解锁、中断恢复与 BGM 循环）。
+- **工具链（`tools/`）**：
+  - `webgl_sdk.py`：零正则干净导出 CJS（含 `minigame_fortify` 清洗）与原生 ESM（含 `index.js` barrel）。
+  - `gen_state_codec.py`：由声明式 JSON Schema 生成基于 `BinWriter`/`BinReader` 的 `codec.xu`。
+  - `bake_nxh1.py`：纯 Python 离线 `NXH1` 量化高模烘焙与校验工具（含 Wavefront OBJ 加载）。
+  - `build_webgl_app.py`：统一构建器，封装 `wasm32-wasi` 编译、Wasm3 `max_locals <= 900` 门禁、SDK 导出、小站官方脚手架拷贝、禁用后缀检查与包体预算校验。
+
+运行 `make webgl-3d-pipeline-test webgl-sdk-test` 验证全部新增模块与工具。
 ## 小程序与小游戏 3D WebGL 测试
 
 使用上文的 SDK，安装 Node.js，在 Nexus 根目录运行测试。

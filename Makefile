@@ -449,6 +449,17 @@ douyin: layers sdk
 douyin-test: douyin
 	node tests/douyin_webgl.cjs
 
+douyin-xiaozhan-test:
+	node tests/douyin_xiaozhan_runtime.cjs
+
+webgl-3d-pipeline-test: layers sdk
+	$(XU) run tests/webgl_3d_pipeline_checks.xu
+
+webgl-sdk-test:
+	node tests/webgl_sdk_runtime_checks.cjs
+	node tests/webgl_sdk_esm_checks.mjs
+	$(PYTHON) tests/webgl_tools_checks.py
+
 miniprogram-3d: layers sdk
 	$(PYTHON) tools/build_miniprogram.py --scene 3d --xu "$(XU)"
 

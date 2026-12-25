@@ -1,7 +1,7 @@
 (function () {
 "use strict";
 
-const RECOMMEND_OPENLINK = "TWFRCqV5WeM2AkMXhKwJ03MhfPOieJfAsvXKUbWvQFQtLyyA5etMPabBehga950uzfZcH3Vi3QeEh41xRGEVFw";
+const RECOMMEND_OPENLINK = "";
 
 function detectPlatform(explicit) {
     if (explicit) return explicit;
@@ -21,6 +21,10 @@ class AdManager {
         this.platform = detectPlatform(platform);
         this.api = options.api || getPlatformApi(this.platform);
         this.enableAds = Boolean(options.enableAds);
+        this.isDevTools = typeof options.isDevTools === "boolean"
+            ? options.isDevTools
+            : getDeviceProfile(this.api).isDevTools;
+        this.allowDevToolsLiveAds = Boolean(options.allowDevToolsLiveAds);
         this.preApprovalMode = options.preApprovalMode || "mock";
         this.rewardAdUnitId = options.rewardAdUnitId || "";
         this.interstitialAdUnitId = options.interstitialAdUnitId || "";
@@ -33,11 +37,33 @@ class AdManager {
         this.onMockAdRequest = typeof options.onMockAdRequest === "function" ? options.onMockAdRequest : null;
         this._busy = false;
         this._rewardAd = null;
+        this._rewardAdUnitId = "";
         this._rewardHandler = null;
         this._rewardErrHandler = null;
+        this._rewardBoundErr = null;
         this._interstitialAd = null;
+        this._interstitialAdUnitId = "";
+        this._interstitialErrHandler = null;
         this._bannerAd = null;
         this._bannerVisible = false;
+    }
+
+    _canUseLiveAds() {
+        return this.enableAds && (!this.isDevTools || this.allowDevToolsLiveAds);
+    }
+
+    _detachRewardError() {
+        if (this._rewardAd && this._rewardBoundErr && typeof this._rewardAd.offError === "function") {
+            try { this._rewardAd.offError(this._rewardBoundErr); } catch (_) {}
+        }
+        this._rewardBoundErr = null;
+    }
+
+    _detachInterstitialError() {
+        if (this._interstitialAd && this._interstitialErrHandler && typeof this._interstitialAd.offError === "function") {
+            try { this._interstitialAd.offError(this._interstitialErrHandler); } catch (_) {}
+        }
+        this._interstitialErrHandler = null;
     }
 
     isBusy() {
@@ -57,12 +83,8 @@ class AdManager {
     }
 
     _clearRewardListeners() {
-        if (!this._rewardAd) return;
-        if (this._rewardHandler && typeof this._rewardAd.offClose === "function") {
+        if (this._rewardAd && this._rewardHandler && typeof this._rewardAd.offClose === "function") {
             this._rewardAd.offClose(this._rewardHandler);
-        }
-        if (this._rewardErrHandler && typeof this._rewardAd.offError === "function") {
-            this._rewardAd.offError(this._rewardErrHandler);
         }
         this._rewardHandler = null;
         this._rewardErrHandler = null;
@@ -75,11 +97,20 @@ class AdManager {
             return false;
         }
         const api = this.api;
-        if (this.enableAds && this.rewardAdUnitId && api && typeof api.createRewardedVideoAd === "function") {
+        if (this._canUseLiveAds() && this.rewardAdUnitId && api && typeof api.createRewardedVideoAd === "function") {
             this._busy = true;
             this._pauseAudio();
-            if (!this._rewardAd) {
+            if (!this._rewardAd || this._rewardAdUnitId !== this.rewardAdUnitId) {
+                this._clearRewardListeners();
+                this._detachRewardError();
                 this._rewardAd = api.createRewardedVideoAd({ adUnitId: this.rewardAdUnitId });
+                this._rewardAdUnitId = this.rewardAdUnitId;
+                this._rewardBoundErr = (err) => {
+                    if (this._rewardErrHandler) this._rewardErrHandler(err);
+                };
+                if (this._rewardAd && typeof this._rewardAd.onError === "function") {
+                    this._rewardAd.onError(this._rewardBoundErr);
+                }
             }
             this._clearRewardListeners();
             let settled = false;
@@ -104,10 +135,15 @@ class AdManager {
                 });
             };
             if (typeof this._rewardAd.onClose === "function") this._rewardAd.onClose(this._rewardHandler);
-            if (typeof this._rewardAd.onError === "function") this._rewardAd.onError(this._rewardErrHandler);
             try {
                 Promise.resolve(this._rewardAd.show())
-                    .catch(() => Promise.resolve(this._rewardAd.load()).then(() => this._rewardAd.show()))
+                    .catch(() => {
+                        if (settled || !this._rewardAd) return;
+                        return Promise.resolve(this._rewardAd.load()).then(() => {
+                            if (settled || !this._rewardAd) return;
+                            return this._rewardAd.show();
+                        });
+                    })
                     .catch((err) => {
                         finish({
                             status: "failed",
@@ -149,15 +185,21 @@ class AdManager {
     }
 
     maybeShowInterstitial(runCount, nowMs = Date.now()) {
-        if (!this.enableAds || !this.interstitialAdUnitId) return false;
+        if (!this._canUseLiveAds() || !this.interstitialAdUnitId) return false;
         if (this._busy) return false;
         if (runCount < this.interstitialMinRuns) return false;
         if (nowMs - this.lastInterstitialMs < this.interstitialCooldownMs) return false;
         const api = this.api;
         if (!api || typeof api.createInterstitialAd !== "function") return false;
         this.lastInterstitialMs = nowMs;
-        if (!this._interstitialAd) {
+        if (!this._interstitialAd || this._interstitialAdUnitId !== this.interstitialAdUnitId) {
+            this._detachInterstitialError();
             this._interstitialAd = api.createInterstitialAd({ adUnitId: this.interstitialAdUnitId });
+            this._interstitialAdUnitId = this.interstitialAdUnitId;
+            this._interstitialErrHandler = () => {};
+            if (this._interstitialAd && typeof this._interstitialAd.onError === "function") {
+                this._interstitialAd.onError(this._interstitialErrHandler);
+            }
         }
         try {
             Promise.resolve(this._interstitialAd.show()).catch(() => {});
@@ -166,7 +208,7 @@ class AdManager {
     }
 
     setBannerVisible(visible, layout = {}) {
-        const want = Boolean(visible) && this.enableAds && Boolean(this.bannerAdUnitId);
+        const want = Boolean(visible) && this._canUseLiveAds() && Boolean(this.bannerAdUnitId);
         const api = this.api;
         if (!api || typeof api.createBannerAd !== "function") {
             this._bannerVisible = false;
@@ -200,11 +242,15 @@ class AdManager {
 
     destroy() {
         this._clearRewardListeners();
+        this._detachRewardError();
+        this._detachInterstitialError();
         if (this._bannerAd && typeof this._bannerAd.destroy === "function") {
             this._bannerAd.destroy();
         }
         this._rewardAd = null;
+        this._rewardAdUnitId = "";
         this._interstitialAd = null;
+        this._interstitialAdUnitId = "";
         this._bannerAd = null;
         this._bannerVisible = false;
         this._busy = false;
@@ -252,9 +298,13 @@ function getDeviceProfile(api) {
         } catch (_e1) {}
     }
     const lowPlat = platform.toLowerCase();
+    const lowBrand = brand.toLowerCase();
+    const ua = (typeof navigator !== "undefined" && navigator && typeof navigator.userAgent === "string")
+        ? navigator.userAgent
+        : "";
     const isHarmonyPC = lowPlat === "ohos_pc";
     const isHarmonyOS = lowPlat === "ohos" || isHarmonyPC || /^HarmonyOS/i.test(system);
-    const isDevTools = lowPlat === "devtools";
+    const isDevTools = lowPlat === "devtools" || lowBrand === "devtools" || /devtools/i.test(ua);
     return {
         platform: lowPlat,
         system: system,
@@ -558,7 +608,7 @@ function createHostAdapter(platformName, options = {}) {
     }
 
     function createAdManager(adOptions = {}) {
-        return new AdManager(platform, Object.assign({ api: api }, adOptions));
+        return new AdManager(platform, Object.assign({ api: api, isDevTools: deviceProfile.isDevTools }, adOptions));
     }
 
     const createPageManagerFn = typeof options.createPageManager === "function"
@@ -575,8 +625,9 @@ function createHostAdapter(platformName, options = {}) {
         onStateChange: typeof options.onRecommendStateChange === "function" ? options.onRecommendStateChange : null,
     };
 
-    function canRecommend() {
-        return Boolean(createPageManagerFn);
+    function canRecommend(customOpenlink) {
+        const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
+        return Boolean(createPageManagerFn && link);
     }
 
     function isRecommendShowing() {
@@ -653,10 +704,11 @@ function createHostAdapter(platformName, options = {}) {
 
     function preloadRecommend(customOpenlink) {
         if (!createPageManagerFn) return Promise.resolve(false);
+        const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
+        if (!link) return Promise.resolve(false);
         if (recommendLoadPromise) return recommendLoadPromise;
         const pm = ensureRecommendPageManager();
         if (!pm) return Promise.resolve(false);
-        const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
         if (typeof pm.load !== "function") {
             recommendLoaded = true;
             recommendLoadPromise = Promise.resolve(true);
@@ -686,6 +738,10 @@ function createHostAdapter(platformName, options = {}) {
             return Promise.resolve(false);
         }
         const link = customOpenlink || options.recommendOpenlink || RECOMMEND_OPENLINK;
+        if (!link) {
+            done({ status: "unconfigured", isRecommended: false, hasRecommendedFlag: false });
+            return Promise.resolve(false);
+        }
         const pm = ensureRecommendPageManager();
         if (!pm) {
             done({ status: "unsupported", isRecommended: false, hasRecommendedFlag: false });
@@ -760,10 +816,121 @@ function createHostAdapter(platformName, options = {}) {
         recommendActiveCallback = null;
     }
 
-    const getRankManagerFn = typeof options.getRankManager === "function"
-        ? options.getRankManager
-        : (api && typeof api.getRankManager === "function" ? function () { return api.getRankManager(); } : null);
+    let gameClubPm = null;
+    let gameClubBusy = false;
+
+    function canOpenGameClub() {
+        return Boolean(createPageManagerFn);
+    }
+
+    function openGameClub(openlink, callback) {
+        const done = typeof callback === "function" ? callback : function () {};
+        const link = typeof openlink === "string" ? openlink.trim() : "";
+        if (!link) {
+            done({ status: "error", errCode: -1, errMsg: "missing_openlink" });
+            return Promise.resolve(false);
+        }
+        if (!createPageManagerFn) {
+            done({ status: "unsupported", errCode: -2, errMsg: "page_manager_unsupported" });
+            return Promise.resolve(false);
+        }
+        if (gameClubBusy) {
+            done({ status: "busy", errCode: -7, errMsg: "page_manager_busy" });
+            return Promise.resolve(false);
+        }
+        let pm = null;
+        try {
+            pm = createPageManagerFn();
+        } catch (err) {
+            done({ status: "error", errCode: -2, errMsg: String((err && err.message) || "create_failed") });
+            return Promise.resolve(false);
+        }
+        if (!pm || typeof pm.load !== "function" || typeof pm.show !== "function") {
+            done({ status: "unsupported", errCode: -2, errMsg: "page_manager_incomplete" });
+            return Promise.resolve(false);
+        }
+        if (gameClubPm && typeof gameClubPm.destroy === "function") {
+            try { gameClubPm.destroy(); } catch (_e) {}
+        }
+        gameClubPm = pm;
+        gameClubBusy = true;
+        let audioPaused = false;
+        let settled = false;
+        function finishOnce(payload) {
+            if (settled) return;
+            settled = true;
+            gameClubBusy = false;
+            done(payload);
+        }
+        if (typeof pm.on === "function") {
+            pm.on("show", function () {
+                gameClubBusy = false;
+                if (!audioPaused && recommendHooks.onPauseAudio) {
+                    audioPaused = true;
+                    try { recommendHooks.onPauseAudio(); } catch (_e) {}
+                }
+                reportEvent("game_club_show", {});
+            });
+            pm.on("destroy", function () {
+                gameClubBusy = false;
+                if (audioPaused && recommendHooks.onResumeAudio) {
+                    audioPaused = false;
+                    try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                }
+                if (gameClubPm === pm) gameClubPm = null;
+                reportEvent("game_club_destroy", {});
+            });
+            pm.on("error", function (err) {
+                if (audioPaused && recommendHooks.onResumeAudio) {
+                    audioPaused = false;
+                    try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                }
+                const code = (err && typeof err.errCode === "number") ? err.errCode : -5;
+                const msg = String((err && (err.errInfo || err.errMsg || err.message)) || "openlink_error");
+                reportEvent("game_club_error", { code: code });
+                finishOnce({ status: "error", errCode: code, errMsg: msg });
+            });
+        }
+        try {
+            return Promise.resolve(pm.load({ openlink: link })).then(function (loadRes) {
+                return Promise.resolve(pm.show()).then(function () {
+                    reportEvent("game_club_open", {});
+                    finishOnce({ status: "shown", data: loadRes || null });
+                    return true;
+                });
+            }).catch(function (err) {
+                if (audioPaused && recommendHooks.onResumeAudio) {
+                    audioPaused = false;
+                    try { recommendHooks.onResumeAudio(); } catch (_e) {}
+                }
+                const code = (err && typeof err.errCode === "number") ? err.errCode : -5;
+                const msg = String((err && (err.errInfo || err.errMsg || err.message)) || "load_failed");
+                reportEvent("game_club_error", { code: code });
+                finishOnce({ status: "error", errCode: code, errMsg: msg });
+                return false;
+            });
+        } catch (err) {
+            const code = (err && typeof err.errCode === "number") ? err.errCode : -5;
+            const msg = String((err && (err.errInfo || err.errMsg || err.message)) || "invoke_failed");
+            finishOnce({ status: "error", errCode: code, errMsg: msg });
+            return Promise.resolve(false);
+        }
+    }
+
+    const rankManagerEnabled = options.enableRankManager !== false;
+    const getRankManagerFn = !rankManagerEnabled
+        ? null
+        : (typeof options.getRankManager === "function"
+            ? options.getRankManager
+            : (api && typeof api.getRankManager === "function" ? function () { return api.getRankManager(); } : null));
     let rankManagerInst = null;
+    const missingRankKeys = new Set();
+
+    function isMissingRankKeyError(err) {
+        if (!err) return false;
+        const msg = String(err.errMsg || err.message || err);
+        return /score\s*key\s*does\s*not\s*exist|invalid\s*score\s*key/i.test(msg);
+    }
 
     function ensureRankManager() {
         if (!getRankManagerFn) return null;
@@ -799,6 +966,10 @@ function createHostAdapter(platformName, options = {}) {
             finish({ ok: false, reason: "invalid" });
             return;
         }
+        if (missingRankKeys.has(key)) {
+            finish({ ok: false, reason: "missing_key" });
+            return;
+        }
         const rm = ensureRankManager();
         if (!rm || typeof rm.update !== "function") {
             finish({ ok: false, reason: "unsupported" });
@@ -808,7 +979,10 @@ function createHostAdapter(platformName, options = {}) {
             scoreKey: key,
             score: numScore,
             success: function (res) { finish({ ok: true, res: res }); },
-            fail: function (err) { finish({ ok: false, reason: "fail", err: err }); },
+            fail: function (err) {
+                if (isMissingRankKeyError(err)) missingRankKeys.add(key);
+                finish({ ok: false, reason: "fail", err: err });
+            },
         };
         if (extra && typeof extra.subScoreKey === "number") {
             const sub = extra.subScoreKey | 0;
@@ -817,6 +991,7 @@ function createHostAdapter(platformName, options = {}) {
         try {
             rm.update(req);
         } catch (err) {
+            if (isMissingRankKeyError(err)) missingRankKeys.add(key);
             finish({ ok: false, reason: "error", err: err });
         }
     }
@@ -836,13 +1011,20 @@ function createHostAdapter(platformName, options = {}) {
             ? scoreKeys
             : (typeof scoreKeys === "string" && scoreKeys ? [scoreKeys] : []);
         const keys = [];
+        let sawValidKey = false;
         for (let i = 0; i < rawKeys.length; i += 1) {
             if (typeof rawKeys[i] === "string" && rawKeys[i].trim()) {
-                keys.push(rawKeys[i].trim());
+                const trimmed = rawKeys[i].trim();
+                sawValidKey = true;
+                if (!missingRankKeys.has(trimmed)) keys.push(trimmed);
             }
         }
-        if (keys.length === 0) {
+        if (!sawValidKey) {
             finish({ ok: false, scores: {}, reason: "invalid" });
+            return;
+        }
+        if (keys.length === 0) {
+            finish({ ok: false, scores: {}, reason: "missing_key" });
             return;
         }
         const rm = ensureRankManager();
@@ -859,6 +1041,9 @@ function createHostAdapter(platformName, options = {}) {
                 finish({ ok: true, scores: scores, res: res });
             },
             fail: function (err) {
+                if (isMissingRankKeyError(err)) {
+                    for (let i = 0; i < keys.length; i += 1) missingRankKeys.add(keys[i]);
+                }
                 finish({ ok: false, scores: {}, reason: "fail", err: err });
             },
         };
@@ -868,6 +1053,9 @@ function createHostAdapter(platformName, options = {}) {
         try {
             rm.getScore(req);
         } catch (err) {
+            if (isMissingRankKeyError(err)) {
+                for (let i = 0; i < keys.length; i += 1) missingRankKeys.add(keys[i]);
+            }
             finish({ ok: false, scores: {}, reason: "error", err: err });
         }
     }
@@ -899,9 +1087,38 @@ function createHostAdapter(platformName, options = {}) {
         preloadRecommend: preloadRecommend,
         showRecommend: showRecommend,
         destroyRecommend: destroyRecommend,
+        canOpenGameClub: canOpenGameClub,
+        openGameClub: openGameClub,
         canRankScore: canRankScore,
         updateRankScore: updateRankScore,
         getRankScore: getRankScore,
+        getPowerState: function () {
+            let batteryPct = 100;
+            let charging = true;
+            let lowPowerMode = false;
+            let thermalState = "nominal";
+            if (api && typeof api.getBatteryInfoSync === "function") {
+                try {
+                    const b = api.getBatteryInfoSync();
+                    if (b && typeof b.level === "number" && Number.isFinite(b.level)) {
+                        batteryPct = b.level;
+                    }
+                    if (b && typeof b.isCharging === "boolean") {
+                        charging = b.isCharging;
+                    }
+                } catch (_e) {}
+            }
+            if (deviceProfile && typeof deviceProfile.benchmarkLevel === "number" && deviceProfile.benchmarkLevel > 0 && deviceProfile.benchmarkLevel < 15) {
+                thermalState = "fair";
+                lowPowerMode = true;
+            }
+            return evaluatePowerBudget({
+                batteryPct: batteryPct,
+                charging: charging,
+                lowPowerMode: lowPowerMode,
+                thermalState: thermalState,
+            });
+        },
         setupUpdateManager: (function () {
             let updatePrompted = false;
             function wireUpdateManager() {
@@ -953,6 +1170,35 @@ function createHostAdapter(platformName, options = {}) {
     };
 }
 
+function evaluatePowerBudget(raw) {
+    const info = raw && typeof raw === "object" ? raw : {};
+    const batteryPct = Math.max(0, Math.min(100, Number.isFinite(info.batteryPct) ? Math.round(info.batteryPct) : 100));
+    const charging = Boolean(info.charging);
+    const lowPowerMode = Boolean(info.lowPowerMode);
+    const thRaw = String(info.thermalState || "nominal").toLowerCase();
+    const thermalState = thRaw === "critical" || thRaw === "serious" || thRaw === "fair" ? thRaw : "nominal";
+    let recommendedQualityScale = 1.0;
+    let recommendedTargetFps = 60;
+    if (thermalState === "critical") {
+        recommendedQualityScale = 0.45;
+        recommendedTargetFps = 30;
+    } else if (thermalState === "serious" || (lowPowerMode && !charging && batteryPct <= 20)) {
+        recommendedQualityScale = 0.65;
+        recommendedTargetFps = 30;
+    } else if (thermalState === "fair" || lowPowerMode || (!charging && batteryPct <= 25)) {
+        recommendedQualityScale = 0.85;
+        recommendedTargetFps = 45;
+    }
+    return {
+        batteryPct: batteryPct,
+        charging: charging,
+        lowPowerMode: lowPowerMode,
+        thermalState: thermalState,
+        recommendedQualityScale: recommendedQualityScale,
+        recommendedTargetFps: recommendedTargetFps,
+    };
+}
+
 const exported = {
     RECOMMEND_OPENLINK: RECOMMEND_OPENLINK,
     AdManager: AdManager,
@@ -960,6 +1206,7 @@ const exported = {
     detectPlatform: detectPlatform,
     getDeviceProfile: getDeviceProfile,
     parseLaunchInfoFromOptions: parseLaunchInfoFromOptions,
+    evaluatePowerBudget: evaluatePowerBudget,
 };
 
 if (typeof globalThis !== "undefined") {

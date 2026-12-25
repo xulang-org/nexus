@@ -100,6 +100,10 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("tests/solid_pipe_checks.xu", False, None),
     ("tests/pathtrace_agx_checks.xu", False, None),
     ("tests/solid_pipe_bench_checks.xu", False, None),
+    ("examples/xuhead_3d/main.xu", False, None),
+    ("tests/xuhead_checks.xu", False, None),
+    ("tests/nx2d_checks.xu", False, None),
+    ("tests/webgl_3d_pipeline_checks.xu", False, None),
 )
 
 # Pure-CPU headless tests that run across all 5 CI platforms without GPU/display.
@@ -183,4 +187,7 @@ HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/solid_pipe_checks.xu", "solid-pipe-checks", (), {}),
     ("tests/pathtrace_agx_checks.xu", "pathtrace-agx-checks", (), {}),
     ("tests/solid_pipe_bench_checks.xu", "solid-pipe-bench-checks", (), {}),
+    ("tests/nx2d_checks.xu", "nx2d-checks", (), {}),
+    ("tests/xuhead_checks.xu", "xuhead-checks", (), {}),
+    ("tests/webgl_3d_pipeline_checks.xu", "webgl-3d-pipeline-checks", (), {}),
 )

@@ -115,7 +115,7 @@ def test_wasm_fortify_and_tamper_detection() -> None:
 
 def test_runtime_sanitization_and_static_audit() -> None:
     for plat in ("wechat", "douyin", "web"):
-        for rt_name in ("canvas.js", "wasm.js", "minigame_host.js", "orbit.js"):
+        for rt_name in ("canvas.js", "wasm.js", "minigame_host.js", "orbit.js", "xiaozhan_runtime.js", "renderer3d.js", "audio.js"):
             raw = (ROOT / "platform/webgl" / rt_name).read_text(encoding="utf-8")
             sanitized = mf.sanitize_nexus_runtime_js(raw, target_platform=plat, strip_async_wasm=True)
             errs = mf.audit_js_source(sanitized, rt_name, target_platform=plat, require_iife=True)
