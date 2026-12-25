@@ -1090,6 +1090,46 @@ NexusRenderer3D.prototype.dispose = function () {
 
 NexusRenderer3D.prototype.close = NexusRenderer3D.prototype.dispose;
 
+// Pure ES2017 CPU reference mirroring DEFAULT_OBJ_FS_BODY for cross-pipeline material parity checks.
+function evaluateDefaultMaterialSample(params) {
+    var p = params || {};
+    var col = p.color || [0.5, 0.5, 0.5];
+    var matKind = typeof p.matKind === "number" ? p.matKind : 0;
+    var param = typeof p.param === "number" ? p.param : 0.0;
+    var ambient = typeof p.ambient === "number" ? p.ambient : 1.0;
+    var ndl = typeof p.ndl === "number" ? Math.max(0.0, p.ndl) : 0.7;
+    var ndv = typeof p.ndv === "number" ? Math.max(0.0, p.ndv) : 0.8;
+    var ndh = typeof p.ndh === "number" ? Math.max(0.0, p.ndh) : 0.75;
+    function aces(x) {
+        var v = Math.max(0.0, x);
+        return Math.min(1.0, Math.max(0.0, (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)));
+    }
+    if (matKind > 2.5 && matKind < 3.5) {
+        var gain = 1.15 + Math.max(0.0, param) * 0.6;
+        return [aces(col[0] * gain), aces(col[1] * gain), aces(col[2] * gain)];
+    }
+    var albedo = [
+        Math.pow(Math.max(col[0], 0.001), 2.2),
+        Math.pow(Math.max(col[1], 0.001), 2.2),
+        Math.pow(Math.max(col[2], 0.001), 2.2),
+    ];
+    var isMetal = matKind > 0.5 && matKind < 1.5;
+    var isPlastic = matKind > 1.5 && matKind < 2.5;
+    var rough = isMetal ? 0.24 : (isPlastic ? 0.30 : 0.62);
+    var shininess = 128.0 + (16.0 - 128.0) * rough;
+    var specScale = isMetal ? 1.15 : (isPlastic ? 0.62 : 0.16);
+    var specMix = isMetal ? 0.85 : 0.0;
+    var spec = Math.pow(ndh, shininess) * specScale * ndl;
+    var rim = Math.pow(1.0 - ndv, 3.0);
+    var out = [0, 0, 0];
+    for (var i = 0; i < 3; i += 1) {
+        var specCol = 0.04 + (albedo[i] - 0.04) * specMix;
+        var lit = albedo[i] * (0.28 * ambient + 0.85 * ndl + rim * 0.24) + specCol * spec;
+        out[i] = Math.pow(aces(lit), 1.0 / 2.2);
+    }
+    return out;
+}
+
 var exported = {
     NX3D_MAGIC: NX3D_MAGIC,
     NXS3_MAGIC: NXS3_MAGIC,
@@ -1101,6 +1141,7 @@ var exported = {
     parseNx3dFrame: parseNx3dFrame,
     parseNxs3Frame: parseNxs3Frame,
     parseNxh1Pack: parseNxh1Pack,
+    evaluateDefaultMaterialSample: evaluateDefaultMaterialSample,
     NexusRenderer3D: NexusRenderer3D,
 };
 

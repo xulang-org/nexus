@@ -1,0 +1,670 @@
+@"github.com/xulang-org/nexus/integration/agent"
+
+fm #"github.com/xulang-org/nexus/foundation/math"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+rlight #"github.com/xulang-org/nexus/resources/lighting"
+rmesh #"github.com/xulang-org/nexus/resources/mesh"
+scene #"github.com/xulang-org/nexus/scene"
+shd #"github.com/xulang-org/nexus/assets/shaders/three_d"
+webgl #"github.com/xulang-org/nexus/integration/rendering/webgl"
+#encoding/json
+#errors
+#gpu
+#math
+#strconv
+#strings
+
+pub const PARITY_SWATCH_SIZE = 48
+pub const MAX_LUMA_DRIFT = 0.20
+pub const MAX_TINT_DRIFT = 0.10
+const PARITY_DISK_RATIO = 0.36
+const PARITY_SPHERE_RADIUS = 0.82
+const PARITY_EYE_Z = 2.05
+const PARITY_FOV_RAD = 0.85
+
+pub struct PipelineSwatchMetrics {
+    pub pipeline string
+    pub available bool
+    pub mean_luma f64
+    pub mean_r f64
+    pub mean_g f64
+    pub mean_b f64
+    pub contrast f64
+    pub highlight_ratio f64
+    pub wire_bytes int
+}
+
+pub struct PipelinePairDrift {
+    pub pair string
+    pub luma_diff f64
+    pub tint_diff f64
+    pub within_tolerance bool
+}
+
+pub struct MaterialParityReport {
+    pub material_name string
+    pub passed bool
+    pub gpu_evaluated bool
+    pub energy_conserved bool
+    pub metrics []PipelineSwatchMetrics
+    pub drifts []PipelinePairDrift
+}
+
+pub struct RenderParitySuiteReport {
+    pub passed bool
+    pub roughness_monotonic bool
+    pub metallic_tint_ok bool
+    pub emissive_dominant_ok bool
+    pub materials []MaterialParityReport
+}
+
+fn parity_clamp01(v f64) f64 {
+    if v < 0.0 { << 0.0 }
+    if v > 1.0 { << 1.0 }
+    << v
+}
+
+fn parity_pow(base f64, exp f64) f64 {
+    if base <= 0.0 { << 0.0 }
+    << math.pow_f64(base, exp)
+}
+
+fn parity_linear_to_srgb(v f64) f64 {
+    c := parity_clamp01(v)
+    if c <= 0.0031308 { << c * 12.92 }
+    << 1.055 * parity_pow(c, 1.0 / 2.4) - 0.055
+}
+
+fn parity_pack_rgba8(rgb fm.Vec3, alpha f64) int {
+    r := int(math.round(parity_linear_to_srgb(rgb.x) * 255.0))
+    g := int(math.round(parity_linear_to_srgb(rgb.y) * 255.0))
+    b := int(math.round(parity_linear_to_srgb(rgb.z) * 255.0))
+    a := int(math.round(parity_clamp01(alpha) * 255.0))
+    << (r << 24) | (g << 16) | (b << 8) | a
+}
+
+fn parity_aces_film(x f64) f64 {
+    v := math.max(0.0, x)
+    << parity_clamp01((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
+}
+
+fn parity_fmt_f(v f64, prec int) string {
+    << strconv.format_float(v, 102, prec) >>> (err) {
+        _ := err
+        << "0.0"
+    }
+}
+
+fn parity_b_str(v bool) string {
+    if v { << "true" }
+    << "false"
+}
+
+fn sample_rgba_disk_metrics(name string, px &[]u8, w int, h int, wire_bytes int) PipelineSwatchMetrics {
+    cx := f64(w) * 0.5
+    cy := f64(h) * 0.5
+    rad_sq := (f64(w) * PARITY_DISK_RATIO) * (f64(w) * PARITY_DISK_RATIO)
+    $sum_r := 0.0
+    $sum_g := 0.0
+    $sum_b := 0.0
+    $sum_l := 0.0
+    $sum_l2 := 0.0
+    $hi_cnt := 0
+    $cnt := 0
+    for y in 0:h {
+        for x in 0:w {
+            dx := f64(x) + 0.5 - cx
+            dy := f64(y) + 0.5 - cy
+            if (dx * dx + dy * dy) > rad_sq { -> }
+            off := (y * w + x) * 4
+            rf := f64(int(px[off])) / 255.0
+            gf := f64(int(px[off + 1])) / 255.0
+            bf := f64(int(px[off + 2])) / 255.0
+            luma := 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+            sum_r += rf
+            sum_g += gf
+            sum_b += bf
+            sum_l += luma
+            sum_l2 += luma * luma
+            if luma > 0.72 { hi_cnt += 1 }
+            cnt += 1
+        }
+    }
+    if cnt == 0 {
+        << PipelineSwatchMetrics{
+            pipeline: name, available: false,
+            mean_luma: 0.0, mean_r: 0.0, mean_g: 0.0, mean_b: 0.0,
+            contrast: 0.0, highlight_ratio: 0.0, wire_bytes: wire_bytes
+        }
+    }
+    n := f64(cnt)
+    mean_l := sum_l / n
+    var_l := math.max(0.0, (sum_l2 / n) - (mean_l * mean_l))
+    << PipelineSwatchMetrics{
+        pipeline: name,
+        available: true,
+        mean_luma: mean_l,
+        mean_r: sum_r / n,
+        mean_g: sum_g / n,
+        mean_b: sum_b / n,
+        contrast: math.sqrt(var_l),
+        highlight_ratio: f64(hi_cnt) / n,
+        wire_bytes: wire_bytes
+    }
+}
+
+fn eval_soft_hdr_swatch(
+    sphere_cpu &rmesh.MeshData3D,
+    base fm.Vec3,
+    metallic f64,
+    roughness f64,
+    emission fm.Vec3,
+    sun_dir fm.Vec3,
+    sun_rad fm.Vec3
+) PipelineSwatchMetrics {
+    w := PARITY_SWATCH_SIZE
+    h := PARITY_SWATCH_SIZE
+    $dev := ren3.open_3d_headless(w, h) >>>
+    eye := fm.vec3(0.0, 0.0, PARITY_EYE_Z)
+    view := scene.look_at_3d(eye, fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj := scene.perspective_3d(PARITY_FOV_RAD, 1.0, 0.25, 20.0) >>>
+    vp := proj.multiply(view)
+
+    sun := rlight.directional(sun_dir, sun_rad) >>>
+    env := rlight.environment(fm.vec3(0.06, 0.07, 0.08), eye, 1.0, [sun]) >>>
+    dev.set_soft_ibl(
+        fm.vec3(0.45, 0.55, 0.72),
+        fm.vec3(0.32, 0.34, 0.38),
+        fm.vec3(0.18, 0.16, 0.14),
+        sun_dir, sun_rad, 0.9
+    ) >>>
+
+    $sphere_gpu := dev.upload(sphere_cpu) >>>
+    mat := ren3.material_3d(base, metallic, roughness, emission) >>>
+    $pp := ren3.post_process_defaults_3d()
+    pp.ao_enabled = false
+    pp.ssss_enabled = false
+    pp.bloom_enabled = false
+    pp.aces_tonemap = true
+
+    dev.begin_soft_hdr(255) >>>
+    _ := dev.draw_material_reference(sphere_gpu.reference(), fm.identity_3d(), vp, &mat, &env) >>>
+    dev.apply_soft_postprocess(proj, &pp) >>>
+    px := dev.read_pixels_rgba() >>>
+    dev.present() >>>
+    sphere_gpu.close() >>>
+    dev.close() >>>
+
+    << sample_rgba_disk_metrics("soft_hdr", &px, w, h, 0)
+}
+
+fn eval_pathtrace_swatch(
+    base fm.Vec3,
+    metallic f64,
+    roughness f64,
+    emission fm.Vec3,
+    sun_dir fm.Vec3,
+    sun_rad fm.Vec3
+) PipelineSwatchMetrics {
+    w := PARITY_SWATCH_SIZE
+    h := PARITY_SWATCH_SIZE
+    pt_sphere := rmesh.sphere_mesh_3d(PARITY_SPHERE_RADIUS, 16, 12, 4294967295) >>>
+    $pt_mat := ren3.default_pathtrace_material()
+    pt_mat.base_color = base
+    pt_mat.secondary_color = base
+    pt_mat.metallic = metallic
+    pt_mat.roughness = math.max(0.045, roughness)
+    pt_mat.emission = emission
+    pt_mat.ior = 1.5
+
+    inst := ren3.PathTraceInstance3D{
+        mesh: pt_sphere,
+        transform: fm.identity_3d(),
+        material_index: 0
+    }
+    sun_luma := math.max(sun_rad.x, math.max(sun_rad.y, sun_rad.z))
+    sun_col := sun_rad.scaled(1.0 / math.max(1e-4, sun_luma))
+    sun := ren3.make_pathtrace_sun_light(
+        sun_dir.scaled(10.0),
+        fm.vec3(0.0, 0.0, 0.0),
+        sun_col,
+        sun_luma,
+        0.04
+    )
+    sky := ren3.PathTraceSky3D{
+        zenith: fm.vec3(0.45, 0.55, 0.72),
+        horizon: fm.vec3(0.32, 0.34, 0.38),
+        ground: fm.vec3(0.18, 0.16, 0.14),
+        intensity: 0.32
+    }
+    cam := ren3.PathTraceCamera3D{
+        eye: fm.vec3(0.0, 0.0, PARITY_EYE_Z),
+        target: fm.vec3(0.0, 0.0, 0.0),
+        up: fm.vec3(0.0, 1.0, 0.0),
+        fov_deg: PARITY_FOV_RAD * (180.0 / math.pi()),
+        aperture: 0.0,
+        focus_dist: PARITY_EYE_Z
+    }
+    cfg := ren3.PathTraceConfig3D{
+        width: w,
+        height: h,
+        spp: 6,
+        max_bounces: 2,
+        tonemap_mode: ren3.PT_TONEMAP_ACES,
+        denoise: false,
+        exposure: 1.0,
+        workers: 1,
+        seed: 20261225
+    }
+    res := ren3.render_pathtrace_scene_3d(&[inst], &[pt_mat], &[sun], &sky, &cam, &cfg) >>>
+    << sample_rgba_disk_metrics("pathtrace", &res.rgba_pixels, w, h, 0)
+}
+
+// Mirrors platform/webgl/renderer3d.js DEFAULT_OBJ_FS_BODY shading & acesFilm equation
+// over a quantized NX3D v1 frame encoded via integration/rendering/webgl/scene3d_wire.xu.
+fn eval_webgl_nx3d_swatch(
+    sphere_cpu &rmesh.MeshData3D,
+    base fm.Vec3,
+    metallic f64,
+    roughness f64,
+    emission fm.Vec3,
+    sun_dir fm.Vec3
+) PipelineSwatchMetrics {
+    w := PARITY_SWATCH_SIZE
+    h := PARITY_SWATCH_SIZE
+    eye := fm.vec3(0.0, 0.0, PARITY_EYE_Z)
+    view := scene.look_at_3d(eye, fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj := scene.perspective_3d(PARITY_FOV_RAD, 1.0, 0.25, 20.0) >>>
+    vp := proj.multiply(view)
+
+    $frame := webgl.new_scene3d_frame(vp, eye)
+    frame.set_shadows(false)
+    frame.set_ambient(1.0)
+    _ := frame.add_mesh_quantized(0, sphere_cpu, false, 2048.0) >>>
+
+    $mat_kind := webgl.MAT_STANDARD
+    $packed_col := parity_pack_rgba8(base, 1.0)
+    $param := 0.0
+    em_peak := math.max(emission.x, math.max(emission.y, emission.z))
+    if em_peak > 0.25 {
+        mat_kind = webgl.MAT_EMISSIVE
+        em_col := fm.vec3(
+            parity_clamp01(emission.x / math.max(1.0, em_peak)),
+            parity_clamp01(emission.y / math.max(1.0, em_peak)),
+            parity_clamp01(emission.z / math.max(1.0, em_peak))
+        )
+        packed_col = parity_pack_rgba8(em_col, 1.0)
+        param = math.max(0.0, em_peak * 0.5)
+    } else if metallic >= 0.5 {
+        mat_kind = webgl.MAT_METAL
+    } else if roughness < 0.35 {
+        mat_kind = webgl.MAT_PLASTIC
+    }
+
+    $inst := webgl.scene_instance_3d(0, mat_kind, fm.vec3(0.0, 0.0, 0.0), fm.quat_identity(), fm.vec3(1.0, 1.0, 1.0), packed_col)
+    inst.param = param
+    frame.add_opaque(inst)
+    pkt := webgl.encode_scene3d_frame($&frame) >>>
+    if pkt.len <= webgl.NX3D_BASE_HEADER_BYTES ||
+        (pkt[0] & 255) != webgl.NX3D_MAGIC_0 ||
+        (pkt[1] & 255) != webgl.NX3D_MAGIC_1 ||
+        (pkt[2] & 255) != webgl.NX3D_MAGIC_2 ||
+        (pkt[3] & 255) != webgl.NX3D_MAGIC_3 {
+        >> errors.new("render_parity: invalid NX3D wire packet")
+    }
+
+    // Decode linear color back from quantized RGBA8 instance color to match WebGL shader input.
+    sr := f64((packed_col >> 24) & 255) / 255.0
+    sg := f64((packed_col >> 16) & 255) / 255.0
+    sb := f64((packed_col >> 8) & 255) / 255.0
+    albedo := fm.vec3(
+        parity_pow(math.max(0.001, sr), 2.2),
+        parity_pow(math.max(0.001, sg), 2.2),
+        parity_pow(math.max(0.001, sb), 2.2)
+    )
+    $rough_eff := 0.62
+    $spec_scale := 0.16
+    $spec_col := fm.vec3(0.04, 0.04, 0.04)
+    if mat_kind == webgl.MAT_METAL {
+        rough_eff = 0.24
+        spec_scale = 1.15
+        spec_col = fm.vec3(
+            0.04 + (albedo.x - 0.04) * 0.85,
+            0.04 + (albedo.y - 0.04) * 0.85,
+            0.04 + (albedo.z - 0.04) * 0.85
+        )
+    } else if mat_kind == webgl.MAT_PLASTIC {
+        rough_eff = 0.30
+        spec_scale = 0.62
+    }
+    shininess := 128.0 + (16.0 - 128.0) * rough_eff
+    half_h := math.tan(PARITY_FOV_RAD * 0.5)
+    $rgba := []u8{}
+    rgba.resize_zero(w * h * 4)
+
+    for y in 0:h {
+        ndc_y := 1.0 - 2.0 * (f64(y) + 0.5) / f64(h)
+        for x in 0:w {
+            ndc_x := 2.0 * (f64(x) + 0.5) / f64(w) - 1.0
+            rd := fm.vec3(ndc_x * half_h, ndc_y * half_h, -1.0).normalized() >>>
+            b_term := eye.dot(rd)
+            c_term := eye.dot(eye) - PARITY_SPHERE_RADIUS * PARITY_SPHERE_RADIUS
+            disc := b_term * b_term - c_term
+            off := (y * w + x) * 4
+            if disc <= 0.0 {
+                rgba[off + 3] = u8(255)
+                ->
+            }
+            t := -b_term - math.sqrt(disc)
+            if t <= 0.0 {
+                rgba[off + 3] = u8(255)
+                ->
+            }
+            pos := eye.add(rd.scaled(t))
+            n := pos.normalized() >>>
+            $out_r := 0.0
+            $out_g := 0.0
+            $out_b := 0.0
+            if mat_kind == webgl.MAT_EMISSIVE {
+                gain := 1.15 + math.max(0.0, param) * 0.6
+                out_r = parity_aces_film(sr * gain)
+                out_g = parity_aces_film(sg * gain)
+                out_b = parity_aces_film(sb * gain)
+            } else {
+                v := eye.sub(pos).normalized() >>>
+                hv := sun_dir.add(v).normalized() >>>
+                ndl := math.max(0.0, n.dot(sun_dir))
+                ndv := math.max(0.0, n.dot(v))
+                ndh := math.max(0.0, n.dot(hv))
+                spec := parity_pow(ndh, shininess) * spec_scale * ndl
+                rim := parity_pow(1.0 - ndv, 3.0)
+                lit_r := albedo.x * (0.28 + 0.85 * ndl + rim * 0.24) + spec_col.x * spec
+                lit_g := albedo.y * (0.28 + 0.85 * ndl + rim * 0.24) + spec_col.y * spec
+                lit_b := albedo.z * (0.28 + 0.85 * ndl + rim * 0.24) + spec_col.z * spec
+                out_r = parity_pow(parity_aces_film(lit_r), 1.0 / 2.2)
+                out_g = parity_pow(parity_aces_film(lit_g), 1.0 / 2.2)
+                out_b = parity_pow(parity_aces_film(lit_b), 1.0 / 2.2)
+            }
+            rgba[off] = u8(int(math.round(parity_clamp01(out_r) * 255.0)))
+            rgba[off + 1] = u8(int(math.round(parity_clamp01(out_g) * 255.0)))
+            rgba[off + 2] = u8(int(math.round(parity_clamp01(out_b) * 255.0)))
+            rgba[off + 3] = u8(255)
+        }
+    }
+    << sample_rgba_disk_metrics("webgl_nx3d", &rgba, w, h, pkt.len)
+}
+
+fn close_dev_quiet(dev $&ren3.Device3D) int {
+    << dev.close() >>> (err) {
+        _ := err
+        << 0
+    }
+}
+
+fn eval_gpu_pbr_swatch(
+    sphere_cpu &rmesh.MeshData3D,
+    base fm.Vec3,
+    metallic f64,
+    roughness f64,
+    emission fm.Vec3,
+    sun_dir fm.Vec3,
+    sun_rad fm.Vec3
+) PipelineSwatchMetrics {
+    prog := shd.load_mesh("build/mesh-shaders") >>> (err) {
+        _ := err
+        << PipelineSwatchMetrics{
+            pipeline: "gpu_pbr", available: false,
+            mean_luma: 0.0, mean_r: 0.0, mean_g: 0.0, mean_b: 0.0,
+            contrast: 0.0, highlight_ratio: 0.0, wire_bytes: 0
+        }
+    }
+    w := PARITY_SWATCH_SIZE
+    h := PARITY_SWATCH_SIZE
+    $dev := ren3.open_3d_offscreen_adaptive(w, h, gpu.AUTO, &prog) >>> (err) {
+        _ := err
+        << PipelineSwatchMetrics{
+            pipeline: "gpu_pbr", available: false,
+            mean_luma: 0.0, mean_r: 0.0, mean_g: 0.0, mean_b: 0.0,
+            contrast: 0.0, highlight_ratio: 0.0, wire_bytes: 0
+        }
+    }
+    if !dev.is_gpu() {
+        _ := close_dev_quiet($&dev)
+        << PipelineSwatchMetrics{
+            pipeline: "gpu_pbr", available: false,
+            mean_luma: 0.0, mean_r: 0.0, mean_g: 0.0, mean_b: 0.0,
+            contrast: 0.0, highlight_ratio: 0.0, wire_bytes: 0
+        }
+    }
+    eye := fm.vec3(0.0, 0.0, PARITY_EYE_Z)
+    view := scene.look_at_3d(eye, fm.vec3(0.0, 0.0, 0.0), fm.vec3(0.0, 1.0, 0.0)) >>>
+    proj := scene.perspective_3d(PARITY_FOV_RAD, 1.0, 0.25, 20.0) >>>
+    vp := proj.multiply(view)
+
+    sun := rlight.directional(sun_dir, sun_rad) >>>
+    env := rlight.environment(fm.vec3(0.18, 0.20, 0.24), eye, 1.0, [sun]) >>>
+    $sphere_gpu := dev.upload(sphere_cpu) >>>
+    mat := ren3.material_3d(base, metallic, roughness, emission) >>>
+
+    dev.begin(255) >>>
+    _ := dev.draw_material_reference(sphere_gpu.reference(), fm.identity_3d(), vp, &mat, &env) >>>
+    px := dev.read_pixels_rgba() >>>
+    sphere_gpu.close() >>>
+    dev.close() >>>
+
+    << sample_rgba_disk_metrics("gpu_pbr", &px, w, h, 0)
+}
+
+fn chromaticity_diff(a &PipelineSwatchMetrics, b &PipelineSwatchMetrics) f64 {
+    sa := math.max(1e-4, a.mean_r + a.mean_g + a.mean_b)
+    sb := math.max(1e-4, b.mean_r + b.mean_g + b.mean_b)
+    dr := math.abs((a.mean_r / sa) - (b.mean_r / sb))
+    dg := math.abs((a.mean_g / sa) - (b.mean_g / sb))
+    db := math.abs((a.mean_b / sa) - (b.mean_b / sb))
+    << math.max(dr, math.max(dg, db))
+}
+
+pub fn evaluate_material_parity(
+    name string,
+    base fm.Vec3,
+    metallic f64,
+    roughness f64,
+    emission fm.Vec3,
+    try_gpu bool
+) MaterialParityReport {
+    sun_dir := fm.vec3(0.45, 0.72, 0.52).normalized() >>>
+    sun_rad := fm.vec3(2.6, 2.35, 2.05)
+    sphere_cpu := rmesh.sphere_mesh_3d(PARITY_SPHERE_RADIUS, 16, 12, 4294967295) >>>
+
+    m_soft := eval_soft_hdr_swatch(&sphere_cpu, base, metallic, roughness, emission, sun_dir, sun_rad) >>>
+    m_pt := eval_pathtrace_swatch(base, metallic, roughness, emission, sun_dir, sun_rad) >>>
+    m_gl := eval_webgl_nx3d_swatch(&sphere_cpu, base, metallic, roughness, emission, sun_dir) >>>
+    $metrics := [m_soft, m_pt, m_gl]
+
+    $gpu_ok := false
+    if try_gpu {
+        m_gpu := eval_gpu_pbr_swatch(&sphere_cpu, base, metallic, roughness, emission, sun_dir, sun_rad) >>>
+        gpu_ok = m_gpu.available
+        metrics.push(m_gpu)
+    }
+
+    peak := math.max(base.x, math.max(base.y, base.z))
+    energy_ok := metallic >= 0.5 || peak <= 0.96
+
+    $drifts := []PipelinePairDrift{}
+    $passed := energy_ok
+    // Enforce core CPU Soft-HDR <-> PathTrace luma/tint parity and WebGL tint fidelity.
+    for i in 0:metrics.len {
+        if !metrics[i].available { -> }
+        for j in (i + 1):metrics.len {
+            if !metrics[j].available { -> }
+            ld := math.abs(metrics[i].mean_luma - metrics[j].mean_luma)
+            td := chromaticity_diff(&metrics[i], &metrics[j])
+            pair_name := metrics[i].pipeline + "<->" + metrics[j].pipeline
+            $l_lim := MAX_LUMA_DRIFT
+            $t_lim := MAX_TINT_DRIFT
+            if metrics[i].pipeline == "webgl_nx3d" || metrics[j].pipeline == "webgl_nx3d" {
+                l_lim = 0.45
+                t_lim = 0.12
+                // Non-IBL WebGL Blinn-Phong approximates metals with a diffuse term; enforce chromaticity tightly.
+                if metallic >= 0.5 && (metrics[i].pipeline == "gpu_pbr" || metrics[j].pipeline == "gpu_pbr") {
+                    l_lim = 0.72
+                }
+            } else if metrics[i].pipeline == "gpu_pbr" || metrics[j].pipeline == "gpu_pbr" {
+                // Forward hardware baseline lacks IBL cubemap reflections for pure conductors.
+                l_lim = 0.48
+                t_lim = 0.12
+                if metallic >= 0.5 { l_lim = 0.55 }
+            }
+            // Emissive swatches saturate differently under ACES vs forward clamp; verify tint dominance separately.
+            if math.max(emission.x, math.max(emission.y, emission.z)) > 0.5 {
+                l_lim = 0.55
+            }
+            ok := ld <= l_lim && td <= t_lim
+            if !ok { passed = false }
+            drifts.push(PipelinePairDrift{
+                pair: pair_name,
+                luma_diff: ld,
+                tint_diff: td,
+                within_tolerance: ok
+            })
+        }
+    }
+
+    << MaterialParityReport{
+        material_name: name,
+        passed: passed,
+        gpu_evaluated: gpu_ok,
+        energy_conserved: energy_ok,
+        metrics: metrics,
+        drifts: drifts
+    }
+}
+
+fn find_metric_luma(rep &MaterialParityReport, pipeline string) f64 {
+    for i in 0:rep.metrics.len {
+        if rep.metrics[i].available && rep.metrics[i].pipeline == pipeline {
+            << rep.metrics[i].mean_luma
+        }
+    }
+    << -1.0
+}
+
+fn find_metric_ptr(rep &MaterialParityReport, pipeline string) int {
+    for i in 0:rep.metrics.len {
+        if rep.metrics[i].available && rep.metrics[i].pipeline == pipeline {
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn run_render_parity_suite(try_gpu bool) RenderParitySuiteReport {
+    z := fm.vec3(0.0, 0.0, 0.0)
+    r_matte := evaluate_material_parity("dielectric_matte", fm.vec3(0.52, 0.24, 0.18), 0.0, 0.82, z, try_gpu) >>>
+    r_gloss := evaluate_material_parity("dielectric_gloss", fm.vec3(0.52, 0.24, 0.18), 0.0, 0.16, z, try_gpu) >>>
+    r_gold := evaluate_material_parity("gold_metal", fm.vec3(0.92, 0.72, 0.28), 1.0, 0.22, z, try_gpu) >>>
+    r_gray := evaluate_material_parity("neutral_midgray", fm.vec3(0.45, 0.45, 0.45), 0.0, 0.50, z, try_gpu) >>>
+    r_em := evaluate_material_parity("emissive_cyan", fm.vec3(0.15, 0.80, 0.90), 0.0, 0.40, fm.vec3(1.8, 3.2, 3.6), try_gpu) >>>
+
+    mats := [r_matte, r_gloss, r_gold, r_gray, r_em]
+
+    // Invariant 1: gloss dielectric contrast or highlight >= matte in all active pipelines.
+    $rough_ok := true
+    for pi in 0:mats[0].metrics.len {
+        if !mats[0].metrics[pi].available { -> }
+        pn := mats[0].metrics[pi].pipeline + ""
+        gi := find_metric_ptr(&mats[1], pn)
+        if gi >= 0 {
+            mc := mats[0].metrics[pi].contrast + mats[0].metrics[pi].highlight_ratio
+            gc := mats[1].metrics[gi].contrast + mats[1].metrics[gi].highlight_ratio
+            if gc + 0.005 < mc { rough_ok = false }
+        }
+    }
+
+    // Invariant 2: gold metal retains R > G > B chromatic ordering across every pipeline.
+    $gold_ok := true
+    for pi in 0:mats[2].metrics.len {
+        m := &mats[2].metrics[pi]
+        if !m.available { -> }
+        if !(m.mean_r > m.mean_g && m.mean_g > m.mean_b) {
+            gold_ok = false
+        }
+    }
+
+    // Invariant 3: emissive cyan is brighter than neutral midgray across every pipeline.
+    $em_ok := true
+    for pi in 0:mats[3].metrics.len {
+        if !mats[3].metrics[pi].available { -> }
+        pn := mats[3].metrics[pi].pipeline + ""
+        gl := mats[3].metrics[pi].mean_luma
+        el := find_metric_luma(&mats[4], pn)
+        if el >= 0.0 && !(el > gl) {
+            em_ok = false
+        }
+    }
+
+    $all_ok := rough_ok && gold_ok && em_ok
+    for i in 0:mats.len {
+        if !mats[i].passed { all_ok = false }
+    }
+
+    << RenderParitySuiteReport{
+        passed: all_ok,
+        roughness_monotonic: rough_ok,
+        metallic_tint_ok: gold_ok,
+        emissive_dominant_ok: em_ok,
+        materials: mats
+    }
+}
+
+pub fn encode_material_parity_json(rep &MaterialParityReport) string {
+    $b := strings.new_byte_builder(512)
+    mn := rep.material_name + ""
+    b.write_str("{\"material\":" + json.quote(&mn) +
+        ",\"passed\":" + parity_b_str(rep.passed) +
+        ",\"gpu_evaluated\":" + parity_b_str(rep.gpu_evaluated) +
+        ",\"energy_conserved\":" + parity_b_str(rep.energy_conserved) +
+        ",\"metrics\":[")
+    for i in 0:rep.metrics.len {
+        if i > 0 { b.write_str(",") }
+        m := &rep.metrics[i]
+        pn := m.pipeline + ""
+        b.write_str("{\"pipeline\":" + json.quote(&pn) +
+            ",\"available\":" + parity_b_str(m.available) +
+            ",\"mean_luma\":" + parity_fmt_f(m.mean_luma, 4) +
+            ",\"mean_r\":" + parity_fmt_f(m.mean_r, 4) +
+            ",\"mean_g\":" + parity_fmt_f(m.mean_g, 4) +
+            ",\"mean_b\":" + parity_fmt_f(m.mean_b, 4) +
+            ",\"contrast\":" + parity_fmt_f(m.contrast, 4) +
+            ",\"highlight_ratio\":" + parity_fmt_f(m.highlight_ratio, 4) +
+            ",\"wire_bytes\":" + str(m.wire_bytes) + "}")
+    }
+    b.write_str("],\"drifts\":[")
+    for i in 0:rep.drifts.len {
+        if i > 0 { b.write_str(",") }
+        d := &rep.drifts[i]
+        dp := d.pair + ""
+        b.write_str("{\"pair\":" + json.quote(&dp) +
+            ",\"luma_diff\":" + parity_fmt_f(d.luma_diff, 4) +
+            ",\"tint_diff\":" + parity_fmt_f(d.tint_diff, 4) +
+            ",\"within_tolerance\":" + parity_b_str(d.within_tolerance) + "}")
+    }
+    b.write_str("]}")
+    << b.to_string()
+}
+
+pub fn encode_parity_suite_json(rep &RenderParitySuiteReport) string {
+    $b := strings.new_byte_builder(1024)
+    b.write_str("{\"passed\":" + parity_b_str(rep.passed) +
+        ",\"roughness_monotonic\":" + parity_b_str(rep.roughness_monotonic) +
+        ",\"metallic_tint_ok\":" + parity_b_str(rep.metallic_tint_ok) +
+        ",\"emissive_dominant_ok\":" + parity_b_str(rep.emissive_dominant_ok) +
+        ",\"materials\":[")
+    for i in 0:rep.materials.len {
+        if i > 0 { b.write_str(",") }
+        b.write_str(encode_material_parity_json(&rep.materials[i]))
+    }
+    b.write_str("]}")
+    << b.to_string()
+}

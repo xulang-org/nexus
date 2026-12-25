@@ -114,6 +114,7 @@ RUNTIME_MODULES: dict[str, RuntimeModuleSpec] = {
             "parseNx3dFrame",
             "parseNxs3Frame",
             "parseNxh1Pack",
+            "evaluateDefaultMaterialSample",
             "NexusRenderer3D",
         ),
     ),

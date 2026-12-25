@@ -107,10 +107,10 @@ def main() -> int:
                 "controls.list", "controls.set", "viewport.capture_triptych",
                 "character.measurements", "fitting.critic", "character.studio",
                 "solid.spec", "solid.eval", "solid.audit", "character.attach_prop",
-                "scene.render", "xuhead.studio",
+                "scene.render", "xuhead.studio", "material.parity",
             ):
                 assert required in tool_names, f"missing MCP tool: {required}"
-            assert len(tool_names) == 20, tool_names
+            assert len(tool_names) == 21, tool_names
 
             res_list = send_rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
             uris = {r["uri"] for r in res_list["result"]["resources"]}
@@ -151,6 +151,9 @@ def main() -> int:
                 "ref_luma": 0.65,
             })
             assert not err and len(mc["rigs"]) == 3 and len(mc["advices"]) >= 1, mc
+
+            err, mp = call_tool(proc, 80, "material.parity", {"suite": True, "try_gpu": False})
+            assert not err and mp["passed"] is True and mp["metallic_tint_ok"] is True, mp
 
             err, play = call_tool(proc, 9, "critic.play", {
                 "scenario": {

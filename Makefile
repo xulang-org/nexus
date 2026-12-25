@@ -455,6 +455,9 @@ douyin-xiaozhan-test:
 webgl-3d-pipeline-test: layers sdk
 	$(XU) run tests/webgl_3d_pipeline_checks.xu
 
+render-parity-test: layers sdk shaders
+	NEXUS_PARITY_TRY_GPU=1 $(XU) run tests/render_parity_checks.xu
+
 webgl-sdk-test:
 	node tests/webgl_sdk_runtime_checks.cjs
 	node tests/webgl_sdk_esm_checks.mjs

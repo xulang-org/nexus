@@ -398,6 +398,14 @@ async function testAdManagerResilience() {
 
 async function main() {
     testRenderer3d();
+    const r3 = require("../platform/webgl/renderer3d.js");
+    const matte = r3.evaluateDefaultMaterialSample({ color: [0.52, 0.24, 0.18], matKind: 0, ndl: 0.85, ndv: 0.9, ndh: 0.98 });
+    const gloss = r3.evaluateDefaultMaterialSample({ color: [0.52, 0.24, 0.18], matKind: 2, ndl: 0.85, ndv: 0.9, ndh: 0.98 });
+    assert.ok(gloss[0] >= matte[0], "gloss highlight must be >= matte");
+    const gold = r3.evaluateDefaultMaterialSample({ color: [0.96, 0.86, 0.56], matKind: 1, ndl: 0.8, ndv: 0.85, ndh: 0.8 });
+    assert.ok(gold[0] > gold[1] && gold[1] > gold[2], "gold metal retains R>G>B ordering");
+    const em = r3.evaluateDefaultMaterialSample({ color: [0.2, 0.9, 1.0], matKind: 3, param: 1.5 });
+    assert.ok(em[2] > gold[2] && em[1] > 0.7, "emissive output dominates specular dielectric");
     testAudioBank();
     await testMinigameHostRecommendBoundary();
     await testWasmRaisedStateBudget();
