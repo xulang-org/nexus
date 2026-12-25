@@ -83,7 +83,7 @@ def bump_xu_version(version: str, dry_run: bool) -> list[str]:
         tail = update_doc_xu_versions("".join(lines[10:]), version, include_inline_code=False)
         apply_update(doc_path, head + tail, dry_run, changed)
 
-    guide_docs = [ROOT / "README.md", *sorted((ROOT / "guides").glob("*.zh-CN.md"))]
+    guide_docs = [ROOT / "README.md", ROOT / "README.en.md", *sorted((ROOT / "guides").glob("*.md"))]
     for doc_path in guide_docs:
         if not doc_path.is_file():
             continue
