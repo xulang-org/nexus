@@ -107,10 +107,10 @@ def main() -> int:
                 "controls.list", "controls.set", "viewport.capture_triptych",
                 "character.measurements", "fitting.critic", "character.studio",
                 "solid.spec", "solid.eval", "solid.audit", "character.attach_prop",
-                "scene.render", "xuhead.studio", "material.parity",
+                "scene.render", "xuhead.studio", "material.parity", "script.inspect",
             ):
                 assert required in tool_names, f"missing MCP tool: {required}"
-            assert len(tool_names) == 21, tool_names
+            assert len(tool_names) == 22, tool_names
 
             res_list = send_rpc(proc, {"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
             uris = {r["uri"] for r in res_list["result"]["resources"]}
@@ -154,6 +154,37 @@ def main() -> int:
 
             err, mp = call_tool(proc, 80, "material.parity", {"suite": True, "try_gpu": False})
             assert not err and mp["passed"] is True and mp["metallic_tint_ok"] is True, mp
+
+            xubc_path = Path(td) / "probe.xubc"
+            xubc_payload = json.dumps({
+                "format": 1,
+                "api": 1,
+                "profile": "xu-scalar-v1",
+                "module": "mcp_probe",
+                "class": "McpProbe",
+                "source_hash": "0" * 64,
+                "fields": [{"id": 1, "name": "acc", "default": 0.0}],
+                "signals": [],
+                "functions": [{"id": 0, "name": "tick", "kind": 1, "entry": 0, "end": 4}],
+                "registers": [1, 1, 1, 1],
+                "constants": [],
+                "code": [
+                    [4, 2, 0, 0, 5, 4],
+                    [6, 3, 2, 0, 5, 10],
+                    [5, 0, 3, 0, 5, 4],
+                    [20, 0, 3, 0, 6, 4],
+                ],
+            })
+            xubc_path.write_text("XUSCRIPT-1\n" + xubc_payload, encoding="utf-8")
+            err, si = call_tool(proc, 81, "script.inspect", {
+                "xubc_path": str(xubc_path),
+                "disassemble": True,
+                "run_tick": True,
+                "delta": 0.25,
+                "watch_field": "acc",
+            })
+            assert not err and si["module"] == "mcp_probe" and len(si["disassembly"]) == 4, si
+            assert si["pause_event"]["watch_field"] == "acc" and abs(si["pause_event"]["new_value"] - 0.25) < 1e-6, si
 
             err, play = call_tool(proc, 9, "critic.play", {
                 "scenario": {
@@ -387,7 +418,7 @@ def main() -> int:
             if proc.poll() is None:
                 proc.terminate()
 
-    print("PASS: nexus-mcp JSON-RPC 2.0 end-to-end checks (initialize, 20 tools, 6 recipes, CAS, triptych, measurements, fitting.critic, solid.eval/audit, character.attach_prop, scene.render, xuhead.studio)")
+    print("PASS: nexus-mcp JSON-RPC 2.0 end-to-end checks (initialize, 22 tools, 6 recipes, CAS, triptych, measurements, fitting.critic, solid.eval/audit, character.attach_prop, scene.render, xuhead.studio, material.parity, script.inspect)")
     return 0
 
 

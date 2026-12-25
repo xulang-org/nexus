@@ -1,0 +1,244 @@
+@main
+
+bc #script/bytecode
+sc #"github.com/xulang-org/nexus/script/profile"
+vm #script/vm
+shost #"github.com/xulang-org/nexus/script/host"
+nexus #"github.com/xulang-org/nexus/scene"
+controls #"github.com/xulang-org/nexus/input"
+xacp #"github.com/xulang-org/nexus/xacp"
+insp #"github.com/xulang-org/nexus/integration/inspect"
+agent #"github.com/xulang-org/nexus/integration/agent"
+#encoding/json
+#errors
+#math
+#net
+#os
+#path/filepath
+#strings
+#time
+
+fn near(a f64, b f64) bool { << math.abs(a - b) < 1e-6 }
+
+fn xacp_frame(body string) string {
+    << "XACP/1\n" + str(body.len) + "\n" + body
+}
+
+fn test_disassembly_and_breakpoints() int {
+    src := "@dbg_probe\n" +
+        "struct DbgProbe {\n" +
+        "    acc f64\n" +
+        "    hits f64\n" +
+        "}\n" +
+        "pub fn (self \$&DbgProbe) physics_process(delta f64, axis f64) f64 {\n" +
+        "    step := delta * 10.0 + axis\n" +
+        "    self.acc = self.acc + step\n" +
+        "    self.hits = self.hits + 1.0\n" +
+        "    << self.acc\n" +
+        "}\n" +
+        "pub fn (self \$&DbgProbe) patrol(v f64) f64 {\n" +
+        "    self.hits = self.hits + v\n" +
+        "    yield_seconds(0.5)\n" +
+        "    << self.hits\n" +
+        "}\n"
+    schema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"dbg_probe\",\"class\":\"DbgProbe\"," +
+        "\"fields\":[{\"id\":1,\"name\":\"acc\",\"type\":\"f64\",\"default\":0.0},{\"id\":2,\"name\":\"hits\",\"type\":\"f64\",\"default\":0.0}]," +
+        "\"coroutines\":[{\"id\":10,\"name\":\"patrol\"}]}"
+    mod := sc.compile(src, schema, "dbg_probe.xus") >>>
+
+    // 1. Disassembly check
+    lines := shost.disassemble_module(&mod, 0, mod.code_count())
+    if lines.len < 6 { >> errors.new("expected >= 6 disassembled instructions") }
+    txt := shost.format_disassembly(&lines)
+    if !strings.contains(&txt, "LD_FIELD") || !strings.contains(&txt, "ST_FIELD") ||
+        !strings.contains(&txt, "YIELD_SEC") || !strings.contains(&txt, "RET") {
+        >> errors.new("disassembly missing expected mnemonics:\n" + txt)
+    }
+
+    $tree := nexus.new_scene_tree_3d("Actor", 16) >>>
+    root := tree.root()
+    $scripts := shost.new_scene_scripts(8) >>>
+    mod_copy := mod.clone() >>>
+    sid := scripts.attach(&tree, root, mod_copy) >>>
+
+    // 2. Function breakpoint + pause gate + resume
+    $dbg := shost.new_script_debugger()
+    bp_fn := dbg.add_function_breakpoint(sid, "physics_process") >>>
+    ev_fn := dbg.debug_physics_tick($&scripts, &tree, sid, 0.1, 0.5)
+    if ev_fn.reason != shost.PAUSE_BREAKPOINT || ev_fn.breakpoint_id != bp_fn || !dbg.is_paused() {
+        >> errors.new("function breakpoint did not pause")
+    }
+    // Second call while paused must NOT advance script
+    ev_held := dbg.debug_physics_tick($&scripts, &tree, sid, 0.1, 0.5)
+    c_after := scripts.calls(sid) >>>
+    if ev_held.reason != shost.PAUSE_BREAKPOINT || c_after != 0 {
+        >> errors.new("paused debugger still advanced VM")
+    }
+    if !dbg.remove_breakpoint(bp_fn) { >> errors.new("remove_breakpoint failed") }
+    dbg.resume()
+
+    // 3. Field watchpoint detects old -> new transition
+    bp_w := dbg.add_field_watchpoint(sid, "acc") >>>
+    ev_w := dbg.debug_physics_tick($&scripts, &tree, sid, 0.1, 0.5)
+    if ev_w.reason != shost.PAUSE_WATCHPOINT || ev_w.breakpoint_id != bp_w ||
+        ev_w.watch_field != "acc" || !near(ev_w.old_value, 0.0) || !near(ev_w.new_value, 1.5) {
+        >> errors.new("field watchpoint mismatch: " + ev_w.message)
+    }
+    _ := dbg.remove_breakpoint(bp_w)
+    dbg.resume()
+
+    // 4. Line breakpoint & step_once
+    $target_line := 0
+    for i in 0:lines.len {
+        if lines[i].fn_name == "physics_process" && lines[i].mnemonic == "ST_FIELD" && lines[i].line > 0 {
+            target_line = lines[i].line
+            <-
+        }
+    }
+    if target_line <= 0 { >> errors.new("could not locate ST_FIELD line") }
+    bp_l := dbg.add_line_breakpoint(sid, target_line) >>>
+    ev_l := dbg.debug_physics_tick($&scripts, &tree, sid, 0.1, 0.0)
+    if ev_l.reason != shost.PAUSE_BREAKPOINT || ev_l.breakpoint_id != bp_l || ev_l.line != target_line {
+        >> errors.new("line breakpoint failed")
+    }
+    _ := dbg.remove_breakpoint(bp_l)
+    dbg.step_once()
+    ev_s := dbg.debug_physics_tick($&scripts, &tree, sid, 0.1, 0.0)
+    if ev_s.reason != shost.PAUSE_STEP {
+        >> errors.new("step_once did not pause with PAUSE_STEP")
+    }
+
+    // 5. Coroutine frame inspection while yielded
+    $sched := shost.new_coroutine_scheduler()
+    ch := sched.spawn($&scripts, &tree, sid, "patrol", 2.0) >>>
+    _ := sched.tick_pure($&scripts, &tree, 0.016) >>>
+    cinfos := sched.inspect_coroutines()
+    if cinfos.len != 1 || cinfos[0].handle != ch || cinfos[0].status != shost.CORO_WAIT_SECONDS {
+        >> errors.new("coroutine inspect did not report yielded CORO_WAIT_SECONDS task")
+    }
+
+    // 6. Inspect slot + agent JSON helper
+    slot_info := scripts.inspect_slot(sid) >>>
+    if slot_info.module_name != "dbg_probe" || slot_info.fields.len != 2 {
+        >> errors.new("inspect_slot metadata mismatch")
+    }
+
+    tmp := os.mkdir_temp("", "nexus-script-dbg-") >>>
+    xubc_path := filepath.join([tmp + "", "dbg_probe.xubc"])
+    raw := mod.encode() >>>
+    os.write(xubc_path + "", raw + "") >>>
+    out_json := agent.inspect_xubc_module_json(xubc_path + "", true, true, 0.1, 0.5, 0, "acc") >>>
+    _ := os.remove_all(tmp + "")
+    jdoc := json.parse(&out_json)
+    if !jdoc.ok() || !strings.contains(&out_json, "ST_FIELD") || !strings.contains(&out_json, "\"watch_field\":\"acc\"") {
+        >> errors.new("inspect_xubc_module_json mismatch: " + out_json)
+    }
+
+    // 7. End-to-end XACP loopback TCP test
+    $ctrl := xacp.attach_tcp_dev(0)
+    if !ctrl.is_open() || ctrl.port <= 0 { >> errors.new("failed to start XACP TCP server") }
+    $inp := controls.new_input_map()
+    snap := insp.collect_scripts(&tree, &scripts, &sched, &dbg)
+    ctrl.publish_script_snapshot(snap)
+
+    hello_frame := "id: !i 1\nop: \"xacp.hello\"\nargs:\n  ver: !ver 1.0.0\n  nonce: \"dbg-test-1\"\n"
+    insp_frame := "id: !i 2\nop: \"nexus.script.inspect\"\nargs: {}\n"
+    bp_frame := "id: !i 3\nop: \"nexus.script.breakpoint\"\nargs:\n  action: \"add\"\n  kind: \"line\"\n  script_id: !i " + str(sid) + "\n  line: !i " + str(target_line) + "\n"
+
+    fd := net.dial("127.0.0.1:" + str(ctrl.port)) >>>
+    _ := os.socket_write(fd, xacp_frame(hello_frame)) >>>
+    $hbuf := ""
+    for _ in 0:20 {
+        if os.socket_wait_read(fd, 50 * time.millisecond()) >>> > 0 {
+            hbuf = hbuf + os.socket_read(fd, 4096) >>>
+            if strings.contains(&hbuf, "OPEN") { <- }
+        }
+    }
+    if !strings.contains(&hbuf, "OPEN") { >> errors.new("XACP hello failed: " + hbuf) }
+
+    _ := os.socket_write(fd, xacp_frame(insp_frame)) >>>
+    $ibuf := ""
+    for _ in 0:40 {
+        _ := ctrl.poll($&tree, $&inp)
+        if os.socket_wait_read(fd, 15 * time.millisecond()) >>> > 0 {
+            ibuf = ibuf + os.socket_read(fd, 8192) >>>
+            if strings.contains(&ibuf, "dbg_probe") { <- }
+        }
+    }
+    if !strings.contains(&ibuf, "dbg_probe") || !strings.contains(&ibuf, "active_coroutines: !i 1") {
+        _ := os.socket_close(fd) >>> (err) {
+            _ := err
+            << 0
+        }
+        ctrl.close()
+        >> errors.new("XACP nexus.script.inspect mismatch: " + ibuf)
+    }
+
+    _ := os.socket_write(fd, xacp_frame(bp_frame)) >>>
+    $bbuf := ""
+    for _ in 0:40 {
+        _ := ctrl.poll($&tree, $&inp)
+        if os.socket_wait_read(fd, 15 * time.millisecond()) >>> > 0 {
+            bbuf = bbuf + os.socket_read(fd, 4096) >>>
+            if strings.contains(&bbuf, "queued: !b true") { <- }
+        }
+    }
+    _ := os.socket_close(fd) >>> (err) {
+        _ := err
+        << 0
+    }
+    ctrl.close()
+    if !strings.contains(&bbuf, "queued: !b true") {
+        >> errors.new("XACP nexus.script.breakpoint mismatch: " + bbuf)
+    }
+    applied := insp.apply_script_debug_cmds($&ctrl, $&dbg)
+    if applied != 1 || dbg.breakpoints_snapshot().len != 1 {
+        >> errors.new("apply_script_debug_cmds did not register breakpoint")
+    }
+    << 0
+}
+
+fn test_host_call_bp_and_trap() int {
+    // Host-call safepoint breakpoint
+    hsrc := "@hc_probe\nstruct HcProbe {\n    val f64\n}\npub fn (self \$&HcProbe) physics_process(delta f64, axis f64) f64 {\n    r := host_call(7, delta, axis)\n    self.val = r\n    << r\n}\n"
+    hschema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"hc_probe\",\"class\":\"HcProbe\",\"fields\":[{\"id\":1,\"name\":\"val\",\"type\":\"f64\",\"default\":0.0}]}"
+    hmod := sc.compile(hsrc, hschema, "hc_probe.xus") >>>
+    $tree := nexus.new_scene_tree_3d("H", 16) >>>
+    root := tree.root()
+    $scripts := shost.new_scene_scripts(4) >>>
+    sid := scripts.attach(&tree, root, hmod) >>>
+    $dbg := shost.new_script_debugger()
+    bp_hc := dbg.add_host_call_breakpoint(sid, 7) >>>
+    ev_hc := dbg.debug_physics_tick_with_host_reply($&scripts, &tree, sid, 0.016, 1.0, 42.0)
+    if ev_hc.reason != shost.PAUSE_BREAKPOINT || ev_hc.breakpoint_id != bp_hc || ev_hc.host_fn != 7 {
+        >> errors.new("host_call breakpoint did not pause at fn#7")
+    }
+
+    // Divide-by-zero trap capture with line:col and disassembly
+    tsrc := "@trap_probe\nstruct TrapProbe {\n    x f64\n}\npub fn (self \$&TrapProbe) physics_process(delta f64, axis f64) f64 {\n    z := delta * 0.0\n    bad := (1.0 + axis) / z\n    self.x = bad\n    << bad\n}\n"
+    tschema := "{\"profile\":\"xu-scalar-v1\",\"module\":\"trap_probe\",\"class\":\"TrapProbe\",\"fields\":[{\"id\":1,\"name\":\"x\",\"type\":\"f64\",\"default\":0.0}]}"
+    tmod := sc.compile(tsrc, tschema, "trap_probe.xus") >>>
+    tnode := tree.add_child_3d(root, "T") >>>
+    tsid := scripts.attach(&tree, tnode, tmod) >>>
+    $tdbg := shost.new_script_debugger()
+    ev_t := tdbg.debug_physics_tick($&scripts, &tree, tsid, 0.016, 0.0)
+    if ev_t.reason != shost.PAUSE_TRAP || ev_t.trap_code != vm.TRAP_DIVIDE_ZERO || ev_t.line <= 0 || ev_t.disasm_around.len == 0 {
+        >> errors.new("trap capture mismatch: code=" + str(ev_t.trap_code) + " line=" + str(ev_t.line) + " msg=" + ev_t.message)
+    }
+    << 0
+}
+
+fn run() int {
+    test_disassembly_and_breakpoints() >>>
+    println("PASS: script debugger disassembly, line/fn/watch/step breakpoints, coroutine inspect, and XACP TCP")
+    test_host_call_bp_and_trap() >>>
+    println("PASS: script debugger host_call safepoint breakpoint and divide-by-zero trap capture")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("FAIL: " + err.msg())
+        <<< 1
+    }
+}
