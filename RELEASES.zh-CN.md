@@ -1,5 +1,19 @@
 # Nexus Engine 发布说明
 
+## v0.1.10
+
+将全仓 53 份清单与发布门禁统一对齐 **Xu SDK v0.20.27**，新增统一 WebGL `NX3D` v1 管线与双格式 SDK、四管线材质与光照一致性门禁、纯 Xu KTX2/DDS 压缩纹理编解码与 VFS 异步流式加载、编辑器 `PrefabInstance` 多覆写可视差异/还原与 ASM/时间轴曲线画布，以及 XuScript 调试器与 Argus XACP/MCP 自省。
+
+### 核心亮点
+
+- **Xu SDK v0.20.27 对齐**：同步更新全仓 53 份 `xu.xun` 清单、`resources/project/mod.xu`、`tests/phone_isometric_checks.py` 与发布文档至 **Xu `0.20.27`**。
+- **统一 WebGL `NX3D` v1 管线、双格式 SDK 与小站运行时**：新增统一 `NX3D` v1 3D WebGL 管线、IIFE + ESM 双格式 WebGL SDK、抖音小站运行时、`.xuhead` 参数化头模工作室（`xuhead.studio`）与通用 `NX2D` 启动画面。
+- **插件发现、Horizon WebView 宿主与功耗遥测**：新增项目插件自动发现（`nexus-project addons`）、Horizon WebView 表面宿主与功耗遥测能力。
+- **四管线材质与光照一致性门禁**：新增 `integration/agent/render_parity.xu`、`tests/render_parity_checks.xu`、`make render-parity-test`、CLI `nexus-project render-parity` 与 MCP `material.parity`，跨 CPU 软 HDR、CPU SAH-BVH 路径追踪、WebGL `NX3D` v1 与可选硬件 GPU PBR 验证一致性。
+- **纯 Xu KTX2/DDS 压缩纹理与 VFS 异步流式加载**：新增 `resources/image/compressed.xu`、`formats/ktx2/{mod,dds}.xu` 与 `rendering/three_d/texture_compressed3d.xu`，支持 BC1/BC3/BC5/BC7、ETC2 RGB8/EAC RGBA8 与 ASTC 4×4 LDR 编解码、硬件 BCn 零转码直传、透明 RGBA8 解码回退及 `AssetVfs` / `StreamingManager3D` 异步流式上传。
+- **编辑器生产力增强（`cmd/project_editor`）**：新增 `PrefabInstance` 多覆写 upsert/还原与可视 Diff 面板（`[Δ]` 差异与 `[!]` 缺失目标告警），新增 `animation/timeline/serialize.xu`（`nexus.timeline` JSON）与 `STAGE_MODE_ANIM` 骨骼状态机 / 时间轴曲线与事件拖拽画布。
+- **XuScript 调试器与 Argus XACP/MCP 自省**：新增 `script/host/debug.xu`（37 条操作码反汇编、行/函数/宿主调用断点、字段观察点、陷阱 `line:col` 与周边反汇编捕获及协程/槽位检查）、XACP 操作 `nexus.script.inspect` / `nexus.script.breakpoint`、`integration/inspect` 采集器与命令执行器、CLI `nexus-project script-inspect` 与 MCP `script.inspect`（共 22 项 MCP 工具）。
+
 ## v0.1.9
 
 新增受 Talos Engine 启发的 AI-Native 开发闭环（覆盖 `input`、`integration/world`、`xacp`、`integration/inspect`、`integration/agent`、`cmd/nexus_mcp`、`cmd/project` 与 `cmd/project_editor`），新增确定性 CPU SAH-BVH 路径追踪器及程序化 CAD/CSG/角色/服装/毛发工作室与 glTF 导出，加固 WebAssembly 宿主-客户边界，并对齐 **Xu SDK v0.20.5**。

@@ -10,7 +10,7 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.9` (aligned with **Xu SDK v0.20.27**).
+Nexus Engine is a standalone Xu game engine library (`github.com/xulang-org/nexus`), currently at version `0.1.10` (aligned with **Xu SDK v0.20.27**).
 
 The engine is built around composition and explicit lifetimes: 2D/3D rendering and windowing sit directly on top of the Xu standard library `gpu` and `window` packages, while Nexus independently provides the scene tree (`SceneTree` + `RuntimeWorld`), explicit frame graph (`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`), Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer, Clustered Forward (`16×16×24`, up to 1,024 lights), Split-Sum GGX IBL, L1 SH + DDGI, GTAO / SSR / Karis Bloom / ACES / TAA, modular software HDR/raster rendering (`soft_hdr_*3d` / `software_*3d`), GPU Compute 3×4 linear skinning and animation state machines, 6-DOF rigid bodies (`MAX_RIGID_BODIES = 1024`) / XPBD / articulated ragdolls / vehicle physics, tiled NavMesh + RVO crowd avoidance, zero-allocation XuScript VM + dual-track C99/Xu AOT, the signed `AssetVfs` / `AssetServer` asset pipeline, Audio DSP and Spatial 2.0, XACP automation control, the XUUI editor (`cmd/project_editor`), and multi-platform export. All 56 3D shaders provide MSL / GLSL 450 / HLSL SM 6.0 source parity and verification (hardware GPU pixel verification currently covers macOS arm64 / Metal, alongside project export for iOS / Android / WeChat Mini Games / Douyin Mini Games).
 
@@ -40,7 +40,7 @@ module: example/my_game
 version: !ver 0.1.0
 xu: !ver 0.20.27
 deps:
-  nexus: github.com/xulang-org/nexus@^0.1.9
+  nexus: github.com/xulang-org/nexus@^0.1.10
 ```
 
 Common targeted and regression verification targets (see [Node Scenes, Project Scaffolding & Verification Contracts Guide](guides/SCENES_AND_PROJECTS.md#core-contracts) for the full test list):
@@ -48,6 +48,7 @@ Common targeted and regression verification targets (see [Node Scenes, Project S
 - `make nexus-v016-upgrades-test`: runs `tests/nexus_v016_upgrades_checks.xu` (Phases 1–12: multi-scattering PBR, PCSS, DDGI, `FrameGraph3D` transient pool, `WorldPartition`, netcode, Spatial 2.0, and more; set `NEXUS_V016_CPU_ONLY=1` for CPU-only gates).
 - `make tetris-3d-test` / `make face-sculpt-3d-test`: runs GPU/software/signed `.app` regressions for 3D Tetris and 3D Face Sculpt Studio.
 - `make shader-cross-backend-test`: validates MSL / GLSL 450 / HLSL SM 6.0 source parity, entry points, and binding slot conventions across all 56 3D shaders.
+- `make render-parity-test`: runs the four-pipeline material & lighting parity gate (CPU Soft-HDR, SAH-BVH path tracer, WebGL `NX3D` v1, optional hardware GPU PBR); see `guides/AI_AGENT_WORKFLOW.md` for KTX2/DDS compressed texture streaming, the XuScript debugger, and all 22 MCP tools.
 - `make modern-sandbox-test`: runs `examples/modern_sandbox` offscreen/headless for 60 frames across all modern features.
 - `make check-core test-core`: windowless, GPU-free, SDL-free core package checks and regressions.
 - `make layers` / `make release-identity-check`: verifies the 8-layer architecture dependency rules and repository-wide manifest/doc version consistency.

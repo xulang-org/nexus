@@ -86,6 +86,7 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 - **Generative aNthropometric Model (Weights Importer & Architectural Inspiration)**: Google Research (July 2026), [*GNM Head: A Generative aNthropometric Model of the human head*](https://arxiv.org/abs/2607.23687), official Apache-2.0 weights [`google/gnm-v4`](https://huggingface.co/google/gnm-v4) — pure-Xu `.xuhead` v1 runtime (`formats/xuhead/`, `resources/modeling/xuhead_params.xu`, `modeling/xuhead_eval.xu`, `integration/agent/xuhead_agent.xu`) plus optional offline `.npz` -> `.xuhead` converter in `tools/import_gnm_xuhead.py` (SHA-256 verified, zero runtime Python/NumPy dependency, no large weights committed to git).
 - **OpenXR Facial Tracking (`XR_ANDROID_face_tracking`)**: Khronos Group OpenXR Specification ([`XrFaceParameterIndicesANDROID`, 68 facial & tongue parameters](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrFaceParameterIndicesANDROID.html)) — implemented in `resources/modeling/xuhead_params.xu`.
 
-### WebAssembly Host Boundary & Text Encoding
+### WebAssembly Host Boundary, Agent Protocols & Text Encoding
 
 - **WASI Preview 1 & Strict UTF-8**: WASI [*wasi_snapshot_preview1*](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md) and IETF [*RFC 3629 (UTF-8)*](https://www.rfc-editor.org/rfc/rfc3629) — implemented in `platform/webgl/wasm.js`.
+- **Model Context Protocol (MCP `2024-11-05`) & JSON-RPC 2.0**: Model Context Protocol [*Specification (2024-11-05)*](https://spec.modelcontextprotocol.io/specification/2024-11-05/) and JSON-RPC Working Group [*JSON-RPC 2.0 Specification*](https://www.jsonrpc.org/specification) — implemented in `cmd/nexus_mcp/main.xu` and `cmd/nexus_mcp/mcp_tools.xu`.

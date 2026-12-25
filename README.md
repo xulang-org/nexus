@@ -10,7 +10,7 @@
 
 [English](README.en.md) · [简体中文](README.md)
 
-Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.9`（对齐 **Xu SDK v0.20.27**）。
+Nexus Engine 是独立的 Xu 游戏引擎库，模块为 `github.com/xulang-org/nexus`，当前版本 `0.1.10`（对齐 **Xu SDK v0.20.27**）。
 
 引擎以组合与显式生命周期为核心架构：2D/3D 渲染与窗口全面建立在 Xu 标准库 `gpu` / `window` 之上；场景树（`SceneTree` + `RuntimeWorld`）、显式帧图（`FrameGraph3D` + `TransientTexturePool3D` + `ModernPipeline3D`）、Meshlet + Reverse-Z Hi-Z + `R32_UINT` Visibility Buffer、Clustered Forward（`16×16×24`，最高 1024 光源）、Split-Sum GGX IBL、L1 SH + DDGI、GTAO / SSR / Karis Bloom / ACES / TAA、模块化软件 HDR/光栅渲染（`soft_hdr_*3d` / `software_*3d`）、GPU Compute 3×4 线性蒙皮与动画状态机、6-DOF 刚体（`MAX_RIGID_BODIES = 1024`）/ XPBD / 关节布娃娃 / 载具物理、分块 NavMesh + RVO 避障、零分配 XuScript VM 与双轨 C99/Xu AOT、`AssetVfs` / `AssetServer` 签名资源包管线、Audio DSP 与 Spatial 2.0、XACP 自动化控制、XUUI 编辑器（`cmd/project_editor`）与多平台导出均由 Nexus 独立提供；全部 56 套 3D 着色器已提供 MSL / GLSL 450 / HLSL SM 6.0 三后端源码与一致性校验（实机 GPU 像素验证当前覆盖 macOS arm64 / Metal，并包含 iOS / Android / 微信小游戏 / 抖音小游戏工程导出）。
 
@@ -40,7 +40,7 @@ module: example/my_game
 version: !ver 0.1.0
 xu: !ver 0.20.27
 deps:
-  nexus: github.com/xulang-org/nexus@^0.1.9
+  nexus: github.com/xulang-org/nexus@^0.1.10
 ```
 
 常用专项与回归验证目标（更多测试清单见 [节点场景与验证契约指南](guides/SCENES_AND_PROJECTS.zh-CN.md#核心契约)）：
@@ -48,6 +48,7 @@ deps:
 - `make nexus-v016-upgrades-test`：运行 `tests/nexus_v016_upgrades_checks.xu`（Phases 1–12：多散射 PBR、PCSS、DDGI、FrameGraph3D 瞬态池、WorldPartition、Netcode、Spatial2.0 等全链路验证；设置 `NEXUS_V016_CPU_ONLY=1` 仅运行纯 CPU 门禁）。
 - `make tetris-3d-test` / `make face-sculpt-3d-test`：运行 3D 俄罗斯方块与 3D 面部雕刻工作室 GPU/软件/签名 `.app` 回归。
 - `make shader-cross-backend-test`：校验全部 56 套 3D 着色器的 MSL / GLSL 450 / HLSL SM 6.0 源码奇偶性、入口点与绑定槽位约定。
+- `make render-parity-test`：运行四管线材质与光照一致性门禁（CPU 软 HDR、SAH-BVH 路径追踪、WebGL `NX3D` v1、可选硬件 GPU PBR）；纯 Xu KTX2/DDS（BCn/ETC2/ASTC）流式纹理、XuScript 调试器与 22 项 MCP 工具详见 `guides/AI_AGENT_WORKFLOW.zh-CN.md`。
 - `make modern-sandbox-test`：无窗口/离屏运行 `examples/modern_sandbox` 60 帧全特性沙盒。
 - `make check-core test-core`：无窗口/无 GPU/无 SDL 的核心包检查与回归。
 - `make layers` / `make release-identity-check`：检查 8 层架构依赖与全仓清单/文档版本一致性。

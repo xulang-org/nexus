@@ -1,5 +1,19 @@
 # Nexus Engine Releases
 
+## v0.1.10
+
+Aligns all 53 manifests and toolchain gates with **Xu SDK v0.20.27**, adds the unified WebGL `NX3D` v1 pipeline & SDK, delivers a four-pipeline material/lighting parity gate, pure-Xu KTX2/DDS compressed texture codecs with async VFS streaming, editor `PrefabInstance` visual diff/revert & ASM/timeline curve editing, and a XuScript debugger with Argus XACP/MCP introspection.
+
+### Highlights
+
+- **Xu SDK v0.20.27 Alignment**: Pins all 53 `xu.xun` manifests, `resources/project/mod.xu`, `tests/phone_isometric_checks.py`, and release docs to **Xu `0.20.27`**.
+- **Unified WebGL `NX3D` v1 Pipeline, Dual-Format SDK & Xiaozhan Runtime**: Adds unified `NX3D` v1 3D WebGL pipeline, dual-format (IIFE + ESM) WebGL SDK, Douyin Xiaozhan runtime, `.xuhead` parametric anatomical head studio (`xuhead.studio`), and generic `NX2D` splash.
+- **Addons, Horizon WebView Host & Power Telemetry**: Adds drop-in project addons discovery (`nexus-project addons`), Horizon WebView surface host, and power telemetry helpers.
+- **Four-Pipeline Material & Lighting Parity Gate**: Adds `integration/agent/render_parity.xu`, `tests/render_parity_checks.xu`, `make render-parity-test`, CLI `nexus-project render-parity`, and MCP tool `material.parity` verifying consistency across CPU Soft-HDR, CPU SAH-BVH Path Tracer, WebGL `NX3D` v1, and optional hardware GPU PBR.
+- **Pure-Xu KTX2/DDS Compressed Textures & VFS Streaming**: Adds `resources/image/compressed.xu`, `formats/ktx2/{mod,dds}.xu`, and `rendering/three_d/texture_compressed3d.xu` supporting BC1/BC3/BC5/BC7, ETC2 RGB8/EAC RGBA8, and ASTC 4×4 LDR with zero-transcode hardware BCn upload, transparent RGBA8 fallback, and async `AssetVfs` / `StreamingManager3D` streaming.
+- **Editor Productivity (`cmd/project_editor`)**: Adds `PrefabInstance` multi-override upsert/revert and visual diff summary (`[Δ]` overrides and `[!]` missing-target orphans) plus `animation/timeline/serialize.xu` (`nexus.timeline` JSON) and the `STAGE_MODE_ANIM` skeletal state-machine & timeline curve/event scrubber canvas.
+- **XuScript Debugger & Argus XACP/MCP Introspection**: Adds `script/host/debug.xu` (37-opcode disassembler, line/function/host-call breakpoints, field watchpoints, trap `line:col` + disassembly capture, and coroutine/slot inspection), XACP ops `nexus.script.inspect` & `nexus.script.breakpoint`, `integration/inspect` collectors/command applier, CLI `nexus-project script-inspect`, and MCP tool `script.inspect` (22 MCP tools total).
+
 ## v0.1.9
 
 Adds a Talos-inspired AI-Native closed-loop developer workflow across `input`, `integration/world`, `xacp`, `integration/inspect`, `integration/agent`, `cmd/nexus_mcp`, `cmd/project`, and `cmd/project_editor`, adds a deterministic CPU SAH-BVH path tracer and procedural CAD/CSG/character/garment/hair studio with glTF export, hardens the WebAssembly host-guest boundary, and aligns with **Xu SDK v0.20.5**.

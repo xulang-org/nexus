@@ -1,6 +1,6 @@
 # AI-Native 开发、硬表面 Agent-CAD 与数字人工作室闭环指南（MCP / `.xupipe` / 2-Manifold / AgX BVH Path-Trace / 127 骨骼 / 2D 版片 / 发束梳理）
 
-Nexus `0.1.9` 提供完整的 **AI-Native 游戏引擎、硬表面声明式 CAD 路径追踪与数字人视觉闭环工作流**：全部以 100% Clean-Room 纯 Xu 实现，单二进制零外部运行时、零专有第三方资产（无 Unreal MetaHuman / `SAFE-Hair` 授权限制），支持 Claude Code、Codex、Cursor、Antigravity 等 AI 代理高并发执行“一屏 `.xupipe` 声明式硬表面建模与 2-流形拓扑自检 → `.xuscene` 场景实体生成与 AgX 多核 SAH-BVH 路径追踪（含 À-Trous 降噪）→ 结构化 CAS 数字人编辑与地标三联画 `camera_key` 校验 → 127 骨骼硬表面道具刚性挂载与多端资产导出”。
+Nexus `0.1.10` 提供完整的 **AI-Native 游戏引擎、硬表面声明式 CAD 路径追踪与数字人视觉闭环工作流**：全部以 100% Clean-Room 纯 Xu 实现，单二进制零外部运行时、零专有第三方资产（无 Unreal MetaHuman / `SAFE-Hair` 授权限制），支持 Claude Code、Codex、Cursor、Antigravity 等 AI 代理高并发执行“一屏 `.xupipe` 声明式硬表面建模与 2-流形拓扑自检 → `.xuscene` 场景实体生成与 AgX 多核 SAH-BVH 路径追踪（含 À-Trous 降噪）→ 四管线材质光照一致性校验 → XuScript 反汇编/断点/观察点调试 → 结构化 CAS 数字人编辑与地标三联画 `camera_key` 校验 → 127 骨骼硬表面道具刚性挂载与多端资产导出”。
 
 ## 1. 原生 MCP 服务（`nexus-mcp`）
 
@@ -11,7 +11,7 @@ xu build cmd/nexus_mcp -o build/nexus-mcp
 ./build/nexus-mcp --self-test
 ```
 
-### 暴露的工具（19 项）
+### 暴露的工具（22 项）
 
 | 工具名 | 说明 |
 | --- | --- |
@@ -34,6 +34,9 @@ xu build cmd/nexus_mcp -o build/nexus-mcp
 | `solid.eval` | 在帧时间 `time_t` 求值 `.xupipe` 脚本或文件，对每个部件执行 2-流形封闭/亏格/体积审计，导出含灯光与相机的 GLB 2.0 / 二进制 STL / OBJ 并渲染 AgX 多核 SAH-BVH 路径追踪 PNG |
 | `solid.audit` | 对 `.xupipe`、`.glb`、`.stl` 或 `.obj` 实体执行严格的 2-流形封闭性、共边/共点非流形缺陷、悬浮壳层数、欧拉示性数 $\chi = V - E + F$、亏格 $g$、有向体积与修复建议审计 |
 | `character.attach_prop` | 求值并流形审计 `.xupipe` 硬表面道具，将其刚性蒙皮挂载到 `.xuhuman` 127 骨骼角色的任意命名或编号关节（`0..126`，如 `head` 关节 `113`、`hand_r` 等），一键导出统一 127 关节 4 权重蒙皮 GLB 2.0 |
+| `xuhead.studio` | 检查/构建/映射（OpenXR 68 ↔ ARKit 52）/渲染/导出 `.xuhead` 参数化解剖头模 |
+| `material.parity` | 跨 CPU 软 HDR、CPU SAH-BVH 路径追踪、WebGL `NX3D` v1 与可选硬件 GPU PBR 执行材质与光照一致性门禁 |
+| `script.inspect` | 检查编译后 `.xubc` 脚本元数据、反汇编全部 37 条操作码，并可选执行单帧调试 Tick（支持行断点与字段观察点） |
 
 ### 内置 Agent Recipes（MCP Resources，共 6 项）
 
