@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='xu-nexus-render-isolation-') as tempora
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(main), '-o', str(binary)], cwd=target, check=True, timeout=60)
     subprocess.run([str(binary)], cwd=target, env=environment, check=True, timeout=30)
     # Add only the optional pure-Xu CPU PNG adapter; the GPU renderer above does not need it.
-    for name in ('resources/image', 'assets/image', 'integration/image_render/two_d'):
+    for name in ('resources/image', 'formats/ktx2', 'assets/image', 'integration/image_render/two_d'):
         shutil.copytree(ROOT / name, target / name)
     shutil.copyfile(ROOT / 'tests/renderer2d_isolation.xu', main)
     subprocess.run([os.environ.get('XU', 'xu'), 'build', str(main), '-o', str(binary)], cwd=target, check=True, timeout=60)

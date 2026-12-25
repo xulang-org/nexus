@@ -1,0 +1,291 @@
+@main
+
+assets_vfs #"github.com/xulang-org/nexus/integration/assets"
+images #"github.com/xulang-org/nexus/resources/image"
+ktx2 #"github.com/xulang-org/nexus/formats/ktx2"
+ren3 #"github.com/xulang-org/nexus/rendering/three_d"
+stream #"github.com/xulang-org/nexus/integration/streaming"
+#errors
+#math
+#os
+#path/filepath
+#time
+
+const TEST_W = 8
+const TEST_H = 8
+
+fn assert_ct(cond bool, msg string) int {
+    if !cond {
+        >> errors.new("compressed_texture_streaming_checks: " + msg)
+    }
+    << 0
+}
+
+fn make_gradient_rgba(w int, h int) []u8 {
+    $out := []u8{}
+    out.resize_zero(w * h * 4)
+    for y in 0:h {
+        for x in 0:w {
+            d := (y * w + x) * 4
+            out[d] = u8((x * 32) & 255)
+            out[d + 1] = u8((y * 32) & 255)
+            out[d + 2] = u8(96 + ((x + y) * 10))
+            out[d + 3] = u8(64 + x * 24)
+        }
+    }
+    << out
+}
+
+fn make_solid_rgba(w int, h int, r int, g int, b int, a int) []u8 {
+    $out := []u8{}
+    out.resize_zero(w * h * 4)
+    for i in 0:(w * h) {
+        d := i * 4
+        out[d] = u8(r)
+        out[d + 1] = u8(g)
+        out[d + 2] = u8(b)
+        out[d + 3] = u8(a)
+    }
+    << out
+}
+
+fn max_channel_err(a &[]u8, b &[]u8, with_alpha bool) int {
+    $mx := 0
+    n := a.len / 4
+    for i in 0:n {
+        d := i * 4
+        $ch_n := 3
+        if with_alpha { ch_n = 4 }
+        for c in 0:ch_n {
+            $diff := int(a[d + c]) - int(b[d + c])
+            if diff < 0 { diff = -diff }
+            if diff > mx { mx = diff }
+        }
+    }
+    << mx
+}
+
+fn mean_abs_err(a &[]u8, b &[]u8, with_alpha bool) f64 {
+    $sum := 0
+    n := a.len / 4
+    $ch_n := 3
+    if with_alpha { ch_n = 4 }
+    for i in 0:n {
+        d := i * 4
+        for c in 0:ch_n {
+            $diff := int(a[d + c]) - int(b[d + c])
+            if diff < 0 { diff = -diff }
+            sum += diff
+        }
+    }
+    << f64(sum) / f64(n * ch_n)
+}
+
+fn write_u8_file(path string, bytes &[]u8) int {
+    $s := make_string(bytes.len)
+    for i in 0:bytes.len { s[i] = int(bytes[i]) }
+    os.write(path, s) >>>
+    << 0
+}
+
+fn expects_bad_ktx2(bytes &[]u8) bool {
+    _ := ktx2.decode_ktx2_bytes(bytes) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn expects_bad_dds(bytes &[]u8) bool {
+    _ := ktx2.decode_dds_bytes(bytes) >>> (err) {
+        _ := err
+        << true
+    }
+    << false
+}
+
+fn quiet_rm(path string) int {
+    os.remove_all(path) >>> (err) {
+        _ := err
+        << 0
+    }
+    << 0
+}
+
+fn check_codecs_and_containers() int {
+    grad := make_gradient_rgba(TEST_W, TEST_H)
+    $grad_opaque := make_gradient_rgba(TEST_W, TEST_H)
+    for i in 0:(TEST_W * TEST_H) { grad_opaque[i * 4 + 3] = u8(255) }
+    solid := make_solid_rgba(TEST_W, TEST_H, 40, 180, 220, 200)
+
+    // 1. BC1 (opaque gradient; BC1 uses 1-bit punch-through alpha when A < 128)
+    bc1_bytes := images.encode_bc1_rgba8(TEST_W, TEST_H, &grad_opaque) >>>
+    bc1_dec := images.decode_bc1_image_rgba8(&bc1_bytes, TEST_W, TEST_H) >>>
+    assert_ct(mean_abs_err(&grad_opaque, &bc1_dec.data, false) < 28.0, "BC1 MAE too high") >>>
+    ct_bc1 := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_BC1_SRGB,
+        srgb: true, block_bytes: 8, mips: [bc1_bytes]
+    }
+    ktx_bc1 := ktx2.encode_ktx2(&ct_bc1) >>>
+    ct_bc1_rt := ktx2.decode_ktx2_bytes(&ktx_bc1) >>>
+    assert_ct(ct_bc1_rt.format == images.TEX_COMP_BC1_SRGB && ct_bc1_rt.mips.len == 1, "KTX2 BC1 roundtrip") >>>
+    dds_bc1 := ktx2.encode_dds(&ct_bc1) >>>
+    dds_bc1_rt := ktx2.decode_dds_bytes(&dds_bc1) >>>
+    assert_ct(dds_bc1_rt.format == images.TEX_COMP_BC1_SRGB, "DDS/DX10 BC1 roundtrip") >>>
+
+    // 2. BC3
+    bc3_bytes := images.encode_bc3_rgba8(&grad, TEST_W, TEST_H) >>>
+    bc3_dec := images.decode_bc3_rgba8(&bc3_bytes, TEST_W, TEST_H) >>>
+    assert_ct(mean_abs_err(&grad, &bc3_dec.data, true) < 28.0, "BC3 MAE too high") >>>
+
+    // 3. BC5 normal map
+    $rg := []u8{}
+    rg.resize_zero(TEST_W * TEST_H * 2)
+    for i in 0:(TEST_W * TEST_H) {
+        rg[i * 2] = u8(128)
+        rg[i * 2 + 1] = u8(128)
+    }
+    bc5_bytes := images.encode_bc5_rg8(TEST_W, TEST_H, &rg) >>>
+    bc5_dec := images.decode_bc5_rgba8(&bc5_bytes, TEST_W, TEST_H) >>>
+    assert_ct(int(bc5_dec.data[2]) > 245 && int(bc5_dec.data[3]) == 255, "BC5 normal Z reconstruction") >>>
+
+    // 4. BC7 Mode 6
+    bc7_bytes := images.encode_bc7_rgba8(&grad, TEST_W, TEST_H) >>>
+    bc7_dec := images.decode_bc7_rgba8(&bc7_bytes, TEST_W, TEST_H) >>>
+    assert_ct(mean_abs_err(&grad, &bc7_dec.data, true) < 22.0, "BC7 Mode 6 MAE too high") >>>
+    ct_bc7 := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_BC7_RGBA,
+        srgb: false, block_bytes: 16, mips: [bc7_bytes]
+    }
+    ktx_bc7 := ktx2.encode_ktx2(&ct_bc7) >>>
+    dds_bc7 := ktx2.encode_dds(&ct_bc7) >>>
+    assert_ct((ktx2.decode_ktx2_bytes(&ktx_bc7) >>>).format == images.TEX_COMP_BC7_RGBA, "KTX2 BC7 roundtrip") >>>
+    assert_ct((ktx2.decode_dds_bytes(&dds_bc7) >>>).format == images.TEX_COMP_BC7_RGBA, "DDS/DX10 BC7 roundtrip") >>>
+
+    // 5. ETC2 RGB8 & RGBA8 (EAC)
+    e_rgb := images.encode_etc2_rgb8(&solid, TEST_W, TEST_H) >>>
+    e_rgb_dec := images.decode_etc2_rgb8_rgba8(&e_rgb, TEST_W, TEST_H) >>>
+    assert_ct(max_channel_err(&solid, &e_rgb_dec.data, false) <= 18, "ETC2 RGB8 solid error") >>>
+    e_rgba := images.encode_etc2_rgba8(&grad, TEST_W, TEST_H) >>>
+    e_rgba_dec := images.decode_etc2_rgba8(&e_rgba, TEST_W, TEST_H) >>>
+    assert_ct(mean_abs_err(&grad, &e_rgba_dec.data, true) < 30.0, "ETC2 RGBA8 MAE") >>>
+    ct_etc := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_ETC2_SRGB8_A8,
+        srgb: true, block_bytes: 16, mips: [e_rgba]
+    }
+    ktx_etc := ktx2.encode_ktx2(&ct_etc) >>>
+    assert_ct((ktx2.decode_ktx2_bytes(&ktx_etc) >>>).format == images.TEX_COMP_ETC2_SRGB8_A8, "KTX2 ETC2 roundtrip") >>>
+
+    // 6. ASTC 4x4 LDR (void-extent + 2-bit weight CEM=12)
+    astc_solid := images.encode_astc_4x4_rgba8(&solid, TEST_W, TEST_H) >>>
+    astc_solid_dec := images.decode_astc_4x4_rgba8(&astc_solid, TEST_W, TEST_H) >>>
+    assert_ct(max_channel_err(&solid, &astc_solid_dec.data, true) == 0, "ASTC void-extent must be lossless") >>>
+    astc_grad := images.encode_astc_4x4_rgba8(&grad, TEST_W, TEST_H) >>>
+    astc_grad_dec := images.decode_astc_4x4_rgba8(&astc_grad, TEST_W, TEST_H) >>>
+    assert_ct(mean_abs_err(&grad, &astc_grad_dec.data, true) < 28.0, "ASTC 4x4 gradient MAE") >>>
+    ct_astc := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_ASTC_4X4_RGBA,
+        srgb: false, block_bytes: 16, mips: [astc_grad]
+    }
+    ktx_astc := ktx2.encode_ktx2(&ct_astc) >>>
+    assert_ct((ktx2.decode_ktx2_bytes(&ktx_astc) >>>).format == images.TEX_COMP_ASTC_4X4_RGBA, "KTX2 ASTC roundtrip") >>>
+
+    // 7. Corrupt / truncated rejections
+    $bad := []u8{}
+    bad.resize_zero(12)
+    assert_ct(expects_bad_ktx2(&bad), "short KTX2 must fail") >>>
+    assert_ct(expects_bad_dds(&bad), "short DDS must fail") >>>
+    $bad_ktx := []u8{}
+    for i in 0:110 { bad_ktx.push(ktx_bc1[i]) }
+    assert_ct(expects_bad_ktx2(&bad_ktx), "truncated KTX2 must fail") >>>
+    $bad_sc := []u8{}
+    for i in 0:ktx_bc1.len { bad_sc.push(ktx_bc1[i]) }
+    bad_sc[44] = u8(2) // supercompressionScheme = Zstd (unsupported)
+    assert_ct(expects_bad_ktx2(&bad_sc), "supercompressed KTX2 must reject cleanly") >>>
+
+    println("OK compressed_codecs_and_containers (BC1/BC3/BC5/BC7/ETC2/ASTC + KTX2/DDS)")
+    << 0
+}
+
+fn check_vfs_streaming_compressed() int {
+    os.mkdir_all("build") >>>
+    base := filepath.join(["build", "tmp_compressed_tex_checks"])
+    _ := quiet_rm(base + "")
+    os.mkdir_all(base + "") >>>
+
+    grad := make_solid_rgba(TEST_W, TEST_H, 230, 80, 40, 255)
+    bc7 := images.encode_bc7_rgba8(&grad, TEST_W, TEST_H) >>>
+    ct_bc7 := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_BC7_SRGB,
+        srgb: true, block_bytes: 16, mips: [bc7]
+    }
+    ktx_path := filepath.join([base + "", "albedo.ktx2"])
+    ktx_bytes := ktx2.encode_ktx2(&ct_bc7) >>>
+    write_u8_file(ktx_path + "", &ktx_bytes) >>>
+
+    astc := images.encode_astc_4x4_rgba8(&grad, TEST_W, TEST_H) >>>
+    ct_astc := images.CompressedTextureData{
+        width: TEST_W, height: TEST_H, format: images.TEX_COMP_ASTC_4X4_RGBA,
+        srgb: false, block_bytes: 16, mips: [astc]
+    }
+    astc_path := filepath.join([base + "", "mobile.ktx2"])
+    astc_bytes := ktx2.encode_ktx2(&ct_astc) >>>
+    write_u8_file(astc_path + "", &astc_bytes) >>>
+
+    assert_ct(assets_vfs.infer_asset_kind(&"textures/albedo.ktx2") == assets_vfs.ASSET_KIND_COMPRESSED_TEXTURE, "infer ktx2 kind") >>>
+    assert_ct(assets_vfs.infer_asset_kind(&"textures/normal.dds") == assets_vfs.ASSET_KIND_COMPRESSED_TEXTURE, "infer dds kind") >>>
+
+    vfs := assets_vfs.new_loose_vfs(base + "") >>>
+    $dev := ren3.open_3d_headless(32, 32) >>>
+    cfg := stream.StreamConfig{
+        workers: 1,
+        max_uploads_per_frame: 4,
+        max_bytes_per_frame: 65536,
+        max_resident_bytes: 65536
+    }
+    $mgr := stream.new_streaming_manager(&dev, cfg) >>>
+    samp := ren3.TextureSampling3D{min_linear: true, mag_linear: true, repeat_u: true, repeat_v: true, mip_filter: ren3.MIP_NONE}
+    h1 := mgr.acquire_texture_vfs(&vfs, "albedo.ktx2", true, samp, 10.0) >>>
+    h2 := mgr.acquire_texture_vfs(&vfs, "mobile.ktx2", false, samp, 5.0) >>>
+
+    $frame := 1
+    while frame < 100 {
+        s1 := mgr.state(h1) >>>
+        s2 := mgr.state(h2) >>>
+        if (s1 == stream.STREAM_STATE_RESIDENT || s1 == stream.STREAM_STATE_FAILED) &&
+            (s2 == stream.STREAM_STATE_RESIDENT || s2 == stream.STREAM_STATE_FAILED) {
+            <-
+        }
+        _ := mgr.pump(&dev, frame) >>>
+        time.sleep(2000000)
+        frame += 1
+    }
+    st1 := mgr.state(h1) >>>
+    st2 := mgr.state(h2) >>>
+    assert_ct(st1 == stream.STREAM_STATE_RESIDENT, "albedo.ktx2 streamed resident: " + (mgr.error_message(h1) >>>)) >>>
+    assert_ct(st2 == stream.STREAM_STATE_RESIDENT, "mobile.ktx2 streamed resident: " + (mgr.error_message(h2) >>>)) >>>
+    assert_ct(mgr.resident_bytes_used() > 0, "resident bytes tracked") >>>
+
+    tref := mgr.texture_ref(h1) >>>
+    assert_ct(tref.is_present(), "streamed compressed texture ref present") >>>
+
+    _ := mgr.shutdown() >>>
+    _ := dev.close() >>>
+    _ := quiet_rm(base + "")
+    println("OK vfs_streaming_compressed")
+    << 0
+}
+
+fn run_all() int {
+    check_codecs_and_containers() >>>
+    check_vfs_streaming_compressed() >>>
+    println("PASS: compressed_texture_streaming_checks")
+    << 0
+}
+
+fn main() int {
+    << run_all() >>> (err) {
+        eprintln(err.msg())
+        << 1
+    }
+}

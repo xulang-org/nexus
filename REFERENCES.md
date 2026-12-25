@@ -78,6 +78,8 @@ Nexus Engine's rendering, geometry, animation, physics, navigation, AI, and audi
 - **Microsoft HLSL Shader Model 6.0**: Microsoft Corporation, [*HLSL Specification (Shader Model 6.0)*](https://microsoft.github.io/hlsl-specs/specs/hlsl.pdf) — targeted natively in `rendering/three_d/shaders/*.hlsl`.
 - **Khronos WebGL 2.0**: Khronos Group, [*WebGL 2.0 Specification*](https://registry.khronos.org/webgl/specs/latest/2.0/) — targeted in `platform/webgl/canvas.js`, `platform/webgl/minigame_host.js`, and `platform/webgl/wasm.js`.
 - **Khronos glTF 2.0**: Khronos Group, [*glTF 2.0 Specification*](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) — implemented in `formats/gltf/glb.xu`, `formats/gltf/encode_glb.xu`, `formats/gltf/glb_meshes.xu`, and `formats/gltf/skin_pose.xu`.
+- **Khronos KTX 2.0 & Data Format Specification v1.3 (BCn, ETC2/EAC, ASTC)**: Khronos Group, [*KTX File Format Specification v2.0*](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html) and [*Khronos Data Format Specification v1.3*](https://registry.khronos.org/DataFormat/specs/1.3/dataformat.1.3.html) — implemented in `resources/image/compressed.xu` and `formats/ktx2/mod.xu`.
+- **Microsoft DirectDraw Surface (DDS / DX10)**: Microsoft Corporation, [*Programming Guide for DDS*](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) — implemented in `formats/ktx2/dds.xu`.
 
 ### Parametric Digital Humans & Facial Expression Standards
 

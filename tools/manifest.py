@@ -106,6 +106,7 @@ CHECK_TARGETS: tuple[tuple[str, bool, object], ...] = (
     ("tests/webgl_3d_pipeline_checks.xu", False, None),
     ("tests/digest_20261222_checks.xu", False, None),
     ("tests/render_parity_checks.xu", False, None),
+    ("tests/compressed_texture_streaming_checks.xu", False, None),
 )
 
 # Pure-CPU headless tests that run across all 5 CI platforms without GPU/display.
@@ -194,4 +195,5 @@ HEADLESS_TESTS: tuple[tuple[str, str, tuple[str, ...], dict[str, str]], ...] = (
     ("tests/webgl_3d_pipeline_checks.xu", "webgl-3d-pipeline-checks", (), {}),
     ("tests/digest_20261222_checks.xu", "digest-20261222-checks", (), {}),
     ("tests/render_parity_checks.xu", "render-parity-checks", (), {}),
+    ("tests/compressed_texture_streaming_checks.xu", "compressed-texture-streaming-checks", (), {}),
 )
